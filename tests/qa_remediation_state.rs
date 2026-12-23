@@ -13,7 +13,7 @@ use icanact_saga_choreography::{
     AsyncSagaParticipant, CompensationError, CompensationOutput, EffectDispatchError,
     EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore,
     ParticipantAdmission, ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId,
-    RunDedupe, SagaContext, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
+    SagaContext, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
     SagaWorkflowParticipant, StepError, StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -87,9 +87,7 @@ fn terminal_run_stays_fenced_after_reconstruction_and_cache_eviction() {
     );
 
     // Bounded in-memory latch evicted: durable authority still rejects.
-    actor.terminal_sagas().clear();
-    actor.terminal_saga_order().clear();
-    actor.saga_support_mut().saga_run_started_at.clear();
+    actor.saga_support_mut().clear_volatile_state();
     assert!(matches!(
         actor.admit_participant_event_strict(&run).unwrap(),
         ParticipantAdmission::TerminalReplay { .. }
@@ -157,9 +155,13 @@ fn quarantined_run_blocks_reuse_and_retains_all_evidence() {
     let run = ctx("order", 100);
     let mut actor = Actor::new(&journal);
     actor.admit_participant_event_strict(&run).unwrap();
-    assert_eq!(
-        actor.check_run_dedupe_strict(&run, "step_started").unwrap(),
-        RunDedupe::First
+    assert!(
+        actor
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&run, "step_started")
+            .unwrap(),
+        "first mark for run should be accepted"
     );
     actor
         .retain_terminal_saga_strict(&run, ParticipantTerminalKind::Quarantined, "ambiguous")
@@ -184,11 +186,12 @@ fn quarantined_run_blocks_reuse_and_retains_all_evidence() {
         }
     ));
     assert_eq!(journal.call_count(JournalOp::Prune), 0);
-    assert_eq!(
-        restarted
-            .check_run_dedupe_strict(&run, "step_started")
+    assert!(
+        !restarted
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&run, "step_started")
             .unwrap(),
-        RunDedupe::Duplicate,
         "dedupe evidence survives quarantine"
     );
 }
@@ -291,13 +294,19 @@ fn run_dedupe_separates_duplicates_runs_and_errors() {
     let r1 = ctx("order", 100);
     let r2 = ctx("order", 200);
     actor.admit_participant_event_strict(&r1).unwrap();
-    assert_eq!(
-        actor.check_run_dedupe_strict(&r1, "k").unwrap(),
-        RunDedupe::First
+    assert!(
+        actor
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&r1, "k")
+            .unwrap()
     );
-    assert_eq!(
-        actor.check_run_dedupe_strict(&r1, "k").unwrap(),
-        RunDedupe::Duplicate
+    assert!(
+        !actor
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&r1, "k")
+            .unwrap()
     );
     actor
         .retain_terminal_event_strict(
@@ -309,13 +318,22 @@ fn run_dedupe_separates_duplicates_runs_and_errors() {
         )
         .unwrap();
     actor.admit_participant_event_strict(&r2).unwrap();
-    assert_eq!(
-        actor.check_run_dedupe_strict(&r2, "k").unwrap(),
-        RunDedupe::First
+    assert!(
+        actor
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&r2, "k")
+            .unwrap()
     );
 
     journal.fail_once(JournalOp::CheckAndMark, FaultTrigger::NthCall(4));
-    assert!(actor.check_run_dedupe_strict(&r1, "other").is_err());
+    assert!(
+        actor
+            .saga_support()
+            .store()
+            .check_and_mark_for_run(&r1, "other")
+            .is_err()
+    );
 }
 
 #[test]

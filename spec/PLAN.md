@@ -31,13 +31,15 @@ src/
 ├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
 ├── state_ext.rs           # SagaStateExt blanket protocol (strict admission/replay)
 ├── traits.rs              # SagaParticipant, AsyncSagaParticipant,
-│                          # SagaWorkflowParticipant, DependencySpec
+│                          # SagaWorkflowParticipant, AsyncSagaWorkflowParticipant,
+│                          # HasSagaWorkflowParticipants, HasAsyncSagaWorkflowParticipants,
+│                          # DependencySpec
 ├── helpers.rs             # sync/async step execution & compensation protocol
 ├── durability.rs          # managed ingress (apply_*), accepted-step lifecycle,
 │                          # recovery
 ├── journal.rs             # ParticipantStore: InMemoryParticipantStore and
 │                          # LmdbParticipantStore (feature `lmdb`)
-├── lmdb_owner.rs          # path-keyed LMDB env ownership and shared schema 3
+├── lmdb_owner.rs          # path-keyed LMDB env ownership and shared schema 4
 ├── bus.rs                 # SagaChoreographyBus: admission gate, resolver hosting,
 │                          # terminal replies, release waiter
 ├── binding.rs             # participant subscription/binding helpers (strict variants)
@@ -59,7 +61,7 @@ src/
   `CompensationAccepted`, `CompensationCompleted`, `CompensationFailed`,
   `SagaCompleted`, `SagaFailed`, `SagaQuarantined`.
 - Each participant actor embeds one `SagaParticipantSupport<S>` owning its volatile
-  per-run state (keyed by `SagaId`), store `S`, accepted-step
+  per-run state (keyed by `(saga_type, SagaId)` / `SagaScopeKey`), store `S`, accepted-step
   metadata, and an optional attached `SagaChoreographyBus`.
 - Participant-local state uses the typestate machine in `state.rs`
   (`Idle → Triggered → Executing → Completed | Failed | Compensating | Quarantined`,
@@ -73,18 +75,19 @@ For each saga participant the application provides:
 2. `HasSagaParticipantSupport` exposing that field. `SagaStateExt` is then
    blanket-implemented; it is never implemented directly and there are no per-actor
    state/store fields to wire.
-3. Business behavior via `SagaParticipant` (sync), `AsyncSagaParticipant` (async), or
-   `SagaWorkflowParticipant` objects registered through
-   `HasSagaWorkflowParticipants` (one actor, several workflow contracts). Required
+3. Business behavior via `SagaParticipant` (sync), `AsyncSagaParticipant` (async),
+   `SagaWorkflowParticipant` (sync workflow) registered through
+   `HasSagaWorkflowParticipants`, or `AsyncSagaWorkflowParticipant` (async workflow)
+   registered through `HasAsyncSagaWorkflowParticipants` (one actor, several workflow
+   contracts). Required
    surface: step name, saga types, `execute_step`, `compensate_step`; optional:
    `depends_on` (`DependencySpec`), terminal hooks, identity overrides, and
    `dispatch_effect` for `StepOutput::CompletedWithEffect`.
 4. A saga-event route into the actor (a command/tell variant, or preferably a
    dedicated `SagaParticipantChannel`), forwarded to the managed ingress helpers
    `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, or
-   the workflow variants. The low-level `handle_saga_event_with_emit` /
-   `handle_async_saga_event_with_emit` functions are the protocol core beneath those
-   helpers, not the runtime entry point.
+   the workflow variants. The `pub(crate)` `handle_*_saga_event_with_emit` functions
+   are the internal protocol core beneath those helpers, not the runtime entry point.
 5. Bus attachment (`SagaParticipantSupport::attach_bus`) before ingress, so the
    managed helpers can validate and republish emitted events. Subscription/binding
    helpers in `binding.rs` (`bind_*_strict` for workflow actors) subscribe the actor
@@ -172,7 +175,7 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   the event key) and retained as replay fences; `prune`/`prune_saga_strict` are
   destructive administrative primitives, never routine cleanup.
 - The resolver journal (`TerminalResolverJournal`) retains saga-wide history;
-  participant and resolver LMDB stores share schema 3, older schemas are refused on
+  participant and resolver LMDB stores share schema 4, older schemas are refused on
   open, and safe compaction (`compact_terminal_detail`) preserves unresolved runs and every fence.
 
 ## Failure Philosophy

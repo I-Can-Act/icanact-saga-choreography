@@ -121,20 +121,44 @@ impl SagaContext {
         LAST_RUN_START.fetch_max(retained, Ordering::Relaxed);
     }
 
+    /// Construct a root context for a new saga run with a fresh run identity and trace ID.
+    pub fn new_root(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        first_step: impl Into<Box<str>>,
+    ) -> Self {
+        let started_at = Self::next_run_start_millis();
+        let now = Self::now_millis();
+        let trace_id = Self::next_trace_id();
+        Self {
+            saga_id,
+            saga_type: saga_type.into(),
+            step_name: first_step.into(),
+            correlation_id: saga_id.get(),
+            causation_id: trace_id,
+            trace_id,
+            step_index: 0,
+            attempt: 0,
+            initiator_peer_id: [0; 32],
+            saga_started_at_millis: started_at,
+            event_timestamp_millis: now,
+        }
+    }
+
     /// Create a context for the next step in sequence
     pub fn next_step(&self, step_name: Box<str>) -> Self {
         Self {
             step_name,
             causation_id: self.trace_id,
             trace_id: Self::next_trace_id(),
-            step_index: self.step_index + 1,
+            step_index: self.step_index.saturating_add(1),
             attempt: 0,
             event_timestamp_millis: Self::now_millis(),
             ..self.clone()
         }
     }
 
-    fn next_trace_id() -> u64 {
+    pub fn next_trace_id() -> u64 {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         COUNTER.fetch_add(1, Ordering::Relaxed)
     }
@@ -218,5 +242,25 @@ mod tests {
         let counter = AtomicU64::new(u64::MAX - 1);
         assert_eq!(allocate_run_start(&counter, 0), u64::MAX);
         allocate_run_start(&counter, 0);
+    }
+
+    #[test]
+    fn new_root_allocates_monotonic_run_tokens_and_next_step_saturates_index() {
+        let first = SagaContext::new_root(SagaId::new(42), "order_flow", "reserve");
+        let second = SagaContext::new_root(SagaId::new(42), "order_flow", "reserve");
+        assert!(second.saga_started_at_millis > first.saga_started_at_millis);
+        assert!(second.trace_id > first.trace_id);
+        assert_eq!(first.correlation_id, 42);
+        assert_eq!(first.causation_id, first.trace_id);
+        assert_eq!(first.step_index, 0);
+        assert_eq!(first.attempt, 0);
+
+        let mut maxed = first;
+        maxed.step_index = usize::MAX;
+        let next = maxed.next_step("capture".into());
+        assert_eq!(next.step_index, usize::MAX);
+        assert_eq!(next.causation_id, maxed.trace_id);
+        assert_eq!(next.step_name.as_ref(), "capture");
+        assert_eq!(next.attempt, 0);
     }
 }

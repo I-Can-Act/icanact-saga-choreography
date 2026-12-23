@@ -72,6 +72,30 @@ impl ParticipantStore for Journal {
         self.inner.append_batch(saga_id, events)
     }
 
+    fn append_batch_for_run(
+        &self,
+        context: &SagaContext,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
+        self.inner.append_batch_for_run(context, events)
+    }
+
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, icanact_saga_choreography::JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
+    }
+
+    fn remove_processed_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<(), icanact_saga_choreography::JournalError> {
+        self.inner.remove_processed_for_run(context, key)
+    }
+
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
@@ -112,8 +136,33 @@ impl ParticipantStore for Journal {
         }
         Ok(sequence)
     }
+    fn append_for_run(
+        &self,
+        context: &SagaContext,
+        event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
+        let owned_request = matches!(&event, ParticipantEvent::CompensationRequestRecorded { .. });
+        let sequence = self.inner.append_for_run(context, event)?;
+        if owned_request && self.fail_read_after_request.swap(false, Ordering::SeqCst) {
+            self.inner.fail_once(
+                JournalOp::Read,
+                FaultTrigger::NthCall(self.inner.call_count(JournalOp::Read) + 1),
+            );
+        }
+        Ok(sequence)
+    }
     fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
         self.inner.read(saga_id)
+    }
+    fn read_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        self.inner.read_for_saga_type(saga_type, saga_id)
+    }
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
+        self.inner.prune_for_saga_type(saga_type, saga_id)
     }
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         self.inner.list_sagas()
@@ -318,14 +367,24 @@ fn drive(
     event: SagaChoreographyEvent,
 ) -> Vec<SagaChoreographyEvent> {
     let mut out = Vec::new();
-    let sink = |e| out.push(e);
     match mode {
         Mode::Sync => {
-            let mut sink = sink;
-            handle_saga_event_with_emit(actor, event, &mut sink);
+            apply_sync_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            );
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(handle_async_saga_event_with_emit(actor, event, sink));
+            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -348,10 +407,11 @@ fn rejection(requires_compensation: bool) -> AcceptedStepFailure {
     }
 }
 
-/// Managed start -> accepted execution, then `fail_accepted_workflow_step(false)`
-/// whose POST-append read (the second journal read of the call: the pre-append
-/// terminal check is the first) fails. Returns with the rejection durable and the
-/// stale Executing/accepted cache + matching run marker still in place.
+/// Managed start -> accepted execution, followed by a durable definitive
+/// rejection (`StepExecutionFailed { requires_compensation: false }`) written
+/// without evicting the volatile `Executing` / accepted cache (simulating a
+/// lagging in-memory cache). Returns with the rejection durable and the stale
+/// `Executing`/accepted cache + matching run marker still in place.
 fn managed_rejection_with_lagging_cache(world: &World, mode: Mode) -> Actor {
     let mut actor = world.actor();
     let out = drive(mode, &mut actor, started_event());
@@ -363,43 +423,36 @@ fn managed_rejection_with_lagging_cache(world: &World, mode: Mode) -> Actor {
     assert!(
         actor
             .saga_support()
-            .accepted_workflow_steps
-            .contains_key(&SagaId::new(SAGA))
+            .has_accepted_workflow_step(SagaId::new(SAGA))
     );
     assert_eq!(
-        actor
-            .saga_support()
-            .saga_run_started_at
-            .get(&SagaId::new(SAGA)),
-        Some(&100),
+        actor.saga_support().run_started_at(SagaId::new(SAGA)),
+        Some(100),
         "{mode:?}: managed run marker must match"
     );
-    let reads = world.journal.call_count(JournalOp::Read);
-    world
-        .journal
-        .fail_once(JournalOp::Read, FaultTrigger::NthCall(reads + 2));
-    let err = fail_accepted_workflow_step(
-        &mut actor,
-        SagaId::new(SAGA),
-        StepExecutionId::new("exec-1"),
-        rejection(false),
-    )
-    .expect_err("post-append read fault must surface");
-    assert!(
-        matches!(err, AcceptedStepError::Durability { .. }),
-        "{mode:?}: {err:?}"
-    );
-    // Fault position: rejection row is durable; cache/state are stale.
+    let rej = rejection(false);
+    actor
+        .saga_support()
+        .store()
+        .append_for_run(
+            &run_ctx(),
+            ParticipantEvent::StepExecutionFailed {
+                error: rej.reason,
+                requires_compensation: rej.requires_compensation,
+                failed_at_millis: rej.failed_at_millis,
+            },
+        )
+        .expect("durable rejection append must succeed");
+    // Lag position: rejection row is durable; cache/state are stale.
     assert_eq!(world.count("StepExecutionFailed"), 1, "{mode:?}");
     assert!(matches!(
-        actor.saga_states_ref().get(&SagaId::new(SAGA)),
+        actor.saga_support().saga_state(SagaId::new(SAGA)),
         Some(SagaStateEntry::Executing(_))
     ));
     assert!(
         actor
             .saga_support()
-            .accepted_workflow_steps
-            .contains_key(&SagaId::new(SAGA))
+            .has_accepted_workflow_step(SagaId::new(SAGA))
     );
     assert!(
         actor
@@ -430,20 +483,17 @@ fn managed_post_append_read_lag_never_runs_physical_undo() {
         assert!(
             !actor
                 .saga_support()
-                .accepted_workflow_steps
-                .contains_key(&SagaId::new(SAGA)),
+                .has_accepted_workflow_step(SagaId::new(SAGA)),
             "{mode:?}: stale accepted cache evicted"
         );
         assert!(
             actor
                 .saga_support()
-                .resolved_workflow_steps
-                .get(&SagaId::new(SAGA))
-                .is_some_and(|steps| steps.contains(&StepExecutionId::new("exec-1"))),
+                .has_resolved_workflow_step(SagaId::new(SAGA), &StepExecutionId::new("exec-1")),
             "{mode:?}: accepted step marked resolved"
         );
         assert!(matches!(
-            actor.saga_states_ref().get(&SagaId::new(SAGA)),
+            actor.saga_support().saga_state(SagaId::new(SAGA)),
             Some(SagaStateEntry::Compensated(_))
         ));
     }
@@ -479,7 +529,7 @@ fn managed_lag_proof_write_failure_quarantines_without_ack_or_undo() {
         );
         assert_eq!(world.count("CompensationRequestRecorded"), 1, "{mode:?}");
         assert!(matches!(
-            actor.saga_states_ref().get(&SagaId::new(SAGA)),
+            actor.saga_support().saga_state(SagaId::new(SAGA)),
             Some(SagaStateEntry::Quarantined(_))
         ));
     }

@@ -18,8 +18,8 @@ use icanact_saga_choreography::{
     EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
     InMemoryParticipantStore, ParticipantEvent, ParticipantStore, PeerId, SagaBoxFuture,
     SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId, SagaParticipant,
-    SagaParticipantSupport, StepError, StepOutput, handle_async_saga_event_with_emit,
-    handle_saga_event_with_emit,
+    SagaParticipantSupport, StepError, StepOutput, apply_async_participant_saga_ingress_with_hooks,
+    apply_sync_participant_saga_ingress_with_hooks,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -272,11 +272,23 @@ fn drive(
 ) -> Vec<SagaChoreographyEvent> {
     let mut out = Vec::new();
     match mode {
-        Mode::Sync => handle_saga_event_with_emit(actor, event, |e| out.push(e)),
+        Mode::Sync => {
+            apply_sync_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            );
+        }
         Mode::Async => {
-            let mut fut = std::pin::pin!(handle_async_saga_event_with_emit(actor, event, |e| {
-                out.push(e)
-            }));
+            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             loop {
                 if let Poll::Ready(()) = fut.as_mut().poll(&mut cx) {

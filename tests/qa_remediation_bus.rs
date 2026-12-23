@@ -489,7 +489,6 @@ fn actor_forward_failure_after_effect_quarantines_instead_of_failing() {
         matches!(
             err,
             SagaBusPublishError::PartialDelivery { .. }
-                | SagaBusPublishError::TerminalEscalationPartialDelivery { .. }
                 | SagaBusPublishError::RequiredPathDeliveryShortfall { .. }
         ),
         "{err:?}"
@@ -541,7 +540,6 @@ fn partially_delivered_compensation_retains_reconciliation_evidence() {
         matches!(
             err,
             SagaBusPublishError::PartialDelivery { .. }
-                | SagaBusPublishError::TerminalEscalationPartialDelivery { .. }
                 | SagaBusPublishError::RequiredPathDeliveryShortfall { .. }
         ),
         "{err:?}"

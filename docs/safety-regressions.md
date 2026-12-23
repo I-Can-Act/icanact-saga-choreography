@@ -370,3 +370,44 @@ See [operations.md](operations.md) for startup, capacity, archives, destructive 
 primitives and external idempotency. This change does not establish Linux/Windows runtime,
 production load, real external-service or current dependency-advisory certification;
 README examples are not rustdoc-tested.
+
+## Adversarial QA & 0.2.0 Remediation Coverage
+
+The `0.2.0` remediation addresses findings `PB-01`..`PB-08` across storage, bus safety,
+async workflows, encapsulation, and error ergonomics. Primary regression coverage lives
+in `tests/qa_adversarial_remediation.rs` alongside the unit suites in `src/bus.rs`,
+`src/binding.rs`, `src/durability.rs`, `src/journal.rs`, `src/lmdb_owner.rs`,
+`src/resolver.rs`, `src/resolver_journal.rs`, and `src/support.rs`:
+
+- **PB-01 (LMDB schema v4 & multi-workflow sharing):** `(saga_id, saga_type, start)`
+  participant keys, `LmdbTerminalResolverJournal::open_for_saga_type` prefix isolation,
+  fail-closed rejection of unversioned/v1/v2/v3/split directories, canonical-path env
+  reuse on `open()`, and rejection of `map_size == 0` or conflicting explicit map sizes.
+- **PB-02 (declared-effect reconciliation evidence):** appended tag-17
+  `ParticipantEvent::ParticipantEffectReconciliationEvidence` and
+  `ParticipantRunEvidence::{reconciliation_effect, reconciliation_receipt}` preserving
+  `effect` and `receipt` when tag-15 proof persistence fails post-dispatch.
+- **PB-03 (resolver overload backpressure & durable terminal ordering):** `16,384`-event
+  resolver mailbox, `SagaStarted` overload backpressure (`1,024` ephemeral / `256` durable
+  pending backlog) rejecting starts before journaling/fanout, and durable persistence of
+  authoritative terminal outputs before waking waiters.
+- **PB-04 (resolver subscription detach hygiene):** `bus.unsubscribe(resolver_sub)` routes
+  through `detach_terminal_resolver` so unsubscribing never leaves an orphaned resolver
+  actor or dangling gate.
+- **PB-05 (run/type volatile scoping):** `SagaParticipantSupport<S>` volatile maps keyed
+  by `(saga_type, SagaId)` (`SagaScopeKey`), preventing cross-type state/latch collisions
+  on shared IDs.
+- **PB-06 (encapsulation & narrowed protocol surface):** encapsulated fields on
+  `SagaParticipantSupport`, `SagaParticipantState` / typestate structs (`TimestampedEvent`
+  removed), and `TerminalPolicy`; `complete_terminal_reply_for_run`,
+  `reject_terminal_reply_for_run`, `publish_to_saga_type`, and
+  `handle_*_saga_event_with_emit` narrowed to `pub(crate)`.
+- **PB-07 (typed errors & non-panicking topic validation):** `thiserror` enums
+  (`SagaContractError`, `SagaBusSetupError`, `SagaBindError`, `SagaSupportPublishError`),
+  `Display`/`Error` on remaining error types, dead
+  `TerminalEscalationPartialDelivery` removed, and `1..=100` ASCII `saga_type` validation
+  returning typed `Err(...)`.
+- **PB-08 (async workflows & ergonomics):** `AsyncSagaWorkflowParticipant`,
+  `HasAsyncSagaWorkflowParticipants`, `bind_async_workflow_participant_*_strict`,
+  `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
+  `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.

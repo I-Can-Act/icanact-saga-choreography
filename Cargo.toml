@@ -1,6 +1,6 @@
 [package]
 name = "icanact-saga-choreography"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Choreography-based SAGA pattern for distributed transactions using icanact-core actors"
 license = "MIT"

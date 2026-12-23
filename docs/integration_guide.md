@@ -56,38 +56,36 @@ If `step_c` fails, earlier steps may compensate.
 
 ```rust
 use icanact_saga_choreography::{
-    CompensationError, CompensationOutput, DependencySpec, HasSagaParticipantSupport, InMemoryDedupe,
-    InMemoryJournal, SagaContext, SagaParticipant, SagaParticipantSupport, StepError, StepOutput,
+    CompensationError, CompensationOutput, DependencySpec, HasSagaParticipantSupport,
+    InMemoryParticipantStore, SagaContext, SagaParticipant, SagaParticipantSupport, StepError,
+    StepOutput,
 };
 
 pub struct StepAActor {
-    pub saga: SagaParticipantSupport<InMemoryJournal, InMemoryDedupe>,
+    pub saga: SagaParticipantSupport<InMemoryParticipantStore>,
 }
 
 impl Default for StepAActor {
     fn default() -> Self {
         Self {
-            saga: SagaParticipantSupport::new(InMemoryJournal::new(), InMemoryDedupe::new()),
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         }
     }
 }
 
 impl HasSagaParticipantSupport for StepAActor {
-    type Journal = InMemoryJournal;
-    type Dedupe = InMemoryDedupe;
+    type Store = InMemoryParticipantStore;
 
-    fn saga_support(&self) -> &SagaParticipantSupport<Self::Journal, Self::Dedupe> {
+    fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
         &self.saga
     }
 
-    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Journal, Self::Dedupe> {
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
         &mut self.saga
     }
 }
 
 impl SagaParticipant for StepAActor {
-    type Error = String;
-
     fn step_name(&self) -> &str {
         "step_a"
     }
@@ -158,35 +156,40 @@ define_saga_workflow_contract! {
 
 let bus = SagaChoreographyBus::new();
 bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
-let resolver_journal = Arc::new(
-    LmdbTerminalResolverJournal::open(Path::new("./runtime/example-workflow-resolver"))
-        .map_err(|error| error.to_string())?,
-);
+let resolver_journal = Arc::new(LmdbTerminalResolverJournal::open(Path::new(
+    "./runtime/example-workflow-resolver",
+))?);
 let _resolver =
     bus.attach_durable_terminal_resolver_for_contract::<ExampleWorkflowContract, _>(
         "terminal-resolver",
         resolver_journal,
     )?;
 
-// If you do not use the strict workflow bind helpers, bind each step explicitly.
-// Each forwarder sends the event to its participant and returns true only if accepted.
-bus.subscribe_workflow_step_fn("example_workflow", "step_a", forward_to_step_a)?;
-bus.subscribe_workflow_step_fn("example_workflow", "step_b", forward_to_step_b)?;
-bus.subscribe_workflow_step_fn("example_workflow", "step_c", forward_to_step_c)?;
+// Low-level step route registration; prefer `bind_*_workflow_participant_*_strict`
+// or `spawn_and_bind_*` to bind real actors and register step routes together:
+bus.subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
 bus.activate_terminal_resolver_recovery_for_contract::<ExampleWorkflowContract>()?;
 ```
 
-For actors implementing `HasSagaWorkflowParticipants`, prefer:
+For actors implementing `HasSagaWorkflowParticipants` (sync) or
+`HasAsyncSagaWorkflowParticipants` (async, with `AsyncSagaWorkflowParticipant`), prefer:
 
 - `bind_sync_workflow_participant_channel_strict(...)`
 - `bind_sync_workflow_participant_channel_lazy_strict(...)`
-- `bind_sync_workflow_participant_tell_strict(...)`
+- `bind_sync_workflow_participant_tell_strict(...)` (requires `impl AllowsSagaTellIngress for MyActor {}`)
+- `bind_async_workflow_participant_channel_strict(...)`
+- `bind_async_workflow_participant_channel_lazy_strict(...)`
+- `bind_async_workflow_participant_tell_strict(...)` (requires `impl AllowsSagaTellIngress for MyActor {}`)
 
 These bind the subscriber path and count as live coverage of their workflow steps. The
 plain `bind_*_participant_*` helpers only observe events and never cover a step. The strict helpers do
 not attach the bus to the actor's embedded support; the actor must do that itself
-(step 5 above) or ingress output cannot be republished.
-Do not subscribe a step unless a real participant is wired for it; otherwise the saga can still stall after start.
+(step 5 above) or ingress output cannot be republished. Alternatively, prefer the
+`spawn_and_bind_*` helpers, which attach the bus to `actor.saga_support_mut()` before
+spawning and binding the actor in one step.
+Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
 Production restart recovery requires the durable resolver attachment above. The
 non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolated tests.
 Activate recovery only after strict participant binding is complete; attachment retains
@@ -194,7 +197,8 @@ unpublished recovery output until that explicit boundary.
 
 Required order: attach resolver -> bind/hydrate participants -> activate recovery -> only then
 publish new `SagaStarted`. `CompletedWithEffect` participants must implement `dispatch_effect`
-on `SagaParticipant`, `AsyncSagaParticipant` or `SagaWorkflowParticipant` (the default
+on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or
+`AsyncSagaWorkflowParticipant` (the default
 returns `Unsupported` and quarantines). Plain `Completed` needs no hook. Use a stable external
 idempotency key per step (reused across retries and restarts) and reconcile in-flight steps on
 recovery; no exactly-once guarantee is provided. Application hooks must be idempotent (managed ingress fences stale/replayed terminal side-effect hooks). Upgrading from the baseline is breaking: see [migration.md](migration.md). Schedule capacity/compaction maintenance and
@@ -271,7 +275,7 @@ fn on_saga_event(
 }
 ```
 
-For async participants, use `apply_async_participant_saga_ingress(...)` with the same hook shape.
+For async participants, use `apply_async_participant_saga_ingress(...)` (or `apply_async_workflow_participant_saga_ingress(...)` for `AsyncSagaWorkflowParticipant` actors) with the same hook shape.
 
 ## E2E Test Example
 
@@ -319,7 +323,12 @@ let bus = world.bus();
 bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
 let _resolver =
     bus.attach_terminal_resolver_for_contract::<ExampleWorkflowContract>("testkit")?;
-// Spawning binds the step named by the actor. Spawn one participant for every step.
+// Low-level step route registration; use `bind_*_workflow_participant_*_strict(...)`
+// (plus `impl AllowsSagaTellIngress for MyActor {}` if using `Tell` ingress) or
+// `world.spawn_sync_participant(...)` for real participant wiring.
+bus.subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
 let actor = world.spawn_sync_participant(MyActor::default(), MyCmd::SagaEvent);
 
 let ctx = DeterministicContextBuilder::default()
@@ -379,9 +388,10 @@ journal clone before store close/reopen. See [operations.md](operations.md).
 ## Notes
 
 - `SagaParticipantSupport` is the canonical integration path.
-- `saga_type` values are used as bus topics: they must be non-empty, at most 256
-  bytes, ASCII, and contain no whitespace or control characters. Publishing or
-  subscribing with an invalid saga type panics in the bus topic check.
+- `saga_type` values are used as bus topics: they must be `1..=100` ASCII bytes
+  with no whitespace or control characters (matching the LMDB v4 key budget).
+  Publishing, subscribing, or registering with an invalid saga type returns a typed
+  `Err(...)` result rather than panicking.
 - The crate stays storage-generic; your app can choose in-memory, LMDB, or another backend.
 - Keep your actor business logic generic to your domain; this crate does not impose any actor module structure.
 - For e2e tests, prefer `SagaTestWorld` over manually looping on low-level handlers in unit-style tests.

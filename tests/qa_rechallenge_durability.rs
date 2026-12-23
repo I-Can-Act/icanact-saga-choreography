@@ -232,7 +232,7 @@ impl SagaWorkflowParticipant<Actor> for Effect {
         request: &EffectDispatchRequest<'_>,
     ) -> Result<EffectDispatchOutcome, EffectDispatchError> {
         actor.dispatched += 1;
-        actor.rows_at_dispatch = actor.saga.store.read(request.context.saga_id).ok();
+        actor.rows_at_dispatch = actor.saga.store().read(request.context.saga_id).ok();
         Ok(EffectDispatchOutcome::Durable {
             receipt: "outbox-1".into(),
         })
@@ -1007,12 +1007,7 @@ fn old_run_timeout_cannot_resolve_the_successor_run() {
             .accepted_forward_pending,
         "the successor's accepted work must stay pending"
     );
-    assert!(
-        actor
-            .saga
-            .accepted_workflow_steps
-            .contains_key(&successor.saga_id)
-    );
+    assert!(actor.saga.has_accepted_workflow_step(successor.saga_id));
 }
 
 // ---------------------------------------------------------------------------

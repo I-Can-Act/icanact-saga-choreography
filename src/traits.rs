@@ -278,6 +278,68 @@ pub trait AsyncSagaParticipant {
     }
 }
 
+/// Async workflow-scoped participant contract for actors that join multiple saga workflows.
+pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
+    fn step_name(&self) -> &'static str;
+
+    fn participant_id(&self) -> &'static str {
+        self.step_name()
+    }
+
+    fn participant_actor_id(&self) -> Result<ActorId, ActorIdError> {
+        ActorId::new(self.participant_id())
+    }
+
+    fn participant_id_owned(&self) -> Box<str> {
+        match self.participant_actor_id() {
+            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
+            Err(_) => self.participant_id().to_string().into_boxed_str(),
+        }
+    }
+
+    fn saga_types(&self) -> &[&'static str];
+
+    fn execute_step<'a>(
+        &'a self,
+        actor: &'a mut A,
+        context: &'a SagaContext,
+        input: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<StepOutput, StepError>>;
+
+    fn compensate_step<'a>(
+        &'a self,
+        actor: &'a mut A,
+        context: &'a SagaContext,
+        compensation_data: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<CompensationOutput, CompensationError>>;
+
+    fn dispatch_effect<'a>(
+        &'a self,
+        _actor: &'a mut A,
+        request: &'a EffectDispatchRequest<'a>,
+    ) -> SagaBoxFuture<'a, Result<EffectDispatchOutcome, EffectDispatchError>> {
+        Box::pin(async move {
+            Err(EffectDispatchError::Unsupported {
+                effect: request.effect.into(),
+            })
+        })
+    }
+
+    fn on_saga_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    fn on_saga_failed(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
+    fn on_compensation_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    fn on_quarantined(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
+
+    fn depends_on(&self) -> DependencySpec {
+        DependencySpec::OnSagaStart
+    }
+}
+
+/// Access trait for actors that register distinct async workflow-scoped participant contracts.
+pub trait HasAsyncSagaWorkflowParticipants: Sized + Send + 'static {
+    fn async_saga_workflows() -> &'static [&'static dyn AsyncSagaWorkflowParticipant<Self>];
+}
+
 /// Dependency specification - when does this step execute?
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DependencySpec {

@@ -1,8 +1,9 @@
 //! Test helpers for participant choreography tests.
 
+use crate::helpers::handle_saga_event_with_emit;
 use crate::{
     HasSagaWorkflowParticipants, SagaChoreographyEvent, SagaContext, SagaId, SagaParticipant,
-    SagaStateExt, apply_sync_workflow_participant_saga_ingress, handle_saga_event_with_emit,
+    SagaStateExt, apply_sync_workflow_participant_saga_ingress,
 };
 
 /// Small deterministic builder for saga test contexts.
@@ -153,7 +154,6 @@ pub fn drive_workflow_scenario<A>(
     }
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepError, AcceptedStepFailure, AcceptedStepPolicy, StepExecutionId,
@@ -161,54 +161,47 @@ use crate::{
     fail_accepted_workflow_compensation, fail_accepted_workflow_step,
     record_accepted_workflow_step_progress,
 };
-#[cfg(any(test, feature = "test-harness"))]
 use std::collections::HashSet;
-#[cfg(any(test, feature = "test-harness"))]
-use std::sync::{Arc, Once};
-#[cfg(any(test, feature = "test-harness"))]
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, feature = "test-harness"))]
+use crate::binding::{
+    bind_async_workflow_participant_channel_strict, checked_async_workflow_saga_types,
+};
+use crate::bus::SagaBusSetupError;
+use crate::traits::HasAsyncSagaWorkflowParticipants;
 use crate::{AsyncSagaParticipant, HasSagaParticipantSupport, SagaParticipantSupportExt};
-#[cfg(any(test, feature = "test-harness"))]
 use crate::{
     SagaChoreographyBus, SagaParticipantChannel, SagaTerminalOutcome, TerminalPolicy,
     bind_sync_workflow_participant_channel_strict, checked_workflow_saga_types,
 };
-#[cfg(any(test, feature = "test-harness"))]
 use icanact_core::local::{FirehoseSubscription, PublishStats};
 
-#[cfg(any(test, feature = "test-harness"))]
 #[derive(Clone, Debug)]
 enum TranscriptTell {
     Record(SagaChoreographyEvent),
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl icanact_core::TellAskTell for TranscriptTell {}
 
-#[cfg(any(test, feature = "test-harness"))]
 #[derive(Clone, Debug)]
 enum TranscriptAsk {
     Snapshot,
     EnsureCapture(Box<str>),
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 #[derive(Clone, Debug)]
 enum TranscriptReply {
     Snapshot(Vec<SagaChoreographyEvent>),
     CaptureWasNew(bool),
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 #[derive(Default)]
 struct TranscriptActor {
     events: Vec<SagaChoreographyEvent>,
     captured_saga_types: HashSet<Box<str>>,
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl icanact_core::local_sync::SyncActor for TranscriptActor {
     type Contract = icanact_core::local_sync::contract::TellAsk;
     type Tell = TranscriptTell;
@@ -235,14 +228,13 @@ impl icanact_core::local_sync::SyncActor for TranscriptActor {
 }
 
 /// Actor-ref-centric harness for exercising real saga participants over the real runtime path.
-#[cfg(any(test, feature = "test-harness"))]
 pub struct SagaTestWorld {
     bus: SagaChoreographyBus,
     transcript_ref: icanact_core::local_sync::SyncActorRef<TranscriptActor>,
     transcript_handle: Option<icanact_core::local_sync::ActorHandle>,
+    capture_subscriptions: Mutex<Vec<FirehoseSubscription>>,
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl SagaTestWorld {
     pub fn new() -> Self {
         let (transcript_ref, transcript_handle) =
@@ -251,6 +243,7 @@ impl SagaTestWorld {
             bus: SagaChoreographyBus::new(),
             transcript_ref,
             transcript_handle: Some(transcript_handle),
+            capture_subscriptions: Mutex::new(Vec::new()),
         }
     }
 
@@ -281,8 +274,8 @@ impl SagaTestWorld {
         &self,
         policy: TerminalPolicy,
         responder: &'static str,
-    ) -> Result<FirehoseSubscription, String> {
-        self.ensure_capture_saga_type(policy.saga_type.as_ref());
+    ) -> Result<FirehoseSubscription, SagaBusSetupError> {
+        self.ensure_capture_saga_type(policy.saga_type());
         self.bus.attach_terminal_resolver(policy, responder)
     }
 
@@ -639,8 +632,7 @@ impl SagaTestWorld {
     ) -> SyncSagaParticipantHandle<A>
     where
         A: icanact_core::local_sync::SyncActor + SagaParticipant + HasSagaParticipantSupport,
-        Args: Clone + Send + Sync + 'static,
-        FMake: Fn(Args) -> A + Send + Sync + 'static,
+        FMake: FnOnce(Args) -> A,
         A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
@@ -656,8 +648,7 @@ impl SagaTestWorld {
     ) -> SyncSagaParticipantHandle<A>
     where
         A: icanact_core::local_sync::SyncActor + SagaParticipant + HasSagaParticipantSupport,
-        Args: Clone + Send + Sync + 'static,
-        FMake: Fn(Args) -> A + Send + Sync + 'static,
+        FMake: FnOnce(Args) -> A,
         A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
@@ -719,7 +710,6 @@ impl SagaTestWorld {
     ) -> AsyncSagaParticipantHandle<A>
     where
         A: icanact_core::local_async::AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport,
-        A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
         <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
@@ -731,10 +721,11 @@ impl SagaTestWorld {
             icanact_core::local_async::SpawnOpts::default(),
         )
         .await;
-        let sender = actor_ref
-            .add_channel(channel_name, channel_capacity.max(1))
-            .expect("async participant saga channel binding should succeed");
-        let sender = Arc::new(std::sync::Mutex::new(sender));
+        let sender = Arc::new(
+            actor_ref
+                .add_channel(channel_name, channel_capacity.max(1))
+                .expect("async participant saga channel binding should succeed"),
+        );
         let subs = saga_types
             .iter()
             .map(|saga_type| {
@@ -742,8 +733,6 @@ impl SagaTestWorld {
                 let sender = Arc::clone(&sender);
                 let forward = move |event: &SagaChoreographyEvent| {
                     sender
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .try_send(SagaParticipantChannel::<C>::Saga(event.clone()).into())
                         .is_ok()
                 };
@@ -764,6 +753,46 @@ impl SagaTestWorld {
         }
     }
 
+    pub async fn spawn_async_workflow_channel_participant<A, C>(
+        &self,
+        mut actor: A,
+        channel_name: &str,
+        channel_capacity: usize,
+    ) -> AsyncSagaParticipantHandle<A>
+    where
+        A: icanact_core::local_async::AsyncActor
+            + HasSagaParticipantSupport
+            + HasAsyncSagaWorkflowParticipants,
+        <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        C: Send + 'static,
+    {
+        actor.attach_saga_bus(self.bus.clone());
+        let saga_types = checked_async_workflow_saga_types::<A>()
+            .expect("async workflow participant saga type registration should be valid");
+        for saga_type in &saga_types {
+            self.ensure_capture_saga_type(saga_type);
+        }
+
+        let (actor_ref, handle) = icanact_core::local_async::spawn_with_opts(
+            actor,
+            icanact_core::local_async::SpawnOpts::default(),
+        )
+        .await;
+        let subs = bind_async_workflow_participant_channel_strict::<A, C>(
+            &self.bus,
+            &actor_ref,
+            channel_name,
+            channel_capacity,
+        )
+        .expect("async workflow participant saga channel binding should succeed");
+        AsyncSagaParticipantHandle {
+            actor_ref,
+            handle,
+            bus: self.bus.clone(),
+            subscriptions: subs,
+        }
+    }
+
     pub async fn spawn_async_participant_args<A, Args, FMake, F>(
         &self,
         args: Args,
@@ -772,8 +801,7 @@ impl SagaTestWorld {
     ) -> AsyncSagaParticipantHandle<A>
     where
         A: icanact_core::local_async::AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport,
-        Args: Clone + Send + Sync + 'static,
-        FMake: Fn(Args) -> A + Send + Sync + 'static,
+        FMake: FnOnce(Args) -> A,
         A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
@@ -790,8 +818,7 @@ impl SagaTestWorld {
     ) -> AsyncSagaParticipantHandle<A>
     where
         A: icanact_core::local_async::AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport,
-        Args: Clone + Send + Sync + 'static,
-        FMake: Fn(Args) -> A + Send + Sync + 'static,
+        FMake: FnOnce(Args) -> A,
         A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
@@ -816,7 +843,10 @@ impl SagaTestWorld {
             transcript_ref.tell(TranscriptTell::Record(event.clone()));
             true
         });
-        let _ = sub;
+        self.capture_subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(sub);
     }
 
     fn register_sync_subscriptions<A, F>(
@@ -884,9 +914,18 @@ impl SagaTestWorld {
     }
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl Drop for SagaTestWorld {
     fn drop(&mut self) {
+        let subs = {
+            let mut guard = self
+                .capture_subscriptions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for sub in subs {
+            self.bus.unsubscribe(sub);
+        }
         if let Some(handle) = self.transcript_handle.take() {
             handle.shutdown();
         }
@@ -899,7 +938,6 @@ impl Default for SagaTestWorld {
     }
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 pub struct SyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_sync::SyncActor,
@@ -910,7 +948,6 @@ where
     subscriptions: Vec<FirehoseSubscription>,
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl<A> SyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_sync::SyncActor,
@@ -927,7 +964,6 @@ where
     }
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 pub struct AsyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_async::AsyncActor,
@@ -938,7 +974,6 @@ where
     subscriptions: Vec<FirehoseSubscription>,
 }
 
-#[cfg(any(test, feature = "test-harness"))]
 impl<A> AsyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_async::AsyncActor,

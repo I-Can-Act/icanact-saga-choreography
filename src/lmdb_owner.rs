@@ -6,62 +6,237 @@ use std::sync::{LazyLock, Mutex};
 
 use heed::{Env, EnvOpenOptions};
 
-static OWNERS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EnvKey(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EnvKey(PathBuf);
+
+fn env_key_for_canonical(canonical: &Path) -> std::io::Result<EnvKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(canonical)?;
+        Ok(EnvKey(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(EnvKey(canonical.to_path_buf()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SchemaTables {
+    pub meta: Database<Str, Str>,
+    pub participant_dedupe: Database<Str, Bytes>,
+    pub participant_events: Database<Str, Bytes>,
+    pub participant_runs: Database<Str, Bytes>,
+    pub participant_unresolved: Database<Str, Bytes>,
+    pub resolver_events: Database<Str, Bytes>,
+    pub resolver_runs: Database<Str, Bytes>,
+    pub resolver_unresolved: Database<Str, Bytes>,
+}
+
+struct ActiveEnv {
+    env: Env,
+    canonical_path: PathBuf,
+    map_size: usize,
+    count: usize,
+    tables: Option<SchemaTables>,
+}
+
+static OWNERS: LazyLock<Mutex<HashMap<EnvKey, ActiveEnv>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug)]
 pub(crate) struct LmdbEnvOwner {
+    id: EnvKey,
+    #[allow(dead_code)]
     key: PathBuf,
     env: Option<Env>,
+    tables: Option<SchemaTables>,
+}
+
+impl std::fmt::Debug for SchemaTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaTables").finish_non_exhaustive()
+    }
 }
 
 impl LmdbEnvOwner {
+    #[cfg(test)]
     pub(crate) fn acquire(path: &Path) -> heed::Result<Self> {
-        Self::open(
-            path,
-            EnvOpenOptions::new()
-                .max_dbs(16)
-                .map_size(map_size_bytes()?),
-        )
+        Self::acquire_inner(path, None, false)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
     }
 
-    pub(crate) fn open(path: &Path, options: &EnvOpenOptions) -> heed::Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn acquire_with_map_size(path: &Path, map_size_bytes: usize) -> heed::Result<Self> {
+        if map_size_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "LMDB map_size_bytes must be > 0",
+            )
+            .into());
+        }
+        Self::acquire_inner(path, Some(map_size_bytes), false)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
+    }
+
+    pub(crate) fn acquire_schema(path: &Path) -> Result<Self, String> {
+        Self::acquire_inner(path, None, true)
+    }
+
+    pub(crate) fn acquire_schema_with_map_size(
+        path: &Path,
+        map_size_bytes: usize,
+    ) -> Result<Self, String> {
+        if map_size_bytes == 0 {
+            return Err("LMDB map_size_bytes must be > 0".into());
+        }
+        Self::acquire_inner(path, Some(map_size_bytes), true)
+    }
+
+    fn acquire_inner(
+        path: &Path,
+        explicit_map_size: Option<usize>,
+        init_schema: bool,
+    ) -> Result<Self, String> {
+        if explicit_map_size == Some(0) {
+            return Err("LMDB map_size_bytes must be > 0".into());
+        }
         for legacy in ["journal", "dedupe"] {
-            if path.join(legacy).join("data.mdb").exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("incompatible split LMDB layout: {legacy}"),
-                )
-                .into());
+            if path
+                .join(legacy)
+                .join("data.mdb")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("incompatible split LMDB layout: {legacy}"));
             }
         }
-        std::fs::create_dir_all(path)?;
-        let key = path.canonicalize()?;
-        // Serialize open + registration with last-owner release + prepare, so
-        // no opener can acquire an env between its last release and closing.
+        let pre_validated_default_size =
+            if !path.try_exists().map_err(|e| e.to_string())? && explicit_map_size.is_none() {
+                Some(map_size_bytes().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        let key = path.canonicalize().map_err(|e| e.to_string())?;
+        let id = env_key_for_canonical(&key).map_err(|e| e.to_string())?;
+        // Serialize open + schema/DBI initialization + registration with
+        // last-owner release + prepare, so no opener can acquire an env between
+        // its last release and closing, and no mdb_dbi_open runs concurrently
+        // with active transactions on shared environments.
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
-        let env = unsafe { options.open(&key) }?;
-        *owners.entry(key.clone()).or_default() += 1;
+        if let Some(active) = owners.get_mut(&id) {
+            if let Some(req) = explicit_map_size
+                && req != active.map_size
+            {
+                return Err(format!(
+                    "shared LMDB path already open with map_size={} (requested {req})",
+                    active.map_size
+                ));
+            }
+            if init_schema && active.tables.is_none() {
+                active.tables = Some(initialize_schema_tables(&active.env)?);
+            }
+            active.count += 1;
+            return Ok(Self {
+                id,
+                key: active.canonical_path.clone(),
+                env: Some(active.env.clone()),
+                tables: active.tables,
+            });
+        }
+        let map_size = match explicit_map_size {
+            Some(size) => size,
+            None => match pre_validated_default_size {
+                Some(size) => size,
+                None => map_size_bytes().map_err(|e| e.to_string())?,
+            },
+        };
+        let max_readers = max_readers_override().map_err(|e| e.to_string())?;
+        let mut opts = EnvOpenOptions::new();
+        opts.max_dbs(16).map_size(map_size);
+        if let Some(readers) = max_readers {
+            opts.max_readers(readers);
+        }
+        let env = unsafe { opts.open(&key) }.map_err(|e| e.to_string())?;
+        let tables = if init_schema {
+            match initialize_schema_tables(&env) {
+                Ok(tables) => Some(tables),
+                Err(err) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _ = env.prepare_for_closing();
+                    }));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        owners.insert(
+            id.clone(),
+            ActiveEnv {
+                env: env.clone(),
+                canonical_path: key.clone(),
+                map_size,
+                count: 1,
+                tables,
+            },
+        );
         Ok(Self {
+            id,
             key,
             env: Some(env),
+            tables,
         })
     }
 
     pub(crate) fn env(&self) -> &Env {
         self.env.as_ref().expect("live LMDB owner has an env")
     }
+
+    pub(crate) fn identity_token(&self) -> String {
+        #[cfg(unix)]
+        {
+            format!("{}:{}", self.id.0, self.id.1)
+        }
+        #[cfg(not(unix))]
+        {
+            self.key.to_string_lossy().into_owned()
+        }
+    }
+
+    pub(crate) fn ensure_schema_tables(&mut self) -> Result<SchemaTables, String> {
+        if let Some(tables) = self.tables {
+            return Ok(tables);
+        }
+        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let active = owners
+            .get_mut(&self.id)
+            .ok_or_else(|| "LMDB environment owner is no longer active".to_string())?;
+        if active.tables.is_none() {
+            active.tables = Some(initialize_schema_tables(&active.env)?);
+        }
+        let tables = active.tables.unwrap();
+        self.tables = Some(tables);
+        Ok(tables)
+    }
 }
 
-fn release(owners: &mut HashMap<PathBuf, usize>, key: &Path) -> bool {
-    let Some(count) = owners.get_mut(key) else {
+fn release(owners: &mut HashMap<EnvKey, ActiveEnv>, id: &EnvKey) -> bool {
+    let Some(active) = owners.get_mut(id) else {
         return false;
     };
-    if *count > 1 {
-        *count -= 1;
+    if active.count > 1 {
+        active.count -= 1;
         false
     } else {
-        owners.remove(key);
+        owners.remove(id);
         true
     }
 }
@@ -70,7 +245,7 @@ impl Drop for LmdbEnvOwner {
     fn drop(&mut self) {
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
         let env = self.env.take();
-        if release(&mut owners, &self.key) {
+        if release(&mut owners, &self.id) {
             // The owner must outlive all other env handles in its struct. Keep
             // the lock until prepare drops the final env; never wait here.
             // External heed users can have prepared this path already, so Drop
@@ -110,72 +285,139 @@ pub(crate) fn map_size_bytes() -> std::io::Result<usize> {
     }
 }
 
-/// Shared v3 schema. Database creation/version validation is one transaction.
-pub(crate) fn initialize_schema(env: &Env) -> Result<(), String> {
-    let mut txn = env.write_txn().map_err(|e| e.to_string())?;
+fn parse_max_readers(raw: Option<&str>) -> std::io::Result<Option<u32>> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|readers| *readers > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SAGA_LMDB_MAX_READERS must be a positive u32",
+                )
+            }),
+    }
+}
+
+fn max_readers_override() -> std::io::Result<Option<u32>> {
+    match std::env::var("SAGA_LMDB_MAX_READERS") {
+        Ok(raw) => parse_max_readers(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => parse_max_readers(None),
+        Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+    }
+}
+
+const SCHEMA_VERSION: &str = "4";
+const SCHEMA_TABLES: [&str; 8] = [
+    "meta",
+    "participant_dedupe",
+    "participant_events",
+    "participant_runs",
+    "participant_unresolved",
+    "resolver_events",
+    "resolver_runs",
+    "resolver_unresolved",
+];
+const INCOMPATIBLE_SCHEMA_MSG: &str =
+    "incompatible terminal resolver journal schema / participant schema: required=4";
+
+fn check_existing_schema(env: &Env, txn: &heed::RoTxn<'_>) -> Result<bool, String> {
     // The unnamed database lists named databases. Never create a fresh schema
     // over an old or unversioned recovery store.
     let root = env
-        .open_database::<Str, Bytes>(&txn, None)
+        .open_database::<Str, Bytes>(txn, None)
         .map_err(|e| e.to_string())?;
     let meta = env
-        .open_database::<Str, Str>(&txn, Some("meta"))
+        .open_database::<Str, Str>(txn, Some("meta"))
         .map_err(|e| e.to_string())?;
     if let Some(meta) = meta {
-        if meta
-            .get(&txn, "schema_version")
-            .map_err(|e| e.to_string())?
-            != Some("3")
-        {
-            return Err(
-                "incompatible terminal resolver journal schema / participant schema: required=3"
-                    .into(),
-            );
+        if meta.get(txn, "schema_version").map_err(|e| e.to_string())? != Some(SCHEMA_VERSION) {
+            return Err(INCOMPATIBLE_SCHEMA_MSG.into());
         }
         let names = root
             .ok_or("missing schema directory")?
-            .iter(&txn)
+            .iter(txn)
             .map_err(|e| e.to_string())?
             .map(|row| row.map(|(name, _)| name.to_owned()))
             .collect::<heed::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
-        if names
-            != [
-                "meta",
-                "participant_dedupe",
-                "participant_events",
-                "participant_runs",
-                "participant_unresolved",
-                "resolver_events",
-                "resolver_runs",
-                "resolver_unresolved",
-            ]
-        {
-            return Err("incompatible or incomplete v3 schema".into());
+        if names != SCHEMA_TABLES {
+            return Err("incompatible or incomplete v4 schema".into());
         }
-    } else if root.is_some_and(|db| db.len(&txn).unwrap_or(1) != 0) {
-        return Err(
-            "incompatible terminal resolver journal schema / participant schema: required=3".into(),
-        );
+        Ok(true)
+    } else if root.is_some_and(|db| db.len(txn).unwrap_or(1) != 0) {
+        Err(INCOMPATIBLE_SCHEMA_MSG.into())
+    } else {
+        Ok(false)
+    }
+}
+
+fn open_existing_schema_tables(env: &Env, txn: &heed::RoTxn<'_>) -> Result<SchemaTables, String> {
+    let open_bytes = |name: &str| {
+        env.open_database::<Str, Bytes>(txn, Some(name))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("missing database: {name}"))
+    };
+    let meta = env
+        .open_database::<Str, Str>(txn, Some("meta"))
+        .map_err(|e| e.to_string())?
+        .ok_or("missing database: meta")?;
+    Ok(SchemaTables {
+        meta,
+        participant_dedupe: open_bytes("participant_dedupe")?,
+        participant_events: open_bytes("participant_events")?,
+        participant_runs: open_bytes("participant_runs")?,
+        participant_unresolved: open_bytes("participant_unresolved")?,
+        resolver_events: open_bytes("resolver_events")?,
+        resolver_runs: open_bytes("resolver_runs")?,
+        resolver_unresolved: open_bytes("resolver_unresolved")?,
+    })
+}
+
+/// Shared v4 schema. Read-only validation avoids taking a write transaction
+/// on already-initialized environments; creation/validation is one write txn.
+/// Called under `OWNERS` lock on initial open so all 8 DBI handles are published
+/// into `MDB_env` before any transaction runs on another thread.
+fn initialize_schema_tables(env: &Env) -> Result<SchemaTables, String> {
+    {
+        let rtxn = env.read_txn().map_err(|e| e.to_string())?;
+        if check_existing_schema(env, &rtxn)? {
+            let tables = open_existing_schema_tables(env, &rtxn)?;
+            rtxn.commit().map_err(|e| e.to_string())?;
+            return Ok(tables);
+        }
+        rtxn.commit().map_err(|e| e.to_string())?;
+    }
+    let mut txn = env.write_txn().map_err(|e| e.to_string())?;
+    if check_existing_schema(env, &txn)? {
+        let tables = open_existing_schema_tables(env, &txn)?;
+        txn.commit().map_err(|e| e.to_string())?;
+        return Ok(tables);
     }
     let meta = env
         .create_database::<Str, Str>(&mut txn, Some("meta"))
         .map_err(|e| e.to_string())?;
-    meta.put(&mut txn, "schema_version", "3")
+    meta.put(&mut txn, "schema_version", SCHEMA_VERSION)
         .map_err(|e| e.to_string())?;
-    for name in [
-        "participant_dedupe",
-        "participant_runs",
-        "participant_unresolved",
-        "participant_events",
-        "resolver_runs",
-        "resolver_unresolved",
-        "resolver_events",
-    ] {
+    let mut create_bytes = |name: &str| {
         env.create_database::<Str, Bytes>(&mut txn, Some(name))
-            .map_err(|e| e.to_string())?;
-    }
-    txn.commit().map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())
+    };
+    let tables = SchemaTables {
+        meta,
+        participant_dedupe: create_bytes("participant_dedupe")?,
+        participant_events: create_bytes("participant_events")?,
+        participant_runs: create_bytes("participant_runs")?,
+        participant_unresolved: create_bytes("participant_unresolved")?,
+        resolver_events: create_bytes("resolver_events")?,
+        resolver_runs: create_bytes("resolver_runs")?,
+        resolver_unresolved: create_bytes("resolver_unresolved")?,
+    };
+    txn.commit().map_err(|e| e.to_string())?;
+    Ok(tables)
 }
 
 use crate::journal::{RunKey, RunSummary};
@@ -191,29 +433,37 @@ pub(crate) fn hex(value: &str) -> String {
     out
 }
 pub(crate) fn run_key(namespace: &str, key: &RunKey) -> Result<String, String> {
-    let out = format!("{namespace}{:020}:{:020}:{}:", key.0, key.2, hex(&key.1));
-    if out.len() + 32 > 511 {
+    let out = format!("{namespace}{:020}:{}:{:020}:", key.0, hex(&key.1), key.2);
+    if out.len() + 64 > 511 {
         return Err("run identity exceeds LMDB key capacity".into());
     }
     Ok(out)
 }
+fn parse_u64_fixed_20(raw: &str, label: &str) -> Result<u64, String> {
+    if raw.len() != 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid 20-digit {label}"));
+    }
+    raw.parse::<u64>().map_err(|e| e.to_string())
+}
+
 pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
     let mut parts = key
         .strip_prefix(namespace)
         .ok_or("foreign run namespace")?
         .split(':');
-    let id = parts
-        .next()
-        .ok_or("missing saga id")?
-        .parse::<u64>()
-        .map_err(|e| e.to_string())?;
-    let start = parts
-        .next()
-        .ok_or("missing run start")?
-        .parse::<u64>()
-        .map_err(|e| e.to_string())?;
+    let id_raw = parts.next().ok_or("missing saga id")?;
+    let id = parse_u64_fixed_20(id_raw, "saga id")?;
     let encoded = parts.next().ok_or("missing saga type")?;
-    if encoded.len() % 2 != 0 {
+    let start_raw = parts.next().ok_or("missing run start")?;
+    let start = parse_u64_fixed_20(start_raw, "run start")?;
+    if parts.next() != Some("") || parts.next().is_some() {
+        return Err("invalid run identity".into());
+    }
+    if encoded.len() % 2 != 0
+        || !encoded
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("invalid run identity".into());
     }
     let bytes = encoded
@@ -232,18 +482,23 @@ pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
         start,
     ))
 }
-pub(crate) fn decode_summary(bytes: &[u8]) -> Result<RunSummary, String> {
+pub(crate) fn decode_rkyv<T>(bytes: &[u8]) -> Result<T, String>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+{
     let mut aligned = rkyv::util::AlignedVec::<16>::new();
     aligned.extend_from_slice(bytes);
-    rkyv::from_bytes::<RunSummary, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())
+}
+pub(crate) fn decode_summary(bytes: &[u8]) -> Result<RunSummary, String> {
+    decode_rkyv(bytes)
 }
 
 fn run_start_millis(key: &str) -> Result<u64, String> {
-    key.rsplit(':')
-        .nth(2)
-        .ok_or("missing run start")?
-        .parse::<u64>()
-        .map_err(|e| e.to_string())
+    let raw = key.rsplit(':').nth(1).ok_or("missing run start")?;
+    parse_u64_fixed_20(raw, "run start")
 }
 
 /// Indexed raw operations shared by participant and resolver stores. No history
@@ -253,6 +508,7 @@ pub(crate) struct IndexedStore {
     pub rows: Database<Str, Bytes>,
     pub runs: Database<Str, Bytes>,
     pub unresolved: Database<Str, Bytes>,
+    pub dedupe: Database<Str, Bytes>,
     pub meta: Database<Str, Str>,
     pub namespace: String,
     pub counter: String,
@@ -266,78 +522,124 @@ impl std::fmt::Debug for IndexedStore {
     }
 }
 impl IndexedStore {
-    pub fn open(owner: LmdbEnvOwner, kind: &str, namespace: String) -> Result<Self, String> {
-        initialize_schema(owner.env())?;
+    pub fn open(mut owner: LmdbEnvOwner, kind: &str, namespace: String) -> Result<Self, String> {
+        let tables = owner.ensure_schema_tables()?;
         let env = owner.env();
-        let mut txn = env.write_txn().map_err(|e| e.to_string())?;
-        let open = |name: &str| {
-            env.open_database::<Str, Bytes>(&txn, Some(&format!("{kind}_{name}")))
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("missing database: {kind}_{name}"))
-        };
-        let (rows, runs, unresolved) = (open("events")?, open("runs")?, open("unresolved")?);
-        let meta = env
-            .open_database::<Str, Str>(&txn, Some("meta"))
-            .map_err(|e| e.to_string())?
-            .ok_or("missing database: meta")?;
         let counter = format!("{kind}:{namespace}next_sequence");
-        if meta
-            .get(&txn, &counter)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            if runs
-                .prefix_iter(&txn, &namespace)
+        let (rows, runs, unresolved) = match kind {
+            "participant" => (
+                tables.participant_events,
+                tables.participant_runs,
+                tables.participant_unresolved,
+            ),
+            "resolver" => (
+                tables.resolver_events,
+                tables.resolver_runs,
+                tables.resolver_unresolved,
+            ),
+            other => return Err(format!("unknown indexed store kind: {other}")),
+        };
+        let meta = tables.meta;
+        let dedupe = tables.participant_dedupe;
+        let fast = {
+            let rtxn = env.read_txn().map_err(|e| e.to_string())?;
+            let ready = if meta
+                .get(&rtxn, &counter)
                 .map_err(|e| e.to_string())?
-                .next()
                 .is_some()
+                && let Some(raw) = meta
+                    .get(&rtxn, "max_run_start_millis")
+                    .map_err(|e| e.to_string())?
             {
-                return Err("next_sequence is missing".into());
-            }
-            meta.put(&mut txn, &counter, "1")
-                .map_err(|e| e.to_string())?;
-            meta.put(&mut txn, &format!("{counter}:last_allocated"), "0")
-                .map_err(|e| e.to_string())?;
-        }
-        let high_water = match meta
-            .get(&txn, "max_run_start_millis")
-            .map_err(|e| e.to_string())?
-        {
-            Some(raw) => raw.parse::<u64>().map_err(|e| e.to_string())?,
+                let high_water = raw.parse::<u64>().map_err(|e| e.to_string())?;
+                Some(high_water)
+            } else {
+                None
+            };
+            rtxn.commit().map_err(|e| e.to_string())?;
+            ready
+        };
+        let high_water = match fast {
+            Some(high_water) => high_water,
             None => {
-                // Upgrade existing indexed journals once, without decoding history.
-                // The high water is environment-wide, including all namespaces.
-                let mut high_water = 0;
-                for name in ["participant_runs", "resolver_runs"] {
-                    if let Some(db) = env
-                        .open_database::<Str, Bytes>(&txn, Some(name))
-                        .map_err(|e| e.to_string())?
+                let mut txn = env.write_txn().map_err(|e| e.to_string())?;
+                if meta
+                    .get(&txn, &counter)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    let has_dedupe_orphans = kind == "participant"
+                        && dedupe
+                            .prefix_iter(&txn, &namespace)
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .is_some();
+                    if has_dedupe_orphans
+                        || runs
+                            .prefix_iter(&txn, &namespace)
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .is_some()
+                        || rows
+                            .prefix_iter(&txn, &namespace)
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .is_some()
+                        || unresolved
+                            .prefix_iter(&txn, &namespace)
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .is_some()
                     {
-                        for row in db.iter(&txn).map_err(|e| e.to_string())? {
-                            let (key, _) = row.map_err(|e| e.to_string())?;
-                            if !key.starts_with('~') {
-                                high_water = high_water.max(run_start_millis(key)?);
+                        return Err("next_sequence is missing".into());
+                    }
+                    meta.put(&mut txn, &counter, "1")
+                        .map_err(|e| e.to_string())?;
+                    meta.put(&mut txn, &format!("{counter}:last_allocated"), "0")
+                        .map_err(|e| e.to_string())?;
+                }
+                let high_water = match meta
+                    .get(&txn, "max_run_start_millis")
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(raw) => raw.parse::<u64>().map_err(|e| e.to_string())?,
+                    None => {
+                        // Upgrade existing indexed journals once, without decoding history.
+                        // The high water is environment-wide, including all namespaces.
+                        let mut high_water = 0;
+                        for db in [tables.participant_runs, tables.resolver_runs] {
+                            for row in db.iter(&txn).map_err(|e| e.to_string())? {
+                                let (key, _) = row.map_err(|e| e.to_string())?;
+                                if !key.starts_with('~') {
+                                    high_water = high_water.max(run_start_millis(key)?);
+                                }
                             }
                         }
+                        meta.put(&mut txn, "max_run_start_millis", &high_water.to_string())
+                            .map_err(|e| e.to_string())?;
+                        high_water
                     }
-                }
-                meta.put(&mut txn, "max_run_start_millis", &high_water.to_string())
-                    .map_err(|e| e.to_string())?;
+                };
+                txn.commit().map_err(|e| e.to_string())?;
                 high_water
             }
         };
-        txn.commit().map_err(|e| e.to_string())?;
+        let env_clone = env.clone();
         crate::SagaContext::observe_run_start_millis(high_water);
         Ok(Self {
-            env: env.clone(),
+            env: env_clone,
             rows,
             runs,
             unresolved,
+            dedupe,
             meta,
             namespace,
             counter,
             _owner: owner,
         })
+    }
+    pub fn env_identity_token(&self) -> String {
+        self._owner.identity_token()
     }
     /// A point lookup keeps independent handles coherent; no history scan.
     pub fn max_run_start_millis(&self) -> Result<u64, String> {
@@ -622,7 +924,7 @@ mod wave1c_tests {
     use super::*;
 
     #[test]
-    fn v3_schema_has_eight_tables_and_indexed_terminal_maintenance() {
+    fn v4_schema_has_eight_tables_and_indexed_terminal_maintenance() {
         use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
         use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
         let dir = tempfile::tempdir().unwrap();
@@ -810,5 +1112,78 @@ mod wave1c_tests {
         drop(first);
         second.env().write_txn().unwrap().commit().unwrap();
         assert!(base.join("data.mdb").exists());
+    }
+
+    #[test]
+    fn shared_path_map_size_reuse_and_conflict_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(LmdbEnvOwner::acquire_with_map_size(dir.path(), 0).is_err());
+        let first = LmdbEnvOwner::acquire_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
+        // Joining without an explicit map size reuses the active environment.
+        let joined_default = LmdbEnvOwner::acquire(dir.path()).unwrap();
+        assert_eq!(joined_default.env().info().map_size, 16 * 1024 * 1024);
+        // Joining with matching explicit map size succeeds.
+        let joined_same =
+            LmdbEnvOwner::acquire_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(joined_same.env().info().map_size, 16 * 1024 * 1024);
+        // Joining with a conflicting explicit map size fails closed.
+        let err = LmdbEnvOwner::acquire_with_map_size(dir.path(), 32 * 1024 * 1024).unwrap_err();
+        assert!(err.to_string().contains("already open with map_size="));
+        drop((first, joined_default, joined_same));
+    }
+
+    #[test]
+    fn run_key_v4_format_capacity_and_strict_hex_parsing() {
+        let key = (42, "wf_alpha".into(), 987654);
+        let encoded = run_key("ns:", &key).unwrap();
+        assert_eq!(
+            encoded,
+            format!("ns:{:020}:{}:{:020}:", 42, hex("wf_alpha"), 987654)
+        );
+        assert_eq!(parse_run("ns:", &encoded).unwrap(), key);
+        assert_eq!(run_start_millis(&encoded).unwrap(), 987654);
+        // Capacity check reserves 64 bytes (for 52-byte hex keys, sequences, and index prefixes).
+        // Fixed overhead: "ns:" (3) + id (20) + ":" (1) + ":" (1) + start (20) + ":" (1) = 46.
+        let max_type_len = (511 - 64 - 46) / 2;
+        let max_type = "a".repeat(max_type_len);
+        assert!(run_key("ns:", &(1, max_type.clone().into(), 1)).is_ok());
+        let too_long = format!("{max_type}x");
+        assert!(run_key("ns:", &(1, too_long.into(), 1)).is_err());
+        // Reject uppercase hex, odd hex, missing trailing colon, and trailing garbage.
+        let base = format!("ns:{:020}:", 42);
+        assert!(parse_run("ns:", &format!("{base}AB:{:020}:", 1)).is_err());
+        assert!(parse_run("ns:", &format!("{base}a:{:020}:", 1)).is_err());
+        assert!(parse_run("ns:", &format!("{base}aa:{:020}", 1)).is_err());
+        assert!(parse_run("ns:", &format!("{base}aa:{:020}:garbage", 1)).is_err());
+    }
+
+    #[test]
+    fn missing_counter_fails_closed_when_events_or_unresolved_exist() {
+        for table in ["participant_events", "participant_unresolved"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = IndexedStore::open(
+                LmdbEnvOwner::acquire(dir.path()).unwrap(),
+                "participant",
+                "61:".into(),
+            )
+            .unwrap();
+            let mut txn = store.env.write_txn().unwrap();
+            store.meta.delete(&mut txn, &store.counter).unwrap();
+            let db = store
+                .env
+                .open_database::<Str, Bytes>(&txn, Some(table))
+                .unwrap()
+                .unwrap();
+            db.put(&mut txn, "61:orphan", &[]).unwrap();
+            txn.commit().unwrap();
+            drop(store);
+            let err = IndexedStore::open(
+                LmdbEnvOwner::acquire(dir.path()).unwrap(),
+                "participant",
+                "61:".into(),
+            )
+            .unwrap_err();
+            assert!(err.contains("next_sequence is missing"));
+        }
     }
 }

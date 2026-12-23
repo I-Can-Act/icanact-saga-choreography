@@ -5,9 +5,23 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use icanact_core::local::PublishStats;
 
 use crate::{
-    AcceptedStepPolicy, ParticipantStore, SagaChoreographyBus, SagaChoreographyEvent, SagaContext,
-    SagaId, SagaStateEntry, StepExecutionId,
+    AcceptedStepPolicy, ParticipantStore, SagaBusPublishError, SagaChoreographyBus,
+    SagaChoreographyEvent, SagaContext, SagaId, SagaStateEntry, StepExecutionId,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SagaSupportPublishError {
+    #[error("saga bus is not attached")]
+    BusNotAttached,
+    #[error("saga bus strict publish failed: {0}")]
+    PublishFailed(#[from] SagaBusPublishError),
+}
+
+impl SagaSupportPublishError {
+    pub fn contains(&self, pat: &str) -> bool {
+        self.to_string().contains(pat)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AcceptedWorkflowStep {
@@ -37,6 +51,13 @@ pub struct AcceptedWorkflowCompensation {
     pub hard_deadline_at_millis: u64,
 }
 
+/// Volatile state key scoping participant bookkeeping by `(saga_type, saga_id)`.
+pub type SagaScopeKey = (Box<str>, SagaId);
+
+pub(crate) fn scope_key(saga_type: &str, saga_id: SagaId) -> SagaScopeKey {
+    (saga_type.into(), saga_id)
+}
+
 /// Embedded choreography capability owned by a saga-enabled participant.
 ///
 /// This groups all choreography plumbing into one field so application actors
@@ -46,31 +67,56 @@ pub struct SagaParticipantSupport<S>
 where
     S: ParticipantStore,
 {
-    pub saga_states: HashMap<SagaId, SagaStateEntry>,
-    pub dependency_completions: HashMap<SagaId, HashSet<Box<str>>>,
-    pub dependency_fired: HashSet<SagaId>,
-    pub terminal_sagas: HashSet<SagaId>,
-    pub terminal_saga_order: VecDeque<SagaId>,
-    pub saga_run_started_at: HashMap<SagaId, u64>,
-    pub accepted_workflow_steps: HashMap<SagaId, AcceptedWorkflowStep>,
-    pub accepted_workflow_compensations: HashMap<SagaId, AcceptedWorkflowCompensation>,
-    pub resolved_workflow_steps: HashMap<SagaId, HashSet<StepExecutionId>>,
-    pub store: S,
-    pub startup_recovery_events: Vec<SagaChoreographyEvent>,
-    pub bus: Option<SagaChoreographyBus>,
+    pub(crate) saga_states: HashMap<SagaScopeKey, SagaStateEntry>,
+    pub(crate) dependency_completions: HashMap<SagaScopeKey, HashSet<Box<str>>>,
+    pub(crate) dependency_fired: HashSet<SagaScopeKey>,
+    pub(crate) terminal_sagas: HashSet<SagaScopeKey>,
+    pub(crate) terminal_saga_order: VecDeque<SagaScopeKey>,
+    pub(crate) saga_run_started_at: HashMap<SagaScopeKey, u64>,
+    pub(crate) accepted_workflow_steps: HashMap<SagaScopeKey, AcceptedWorkflowStep>,
+    pub(crate) accepted_workflow_compensations: HashMap<SagaScopeKey, AcceptedWorkflowCompensation>,
+    pub(crate) resolved_workflow_steps: HashMap<SagaScopeKey, HashSet<StepExecutionId>>,
+    pub(crate) store: S,
+    pub(crate) startup_recovery_events: Vec<SagaChoreographyEvent>,
+    pub(crate) bus: Option<SagaChoreographyBus>,
+    pub(crate) high_water_error: Option<Box<str>>,
 }
 
 impl<S> SagaParticipantSupport<S>
 where
     S: ParticipantStore,
 {
+    pub fn try_new(store: S) -> Result<Self, crate::JournalError> {
+        let high_water = store.max_run_start_millis()?;
+        SagaContext::observe_run_start_millis(high_water);
+        Ok(Self {
+            saga_states: HashMap::new(),
+            dependency_completions: HashMap::new(),
+            dependency_fired: HashSet::new(),
+            terminal_sagas: HashSet::new(),
+            terminal_saga_order: VecDeque::new(),
+            saga_run_started_at: HashMap::new(),
+            accepted_workflow_steps: HashMap::new(),
+            accepted_workflow_compensations: HashMap::new(),
+            resolved_workflow_steps: HashMap::new(),
+            store,
+            startup_recovery_events: Vec::new(),
+            bus: None,
+            high_water_error: None,
+        })
+    }
+
     pub fn new(store: S) -> Self {
-        match store.max_run_start_millis() {
-            Ok(high_water) => SagaContext::observe_run_start_millis(high_water),
-            Err(error) => {
-                tracing::error!(target: "core::saga", event = "participant_high_water_read_failed", %error)
+        let high_water_error = match store.max_run_start_millis() {
+            Ok(high_water) => {
+                SagaContext::observe_run_start_millis(high_water);
+                None
             }
-        }
+            Err(error) => {
+                tracing::error!(target: "core::saga", event = "participant_high_water_read_failed", %error);
+                Some(format!("participant high-water read failed: {error}").into())
+            }
+        };
         Self {
             saga_states: HashMap::new(),
             dependency_completions: HashMap::new(),
@@ -84,16 +130,113 @@ where
             store,
             startup_recovery_events: Vec::new(),
             bus: None,
+            high_water_error,
         }
     }
 
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    pub fn bus(&self) -> Option<&SagaChoreographyBus> {
+        self.bus.as_ref()
+    }
+
+    pub fn high_water_error(&self) -> Option<&str> {
+        self.high_water_error.as_deref()
+    }
+
+    pub fn clear_volatile_state(&mut self) {
+        self.saga_states.clear();
+        self.dependency_completions.clear();
+        self.dependency_fired.clear();
+        self.terminal_sagas.clear();
+        self.terminal_saga_order.clear();
+        self.saga_run_started_at.clear();
+        self.accepted_workflow_steps.clear();
+        self.accepted_workflow_compensations.clear();
+        self.resolved_workflow_steps.clear();
+    }
+
+    pub fn saga_state_for_type(&self, saga_type: &str, saga_id: SagaId) -> Option<&SagaStateEntry> {
+        let key = scope_key(saga_type, saga_id);
+        self.saga_states.get(&key)
+    }
+
+    pub fn saga_state(&self, saga_id: SagaId) -> Option<&SagaStateEntry> {
+        self.saga_states
+            .iter()
+            .filter(|((_, id), _)| *id == saga_id)
+            .max_by(|((type_a, _), entry_a), ((type_b, _), entry_b)| {
+                entry_a
+                    .saga_started_at_millis()
+                    .cmp(&entry_b.saga_started_at_millis())
+                    .then_with(|| type_b.cmp(type_a))
+            })
+            .map(|(_, entry)| entry)
+    }
+
+    pub fn saga_state_count(&self) -> usize {
+        self.saga_states.len()
+    }
+
+    pub fn accepted_step_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Option<&AcceptedWorkflowStep> {
+        let key = scope_key(saga_type, saga_id);
+        self.accepted_workflow_steps.get(&key)
+    }
+
+    pub fn accepted_step(&self, saga_id: SagaId) -> Option<&AcceptedWorkflowStep> {
+        self.accepted_workflow_steps
+            .iter()
+            .filter(|((_, id), _)| *id == saga_id)
+            .max_by(|((type_a, _), step_a), ((type_b, _), step_b)| {
+                step_a
+                    .context
+                    .saga_started_at_millis
+                    .cmp(&step_b.context.saga_started_at_millis)
+                    .then_with(|| type_b.cmp(type_a))
+            })
+            .map(|(_, step)| step)
+    }
+
+    pub fn accepted_compensation_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Option<&AcceptedWorkflowCompensation> {
+        let key = scope_key(saga_type, saga_id);
+        self.accepted_workflow_compensations.get(&key)
+    }
+
+    pub fn accepted_compensation(&self, saga_id: SagaId) -> Option<&AcceptedWorkflowCompensation> {
+        self.accepted_workflow_compensations
+            .iter()
+            .filter(|((_, id), _)| *id == saga_id)
+            .max_by(|((type_a, _), comp_a), ((type_b, _), comp_b)| {
+                comp_a
+                    .context
+                    .saga_started_at_millis
+                    .cmp(&comp_b.context.saga_started_at_millis)
+                    .then_with(|| type_b.cmp(type_a))
+            })
+            .map(|(_, comp)| comp)
+    }
+
     pub(crate) fn prune_orphan_run_markers(&mut self) {
-        self.saga_run_started_at.retain(|id, _| {
-            self.saga_states.contains_key(id)
-                || self.dependency_completions.contains_key(id)
-                || self.accepted_workflow_steps.contains_key(id)
-                || self.accepted_workflow_compensations.contains_key(id)
-                || self.terminal_sagas.contains(id)
+        self.saga_run_started_at.retain(|key, _| {
+            self.saga_states.contains_key(key)
+                || self.dependency_completions.contains_key(key)
+                || self.accepted_workflow_steps.contains_key(key)
+                || self.accepted_workflow_compensations.contains_key(key)
+                || self.terminal_sagas.contains(key)
         });
     }
 
@@ -106,21 +249,54 @@ where
         std::mem::take(&mut self.startup_recovery_events)
     }
 
+    pub fn startup_recovery_events(&self) -> &[SagaChoreographyEvent] {
+        &self.startup_recovery_events
+    }
+
+    pub fn run_started_at_count(&self) -> usize {
+        self.saga_run_started_at.len()
+    }
+
     pub fn attach_bus(&mut self, bus: SagaChoreographyBus) {
         self.bus = Some(bus);
     }
 
-    pub fn publish(&self, event: SagaChoreographyEvent) -> Result<PublishStats, String> {
+    pub fn publish(
+        &self,
+        event: SagaChoreographyEvent,
+    ) -> Result<PublishStats, SagaSupportPublishError> {
         if let Some(bus) = &self.bus {
             bus.publish_strict(event)
-                .map_err(|err| format!("saga bus strict publish failed: {err:?}"))
+                .map_err(SagaSupportPublishError::PublishFailed)
         } else {
-            Err("saga bus is not attached".to_string())
+            Err(SagaSupportPublishError::BusNotAttached)
         }
     }
 
     pub fn has_accepted_workflow_step(&self, saga_id: SagaId) -> bool {
-        self.accepted_workflow_steps.contains_key(&saga_id)
+        self.accepted_workflow_steps
+            .keys()
+            .any(|(_, id)| *id == saga_id)
+    }
+
+    pub fn has_accepted_workflow_step_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
+        let key = scope_key(saga_type, saga_id);
+        self.accepted_workflow_steps.contains_key(&key)
+    }
+
+    pub fn has_accepted_workflow_compensation(&self, saga_id: SagaId) -> bool {
+        self.accepted_workflow_compensations
+            .keys()
+            .any(|(_, id)| *id == saga_id)
+    }
+
+    pub fn has_accepted_workflow_compensation_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> bool {
+        let key = scope_key(saga_type, saga_id);
+        self.accepted_workflow_compensations.contains_key(&key)
     }
 
     pub fn accepted_workflow_step_count(&self) -> usize {
@@ -137,7 +313,19 @@ where
         execution_id: &StepExecutionId,
     ) -> bool {
         self.resolved_workflow_steps
-            .get(&saga_id)
+            .iter()
+            .any(|((_, id), steps)| *id == saga_id && steps.contains(execution_id))
+    }
+
+    pub fn has_resolved_workflow_step_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: &StepExecutionId,
+    ) -> bool {
+        let key = scope_key(saga_type, saga_id);
+        self.resolved_workflow_steps
+            .get(&key)
             .is_some_and(|steps| steps.contains(execution_id))
     }
 
@@ -146,6 +334,56 @@ where
             .values()
             .map(HashSet::len)
             .sum::<usize>()
+    }
+
+    pub fn is_terminal_latched(&self, saga_id: SagaId) -> bool {
+        self.terminal_sagas.iter().any(|(_, id)| *id == saga_id)
+    }
+
+    pub fn is_terminal_latched_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
+        let key = scope_key(saga_type, saga_id);
+        self.terminal_sagas.contains(&key)
+    }
+
+    pub fn terminal_latched_count(&self) -> usize {
+        self.terminal_sagas.len()
+    }
+
+    pub fn dependency_completions_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Option<&HashSet<Box<str>>> {
+        let key = scope_key(saga_type, saga_id);
+        self.dependency_completions.get(&key)
+    }
+
+    pub fn has_dependency_completions(&self, saga_id: SagaId) -> bool {
+        self.dependency_completions
+            .keys()
+            .any(|(_, id)| *id == saga_id)
+    }
+
+    pub fn has_dependency_fired(&self, saga_id: SagaId) -> bool {
+        self.dependency_fired.iter().any(|(_, id)| *id == saga_id)
+    }
+
+    pub fn has_dependency_fired_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
+        let key = scope_key(saga_type, saga_id);
+        self.dependency_fired.contains(&key)
+    }
+
+    pub fn run_started_at(&self, saga_id: SagaId) -> Option<u64> {
+        self.saga_run_started_at
+            .iter()
+            .filter(|((_, id), _)| *id == saga_id)
+            .map(|(_, ts)| *ts)
+            .max()
+    }
+
+    pub fn run_started_at_for_type(&self, saga_type: &str, saga_id: SagaId) -> Option<u64> {
+        let key = scope_key(saga_type, saga_id);
+        self.saga_run_started_at.get(&key).copied()
     }
 }
 
@@ -185,6 +423,7 @@ where
                 &self.startup_recovery_events.len(),
             )
             .field("bus_attached", &self.bus.is_some())
+            .field("high_water_error", &self.high_water_error)
             .finish()
     }
 }
@@ -203,7 +442,10 @@ pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {
         self.saga_support_mut().attach_bus(bus);
     }
 
-    fn publish_saga_event(&self, event: SagaChoreographyEvent) -> Result<PublishStats, String> {
+    fn publish_saga_event(
+        &self,
+        event: SagaChoreographyEvent,
+    ) -> Result<PublishStats, SagaSupportPublishError> {
         self.saga_support().publish(event)
     }
 
@@ -246,11 +488,89 @@ mod tests {
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new())
             .with_startup_recovery_events(vec![event.clone()]);
 
-        assert!(support.saga_states.is_empty());
+        assert_eq!(support.saga_state_count(), 0);
         assert!(support.dependency_completions.is_empty());
         assert!(support.dependency_fired.is_empty());
+        assert!(support.high_water_error().is_none());
         assert_eq!(support.take_startup_recovery_events().len(), 1);
         assert!(support.take_startup_recovery_events().is_empty());
+    }
+
+    #[test]
+    fn support_scopes_same_saga_id_by_saga_type_and_clears_volatile_state() {
+        let mut support = SagaParticipantSupport::try_new(InMemoryParticipantStore::new())
+            .expect("try_new should succeed");
+        let saga_id = SagaId::new(99);
+        let entry_a = SagaStateEntry::Idle(crate::SagaParticipantState::new(
+            saga_id,
+            "beta_flow".into(),
+            "step_a".into(),
+            99,
+            1,
+            PeerId::default(),
+            100,
+        ));
+        let entry_b = SagaStateEntry::Idle(crate::SagaParticipantState::new(
+            saga_id,
+            "alpha_flow".into(),
+            "step_b".into(),
+            99,
+            2,
+            PeerId::default(),
+            100,
+        ));
+        support
+            .saga_states
+            .insert(scope_key("beta_flow", saga_id), entry_a);
+        support
+            .saga_states
+            .insert(scope_key("alpha_flow", saga_id), entry_b);
+        support
+            .terminal_sagas
+            .insert(scope_key("alpha_flow", saga_id));
+        support
+            .saga_run_started_at
+            .insert(scope_key("alpha_flow", saga_id), 100);
+        support
+            .saga_run_started_at
+            .insert(scope_key("orphan_flow", saga_id), 50);
+
+        assert_eq!(support.saga_state_count(), 2);
+        assert_eq!(
+            support
+                .saga_state_for_type("beta_flow", saga_id)
+                .map(SagaStateEntry::step_name),
+            Some("step_a")
+        );
+        assert_eq!(
+            support
+                .saga_state_for_type("alpha_flow", saga_id)
+                .map(SagaStateEntry::step_name),
+            Some("step_b")
+        );
+        // Tie on saga_started_at_millis resolves deterministically to lexicographically first saga_type.
+        assert_eq!(
+            support.saga_state(saga_id).map(SagaStateEntry::saga_type),
+            Some("alpha_flow")
+        );
+        assert!(support.is_terminal_latched(saga_id));
+        assert!(support.is_terminal_latched_for_type("alpha_flow", saga_id));
+        assert!(!support.is_terminal_latched_for_type("beta_flow", saga_id));
+
+        support.prune_orphan_run_markers();
+        assert_eq!(
+            support.run_started_at_for_type("alpha_flow", saga_id),
+            Some(100)
+        );
+        assert_eq!(
+            support.run_started_at_for_type("orphan_flow", saga_id),
+            None
+        );
+
+        support.clear_volatile_state();
+        assert_eq!(support.saga_state_count(), 0);
+        assert!(!support.is_terminal_latched(saga_id));
+        assert_eq!(support.run_started_at_for_type("alpha_flow", saga_id), None);
     }
 
     #[test]

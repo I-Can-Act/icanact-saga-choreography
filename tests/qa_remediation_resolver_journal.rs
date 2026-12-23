@@ -274,7 +274,7 @@ fn lmdb_per_saga_lookup_is_bounded_ordered_and_survives_reopen() {
 
 #[test]
 fn lmdb_old_or_unversioned_schema_is_rejected_without_relabeling_rows() {
-    for version in [Some("1"), Some("2"), None] {
+    for version in [Some("1"), Some("2"), Some("3"), None] {
         let dir = tempfile::tempdir().unwrap();
         {
             let journal = LmdbTerminalResolverJournal::open(dir.path()).unwrap();
@@ -474,7 +474,7 @@ fn indexed_streaming_compaction_and_explicit_pruning_preserve_protected_runs() {
 }
 
 #[test]
-fn resolver_and_participant_namespaces_share_one_schema_three_environment() {
+fn resolver_and_participant_namespaces_share_one_schema_four_environment() {
     use icanact_saga_choreography::{LmdbParticipantStore, ParticipantEvent, ParticipantStore};
     let dir = tempfile::tempdir().unwrap();
     let participant = LmdbParticipantStore::open(dir.path(), "worker").unwrap();

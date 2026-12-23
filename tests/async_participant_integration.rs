@@ -237,7 +237,7 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
     ));
     let entries = participant
         .saga
-        .store
+        .store()
         .read(SagaId::new(1))
         .expect("journal read should succeed");
     assert!(matches!(
@@ -282,7 +282,7 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
         |_actor, _event| {},
     )
     .await;
-    assert_eq!(participant.saga.accepted_workflow_steps.len(), 1);
+    assert_eq!(participant.saga.accepted_workflow_step_count(), 1);
 
     apply_async_participant_saga_ingress_with_hooks(
         &mut participant,
@@ -299,7 +299,7 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
     )
     .await;
 
-    assert!(participant.saga.accepted_workflow_steps.is_empty());
+    assert_eq!(participant.saga.accepted_workflow_step_count(), 0);
     let late = complete_accepted_workflow_step(
         &mut participant,
         SagaId::new(2),

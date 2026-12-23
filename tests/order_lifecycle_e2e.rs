@@ -24,7 +24,7 @@ use icanact_saga_choreography::{
     InMemoryParticipantStore, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
     SagaParticipant, SagaParticipantChannel, SagaParticipantSupport, SagaWorkflowContract,
     SagaWorkflowStepContract, StepError, StepOutput, SuccessCriteria, TerminalPolicy,
-    WorkflowDependencySpec, handle_saga_event_with_emit,
+    WorkflowDependencySpec, apply_sync_participant_saga_ingress,
 };
 
 const SAGA_TYPE: &str = "order_lifecycle";
@@ -136,8 +136,8 @@ impl Drop for SpawnedTerminalProbe {
 
 /// A configurable saga participant spawned as a real SyncActor.
 ///
-/// Receives `SagaChoreographyEvent` via tell, processes them through
-/// `handle_saga_event_with_emit`, and re-publishes emitted events to the bus.
+/// Receives `SagaChoreographyEvent` via channel, processes them through
+/// `apply_sync_participant_saga_ingress`, and re-publishes emitted events to the attached bus.
 struct ConfigurableParticipant {
     step_name: &'static str,
     dependency_spec: DependencySpec,
@@ -213,11 +213,13 @@ impl local_sync::SyncActor for ConfigurableParticipant {
     fn handle_channel(&mut self, _channel_id: local_sync::ChannelId, msg: Self::Channel) {
         match msg {
             SagaParticipantChannel::Saga(event) => {
-                let bus = self.bus.clone();
-                if let Some(bus) = bus {
-                    handle_saga_event_with_emit(self, event, |emitted| {
-                        let _ = bus.publish(emitted);
-                    });
+                if self.bus.is_some() {
+                    apply_sync_participant_saga_ingress(
+                        self,
+                        event,
+                        |_actor, _incoming| {},
+                        |_invalid| {},
+                    );
                 }
             }
             SagaParticipantChannel::Business(()) => {}
@@ -358,15 +360,15 @@ fn test_policy() -> TerminalPolicy {
     required.insert(STEP_POSITION.into());
     required.insert(STEP_BALANCE.into());
     required.insert(STEP_ORDER.into());
-    TerminalPolicy {
-        saga_type: SAGA_TYPE.into(),
-        policy_id: "order_lifecycle/e2e_test".into(),
-        failure_authority: FailureAuthority::AnyParticipant,
-        success_criteria: SuccessCriteria::AllOf(required),
-        overall_timeout: Duration::from_secs(60),
-        stalled_timeout: Duration::from_secs(60),
-        workflow_steps: OrderLifecycleE2eContract::steps(),
-    }
+    TerminalPolicy::new(
+        SAGA_TYPE.into(),
+        "order_lifecycle/e2e_test".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(required),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        OrderLifecycleE2eContract::steps(),
+    )
 }
 
 struct OrderLifecycleE2eContract;

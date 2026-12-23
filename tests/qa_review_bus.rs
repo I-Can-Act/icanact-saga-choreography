@@ -26,6 +26,21 @@ define_saga_workflow_contract! {
 }
 
 const TYPE: &str = "qa_review";
+const OTHER_TYPE: &str = "other-type";
+
+define_saga_workflow_contract! {
+    struct OtherContract {
+        saga_type: "other-type",
+        first_step: a,
+        failure_authority: any (),
+        required_steps: [a],
+        overall_timeout_ms: 60_000,
+        stalled_timeout_ms: 60_000,
+        steps: {
+            a => { participant: "a", depends_on: on_start () }
+        }
+    }
+}
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
     SagaContext {
@@ -714,18 +729,38 @@ fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
 #[test]
 fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
     let (bus, _) = durable_bus(Arc::new(ProbeJournal::default()));
+    bus.register_workflow_contract_provider::<OtherContract>()
+        .unwrap();
+    bus.subscribe_workflow_step_fn(OTHER_TYPE, "a", |_| true)
+        .unwrap();
+    let other_seen: Seen = Arc::default();
+    let other_sink = Arc::clone(&other_seen);
+    bus.subscribe_saga_type_fn(OTHER_TYPE, move |event| {
+        other_sink.lock().unwrap().push(event.clone());
+        true
+    });
+    bus.attach_durable_terminal_resolver_for_contract::<OtherContract, _>(
+        "other-resolver",
+        Arc::new(ProbeJournal::default()),
+    )
+    .unwrap();
+    bus.activate_terminal_resolver_recovery_for_contract::<OtherContract>()
+        .unwrap();
     let owner = context_at(6_004, "a", SagaContext::now_millis());
     let rx = waiter(&bus, owner.saga_id, None);
     bus.publish_strict(started(&owner)).unwrap();
     let mut foreign = owner.clone();
-    foreign.saga_type = "other-type".into();
-    let foreign_terminal = SagaChoreographyEvent::SagaCompleted { context: foreign };
-    bus.complete_terminal_reply_for_run(
-        foreign_terminal.context(),
-        SagaReplyTo {
-            responder: "other-resolver".into(),
-            outcome: foreign_terminal.terminal_outcome().unwrap(),
-        },
+    foreign.saga_type = OTHER_TYPE.into();
+    bus.publish_strict(started(&foreign)).unwrap();
+    bus.publish_strict(step_completed(&foreign, "a", false))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            count(&other_seen, |e| {
+                matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+            }) == 1
+        }),
+        "other-type resolver must complete the foreign run"
     );
     assert!(
         rx.recv_timeout(Duration::from_millis(300)).is_err(),
@@ -745,17 +780,11 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
 fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
     let (journal, old) = terminal_history(6_005, 1_000_000);
     let (bus, _) = durable_bus(journal);
-    bus.complete_terminal_reply_for_run(
-        &old,
-        SagaReplyTo {
-            responder: "resolver".into(),
-            outcome: SagaTerminalOutcome::Failed {
-                context: old.clone(),
-                reason: "old failure".into(),
-                failure: None,
-            },
-        },
-    );
+    bus.publish(SagaChoreographyEvent::SagaFailed {
+        context: old.clone(),
+        reason: "old failure".into(),
+        failure: None,
+    });
     let successor = context_at(old.saga_id.get(), "a", 2_000_000);
     bus.publish_strict(started(&successor)).unwrap();
     assert!(
@@ -970,9 +999,11 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
         failure: None,
     })
     .unwrap();
-    assert!(wait_until(Duration::from_secs(2), || bus
-        .publish_strict(started(fresh))
-        .is_ok()));
+    assert!(wait_until(Duration::from_secs(2), || matches!(
+        bus.publish_strict(started(failed)),
+        Err(ref err) if err.to_string().contains("terminal saga run replay")
+    )));
+    assert!(bus.publish_strict(started(fresh)).is_ok());
     // The newer ordinary failure remains; only the oldest completion was evicted.
     assert!(bus.publish_strict(started(failed)).is_err());
     assert!(bus.publish_strict(started(completed)).is_ok());
@@ -1049,7 +1080,7 @@ fn assert_fresh_store_run(store: impl ParticipantStore, old: u64) {
     );
     assert_eq!(
         support
-            .store
+            .store()
             .admit_and_record_intent(&context_at(77, "a", token), "start", "SagaStarted")
             .unwrap(),
         StoreAdmission::Admitted

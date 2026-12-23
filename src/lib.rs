@@ -2,7 +2,7 @@
 //!
 //! A choreography-based SAGA pattern that integrates natively with `icanact-core` actors.
 //! Actors implement saga business behavior via `SagaParticipant` (or
-//! `AsyncSagaParticipant` / `SagaWorkflowParticipant`) and embed
+//! `AsyncSagaParticipant` / `SagaWorkflowParticipant` / `AsyncSagaWorkflowParticipant`) and embed
 //! `SagaParticipantSupport`, implementing `HasSagaParticipantSupport` to expose it.
 //! `SagaStateExt` is then blanket-implemented for the actor; it is not implemented
 //! directly.
@@ -31,8 +31,8 @@
 //! impl SagaParticipant for MyActor { /* ... */ }
 //!
 //! // 4. Attach the bus so ingress can republish emitted events
-//! //    (SagaTestWorld::spawn_* does this in tests):
-//! actor.saga.attach_bus(bus.clone());
+//! //    (spawn_and_bind_* and SagaTestWorld::spawn_* do this automatically):
+//! actor.attach_saga_bus(bus.clone());
 //!
 //! // 5. Route saga events through the ingress helper, which validates emitted
 //! //    transitions and republishes them through the attached bus:
@@ -72,28 +72,54 @@ mod workflow_contract;
 
 // === Re-exports ===
 
-// Types
+// Types & Bindings
 pub use binding::{
-    SagaParticipantChannel, bind_async_participant_channel, bind_async_participant_channel_lazy,
-    bind_async_participant_tell, bind_sync_participant_channel, bind_sync_participant_channel_lazy,
-    bind_sync_participant_tell, bind_sync_workflow_participant_channel_lazy_strict,
+    SagaBindError, SagaParticipantChannel, async_workflow_saga_types,
+    bind_async_participant_channel, bind_async_participant_channel_lazy,
+    bind_async_participant_tell, bind_async_workflow_participant_channel_lazy_strict,
+    bind_async_workflow_participant_channel_strict, bind_async_workflow_participant_tell_strict,
+    bind_sync_participant_channel, bind_sync_participant_channel_lazy, bind_sync_participant_tell,
+    bind_sync_workflow_participant_channel_lazy_strict,
     bind_sync_workflow_participant_channel_strict, bind_sync_workflow_participant_tell_strict,
-    checked_workflow_saga_types, workflow_saga_types,
+    checked_async_workflow_saga_types, checked_workflow_saga_types,
+    spawn_and_bind_async_workflow_channel_strict, spawn_and_bind_sync_workflow_channel_strict,
+    workflow_saga_types,
 };
 pub use bus::{
-    SagaBusPublishError, SagaBusReleaseWaiter, SagaChoreographyBus, global_saga_choreography_bus,
+    SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError, SagaChoreographyBus,
+    global_saga_choreography_bus,
 };
 pub use context::{PeerId, SagaContext, SagaId};
-pub use durability::*;
+pub use durability::{
+    ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution, RecoveryCollectionError,
+    RecoveryDecision, accept_workflow_step, apply_async_participant_saga_ingress,
+    apply_async_participant_saga_ingress_with_hooks, apply_async_workflow_participant_saga_ingress,
+    apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
+    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
+    apply_sync_workflow_participant_saga_ingress_with_hooks, classify_recovery,
+    collect_startup_recovery_events, collect_startup_recovery_events_for_participants,
+    collect_startup_recovery_events_for_saga_type,
+    complete_accepted_async_participant_compensation, complete_accepted_participant_compensation,
+    complete_accepted_workflow_compensation, complete_accepted_workflow_compensation_for_type,
+    complete_accepted_workflow_step, complete_accepted_workflow_step_for_type,
+    fail_accepted_workflow_compensation, fail_accepted_workflow_compensation_for_type,
+    fail_accepted_workflow_step, fail_accepted_workflow_step_for_type,
+    poll_accepted_workflow_step_timeouts, publish_active_saga_panic_quarantine,
+    record_accepted_workflow_compensation_progress,
+    record_accepted_workflow_compensation_progress_for_type,
+    record_accepted_workflow_step_progress, record_accepted_workflow_step_progress_for_type,
+    recover_accepted_workflow_steps_for_saga_type, run_participant_phase_with_panic_quarantine,
+    run_workflow_participant_phase_with_panic_quarantine,
+};
 
 // State (typestate)
 pub use state::{
     Compensated, Compensating, Completed, Executing, Failed, Idle, Quarantined,
-    SagaParticipantState, SagaStateEntry, TimestampedEvent, Triggered,
+    SagaParticipantState, SagaStateEntry, Triggered,
 };
 pub use support::{
     AcceptedWorkflowCompensation, AcceptedWorkflowStep, HasSagaParticipantSupport,
-    SagaParticipantSupport, SagaParticipantSupportExt,
+    SagaParticipantSupport, SagaParticipantSupportExt, SagaScopeKey, SagaSupportPublishError,
 };
 
 // Events
@@ -115,8 +141,9 @@ pub use state_ext::{
     ParticipantAdmission, ParticipantRunEvidence, RunDedupe, SagaStateExt, SagaStateStoreError,
 };
 pub use traits::{
-    AllowsSagaTellIngress, AsyncSagaParticipant, DependencySpec, HasSagaWorkflowParticipants,
-    SagaBoxFuture, SagaParticipant, SagaWorkflowParticipant,
+    AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
+    HasAsyncSagaWorkflowParticipants, HasSagaWorkflowParticipants, SagaBoxFuture, SagaParticipant,
+    SagaWorkflowParticipant,
 };
 
 // Storage
@@ -126,10 +153,10 @@ pub use journal::{
     InMemoryParticipantStore, JournalEntry, JournalError, ParticipantStore, StoreAdmission,
 };
 
-// Helpers
-pub use helpers::{handle_async_saga_event_with_emit, handle_saga_event_with_emit};
+// Resolver & Contracts
 pub use resolver::{
-    FailureAuthority, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolver,
+    FailureAuthority, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalPolicyError,
+    TerminalResolver,
 };
 #[cfg(feature = "lmdb")]
 pub use resolver_journal::lmdb::LmdbTerminalResolverJournal;
@@ -147,6 +174,6 @@ pub use testkit::{
 #[cfg(any(test, feature = "test-harness"))]
 pub use testkit::{SagaTestWorld, SyncSagaParticipantHandle};
 pub use workflow_contract::{
-    SagaWorkflowContract, SagaWorkflowStepContract, WorkflowDependencySpec,
+    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract, WorkflowDependencySpec,
     required_steps_from_success_criteria, validate_workflow_contract,
 };
