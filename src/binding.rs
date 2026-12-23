@@ -243,7 +243,7 @@ where
     Ok(subscriptions)
 }
 
-pub fn bind_sync_workflow_participant_channel<A, C>(
+pub fn bind_sync_workflow_participant_channel_strict<A, C>(
     bus: &SagaChoreographyBus,
     actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
     channel_name: &str,
@@ -260,23 +260,7 @@ where
     subscribe_workflows::<A, _>(bus, forward)
 }
 
-pub fn bind_sync_workflow_participant_channel_strict<A, C>(
-    bus: &SagaChoreographyBus,
-    actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
-    channel_name: &str,
-    capacity: usize,
-) -> Result<Vec<FirehoseSubscription>, String>
-where
-    A: icanact_core::local_sync::SyncActor + HasSagaWorkflowParticipants + Send + 'static,
-    <A as icanact_core::local_sync::SyncActor>::Channel: Send + 'static,
-    <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
-    A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
-    C: Send + 'static,
-{
-    bind_sync_workflow_participant_channel::<A, C>(bus, actor_ref, channel_name, capacity)
-}
-
-pub fn bind_sync_workflow_participant_channel_lazy<A, C>(
+pub fn bind_sync_workflow_participant_channel_lazy_strict<A, C>(
     bus: &SagaChoreographyBus,
     actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
     channel_name: &str,
@@ -291,22 +275,6 @@ where
 {
     let forward = sync_channel::<A, C>(actor_ref, channel_name, capacity, true)?;
     subscribe_workflows::<A, _>(bus, forward)
-}
-
-pub fn bind_sync_workflow_participant_channel_lazy_strict<A, C>(
-    bus: &SagaChoreographyBus,
-    actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
-    channel_name: &str,
-    capacity: usize,
-) -> Result<Vec<FirehoseSubscription>, String>
-where
-    A: icanact_core::local_sync::SyncActor + HasSagaWorkflowParticipants + Send + 'static,
-    <A as icanact_core::local_sync::SyncActor>::Channel: Send + 'static,
-    <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
-    A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
-    C: Send + 'static,
-{
-    bind_sync_workflow_participant_channel_lazy::<A, C>(bus, actor_ref, channel_name, capacity)
 }
 
 pub fn bind_sync_participant_tell<A, F>(
@@ -326,7 +294,7 @@ where
     }))
 }
 
-pub fn bind_sync_workflow_participant_tell<A, F>(
+pub fn bind_sync_workflow_participant_tell_strict<A, F>(
     bus: &SagaChoreographyBus,
     actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
     map_event: F,
@@ -344,23 +312,6 @@ where
     subscribe_workflows::<A, _>(bus, move |event| {
         actor_ref.try_tell(map_event(event.clone())).is_ok()
     })
-}
-
-pub fn bind_sync_workflow_participant_tell_strict<A, F>(
-    bus: &SagaChoreographyBus,
-    actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
-    map_event: F,
-) -> Result<Vec<FirehoseSubscription>, String>
-where
-    A: icanact_core::local_sync::SyncActor
-        + HasSagaWorkflowParticipants
-        + AllowsSagaTellIngress
-        + Send
-        + 'static,
-    A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
-    F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
-{
-    bind_sync_workflow_participant_tell::<A, F>(bus, actor_ref, map_event)
 }
 
 pub fn bind_async_participant_channel_lazy<A, C>(
@@ -426,8 +377,7 @@ mod tests {
     use icanact_core::local_sync::{self, SyncActor};
 
     use super::{
-        SagaParticipantChannel, bind_sync_workflow_participant_channel,
-        bind_sync_workflow_participant_channel_lazy_strict,
+        SagaParticipantChannel, bind_sync_workflow_participant_channel_lazy_strict,
         bind_sync_workflow_participant_channel_strict,
     };
 
@@ -639,9 +589,10 @@ mod tests {
             .attach_terminal_resolver_for_contract::<BindingWorkflowContract>("binding-resolver")
             .expect("terminal resolver should attach");
         let (actor_ref, handle) = local_sync::spawn(BindingActor::default());
-        let subs =
-            bind_sync_workflow_participant_channel::<BindingActor, ()>(&bus, &actor_ref, "saga", 8)
-                .expect("non-strict workflow binding should succeed");
+        let subs = bind_sync_workflow_participant_channel_strict::<BindingActor, ()>(
+            &bus, &actor_ref, "saga", 8,
+        )
+        .expect("non-strict workflow binding should succeed");
 
         let saga_id = SagaId::new(7001);
         let _ = bus.publish(SagaChoreographyEvent::SagaStarted {
@@ -765,7 +716,7 @@ mod tests {
     }
     #[test]
     fn workflow_tell_and_channel_variants_report_truthful_delivery() {
-        for variant in 0..6 {
+        for variant in 0..3 {
             let bus = SagaChoreographyBus::new();
             bus.register_workflow_contract_provider::<BindingWorkflowContract>()
                 .unwrap();
@@ -776,19 +727,12 @@ mod tests {
             let received = actor.0.clone();
             let (actor_ref, handle) = local_sync::spawn(actor);
             let subs = match variant {
-                0 => super::bind_sync_workflow_participant_channel::<_, ()>(
+                0 => super::bind_sync_workflow_participant_channel_strict::<_, ()>(
                     &bus, &actor_ref, "saga", 0,
                 ),
-                1 => super::bind_sync_workflow_participant_channel_strict::<_, ()>(
+                1 => super::bind_sync_workflow_participant_channel_lazy_strict::<_, ()>(
                     &bus, &actor_ref, "saga", 0,
                 ),
-                2 => super::bind_sync_workflow_participant_channel_lazy::<_, ()>(
-                    &bus, &actor_ref, "saga", 0,
-                ),
-                3 => super::bind_sync_workflow_participant_channel_lazy_strict::<_, ()>(
-                    &bus, &actor_ref, "saga", 0,
-                ),
-                4 => super::bind_sync_workflow_participant_tell(&bus, &actor_ref, |_| TestTell),
                 _ => super::bind_sync_workflow_participant_tell_strict(&bus, &actor_ref, |_| {
                     TestTell
                 }),

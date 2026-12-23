@@ -44,7 +44,6 @@ operation.
 5. **Failure no longer resolves uncertainty.** Partial delivery, failed undo, unresolved
    forward/undo expiry or an unconfirmed result quarantine with retained evidence.
    Recovery does not quarantine idle admission or healthy accepted work merely by age.
-   `RecoveryPolicy::stale_after_ms` is retained for source compatibility, not classification.
 6. **Low-level accepted APIs are fenced.** Admission checks durable identity and execution
    history; clearing volatile maps cannot reopen execution. Completion may return
    `SagaQuarantined` for late identified evidence; publish every returned event and do not
@@ -60,7 +59,7 @@ operation.
    compatibility lookups follow the newest admitted run, not arbitrary old outcomes.
 8. **Pruning is destructive.** Permanent fences and unresolved evidence are not routine
    cleanup targets. Resolver compaction preserves fences and all quarantined/unresolved
-   history. `prune_saga*` and backend pruning remove replay protection.
+   history. `prune_saga_strict` and backend pruning remove replay protection.
 
 9. **The shared LMDB schema is 3 and there is no automatic upgrade.** Participant and
    resolver stores share one environment. Opening a schema 1 or 2 store, an unversioned
@@ -107,6 +106,16 @@ operation.
     `SagaTestWorld`, participant-handle `shutdown()` now unsubscribes the participant
     from the bus before stopping its actor, where subscriptions previously leaked for
     the life of the bus.
+
+16. **Unused and duplicate APIs were removed.** Replace each as follows:
+    - `record_event`, `check_dedupe`, `prune_saga`: use the `_strict` versions, which
+      return storage errors instead of only logging them.
+    - `complete_terminal_reply`, `reject_terminal_reply`, `take_terminal_reply`: use the
+      `_for_run` versions.
+    - `bind_sync_workflow_participant_{channel,channel_lazy,tell}`: use the same name with
+      `_strict`; the behavior is identical.
+    - `SagaChoreographyEvent::step_failed_for_actor_id`: use `step_failed_for_participant`.
+    - `SagaContext::for_compensation`, `SagaContext::elapsed_millis`: no replacement.
 
 ## Drain before upgrading from baseline
 

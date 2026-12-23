@@ -307,22 +307,6 @@ pub trait SagaStateExt: HasSagaParticipantSupport {
             .map_err(SagaStateStoreError::Journal)
     }
 
-    fn check_dedupe(&self, saga_id: SagaId, key: &str) -> bool {
-        match self.saga_store().check_and_mark(saga_id, key) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::error!(
-                    target: "core::saga",
-                    event = "saga_state_dedupe_check_failed",
-                    saga_id = saga_id.get(),
-                    key,
-                    error = %err
-                );
-                false
-            }
-        }
-    }
-
     /// Records an event to the saga journal.
     ///
     /// Appends the event to the durable journal and propagates storage errors.
@@ -343,17 +327,6 @@ pub trait SagaStateExt: HasSagaParticipantSupport {
             .map_err(SagaStateStoreError::Journal)
     }
 
-    fn record_event(&self, saga_id: SagaId, event: ParticipantEvent) {
-        if let Err(err) = self.record_event_strict(saga_id, event) {
-            tracing::error!(
-                target: "core::saga",
-                event = "saga_state_journal_append_failed",
-                saga_id = saga_id.get(),
-                error = ?err
-            );
-        }
-    }
-
     /// Removes all state associated with a saga.
     ///
     /// This destructive administrative primitive removes the durable replay fence
@@ -371,17 +344,6 @@ pub trait SagaStateExt: HasSagaParticipantSupport {
         self.saga_store()
             .prune(saga_id)
             .map_err(SagaStateStoreError::Journal)
-    }
-
-    fn prune_saga(&mut self, saga_id: SagaId) {
-        if let Err(err) = self.prune_saga_strict(saga_id) {
-            tracing::error!(
-                target: "core::saga",
-                event = "saga_state_prune_failed",
-                saga_id = saga_id.get(),
-                error = ?err
-            );
-        }
     }
 
     /// Returns the run-scoped dedupe key: the run identity (start time and saga type)
@@ -1117,13 +1079,15 @@ mod tests {
         let participant = DummyParticipant::new();
         let saga_id = SagaId::new(42);
 
-        participant.record_event(
-            saga_id,
-            ParticipantEvent::StepTriggered {
-                triggering_event: "saga_started".into(),
-                triggered_at_millis: 10,
-            },
-        );
+        participant
+            .record_event_strict(
+                saga_id,
+                ParticipantEvent::StepTriggered {
+                    triggering_event: "saga_started".into(),
+                    triggered_at_millis: 10,
+                },
+            )
+            .unwrap();
         assert_eq!(
             participant
                 .saga_store()
@@ -1133,8 +1097,16 @@ mod tests {
             1
         );
 
-        assert!(participant.check_dedupe(saga_id, "step_started"));
-        assert!(!participant.check_dedupe(saga_id, "step_started"));
+        assert!(
+            participant
+                .check_dedupe_strict(saga_id, "step_started")
+                .unwrap()
+        );
+        assert!(
+            !participant
+                .check_dedupe_strict(saga_id, "step_started")
+                .unwrap()
+        );
         assert_eq!(participant.active_saga_count(), 0);
     }
 }

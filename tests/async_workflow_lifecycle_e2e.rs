@@ -2000,7 +2000,7 @@ fn prune_clears_accepted_and_resolved_workflow_step_state() {
     )
     .expect("accepted step should complete");
 
-    actor.prune_saga(ctx.saga_id);
+    actor.prune_saga_strict(ctx.saga_id).unwrap();
 
     accept_workflow_step(
         &mut actor,

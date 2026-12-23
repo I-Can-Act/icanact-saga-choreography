@@ -6,7 +6,7 @@ Choreography-based saga coordination for `icanact-core` actors.
 
 - Saga event model (`SagaChoreographyEvent`)
 - Participant traits (`SagaParticipant`, `SagaWorkflowParticipant`)
-- Embedded participant-local saga state (`SagaParticipantSupport<J, D>`)
+- Embedded participant-local saga state (`SagaParticipantSupport<S>`)
 - Ingress helpers and terminal resolver
 - Contract-driven startup hardening for workflow safety
 

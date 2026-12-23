@@ -10,7 +10,7 @@ The key idea is simple: actors already represent service boundaries, so saga par
 
 - Each saga participant is a normal actor that handles business messages plus saga events.
 - Participants communicate through saga event bus events (`SagaChoreographyEvent`).
-- Each participant should embed one `SagaParticipantSupport<J, D>` field that owns local choreography state keyed by `SagaId`.
+- Each participant should embed one `SagaParticipantSupport<S>` field that owns local choreography state keyed by `SagaId`.
 - Each participant persists participant-local events to a journal and deduplicates incoming events.
 - Failure handling is compensation-driven, with quarantine for ambiguous compensation outcomes.
 - Startup is contract-gated: the bus requires workflow contract + terminal policy + bound participant steps before accepting `SagaStarted`.
@@ -55,15 +55,15 @@ flowchart LR
 | Area | Framework (`icanact-saga-choreography`) | Actor Implementation |
 |---|---|---|
 | Identity and context | `SagaId`, `SagaContext` | Populate context at saga start and across steps |
-| State model | Typestate containers and transitions (`Idle`, `Executing`, `Completed`, etc.) plus `SagaParticipantSupport<J, D>` | Embed one `saga` field on the actor |
+| State model | Typestate containers and transitions (`Idle`, `Executing`, `Completed`, etc.) plus `SagaParticipantSupport<S>` | Embed one `saga` field on the actor |
 | Events | `SagaChoreographyEvent`, `ParticipantEvent` | Publish/consume events for the saga type |
 | Execution contract | `SagaParticipant` trait | Implement `execute_step`, `compensate_step`, and dependencies |
 | Workflow contract | `SagaWorkflowContract`, `validate_workflow_contract`, `define_saga_workflow_contract!` | Declare stable saga graph (`first_step`, step dependencies, terminal criteria) |
 | Start gating | Saga bus enforces registered contract + terminal policy + bound steps before accepting `SagaStarted` | Ensure startup registers all required contracts/bindings |
 | State access contract | `HasSagaParticipantSupport` + blanket `SagaStateExt` | Expose the embedded `saga` field |
-| Persistence contract | `ParticipantJournal` and `ParticipantDedupeStore` traits, plus provided in-memory and LMDB/Heed implementations (`durability::lmdb`, feature `lmdb`) | Choose a provided backend or implement the traits for a custom store |
+| Persistence contract | `ParticipantStore` trait (events and dedupe markers), plus provided `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`) | Choose a provided backend or implement the trait for a custom store |
 | Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, strict workflow binding helpers (`bind_*_workflow_participant_*_strict`) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
-| Observability | `ParticipantStats`, `SagaObserver` | Export metrics and connect observer implementation |
+| Observability | `tracing` events, participant/terminal hooks | Collect traces and export metrics from the hooks |
 | E2E test harness | `SagaTestWorld`, transcript capture, terminal waits | Spawn real actors and assert through actor refs, transcript, and shared stores |
 
 ## Participant State Machine
@@ -115,7 +115,7 @@ sequenceDiagram
 ## How We Use It
 
 1. Define a `SagaWorkflowContract` for the workflow (`saga_type`, `first_step`, step graph, terminal policy).
-2. Add `saga: SagaParticipantSupport<Journal, Dedupe>` to each participant actor.
+2. Add `saga: SagaParticipantSupport<Store>` to each participant actor.
 3. Implement `HasSagaParticipantSupport` for the actor. `SagaStateExt` is then derived automatically.
 4. Implement `SagaParticipant` for business behavior:
    step identity, forward execution, compensation, and dependencies.
@@ -147,8 +147,8 @@ sequenceDiagram
   `SagaStateExt::check_run_dedupe_strict`), so a later run of the same saga ID never
   collides with an earlier run's markers.
 - In this repository, in-memory implementations are available for tests/examples.
-- For production, use the provided LMDB/Heed backend (`durability::lmdb`, feature
-  `lmdb`) or implement the storage traits for another durable store.
+- For production, use the provided LMDB/Heed backend (`LmdbParticipantStore`, feature
+  `lmdb`) or implement `ParticipantStore` for another durable store.
 - Accepted-step metadata, original saga input, and compensation data are journaled before `StepAccepted` is published so restart recovery can rehydrate pending external executions.
 - The durable terminal resolver journals saga-wide history and classifies final full-run phases before replay. It rebuilds open compensation ownership, not fresh outputs from gapped closed detail; actual quarantine rows retain fencing and propagation to admitted successors, including ordinary closed successors after resolver cache/detail loss. Admission still uses full retained history. Participant-local journals cannot infer effects owned by other actors.
 - An accepted step with potential compensation data contributes an obligation until authoritative disposition. Definitive no-effect rejection can remove only an unrequested queue entry. An owned request instead needs strict exact-run completion proof without physical undo; stale accepted/local caches cannot override durable rejection, and evidence-read errors quarantine before cache-based undo. Actual effects/open undo/reconciliation must not be guessed safe.
@@ -180,10 +180,3 @@ sequenceDiagram
 - Lifecycle telemetry is emitted through `tracing` events from the bus, helpers and
   durability layers, and through the participant/terminal hooks on the participant
   traits (`on_saga_completed`, `on_quarantined`, emitted-transition hooks).
-- `ParticipantStats` is an embedded counter struct (events received/relevant/duplicate,
-  steps started/completed/failed, compensations started/completed, quarantined sagas)
-  with public atomic fields. The framework does not currently increment these counters:
-  they stay at zero unless application code updates them itself.
-- `SagaObserver`, `NoOpObserver` and `TracingObserver` are public types, but no
-  framework path currently invokes an observer. Treat them as an application-side
-  callback vocabulary to call from your own hooks, not as wired-in telemetry.

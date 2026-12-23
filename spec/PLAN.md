@@ -1,7 +1,7 @@
 # Choreography-Based SAGA: Design Specification
 
 This specification describes the `icanact-saga-choreography` crate as implemented on
-`main` at `5af675f`. It replaces the pre-implementation design draft previously held
+`main`. It replaces the pre-implementation design draft previously held
 in this file (preserved in git history); that draft's module layout, per-actor
 `state_ext.rs` boilerplate, `RetryPolicy`, `handle_saga_event`, and Deribit example
 structure do not exist in the crate and must not be used. Operational procedures live
@@ -28,23 +28,22 @@ src/
 ├── events.rs              # SagaChoreographyEvent, ParticipantEvent (archived)
 ├── errors.rs              # StepOutput, StepError, Compensation*, effect dispatch
 ├── state.rs               # typestate participant states and transitions
-├── support.rs             # SagaParticipantSupport<J, D>, HasSagaParticipantSupport
+├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
 ├── state_ext.rs           # SagaStateExt blanket protocol (strict admission/replay)
 ├── traits.rs              # SagaParticipant, AsyncSagaParticipant,
 │                          # SagaWorkflowParticipant, DependencySpec
 ├── helpers.rs             # sync/async step execution & compensation protocol
 ├── durability.rs          # managed ingress (apply_*), accepted-step lifecycle,
-│                          # recovery, lmdb submodule (LmdbJournal/LmdbDedupe)
-├── journal.rs / dedupe.rs # ParticipantJournal / ParticipantDedupeStore + in-memory
-├── lmdb_owner.rs          # path-keyed LMDB env ownership (feature `lmdb`)
+│                          # recovery
+├── journal.rs             # ParticipantStore: InMemoryParticipantStore and
+│                          # LmdbParticipantStore (feature `lmdb`)
+├── lmdb_owner.rs          # path-keyed LMDB env ownership and shared schema 3
 ├── bus.rs                 # SagaChoreographyBus: admission gate, resolver hosting,
 │                          # terminal replies, release waiter
 ├── binding.rs             # participant subscription/binding helpers (strict variants)
 ├── workflow_contract.rs   # SagaWorkflowContract, define_saga_workflow_contract!
 ├── resolver.rs            # TerminalResolver state machine and TerminalPolicy
-├── resolver_journal.rs    # TerminalResolverJournal (+ LMDB impl, schema 2)
-├── reply_registry.rs      # terminal waiter handles
-├── observer.rs / stats.rs # observer callback vocabulary; participant counters
+├── resolver_journal.rs    # TerminalResolverJournal (in-memory and LMDB)
 └── testkit.rs             # SagaTestWorld and deterministic helpers
                            # (feature `test-harness`, or crate tests)
 ```
@@ -59,8 +58,8 @@ src/
   `StepFailed`, `CompensationRequested`, `CompensationStarted`,
   `CompensationAccepted`, `CompensationCompleted`, `CompensationFailed`,
   `SagaCompleted`, `SagaFailed`, `SagaQuarantined`.
-- Each participant actor embeds one `SagaParticipantSupport<J, D>` owning its volatile
-  per-run state (keyed by `SagaId`), journal `J`, dedupe store `D`, accepted-step
+- Each participant actor embeds one `SagaParticipantSupport<S>` owning its volatile
+  per-run state (keyed by `SagaId`), store `S`, accepted-step
   metadata, and an optional attached `SagaChoreographyBus`.
 - Participant-local state uses the typestate machine in `state.rs`
   (`Idle → Triggered → Executing → Completed | Failed | Compensating | Quarantined`,
@@ -70,10 +69,10 @@ src/
 
 For each saga participant the application provides:
 
-1. A `saga: SagaParticipantSupport<J, D>` field on the actor.
+1. A `saga: SagaParticipantSupport<S>` field on the actor.
 2. `HasSagaParticipantSupport` exposing that field. `SagaStateExt` is then
    blanket-implemented; it is never implemented directly and there are no per-actor
-   state/journal/dedupe fields to wire.
+   state/store fields to wire.
 3. Business behavior via `SagaParticipant` (sync), `AsyncSagaParticipant` (async), or
    `SagaWorkflowParticipant` objects registered through
    `HasSagaWorkflowParticipants` (one actor, several workflow contracts). Required
@@ -161,21 +160,20 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
 
 ## Storage
 
-- Traits: `ParticipantJournal` (append/read/list/prune of `ParticipantEvent`) and
-  `ParticipantDedupeStore` (atomic check-and-mark). Built in: in-memory
-  implementations, and LMDB/Heed implementations (`durability::lmdb::{LmdbJournal,
-  LmdbDedupe}`, feature `lmdb`). Applications may implement the traits for other
-  durable stores.
+- `ParticipantStore` holds both `ParticipantEvent` history and dedupe markers, so
+  admission and its intent commit atomically. Built in: `InMemoryParticipantStore`
+  and `LmdbParticipantStore` (feature `lmdb`). Applications may implement the trait
+  for other durable stores.
 - `ParticipantEvent` is an rkyv archive; variants are only appended, never
   renumbered (current appended range includes run identity, terminal tombstones,
   reconciliation evidence, forward-outcome proof, and dependency observations).
   Readers must be upgraded before writers emit newer records.
 - Dedupe markers are run-scoped (`(saga_started_at_millis, saga_type)` prefixed to
-  the event key) and retained as replay fences; `prune`/`prune_saga*` are
+  the event key) and retained as replay fences; `prune`/`prune_saga_strict` are
   destructive administrative primitives, never routine cleanup.
 - The resolver journal (`TerminalResolverJournal`) retains saga-wide history;
-  its LMDB schema is 2 (schema 1 is backfilled transactionally on open), and safe
-  compaction (`compact_terminal_detail`) preserves unresolved runs and every fence.
+  participant and resolver LMDB stores share schema 3, older schemas are refused on
+  open, and safe compaction (`compact_terminal_detail`) preserves unresolved runs and every fence.
 
 ## Failure Philosophy
 

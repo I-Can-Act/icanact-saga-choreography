@@ -11,12 +11,11 @@ load, Linux/Windows or external-service certification.
    `SagaChoreographyBus::attach_durable_terminal_resolver_for_contract` and a persistent
    `TerminalResolverJournal`, one journal per saga type. Attachment holds recovery output.
 2. Open participant stores and restore projections before binding ingress.
-   `durability::lmdb::open_lmdb_participant_support_for_saga_type` (or `_for_saga_types`;
-   LMDB store helpers require the crate's `lmdb` Cargo feature)
-   collects startup recovery events and invokes
-   `durability::recover_accepted_workflow_steps_for_saga_type` to restore accepted
-   work, confirmed completed projections, recorded unstarted undo requests and current-run fences. For custom stores,
-   use that recovery function plus `collect_startup_recovery_events_for_saga_type`.
+   With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call
+   `durability::collect_startup_recovery_events_for_saga_type` for the startup events to
+   deliver in step 3, and `durability::recover_accepted_workflow_steps_for_saga_type` to
+   restore accepted work, confirmed completed projections, recorded unstarted undo
+   requests and current-run fences.
    Applications remain responsible for their business projections and reconciliation;
    opening stores is not permission to replay unresolved business effects.
 3. Bind every required participant through the strict binding helpers. Deliver the
@@ -98,7 +97,7 @@ undone first, then remaining uncertainty quarantines. Expiry with unresolved und
 quarantines. Participant recovery distinguishes idle admission and healthy accepted deadlines
 from open execution/undo intent or an unconfirmed result. Uncertainty quarantines at any age,
 using its original run identity; idle/confirmed work is not quarantined merely by elapsed
-age. `RecoveryPolicy::stale_after_ms` remains an API compatibility field, not a safety proxy.
+age.
 Unidentified execution blocks recovery rather than inventing an outcome.
 
 An accepted deadline does not physically cancel remote work. `FailStep` with
@@ -269,7 +268,7 @@ application's responsibility.
   actually succeeds, crash/release/reopen may lose live-only uncertainty. Confirm retained
   journal evidence and preserve application/external records; reconcile before restart/
   admission when persistence is unproved. An emitted quarantine or log is not a receipt.
-- `prune_saga`/`prune_saga_strict` and backend `prune` are destructive administrative
+- `prune_saga_strict` and backend `prune` are destructive administrative
   primitives: they remove replay protection and are **not** routine terminal cleanup.
   Do not use them to unblock a saga or replace safe resolver compaction.
 
