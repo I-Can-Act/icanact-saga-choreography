@@ -116,6 +116,10 @@ operation.
       `_strict`; the behavior is identical.
     - `SagaChoreographyEvent::step_failed_for_actor_id`: use `step_failed_for_participant`.
     - `SagaContext::for_compensation`, `SagaContext::elapsed_millis`: no replacement.
+17. **A step failure waits for running siblings.** Previously a failure with no completed
+    effect quarantined the saga at once if a parallel step was still running. The saga now
+    waits for that step, undoes it and ends as an ordinary `SagaFailed`. It quarantines
+    only if the step has no result by the timeout. Failure replies can arrive later.
 
 ## Drain before upgrading from baseline
 

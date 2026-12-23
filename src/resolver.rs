@@ -218,6 +218,11 @@ struct SagaResolutionState {
     completed_compensation_steps: HashSet<Box<str>>,
     /// First authoritative failure of record; later failures never replace it.
     pending_failure: Option<SagaFailureDetails>,
+    /// An authorized failure waiting for in-flight forward work to settle.
+    held_failure: Option<HeldFailure>,
+    /// Steps whose trigger was delivered with every dependency satisfied. They
+    /// will run even if their `StepStarted` has not arrived yet.
+    expected_steps: HashSet<Box<str>>,
     /// Participants that reported acceptance, kept as quarantine evidence.
     accepted_participants: HashMap<Box<str>, Box<str>>,
     accepted_steps: HashMap<Box<str>, AcceptedStepResolverState>,
@@ -231,6 +236,14 @@ struct SagaResolutionState {
     last_context: SagaContext,
     /// Terminal outcome latched for this saga; `None` while it is unresolved.
     terminal: Option<ParticipantTerminalKind>,
+}
+
+/// A failure that decides the saga once in-flight forward work has settled.
+#[derive(Clone, Debug)]
+struct HeldFailure {
+    failure: SagaFailureDetails,
+    context: SagaContext,
+    requires_compensation: bool,
 }
 
 /// Rollback phase: reverse-ordered queue with a single outstanding undo.
@@ -280,6 +293,8 @@ impl SagaResolutionState {
             rollback: None,
             completed_compensation_steps: HashSet::new(),
             pending_failure: None,
+            held_failure: None,
+            expected_steps: HashSet::new(),
             accepted_participants: HashMap::new(),
             accepted_steps: HashMap::new(),
             accepted_compensations: HashMap::new(),
@@ -318,6 +333,17 @@ impl TerminalResolver {
         self.ingest_at(event, SagaContext::now_millis())
     }
 
+    /// Ingests `event` knowing which workflow steps received it. A delivered
+    /// trigger makes a ready step expected work, so a sibling's failure waits
+    /// for it even when it has not reported `StepStarted` yet.
+    pub(crate) fn ingest_delivered(
+        &mut self,
+        event: &SagaChoreographyEvent,
+        delivered_steps: &HashSet<Box<str>>,
+    ) -> Vec<SagaChoreographyEvent> {
+        self.ingest_event_internal(event, SagaContext::now_millis(), true, delivered_steps)
+    }
+
     pub fn poll_timeouts(&mut self) -> Vec<SagaChoreographyEvent> {
         self.poll_timeouts_at(SagaContext::now_millis())
     }
@@ -326,6 +352,13 @@ impl TerminalResolver {
         policy: TerminalPolicy,
         events: &[SagaChoreographyEvent],
     ) -> (Self, Vec<SagaChoreographyEvent>) {
+        // The journal does not say who received an event. Assume every ready step
+        // did, so a replayed failure still waits for it.
+        let delivered_steps = policy
+            .workflow_steps
+            .iter()
+            .map(|step| step.step_name.into())
+            .collect();
         let mut resolver = Self::new(policy);
         let mut unpublished = Vec::new();
         for event in events {
@@ -342,6 +375,7 @@ impl TerminalResolver {
                 event,
                 event.context().event_timestamp_millis,
                 false,
+                &delivered_steps,
             ));
         }
         unpublished.extend(resolver.poll_timeouts());
@@ -353,7 +387,7 @@ impl TerminalResolver {
         event: &SagaChoreographyEvent,
         now_millis: u64,
     ) -> Vec<SagaChoreographyEvent> {
-        self.ingest_event_internal(event, now_millis, true)
+        self.ingest_event_internal(event, now_millis, true, &HashSet::new())
     }
 
     fn ingest_event_internal(
@@ -361,6 +395,7 @@ impl TerminalResolver {
         event: &SagaChoreographyEvent,
         now_millis: u64,
         evaluate_timeouts: bool,
+        delivered_steps: &HashSet<Box<str>>,
     ) -> Vec<SagaChoreographyEvent> {
         if event.context().saga_type.as_ref() != self.policy.saga_type.as_ref() {
             return Vec::new();
@@ -589,10 +624,12 @@ impl TerminalResolver {
                             .compensable_steps
                             .retain(|candidate| candidate != &step_name);
                     }
-                    if self
-                        .policy
-                        .success_criteria
-                        .is_satisfied(&state.completed_steps)
+                    // A failure of record absorbs later forward success.
+                    if state.held_failure.is_none()
+                        && self
+                            .policy
+                            .success_criteria
+                            .is_satisfied(&state.completed_steps)
                     {
                         out.push(SagaChoreographyEvent::SagaCompleted {
                             context: terminal_context(context),
@@ -612,23 +649,20 @@ impl TerminalResolver {
                 state.started_steps.insert(context.step_name.clone());
                 state.failed_steps.insert(context.step_name.clone());
                 close_definitive_accepted_potential(state, context, *requires_compensation);
-                if !self
+                if self
                     .policy
                     .failure_authority
                     .is_authorized(context.step_name.as_ref())
                 {
-                    return out;
+                    hold_step_failure(
+                        state,
+                        context,
+                        participant_id.clone(),
+                        error_code.clone(),
+                        error.clone(),
+                        *requires_compensation,
+                    );
                 }
-
-                apply_step_failure(
-                    state,
-                    context,
-                    participant_id.clone(),
-                    error_code.clone(),
-                    error.clone(),
-                    *requires_compensation,
-                    &mut out,
-                );
             }
             SagaChoreographyEvent::CompensationAccepted {
                 context,
@@ -735,6 +769,11 @@ impl TerminalResolver {
                 state.terminal = event.terminal_kind();
             }
             SagaChoreographyEvent::CompensationStarted { .. } => {}
+        }
+
+        expect_ready_steps(&self.policy, state, event, delivered_steps);
+        if state.terminal.is_none() {
+            release_settled_failure(state, &mut out);
         }
 
         if evaluate_timeouts && state.terminal.is_none() {
@@ -1191,18 +1230,14 @@ fn accepted_step_timeout_events(
                 if !policy.failure_authority.is_authorized(step_name.as_ref()) {
                     continue;
                 }
-                apply_step_failure(
+                hold_step_failure(
                     state,
                     &context,
                     accepted.participant_id,
                     Some(timeout_kind.into()),
                     reason,
                     requires_compensation,
-                    &mut timeout_events,
                 );
-                if state.terminal.is_some() {
-                    break;
-                }
             }
             AcceptedStepTimeoutOutcome::QuarantineSaga => {
                 state.terminal = Some(ParticipantTerminalKind::Quarantined);
@@ -1215,6 +1250,7 @@ fn accepted_step_timeout_events(
             }
         }
     }
+    release_settled_failure(state, &mut timeout_events);
     Some(timeout_events)
 }
 
@@ -1244,56 +1280,110 @@ fn close_definitive_accepted_potential(
         .retain(|candidate| candidate.as_ref() != step);
 }
 
-fn apply_step_failure(
+/// Records the first authorized failure. It does not decide the saga yet: see
+/// [`release_settled_failure`]. A later failure never replaces it, and a failure
+/// during rollback cannot re-plan or bypass the undo obligations.
+fn hold_step_failure(
     state: &mut SagaResolutionState,
     context: &SagaContext,
     participant_id: Box<str>,
     error_code: Option<Box<str>>,
     error: Box<str>,
     requires_compensation: bool,
-    out: &mut Vec<SagaChoreographyEvent>,
 ) {
+    if state.rollback.is_some() || state.held_failure.is_some() {
+        return;
+    }
     let failure = SagaFailureDetails {
         step_name: context.step_name.clone(),
         participant_id,
         error_code,
-        error_message: error.clone(),
+        error_message: error,
         at_millis: context.event_timestamp_millis,
     };
+    state.pending_failure = Some(failure.clone());
+    state.held_failure = Some(HeldFailure {
+        failure,
+        context: context.clone(),
+        requires_compensation,
+    });
+}
 
-    // Acceptance advertises *potential* undo metadata, not proof of an effect.
-    // An authoritative safe/no-undo failure closes that potential obligation only
-    // when no result or already-owned rollback proves something remains owed.
-    // In particular it must not erase a completed effect or a prior undo request.
-    close_definitive_accepted_potential(state, context, requires_compensation);
-
-    // A non-compensating failure still cannot hide effects the resolver knows
-    // about, so any known effect starts the ordinary rollback.
-    if state.rollback.is_none() {
-        if requires_compensation || has_pending_effects(state) {
-            begin_rollback(state, failure.clone(), error.clone(), None);
-            let nothing_to_undo = state
-                .rollback
-                .as_ref()
-                .is_some_and(|plan| plan.queue.is_empty());
-            if nothing_to_undo {
-                resolve_without_undo(
-                    state,
-                    context,
-                    "step failed and no compensations were pending".into(),
-                    failure,
-                    out,
-                );
-            } else {
-                advance_rollback(state, context, out);
-            }
-        } else {
-            resolve_without_undo(state, context, error, failure, out);
+/// Marks steps that received `event` as their last missing trigger.
+fn expect_ready_steps(
+    policy: &TerminalPolicy,
+    state: &mut SagaResolutionState,
+    event: &SagaChoreographyEvent,
+    delivered_steps: &HashSet<Box<str>>,
+) {
+    let trigger = match event {
+        SagaChoreographyEvent::SagaStarted { .. } => None,
+        SagaChoreographyEvent::StepCompleted { context, .. } => Some(context.step_name.as_ref()),
+        _ => return,
+    };
+    for step in policy.workflow_steps {
+        let triggered = match trigger {
+            None => step.depends_on.is_on_saga_start(),
+            Some(completed) => step.depends_on.is_satisfied_by(completed),
+        };
+        if triggered
+            && delivered_steps.contains(step.step_name)
+            && missing_dependencies(step.depends_on, &state.completed_steps).is_empty()
+        {
+            state.expected_steps.insert(step.step_name.into());
         }
     }
-    // Otherwise rollback already owns the saga: the first failure stays the
-    // failure of record, obligations are not re-planned, and a non-compensating
-    // failure cannot bypass the undo obligations.
+}
+
+/// Forward work that can still settle by itself: steps about to run, and steps
+/// started or accepted without a result. Accepted work that can already be undone
+/// is excluded: rollback resolves it without waiting for the remote result.
+fn has_unsettled_work(state: &SagaResolutionState) -> bool {
+    state.expected_steps.iter().any(|step| {
+        !state.started_steps.contains(step)
+            && !state.completed_steps.contains(step)
+            && !state.failed_steps.contains(step)
+    }) || uncertain_steps(state).iter().any(|step| {
+        !(state.accepted_steps.contains_key(step) && state.compensable_steps.contains(step))
+    })
+}
+
+/// Lets a held failure decide the saga once no forward work is in flight, so a
+/// running sibling's effect is undone rather than stranded, and dependents are
+/// undone before what they depend on.
+fn release_settled_failure(state: &mut SagaResolutionState, out: &mut Vec<SagaChoreographyEvent>) {
+    if state.held_failure.is_some() && !has_unsettled_work(state) {
+        release_held_failure(state, out);
+    }
+}
+
+fn release_held_failure(state: &mut SagaResolutionState, out: &mut Vec<SagaChoreographyEvent>) {
+    let Some(HeldFailure {
+        failure,
+        context,
+        requires_compensation,
+    }) = state.held_failure.take()
+    else {
+        return;
+    };
+    // An externally issued compensation request already owns the rollback.
+    if state.rollback.is_some() {
+        return;
+    }
+    let error = failure.error_message.clone();
+    // A non-compensating failure still cannot hide effects the resolver knows
+    // about, so any known effect starts the ordinary rollback.
+    if has_pending_effects(state) {
+        begin_rollback(state, failure, error, None);
+        advance_rollback(state, &context, out);
+    } else {
+        let reason = if requires_compensation {
+            "step failed and no compensations were pending".into()
+        } else {
+            error
+        };
+        resolve_without_undo(state, &context, reason, failure, out);
+    }
 }
 
 fn has_pending_effects(state: &SagaResolutionState) -> bool {
@@ -1608,6 +1698,7 @@ fn expired_budget(
 
 /// Generic overall/stalled timeout handling:
 /// - unresolved rollback: quarantine (evidence kept, no ordinary failure);
+/// - failure still waiting for in-flight work: decide it now;
 /// - known compensable effects: start rollback;
 /// - otherwise: plain failure.
 fn resolve_generic_timeout(
@@ -1643,6 +1734,16 @@ fn resolve_generic_timeout(
             step,
             participant_id,
         }];
+    }
+
+    if state.held_failure.is_some() {
+        // In-flight work never settled. Undo the known effects now; whatever is
+        // still unresolved afterwards quarantines. Undo gets its own budgets.
+        state.overall_anchor_millis = now_millis;
+        state.last_progress_at_millis = now_millis;
+        let mut out = Vec::new();
+        release_held_failure(state, &mut out);
+        return out;
     }
 
     if has_pending_effects(state) {

@@ -222,7 +222,50 @@ fn non_compensating_failure_does_not_hide_a_running_sibling() {
     resolver.ingest(&started(&ctx));
     resolver.ingest(&step_started(&ctx, "sibling"));
     resolver.ingest(&step_started(&ctx, "b"));
+    // The failure waits for the sibling instead of deciding the saga.
     let out = resolver.ingest(&failed(&ctx, "b", false));
+    assert!(out.is_empty(), "{out:?}");
+    let out = resolver.ingest(&completed(&ctx, "sibling", true));
+    assert_eq!(requested(&out), ["sibling"], "{out:?}");
+    let out = resolver.ingest(&comp_done(&ctx, "sibling"));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { failure: Some(f), .. }] if f.step_name.as_ref() == "b"
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn held_failure_absorbs_success_and_keeps_the_first_failure() {
+    let mut resolver = TerminalResolver::new(policy(60_000));
+    let ctx = context(12, "a", SagaContext::now_millis());
+    resolver.ingest(&started(&ctx));
+    resolver.ingest(&step_started(&ctx, "z"));
+    resolver.ingest(&step_started(&ctx, "c"));
+    assert!(resolver.ingest(&failed(&ctx, "b", true)).is_empty());
+    assert!(resolver.ingest(&failed(&ctx, "c", true)).is_empty());
+    // z alone satisfies the success criteria, but the saga already failed.
+    let out = resolver.ingest(&completed(&ctx, "z", false));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { failure: Some(f), .. }] if f.step_name.as_ref() == "b"
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn sibling_that_never_settles_quarantines_at_the_timeout() {
+    let mut resolver = TerminalResolver::new(policy(20));
+    let ctx = context(13, "a", SagaContext::now_millis());
+    resolver.ingest(&started(&ctx));
+    resolver.ingest(&step_started(&ctx, "sibling"));
+    assert!(resolver.ingest(&failed(&ctx, "b", false)).is_empty());
+    std::thread::sleep(Duration::from_millis(40));
+    let out = resolver.poll_timeouts();
     assert!(!has(&out, "saga_failed"), "{out:?}");
     assert_eq!(
         quarantined_step(&out).as_deref(),

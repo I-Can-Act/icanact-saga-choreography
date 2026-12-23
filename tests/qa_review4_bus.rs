@@ -170,7 +170,8 @@ mod lmdb {
         (bus, seen)
     }
 
-    /// Absorbed sibling during rollback: the live run ends `SagaFailed`.
+    /// The failure waits for sibling x, whose completion would otherwise satisfy
+    /// success; both effects are undone and the run ends `SagaFailed`.
     fn drive_failed_parallel_rollback(bus: &SagaChoreographyBus, seen: &Seen, ctx: &SagaContext) {
         bus.publish_strict(started(ctx)).unwrap();
         bus.publish_strict(step_completed(ctx, "a", true)).unwrap();
@@ -182,16 +183,15 @@ mod lmdb {
             requires_compensation: true,
         })
         .unwrap();
+        bus.publish_strict(step_completed(ctx, "x", true)).unwrap();
         assert!(wait_until(Duration::from_secs(2), || {
             count(seen, is_undo_request) == 1
         }));
-        // x completes during the rollback and is absorbed into it.
-        bus.publish_strict(step_completed(ctx, "x", true)).unwrap();
-        bus.publish_strict(undo_done(ctx, "a")).unwrap();
+        bus.publish_strict(undo_done(ctx, "x")).unwrap();
         assert!(wait_until(Duration::from_secs(2), || {
             count(seen, is_undo_request) == 2
         }));
-        bus.publish_strict(undo_done(ctx, "x")).unwrap();
+        bus.publish_strict(undo_done(ctx, "a")).unwrap();
         assert!(
             wait_until(Duration::from_secs(2), || count(seen, is_failed) == 1),
             "live run ends with SagaFailed"

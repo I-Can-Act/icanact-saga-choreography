@@ -88,6 +88,19 @@ The resolver emits one compensation owner at a time in reverse effect-completion
 Duplicates do not advance the queue. Legacy multi-step requests are head-only and may
 require reconciliation rather than concurrent execution of their remaining entries.
 
+A step failure does not decide the saga while other forward work can still settle. The
+resolver waits for steps that started, were accepted without undo data, or received their
+last missing trigger. It then undoes every effect and publishes `SagaFailed` with the
+**first** authorized failure. No later success can complete the saga. The wait is bounded
+by the existing step, stalled and overall timeouts: at expiry, known effects are undone
+first and a step that still has no result quarantines. An accepted step that already has
+undo data is undone without waiting. A failure can therefore take as long to report as the
+slowest running sibling.
+
+The transport gives no order between publishers, so the bus takes a ticket for each event
+before its fanout and hands every run's events to the resolver in ticket order. A slow
+observer delays that run's resolver events but cannot change the undo order.
+
 Rollback absorbs forward success. Late compensable effects join its queue or quarantine;
 an effect materialising after its undo/ordinary failure escalates to quarantine. Failed
 undo, including definitive final undo failure, keeps the unreversed effect quarantined.
