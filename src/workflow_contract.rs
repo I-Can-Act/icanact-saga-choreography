@@ -2,13 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{SuccessCriteria, TerminalPolicy};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkflowDependencySpec {
-    OnSagaStart,
-    After(&'static str),
-    AnyOf(&'static [&'static str]),
-    AllOf(&'static [&'static str]),
-}
+/// Contracts and participants declare dependencies with the same type.
+pub type WorkflowDependencySpec = crate::DependencySpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SagaWorkflowStepContract {

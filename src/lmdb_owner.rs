@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use heed::{Env, EnvOpenOptions};
@@ -112,13 +111,7 @@ pub(crate) fn map_size_bytes() -> std::io::Result<usize> {
 }
 
 /// Shared v3 schema. Database creation/version validation is one transaction.
-pub(crate) fn initialize_schema(env: &Env, path: &Path) -> Result<(), String> {
-    use heed::types::{Bytes, Str};
-    for legacy in ["journal", "dedupe"] {
-        if path.join(legacy).join("data.mdb").exists() {
-            return Err(format!("incompatible split LMDB layout: {legacy}"));
-        }
-    }
+pub(crate) fn initialize_schema(env: &Env) -> Result<(), String> {
     let mut txn = env.write_txn().map_err(|e| e.to_string())?;
     // The unnamed database lists named databases. Never create a fresh schema
     // over an old or unversioned recovery store.
@@ -263,7 +256,6 @@ pub(crate) struct IndexedStore {
     pub meta: Database<Str, Str>,
     pub namespace: String,
     pub counter: String,
-    max_run_start_millis: AtomicU64,
     _owner: LmdbEnvOwner,
 }
 impl std::fmt::Debug for IndexedStore {
@@ -274,27 +266,20 @@ impl std::fmt::Debug for IndexedStore {
     }
 }
 impl IndexedStore {
-    pub fn open(
-        owner: LmdbEnvOwner,
-        path: &Path,
-        kind: &str,
-        namespace: String,
-    ) -> Result<Self, String> {
-        initialize_schema(owner.env(), path)?;
+    pub fn open(owner: LmdbEnvOwner, kind: &str, namespace: String) -> Result<Self, String> {
+        initialize_schema(owner.env())?;
         let env = owner.env();
         let mut txn = env.write_txn().map_err(|e| e.to_string())?;
-        let rows = env
-            .create_database::<Str, Bytes>(&mut txn, Some(&format!("{kind}_events")))
-            .map_err(|e| e.to_string())?;
-        let runs = env
-            .create_database::<Str, Bytes>(&mut txn, Some(&format!("{kind}_runs")))
-            .map_err(|e| e.to_string())?;
-        let unresolved = env
-            .create_database::<Str, Bytes>(&mut txn, Some(&format!("{kind}_unresolved")))
-            .map_err(|e| e.to_string())?;
+        let open = |name: &str| {
+            env.open_database::<Str, Bytes>(&txn, Some(&format!("{kind}_{name}")))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("missing database: {kind}_{name}"))
+        };
+        let (rows, runs, unresolved) = (open("events")?, open("runs")?, open("unresolved")?);
         let meta = env
-            .create_database::<Str, Str>(&mut txn, Some("meta"))
-            .map_err(|e| e.to_string())?;
+            .open_database::<Str, Str>(&txn, Some("meta"))
+            .map_err(|e| e.to_string())?
+            .ok_or("missing database: meta")?;
         let counter = format!("{kind}:{namespace}next_sequence");
         if meta
             .get(&txn, &counter)
@@ -351,23 +336,18 @@ impl IndexedStore {
             meta,
             namespace,
             counter,
-            max_run_start_millis: AtomicU64::new(high_water),
             _owner: owner,
         })
     }
     /// A point lookup keeps independent handles coherent; no history scan.
     pub fn max_run_start_millis(&self) -> Result<u64, String> {
         let txn = self.env.read_txn().map_err(|e| e.to_string())?;
-        let value = self
-            .meta
+        self.meta
             .get(&txn, "max_run_start_millis")
             .map_err(|e| e.to_string())?
             .ok_or("run token high water is missing")?
             .parse::<u64>()
-            .map_err(|e| e.to_string())?;
-        self.max_run_start_millis
-            .fetch_max(value, Ordering::Relaxed);
-        Ok(self.max_run_start_millis.load(Ordering::Relaxed))
+            .map_err(|e| e.to_string())
     }
 
     pub fn next(&self, txn: &mut heed::RwTxn<'_>, count: usize) -> Result<u64, String> {
@@ -458,9 +438,6 @@ impl IndexedStore {
                 .put(txn, "max_run_start_millis", &token.to_string())
                 .map_err(|e| e.to_string())?;
         }
-        // A transaction abort can only over-seed the cache, never reuse a token.
-        self.max_run_start_millis
-            .fetch_max(token.max(previous), Ordering::Relaxed);
         self.remove_indexes(txn, key, &self.summary(txn, key)?)?;
         let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(summary).map_err(|e| e.to_string())?;
         self.runs
@@ -785,7 +762,6 @@ mod wave1c_tests {
         let open = |kind: &str, namespace: &str| {
             IndexedStore::open(
                 LmdbEnvOwner::acquire(dir.path()).unwrap(),
-                dir.path(),
                 kind,
                 namespace.into(),
             )

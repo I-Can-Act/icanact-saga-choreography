@@ -251,7 +251,7 @@ pub mod lmdb {
     impl LmdbTerminalResolverJournal {
         pub fn open(path: &Path) -> Result<Self, TerminalResolverJournalError> {
             let owner = LmdbEnvOwner::acquire(path).map_err(storage)?;
-            Self::with_owner(path, owner)
+            Self::with_owner(owner)
         }
         pub fn open_with_map_size(
             path: &Path,
@@ -264,14 +264,11 @@ pub mod lmdb {
                     .map_size(map_size_bytes),
             )
             .map_err(storage)?;
-            Self::with_owner(path, owner)
+            Self::with_owner(owner)
         }
-        fn with_owner(
-            path: &Path,
-            owner: LmdbEnvOwner,
-        ) -> Result<Self, TerminalResolverJournalError> {
+        fn with_owner(owner: LmdbEnvOwner) -> Result<Self, TerminalResolverJournalError> {
             Ok(Self {
-                db: IndexedStore::open(owner, path, "resolver", "r:".into()).map_err(storage)?,
+                db: IndexedStore::open(owner, "resolver", "r:".into()).map_err(storage)?,
             })
         }
         #[cfg(test)]

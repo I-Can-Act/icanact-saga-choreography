@@ -279,7 +279,7 @@ pub trait AsyncSagaParticipant {
 }
 
 /// Dependency specification - when does this step execute?
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DependencySpec {
     /// Execute when saga starts (no dependencies)
     OnSagaStart,

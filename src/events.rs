@@ -252,6 +252,20 @@ impl SagaChoreographyEvent {
     /// Returns a static string identifier for this event type.
     ///
     /// @return A `&'static str` representing the event type name (e.g., "saga_started", "step_completed").
+    /// The run outcome a terminal event announces; `None` for any other event.
+    pub(crate) fn terminal_kind(&self) -> Option<ParticipantTerminalKind> {
+        match self {
+            Self::SagaCompleted { .. } => Some(ParticipantTerminalKind::Completed),
+            Self::SagaFailed { .. } => Some(ParticipantTerminalKind::Failed),
+            Self::SagaQuarantined { .. } => Some(ParticipantTerminalKind::Quarantined),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal_kind().is_some()
+    }
+
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::SagaStarted { .. } => "saga_started",

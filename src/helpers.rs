@@ -90,14 +90,14 @@ where
             }
         },
         SagaChoreographyEvent::CompensationRequested { .. } => true,
-        _ => is_terminal_event(&event),
+        _ => event.is_terminal(),
     };
     if !relevant || !admit_event(actor, &event, who, dependencies, emit) {
         return Prepared::Ignore;
     }
     let context = event.context().clone();
     let now = actor.now_millis();
-    if is_terminal_event(&event) {
+    if event.is_terminal() {
         let (notification, terminal) = commit_terminal(actor, &event, who, now, emit);
         return Prepared::Notify {
             context,
@@ -594,15 +594,6 @@ fn owns_compensation(step: &str, steps_to_compensate: &[Box<str>]) -> bool {
         .is_some_and(|head| &**head == step)
 }
 
-fn is_terminal_event(event: &SagaChoreographyEvent) -> bool {
-    matches!(
-        event,
-        SagaChoreographyEvent::SagaCompleted { .. }
-            | SagaChoreographyEvent::SagaFailed { .. }
-            | SagaChoreographyEvent::SagaQuarantined { .. }
-    )
-}
-
 /// Durable admission plus run-scoped dedupe. Returns whether the event may be
 /// processed. Replay/stale events are ignored; ambiguous ownership and storage
 /// failures quarantine visibly before any effect.
@@ -638,7 +629,7 @@ where
             );
             // A rejected foreign run must not quarantine/reset the legitimate
             // active owner's state. Ambiguous legacy history needs reconciliation.
-            if matches!(other, ParticipantAdmission::LegacyHistory) && !is_terminal_event(event) {
+            if matches!(other, ParticipantAdmission::LegacyHistory) && !event.is_terminal() {
                 quarantine_run(
                     actor,
                     who,
@@ -659,9 +650,7 @@ where
             );
             // An unreadable journal cannot prove a failure is ordinary, so a failure
             // escalates visibly as well; success/quarantine terminals stay idempotent.
-            if !is_terminal_event(event)
-                || matches!(event, SagaChoreographyEvent::SagaFailed { .. })
-            {
+            if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
                 quarantine_run(
                     actor,
                     who,
@@ -675,7 +664,7 @@ where
         }
     }
     // Terminal events are idempotent: the durable tombstone is their replay fence.
-    if is_terminal_event(event) {
+    if event.is_terminal() {
         return true;
     }
     // Persist a relevant AllOf input before its input marker can consume it.
@@ -1933,7 +1922,7 @@ mod tests {
         }
 
         fn depends_on(&self) -> DependencySpec {
-            self.dependency_spec.clone()
+            self.dependency_spec
         }
 
         fn execute_step(
