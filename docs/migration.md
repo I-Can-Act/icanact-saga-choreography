@@ -62,10 +62,10 @@ operation.
    cleanup targets. Resolver compaction preserves fences and all quarantined/unresolved
    history. `prune_saga*` and backend pruning remove replay protection.
 
-9. **Resolver LMDB schema is now 2.** Opening schema 1 transactionally backfills
-   `resolver_saga_index` and commits the index/version together. Older schema-1
-   binaries refuse the migrated store; do not roll them back onto it. Budget backup,
-   map capacity and startup scan time before opening an existing store.
+9. **The shared LMDB schema is 3 and there is no automatic upgrade.** Participant and
+   resolver stores share one environment. Opening a schema 1 or 2 store, an unversioned
+   store, or the old split `journal`/`dedupe` layout fails without modifying it. Drain
+   in-flight sagas and start with a new path; keep the old store for reconciliation.
 10. **Admission lookups and capacity are explicit.** A custom
     `TerminalResolverJournal` must implement every method except `read_saga` and
     `compact_terminal_detail`, which have defaults. Append/read-only journals no longer
