@@ -622,7 +622,12 @@ impl TerminalResolver {
                         context,
                         compensation_available: true,
                         ..
-                    } if !state.completed_steps.contains(&context.step_name) => {
+                    } if !state.completed_steps.contains(&context.step_name)
+                        || (!state.compensable_steps.contains(&context.step_name)
+                            && !state
+                                .completed_compensation_steps
+                                .contains(&context.step_name)) =>
+                    {
                         let step = context.step_name.clone();
                         let participant_id = state
                             .accepted_participants
@@ -760,9 +765,11 @@ impl TerminalResolver {
                 if state.rollback.is_some() {
                     // Rollback is absorbing for forward success.
                     if !*compensation_available {
-                        state
-                            .compensable_steps
-                            .retain(|candidate| candidate != &step_name);
+                        if first_completion {
+                            state
+                                .compensable_steps
+                                .retain(|candidate| candidate != &step_name);
+                        }
                     } else if state.completed_compensation_steps.contains(&step_name) {
                         if first_completion {
                             // The effect materialised after its undo already ran.
@@ -793,7 +800,7 @@ impl TerminalResolver {
                             .any(|step| step == &step_name)
                     {
                         state.compensable_steps.push(step_name);
-                    } else if !*compensation_available {
+                    } else if !*compensation_available && first_completion {
                         state
                             .compensable_steps
                             .retain(|candidate| candidate != &step_name);
@@ -827,9 +834,15 @@ impl TerminalResolver {
                     .policy
                     .failure_authority
                     .is_authorized(context.step_name.as_ref());
+                let is_secondary_failure = (state.held_failure.is_some()
+                    || state.rollback.is_some())
+                    && state
+                        .pending_failure
+                        .as_ref()
+                        .is_none_or(|failure| failure.step_name != context.step_name);
                 let mut newly_compensable = false;
                 if *requires_compensation
-                    && !authorized
+                    && (!authorized || is_secondary_failure)
                     && !state.compensable_steps.contains(&context.step_name)
                     && !state
                         .completed_compensation_steps
@@ -1482,7 +1495,24 @@ fn accepted_step_timeout_events(
                     error: reason.clone(),
                     requires_compensation,
                 });
-                if !policy.failure_authority.is_authorized(step_name.as_ref()) {
+                let authorized = policy.failure_authority.is_authorized(step_name.as_ref());
+                let is_secondary_failure = (state.held_failure.is_some()
+                    || state.rollback.is_some())
+                    && state
+                        .pending_failure
+                        .as_ref()
+                        .is_none_or(|failure| failure.step_name != step_name);
+                if requires_compensation
+                    && (!authorized || is_secondary_failure)
+                    && !state.compensable_steps.contains(&step_name)
+                    && !state.completed_compensation_steps.contains(&step_name)
+                {
+                    state.compensable_steps.push(step_name.clone());
+                    if state.rollback.is_some() {
+                        adopt_late_effect(state, &step_name, &context, &mut timeout_events);
+                    }
+                }
+                if !authorized {
                     continue;
                 }
                 hold_step_failure(

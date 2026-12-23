@@ -499,6 +499,7 @@ pub mod lmdb {
                 .map_err(storage)?
             {
                 let (key, _) = run.map_err(storage)?;
+                parse_run(&self.db.namespace, key).map_err(storage)?;
                 for row in self.db.rows.prefix_iter(&txn, key).map_err(storage)? {
                     let (row_key, bytes) = row.map_err(storage)?;
                     visitor(&decode_indexed_entry(&self.db.namespace, row_key, bytes)?)?;

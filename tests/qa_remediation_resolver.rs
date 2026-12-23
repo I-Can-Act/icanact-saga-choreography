@@ -158,8 +158,10 @@ fn undo_is_singleton_reverse_order_and_ignores_duplicates() {
     let first = resolver.ingest(&failed(&ctx, "d", true));
     assert_eq!(requested_steps(&first), step_names(&["c"]));
 
-    // An unrelated second failure must not alter the failure of record or skip ahead.
-    assert!(resolver.ingest(&failed(&ctx, "e", true)).is_empty());
+    // An unrelated second failure without a new effect must not alter the failure
+    // of record or skip ahead. (Secondary failures with requires_compensation=true
+    // are added to the rollback plan instead.)
+    assert!(resolver.ingest(&failed(&ctx, "e", false)).is_empty());
 
     let second = resolver.ingest(&comp_done(&ctx, "c"));
     assert_eq!(requested_steps(&second), step_names(&["b"]));

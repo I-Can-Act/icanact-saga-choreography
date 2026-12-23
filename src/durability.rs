@@ -1053,7 +1053,7 @@ fn accepted_compensation_for_resolution_key<A>(
     execution_id: &StepExecutionId,
 ) -> Result<AcceptedWorkflowCompensation, AcceptedStepError>
 where
-    A: HasSagaParticipantSupport,
+    A: SagaStateExt,
 {
     let saga_id = key.1;
     let Some(accepted) = actor
@@ -1074,7 +1074,18 @@ where
             actual: execution_id.clone(),
         });
     }
-    Ok(accepted)
+    match actor.terminal_run_outcome_strict(&accepted.context) {
+        Ok(None) => Ok(accepted),
+        Ok(Some(_)) => Err(AcceptedStepError::AlreadyTerminal {
+            saga_id,
+            execution_id: execution_id.clone(),
+        }),
+        Err(source) => Err(AcceptedStepError::Durability {
+            saga_id,
+            execution_id: execution_id.clone(),
+            error: format!("{source:?}").into(),
+        }),
+    }
 }
 
 /// Persist the renewed idle deadline before returning a choreography heartbeat.
@@ -1602,14 +1613,17 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     if let Some(accepted) = recover_accepted_workflow_step_from_entries(entries) {
         let expired = accepted.deadline_at_millis < now_millis
             || accepted.hard_deadline_at_millis < now_millis;
+        let failed_requiring_compensation =
+            accepted_step_failure_requiring_compensation(entries).is_some();
         let retain_expired_for_compensation = expired
             && !accepted.compensation_data.is_empty()
-            && matches!(
-                &accepted.policy.timeout_outcome,
-                AcceptedStepTimeoutOutcome::FailStep {
-                    requires_compensation: true
-                }
-            );
+            && (failed_requiring_compensation
+                || matches!(
+                    &accepted.policy.timeout_outcome,
+                    AcceptedStepTimeoutOutcome::FailStep {
+                        requires_compensation: true
+                    }
+                ));
         if accepted.context.saga_type.as_ref() != saga_type
             || accepted.context.step_name.as_ref() != step_name
             || (expired && !retain_expired_for_compensation)
@@ -1617,8 +1631,8 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             return Ok(());
         }
         let execution_id = accepted.execution_id.clone();
-        let forward_execution_resolved = retain_expired_for_compensation
-            || accepted_step_failure_requiring_compensation(entries).is_some();
+        let forward_execution_resolved =
+            retain_expired_for_compensation || failed_requiring_compensation;
         let state = crate::SagaParticipantState::new(
             saga_id,
             accepted.context.saga_type.clone(),
@@ -3576,11 +3590,18 @@ fn collect_startup_recovery_events_for_saga_type_inner<S: ParticipantStore>(
 }
 
 fn filter_entries_for_saga_type(entries: &[JournalEntry], target_type: &str) -> Vec<JournalEntry> {
-    let mut active_type: Option<&str> = None;
+    let mut active: Option<(&str, u64)> = None;
+    let mut active_closed = false;
     let mut filtered = Vec::new();
-    for entry in entries {
-        if let ParticipantEvent::ParticipantRunRecorded { saga_type, .. } = &entry.event {
-            active_type = Some(saga_type.as_ref());
+    for (index, entry) in entries.iter().enumerate() {
+        if let ParticipantEvent::ParticipantRunRecorded {
+            saga_type,
+            saga_started_at_millis,
+            ..
+        } = &entry.event
+        {
+            active = Some((saga_type.as_ref(), *saga_started_at_millis));
+            active_closed = false;
         }
         let entry_type = match &entry.event {
             ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
@@ -3599,8 +3620,22 @@ fn filter_entries_for_saga_type(entries: &[JournalEntry], target_type: &str) -> 
             | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
                 Some(context.saga_type.as_ref())
             }
-            _ => active_type,
+            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
+                crate::state_ext::compacted_failed_tombstone_owner(entries, index)
+                    .map(|(saga_type, _)| saga_type)
+                    .or_else(|| active.map(|(saga_type, _)| saga_type))
+            }
+            _ => active.map(|(saga_type, _)| saga_type),
         };
+        if let ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type,
+            saga_started_at_millis,
+            ..
+        } = &entry.event
+            && active == Some((saga_type.as_ref(), *saga_started_at_millis))
+        {
+            active_closed = true;
+        }
         if entry_type == Some(target_type) {
             filtered.push(entry.clone());
         }

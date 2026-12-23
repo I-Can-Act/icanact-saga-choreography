@@ -65,6 +65,30 @@ impl std::fmt::Debug for SchemaTables {
     }
 }
 
+const MIN_LMDB_MAP_SIZE_BYTES: usize = 8192;
+
+fn validate_map_size(size: usize) -> Result<usize, String> {
+    if size == 0 {
+        return Err("LMDB map_size_bytes must be > 0".into());
+    }
+    if size < MIN_LMDB_MAP_SIZE_BYTES {
+        return Err(format!(
+            "LMDB map_size_bytes must be at least {MIN_LMDB_MAP_SIZE_BYTES} bytes (got {size})"
+        ));
+    }
+    Ok(size)
+}
+
+fn close_env_safely(env: Env) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if heed::env_closing_event(env.path()).is_some() {
+            let _ = env.prepare_for_closing();
+        } else {
+            drop(env);
+        }
+    }));
+}
+
 impl LmdbEnvOwner {
     #[cfg(test)]
     pub(crate) fn acquire(path: &Path) -> heed::Result<Self> {
@@ -104,9 +128,7 @@ impl LmdbEnvOwner {
         explicit_map_size: Option<usize>,
         init_schema: bool,
     ) -> Result<Self, String> {
-        if explicit_map_size == Some(0) {
-            return Err("LMDB map_size_bytes must be > 0".into());
-        }
+        let validated_explicit_map_size = explicit_map_size.map(validate_map_size).transpose()?;
         for legacy in ["journal", "dedupe"] {
             if path
                 .join(legacy)
@@ -117,12 +139,19 @@ impl LmdbEnvOwner {
                 return Err(format!("incompatible split LMDB layout: {legacy}"));
             }
         }
-        let pre_validated_default_size =
-            if !path.try_exists().map_err(|e| e.to_string())? && explicit_map_size.is_none() {
-                Some(map_size_bytes().map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
+        let path_missing = !path.try_exists().map_err(|e| e.to_string())?;
+        let pre_validated_default_size = if path_missing && validated_explicit_map_size.is_none() {
+            Some(validate_map_size(
+                map_size_bytes().map_err(|e| e.to_string())?,
+            )?)
+        } else {
+            None
+        };
+        let pre_validated_max_readers = if path_missing {
+            Some(max_readers_override().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let key = path.canonicalize().map_err(|e| e.to_string())?;
         let id = env_key_for_canonical(&key).map_err(|e| e.to_string())?;
@@ -132,7 +161,7 @@ impl LmdbEnvOwner {
         // with active transactions on shared environments.
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(active) = owners.get_mut(&id) {
-            if let Some(req) = explicit_map_size
+            if let Some(req) = validated_explicit_map_size
                 && req != active.map_size
             {
                 return Err(format!(
@@ -151,14 +180,17 @@ impl LmdbEnvOwner {
                 tables: active.tables,
             });
         }
-        let map_size = match explicit_map_size {
+        let map_size = match validated_explicit_map_size {
             Some(size) => size,
             None => match pre_validated_default_size {
                 Some(size) => size,
-                None => map_size_bytes().map_err(|e| e.to_string())?,
+                None => validate_map_size(map_size_bytes().map_err(|e| e.to_string())?)?,
             },
         };
-        let max_readers = max_readers_override().map_err(|e| e.to_string())?;
+        let max_readers = match pre_validated_max_readers {
+            Some(readers) => readers,
+            None => max_readers_override().map_err(|e| e.to_string())?,
+        };
         let mut opts = EnvOpenOptions::new();
         opts.max_dbs(16).map_size(map_size);
         if let Some(readers) = max_readers {
@@ -169,9 +201,7 @@ impl LmdbEnvOwner {
             match initialize_schema_tables(&env) {
                 Ok(tables) => Some(tables),
                 Err(err) => {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        let _ = env.prepare_for_closing();
-                    }));
+                    close_env_safely(env);
                     return Err(err);
                 }
             }
@@ -251,9 +281,7 @@ impl Drop for LmdbEnvOwner {
             // External heed users can have prepared this path already, so Drop
             // must absorb prepare_for_closing's panic in that case.
             if let Some(env) = env {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _ = env.prepare_for_closing();
-                }));
+                close_env_safely(env);
             }
         } else {
             drop(env);
@@ -852,6 +880,10 @@ impl IndexedStore {
             {
                 return Err("ordinary run terminal fence is missing".into());
             }
+            // Hold back the first deletable row during detail compaction until the
+            // final batch so multi-batch compaction never orphans later execution
+            // rows without the leading ParticipantRunRecorded header.
+            let mut first_deletable = None;
             let mut deletes = Vec::new();
             let mut remaining = false;
             for row in self
@@ -863,11 +895,22 @@ impl IndexedStore {
                 if key == fence_key || (cutoff.is_none() && keep(key, bytes, &summary)?) {
                     continue;
                 }
+                if cutoff.is_none() && first_deletable.is_none() {
+                    first_deletable = Some(key.to_owned());
+                    continue;
+                }
                 if deletes.len() == budget {
                     remaining = true;
                     break;
                 }
                 deletes.push(key.to_owned());
+            }
+            if !remaining && let Some(first) = first_deletable {
+                if deletes.len() < budget {
+                    deletes.push(first);
+                } else {
+                    remaining = true;
+                }
             }
             for key in &deletes {
                 self.rows.delete(&mut txn, key).map_err(|e| e.to_string())?;

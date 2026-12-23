@@ -877,22 +877,37 @@ impl<E> MemoryRuns<E> {
                 break;
             }
             let run = self.runs.get_mut(&key).unwrap();
-            let deletes: Vec<_> = run
-                .rows
-                .iter()
-                .filter(|(seq, e)| {
-                    Some(**seq) != run.summary.fence && (cutoff.is_some() || !keep(e, &run.summary))
-                })
-                .take(rows_left)
-                .map(|(seq, _)| *seq)
-                .collect();
+            // Hold back the first deletable row during detail compaction until the
+            // final batch so multi-batch compaction never orphans later execution
+            // rows without the leading ParticipantRunRecorded header.
+            let mut first_deletable = None;
+            let mut deletes = Vec::new();
+            let mut remaining = false;
+            for (&seq, e) in &run.rows {
+                if Some(seq) == run.summary.fence || (cutoff.is_none() && keep(e, &run.summary)) {
+                    continue;
+                }
+                if cutoff.is_none() && first_deletable.is_none() {
+                    first_deletable = Some(seq);
+                    continue;
+                }
+                if deletes.len() == rows_left {
+                    remaining = true;
+                    break;
+                }
+                deletes.push(seq);
+            }
+            if !remaining && let Some(first) = first_deletable {
+                if deletes.len() < rows_left {
+                    deletes.push(first);
+                } else {
+                    remaining = true;
+                }
+            }
             for seq in &deletes {
                 run.rows.remove(seq);
             }
             rows_left -= deletes.len();
-            let remaining = run.rows.iter().any(|(seq, e)| {
-                Some(*seq) != run.summary.fence && (cutoff.is_some() || !keep(e, &run.summary))
-            });
             if cutoff.is_some() && !remaining && rows_left > 0 {
                 rows_left -= run.rows.len();
                 self.remove(&key); // fence and dedupe disappear last
@@ -909,6 +924,10 @@ impl<E> MemoryRuns<E> {
         }
         changed
     }
+}
+
+fn keep_participant_proof(entry: &JournalEntry, summary: &RunSummary) -> bool {
+    summary.phase == 2 && matches!(entry.event, ParticipantEvent::CompensationCompleted { .. })
 }
 
 pub(crate) fn storage(error: impl std::fmt::Display) -> JournalError {
@@ -1365,7 +1384,9 @@ impl ParticipantStore for InMemoryParticipantStore {
         }
     }
     fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError> {
-        Ok(self.state()?.maintain(None, batch_limit, |_e, _s| false))
+        Ok(self
+            .state()?
+            .maintain(None, batch_limit, keep_participant_proof))
     }
     fn prune_resolved_before(
         &self,
@@ -1500,7 +1521,7 @@ pub mod lmdb {
             for run in runs {
                 self.db.remove_summary(&mut txn, &run).map_err(storage)?;
             }
-            for db in [self.db.rows, self.dedupe] {
+            for db in [self.db.rows, self.dedupe, self.db.unresolved] {
                 let keys = db
                     .prefix_iter(&txn, prefix)
                     .map_err(storage)?
@@ -1816,7 +1837,18 @@ pub mod lmdb {
         }
         fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError> {
             self.db
-                .maintain(None, batch_limit, |_, _, _| Ok(false), Some(self.dedupe))
+                .maintain(
+                    None,
+                    batch_limit,
+                    |_, bytes, summary| {
+                        if summary.phase != 2 {
+                            return Ok(false);
+                        }
+                        let entry: JournalEntry = decode_rkyv(bytes)?;
+                        Ok(keep_participant_proof(&entry, summary))
+                    },
+                    Some(self.dedupe),
+                )
                 .map_err(storage)
         }
         fn prune_resolved_before(
@@ -1844,7 +1876,11 @@ pub mod lmdb {
         if key.len() <= 20 {
             return Err(storage("participant index row key truncated"));
         }
-        let (run_prefix, seq_suffix) = key.split_at(key.len() - 20);
+        let split = key.len() - 20;
+        if !key.is_char_boundary(split) {
+            return Err(storage("participant index row key malformed"));
+        }
+        let (run_prefix, seq_suffix) = key.split_at(split);
         if seq_suffix != format!("{:020}", entry.sequence) {
             return Err(storage("participant index row sequence mismatch"));
         }

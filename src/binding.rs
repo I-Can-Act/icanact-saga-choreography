@@ -326,8 +326,13 @@ where
     F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
 {
     let forward = Arc::new(forward);
+    let mut seen: Vec<&'static str> = Vec::with_capacity(saga_types.len());
     let mut subscriptions = Vec::with_capacity(saga_types.len());
     for saga_type in saga_types {
+        if seen.contains(saga_type) {
+            continue;
+        }
+        seen.push(*saga_type);
         let forward = Arc::clone(&forward);
         match bus.subscribe_checked_fn(saga_type, move |event| forward(event)) {
             Ok(sub) => subscriptions.push(sub),

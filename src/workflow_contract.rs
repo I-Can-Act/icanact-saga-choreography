@@ -129,6 +129,12 @@ pub fn validate_workflow_contract(
                 "workflow contract contains empty step_name: saga_type={saga_type}"
             )));
         }
+        if step.step_name == crate::TERMINAL_RESOLVER_STEP {
+            return Err(SagaContractError::validation(format!(
+                "workflow contract step_name is reserved for terminal resolver: saga_type={saga_type} step={}",
+                step.step_name
+            )));
+        }
         if step.participant_id.is_empty() {
             return Err(SagaContractError::validation(format!(
                 "workflow contract contains empty participant_id: saga_type={} step={}",

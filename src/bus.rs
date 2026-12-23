@@ -984,13 +984,12 @@ impl ResolverGate {
             if !index.is_incomplete(saga_id) {
                 return Ok(());
             }
-            return Self::complete_resident(
-                journal.as_ref(),
-                self.saga_type.as_ref(),
-                index,
-                saga_id,
-            )
-            .inspect(|()| self.sync_watchdog_work(index));
+            let res =
+                Self::complete_resident(journal.as_ref(), self.saga_type.as_ref(), index, saga_id);
+            // `complete_resident` mutates `index` incrementally; keep the
+            // watchdog flag synchronized even when loading stops on error.
+            self.sync_watchdog_work(index);
+            return res;
         }
         let row_budget = index.limits.max_saga_lookup_rows();
         let entries = journal
@@ -1625,10 +1624,10 @@ impl TerminalResolverActor {
                         }
                         continue;
                     }
+                    let _ = self.gate.observe(&terminal_event);
                     if is_quarantine {
                         self.gate.mark_quarantine_durable(terminal_event.context());
                     }
-                    let _ = self.gate.observe(&terminal_event);
                     prepersisted = true;
                 } else {
                     prepersisted = true;

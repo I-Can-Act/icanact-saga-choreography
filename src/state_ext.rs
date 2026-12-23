@@ -708,6 +708,47 @@ where
     Ok(inspect_participant_event_from_entries(entries, context))
 }
 
+pub(crate) fn compacted_failed_tombstone_owner(
+    entries: &[JournalEntry],
+    index: usize,
+) -> Option<(&str, u64)> {
+    if !matches!(
+        entries[index].event,
+        ParticipantEvent::CompensationCompleted { .. }
+    ) {
+        return None;
+    }
+    for entry in &entries[(index + 1)..] {
+        match &entry.event {
+            ParticipantEvent::CompensationCompleted { .. }
+            | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => continue,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type,
+                saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Failed,
+                ..
+            } if !saga_type.is_empty() => {
+                return Some((saga_type.as_ref(), *saga_started_at_millis));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_identifying_event(event: &ParticipantEvent) -> bool {
+    matches!(
+        event,
+        ParticipantEvent::AcceptedDeadlineRenewed { .. }
+            | ParticipantEvent::CompensationRequestRecorded { .. }
+            | ParticipantEvent::AcceptedStepRecorded { .. }
+            | ParticipantEvent::AcceptedCompensationRecorded { .. }
+            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
+            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
+    )
+}
+
 pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
     let any_empty_type = entries.iter().any(|entry| match &entry.event {
         ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
@@ -730,34 +771,88 @@ pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
         return true;
     }
 
-    let pre_run: Vec<&ParticipantEvent> = entries
-        .iter()
-        .map(|entry| &entry.event)
-        .take_while(|event| !matches!(event, ParticipantEvent::ParticipantRunRecorded { .. }))
-        .filter(|event| {
-            !matches!(
-                event,
-                ParticipantEvent::ParticipantTerminalRecorded { .. }
-                    | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
-            )
-        })
-        .collect();
-    if pre_run.is_empty() {
-        return false;
+    // Track segments between run boundaries:
+    // - Before the first `ParticipantRunRecorded`, every non-tombstone /
+    //   non-dependency segment must either contain an identifying typed event
+    //   or consist solely of `CompensationCompleted` rows belonging to a
+    //   following `ParticipantTerminalRecorded { outcome: Failed }` (produced
+    //   when `compact_terminal_detail` preserves undo completion on Failed runs).
+    // - After a `ParticipantTerminalRecorded` closes the active run, an orphan
+    //   `StepTriggered` / `StepExecutionStarted` before the next
+    //   `ParticipantRunRecorded` is legacy unless identified in the same segment.
+    let mut active: Option<(&str, u64)> = None;
+    let mut active_closed = false;
+    let mut segment_has_implicit = false;
+    let mut segment_has_start_orphan = false;
+    let mut segment_identified = false;
+
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.event {
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_type,
+                saga_started_at_millis,
+                ..
+            } => {
+                if (active.is_none() && segment_has_implicit && !segment_identified)
+                    || (active_closed && segment_has_start_orphan && !segment_identified)
+                {
+                    return true;
+                }
+                active = Some((saga_type.as_ref(), *saga_started_at_millis));
+                active_closed = false;
+                segment_has_implicit = false;
+                segment_has_start_orphan = false;
+                segment_identified = false;
+            }
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type,
+                saga_started_at_millis,
+                ..
+            } => {
+                if (active.is_none() && segment_has_implicit && !segment_identified)
+                    || (active_closed && segment_has_start_orphan && !segment_identified)
+                {
+                    return true;
+                }
+                if active == Some((saga_type.as_ref(), *saga_started_at_millis)) {
+                    active_closed = true;
+                }
+                segment_has_implicit = false;
+                segment_has_start_orphan = false;
+                segment_identified = false;
+            }
+            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
+            event if is_identifying_event(event) => {
+                segment_identified = true;
+            }
+            ParticipantEvent::CompensationCompleted { .. } => {
+                if (active.is_none() || active_closed)
+                    && compacted_failed_tombstone_owner(entries, index).is_some()
+                {
+                    continue;
+                }
+                if active.is_none() {
+                    segment_has_implicit = true;
+                }
+            }
+            ParticipantEvent::StepTriggered { .. }
+            | ParticipantEvent::StepExecutionStarted { .. } => {
+                if active.is_none() {
+                    segment_has_implicit = true;
+                } else if active_closed {
+                    segment_has_start_orphan = true;
+                }
+            }
+            _ => {
+                if active.is_none() {
+                    segment_has_implicit = true;
+                }
+            }
+        }
     }
-    let pre_run_identified = pre_run.iter().any(|event| {
-        matches!(
-            event,
-            ParticipantEvent::AcceptedDeadlineRenewed { .. }
-                | ParticipantEvent::CompensationRequestRecorded { .. }
-                | ParticipantEvent::AcceptedStepRecorded { .. }
-                | ParticipantEvent::AcceptedCompensationRecorded { .. }
-                | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-                | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-                | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-        )
-    });
-    !pre_run_identified
+
+    (active.is_none() && segment_has_implicit && !segment_identified)
+        || (active_closed && segment_has_start_orphan && !segment_identified)
 }
 
 pub(crate) fn inspect_participant_event_from_entries(
@@ -898,16 +993,21 @@ pub(crate) fn run_evidence(
         .iter()
         .any(|entry| matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }));
     let mut active: Option<(&str, u64)> = None;
+    let mut active_closed = false;
     let mut undo_seen = false;
     let mut forward_compensation_required = false;
-    for entry in entries {
+    let matches_target = |run: (&str, u64)| {
+        run.0 == context.saga_type.as_ref() && run.1 == context.saga_started_at_millis
+    };
+    for (index, entry) in entries.iter().enumerate() {
         if let ParticipantEvent::ParticipantRunRecorded {
             saga_type,
             saga_started_at_millis,
             ..
         } = &entry.event
         {
-            active = Some((saga_type, *saga_started_at_millis));
+            active = Some((saga_type.as_ref(), *saga_started_at_millis));
+            active_closed = false;
         }
         let same = |ctx: &SagaContext| {
             ctx.saga_id == context.saga_id
@@ -935,11 +1035,24 @@ pub(crate) fn run_evidence(
                 saga_type == &context.saga_type
                     && *saga_started_at_millis == context.saga_started_at_millis
             }
-            _ => {
-                legacy
-                    || active == Some((context.saga_type.as_ref(), context.saga_started_at_millis))
+            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
+                if let Some(owner) = compacted_failed_tombstone_owner(entries, index) {
+                    matches_target(owner)
+                } else {
+                    legacy || active.is_some_and(matches_target)
+                }
             }
+            _ => legacy || active.is_some_and(matches_target),
         };
+        if let ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type,
+            saga_started_at_millis,
+            ..
+        } = &entry.event
+            && active == Some((saga_type.as_ref(), *saga_started_at_millis))
+        {
+            active_closed = true;
+        }
         if !belongs {
             continue;
         }

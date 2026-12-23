@@ -1518,12 +1518,24 @@ where
         Err(error) => {
             let reason: Box<str> = format!("step result persistence failed: {error}").into();
             let step_ctx = context.next_step(who.step.clone());
-            if let Err(evidence_error) = actor.retain_reconciliation_evidence_strict(
-                &step_ctx,
-                &result.output,
-                &result.compensation_data,
-                &reason,
-            ) {
+            let evidence_res = if result.effect.is_some() || result.receipt.is_some() {
+                actor.retain_effect_reconciliation_evidence_strict(
+                    &step_ctx,
+                    &result.output,
+                    &result.compensation_data,
+                    result.effect.as_deref(),
+                    result.receipt.as_deref(),
+                    &reason,
+                )
+            } else {
+                actor.retain_reconciliation_evidence_strict(
+                    &step_ctx,
+                    &result.output,
+                    &result.compensation_data,
+                    &reason,
+                )
+            };
+            if let Err(evidence_error) = evidence_res {
                 tracing::error!(
                     target: "core::saga",
                     event = "saga_reconciliation_evidence_failed",
@@ -1746,6 +1758,22 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
         }
         Err(error) => {
             let reason = dispatch_failure_reason(&error);
+            let step_ctx = context.next_step(who.step.clone());
+            if let Err(evidence_error) = actor.retain_effect_reconciliation_evidence_strict(
+                &step_ctx,
+                &result.output,
+                &result.compensation_data,
+                result.effect.as_deref(),
+                result.receipt.as_deref(),
+                &reason,
+            ) {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "saga_reconciliation_evidence_failed",
+                    saga_id = context.saga_id.get(),
+                    error = %evidence_error
+                );
+            }
             quarantine_run(actor, who, context, reason.clone(), now, emit);
             return Notification::Quarantined(reason);
         }
@@ -2069,6 +2097,29 @@ where
                     );
                 }
                 return CompensationStart::NoEffect;
+            }
+            Ok(post_evidence)
+                if post_evidence.undo_completed
+                    && !post_evidence.needs_reconciliation
+                    && !post_evidence.undo_intent_open
+                    && !post_evidence.quarantined =>
+            {
+                let _ = recover_for_undo(actor, who, context, &post_evidence, now);
+                return CompensationStart::Acknowledge;
+            }
+            Ok(post_evidence) if post_evidence.quarantined => {
+                return CompensationStart::Skip;
+            }
+            Ok(post_evidence)
+                if post_evidence.undo_intent_open || post_evidence.needs_reconciliation =>
+            {
+                let reason: Box<str> = if post_evidence.needs_reconciliation {
+                    "undo requested but the run has unreconciled or late forward evidence".into()
+                } else {
+                    "undo intent has no durable completion; its effect is uncertain".into()
+                };
+                quarantine_run(actor, who, context, reason.clone(), now, emit);
+                return CompensationStart::Quarantined(reason);
             }
             Ok(_) => {}
             Err(error) => {

@@ -360,9 +360,19 @@ fn failed_result_write_publishes_no_success_and_keeps_compensation_evidence() {
             );
             let rows = world.rows();
             assert!(
-                rows.iter().any(|e| matches!(e,
+                rows.iter().any(|e| matches!(
+                    e,
                     ParticipantEvent::ParticipantReconciliationEvidence { compensation_data, .. }
-                        if compensation_data.as_slice() == [42])),
+                        if compensation_data.as_slice() == [42]
+                ) || matches!(
+                    e,
+                    ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                        compensation_data,
+                        effect,
+                        ..
+                    } if compensation_data.as_slice() == [42]
+                        && effect.as_deref() == Some("notify")
+                )),
                 "{mode:?} {faulted_kind}: compensation data must survive in durable evidence: {rows:?}"
             );
             // Restart must not repeat the effect.
