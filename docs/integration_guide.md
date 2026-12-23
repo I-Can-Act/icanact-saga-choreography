@@ -16,7 +16,7 @@ Your application decides how actors, modules, and messages are organized.
 
 To make an actor saga-capable:
 
-1. embed `SagaParticipantSupport<Journal, Dedupe>` in the actor
+1. embed `SagaParticipantSupport<Store>` in the actor
 2. implement `HasSagaParticipantSupport`
 3. implement `SagaParticipant`
 4. route incoming `SagaChoreographyEvent` messages through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)`
@@ -178,8 +178,8 @@ bus.activate_terminal_resolver_recovery_for_contract::<ExampleWorkflowContract>(
 For actors implementing `HasSagaWorkflowParticipants`, prefer:
 
 - `bind_sync_workflow_participant_channel_strict(...)`
+- `bind_sync_workflow_participant_channel_lazy_strict(...)`
 - `bind_sync_workflow_participant_tell_strict(...)`
-- `bind_async_workflow_participant_channel_strict(...)`
 
 These bind the subscriber path and auto-register workflow steps as bound. They do
 not attach the bus to the actor's embedded support; the actor must do that itself

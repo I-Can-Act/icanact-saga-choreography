@@ -2032,11 +2032,7 @@ impl SagaChoreographyBus {
                     self.reject_terminal_reply_for_run(context, refusal.reason.to_string());
                 }
                 if refusal.reject_id_waiter {
-                    self.resolve_id_waiter(
-                        context.saga_id,
-                        Some(context),
-                        Err(refusal.reason.to_string()),
-                    );
+                    self.resolve_id_waiter(context, Err(refusal.reason.to_string()));
                 }
                 return (
                     PublishStats::default(),
@@ -2424,21 +2420,6 @@ impl SagaChoreographyBus {
             .is_some()
     }
 
-    pub fn complete_terminal_reply(&self, saga_id: SagaId, reply: SagaReplyTo) -> bool {
-        // Without run identity the reply is stored as the id's newest outcome.
-        let Some(reply) = self.store_terminal_reply(
-            RunKey {
-                saga_type: "".into(),
-                saga_id,
-                started_at_millis: SagaContext::now_millis(),
-            },
-            reply,
-        ) else {
-            return false;
-        };
-        self.resolve_id_waiter(saga_id, None, Ok(reply))
-    }
-
     pub fn complete_terminal_reply_for_run(
         &self,
         context: &SagaContext,
@@ -2448,10 +2429,6 @@ impl SagaChoreographyBus {
             return false;
         };
         self.resolve_run_waiters(context, Ok(reply))
-    }
-
-    pub fn reject_terminal_reply(&self, saga_id: SagaId, reason: impl Into<String>) -> bool {
-        self.resolve_id_waiter(saga_id, None, Err(reason.into()))
     }
 
     pub fn reject_terminal_reply_for_run(
@@ -2503,16 +2480,11 @@ impl SagaChoreographyBus {
 
     /// Resolves the id-scoped waiter. With `run_started_at`, only the run the
     /// waiter belongs to is allowed to satisfy it.
-    fn resolve_id_waiter(
-        &self,
-        saga_id: SagaId,
-        context: Option<&SagaContext>,
-        result: SagaReplyToResult,
-    ) -> bool {
+    fn resolve_id_waiter(&self, context: &SagaContext, result: SagaReplyToResult) -> bool {
+        let saga_id = context.saga_id;
         let reply = {
             let mut state = self.write_state();
-            if let (Some(waiter), Some(context)) =
-                (state.legacy_waiter_floors.get(&saga_id), context)
+            if let Some(waiter) = state.legacy_waiter_floors.get(&saga_id)
                 && !waiter.accepts(context)
             {
                 return false;
@@ -2528,7 +2500,7 @@ impl SagaChoreographyBus {
             .pending_run_replies
             .take(&RunKey::of(context));
         let run = reply.is_some_and(|reply| reply.reply(result.clone()).is_ok());
-        let id = self.resolve_id_waiter(context.saga_id, Some(context), result);
+        let id = self.resolve_id_waiter(context, result);
         run || id
     }
 
@@ -2845,12 +2817,6 @@ impl SagaChoreographyBus {
         self.activate_terminal_resolver_recovery(C::saga_type())
     }
 
-    /// Newest stored terminal reply for the id (compatibility API).
-    pub fn take_terminal_reply(&self, saga_id: SagaId) -> Option<SagaReplyTo> {
-        let mut state = self.write_state();
-        let run = state.latest_run_by_id.get(&saga_id)?.clone();
-        state.take_reply(&run)
-    }
     pub fn take_terminal_outcome(&self, saga_id: SagaId) -> Option<SagaTerminalOutcome> {
         let mut state = self.write_state();
         let run = state.latest_run_by_id.get(&saga_id)?.clone();

@@ -134,23 +134,6 @@ impl SagaContext {
         }
     }
 
-    /// Create a context for compensation
-    pub fn for_compensation(&self) -> Self {
-        Self {
-            causation_id: self.trace_id,
-            trace_id: Self::next_trace_id(),
-            event_timestamp_millis: Self::now_millis(),
-            ..self.clone()
-        }
-    }
-
-    /// Event time minus the logical run token, saturating if allocation led the clock.
-    /// This is not a timeout budget; use observed `now_millis` for elapsed timing.
-    pub fn elapsed_millis(&self) -> u64 {
-        self.event_timestamp_millis
-            .saturating_sub(self.saga_started_at_millis)
-    }
-
     fn next_trace_id() -> u64 {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         COUNTER.fetch_add(1, Ordering::Relaxed)

@@ -1,7 +1,6 @@
 //! Saga events
 
 use super::{AcceptedStepTimeoutOutcome, SagaContext, StepExecutionId};
-use icanact_core::ActorId;
 
 pub type SagaReplyToResult = Result<SagaReplyTo, String>;
 pub type SagaReplyToHandle = icanact_core::local_sync::ReplyTo<SagaReplyToResult>;
@@ -210,22 +209,6 @@ impl SagaChoreographyEvent {
             error,
             requires_compensation,
         }
-    }
-
-    pub fn step_failed_for_actor_id(
-        context: SagaContext,
-        participant_id: ActorId,
-        error_code: Option<Box<str>>,
-        error: Box<str>,
-        requires_compensation: bool,
-    ) -> Self {
-        Self::step_failed_for_participant(
-            context,
-            participant_id.as_str().to_string().into_boxed_str(),
-            error_code,
-            error,
-            requires_compensation,
-        )
     }
 
     /// Returns a reference to the saga context associated with this event.
