@@ -16,6 +16,12 @@ load, Linux/Windows or external-service certification.
    deliver in step 3, and `durability::recover_accepted_workflow_steps_for_saga_type` to
    restore accepted work, confirmed completed projections, recorded unstarted undo
    requests and current-run fences.
+   One run with missing undo state never blocks the rest of the store: collection
+   reports that run as `SagaQuarantined` and continues, while the restore call visits
+   every run before returning `MissingCompensationState`. A `FailStep` deadline with
+   `requires_compensation=false` that passed during downtime is recorded before its
+   `StepFailed` is returned; if it cannot be recorded, collection returns
+   `PersistRecovery` and nothing is reported.
    Applications remain responsible for their business projections and reconciliation;
    opening stores is not permission to replay unresolved business effects.
 3. Bind every required participant through the strict binding helpers. Deliver the
