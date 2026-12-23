@@ -120,6 +120,10 @@ operation.
     effect quarantined the saga at once if a parallel step was still running. The saga now
     waits for that step, undoes it and ends as an ordinary `SagaFailed`. It quarantines
     only if the step has no result by the timeout. Failure replies can arrive later.
+18. **An overloaded resolver refuses new starts.** Previously a burst filled the resolver
+    mailbox and quarantined sagas that were already running. Handle `AdmissionRejected`
+    from `publish_strict` and retry later; see the limits in
+    [operations.md](operations.md).
 
 ## Drain before upgrading from baseline
 

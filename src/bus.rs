@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
@@ -234,6 +234,8 @@ struct ResolverGate {
     admission: Mutex<AdmissionIndex>,
     /// Orders resolver ingress by publication within each run.
     ingress: IngressOrder,
+    /// Events the resolver has accepted but not processed yet.
+    backlog: AtomicUsize,
     // Last: journal and all other gate-owned fields are released first.
     _release: ReleaseGuard,
 }
@@ -1115,6 +1117,26 @@ impl ResolverGate {
                 reject_id_waiter: true,
             });
         };
+        // Nothing is journaled or fanned out yet, so the caller can safely retry.
+        // The rest of the mailbox is reserved for sagas already running.
+        let backlog = self.backlog.load(Ordering::Acquire);
+        let limit = if self.journal.is_some() {
+            DURABLE_RESOLVER_START_BACKLOG_LIMIT
+        } else {
+            RESOLVER_START_BACKLOG_LIMIT
+        };
+        if backlog >= limit {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver is overloaded; retry later; saga_type={} saga_id={} backlog={backlog}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
         if let Err(reason) = self.ensure_resident(&mut index, context.saga_id) {
             return Err(Refusal {
                 reason,
@@ -1222,33 +1244,35 @@ enum IngressSlot {
 /// Place of one publication in its run. Dropping it unfilled (fanout panicked or
 /// the resolver was not selected) lets later events pass.
 struct IngressTicket<'a> {
-    order: &'a IngressOrder,
+    gate: &'a ResolverGate,
     resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
     run: (SagaId, u64),
     ticket: u64,
     filled: bool,
 }
 
-impl IngressOrder {
-    fn open<'a>(
+impl ResolverGate {
+    fn open_ingress<'a>(
         &'a self,
         resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
         context: &SagaContext,
     ) -> IngressTicket<'a> {
         let run = (context.saga_id, context.saga_started_at_millis);
-        let mut runs = self.lock();
+        let mut runs = self.ingress.lock();
         let queue = runs.entry(run).or_default();
         let ticket = queue.first + queue.slots.len() as u64;
         queue.slots.push_back(IngressSlot::FanningOut);
         IngressTicket {
-            order: self,
+            gate: self,
             resolver,
             run,
             ticket,
             filled: false,
         }
     }
+}
 
+impl IngressOrder {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(SagaId, u64), RunIngress>> {
         // Slots are written whole, so a poisoned guard is still consistent.
         self.runs
@@ -1266,7 +1290,7 @@ impl IngressTicket<'_> {
     }
 
     fn fill(&self, slot: IngressSlot) -> bool {
-        let mut runs = self.order.lock();
+        let mut runs = self.gate.ingress.lock();
         let Some(queue) = runs.get_mut(&self.run) else {
             return false;
         };
@@ -1276,7 +1300,12 @@ impl IngressTicket<'_> {
             queue.first += 1;
             // The enqueue never blocks; holding the lock keeps the order.
             if let Some(IngressSlot::Ready(ingress)) = queue.slots.pop_front() {
-                accepted &= self.resolver.tell(TerminalResolverTell::Ingest(ingress));
+                // Counted first: the resolver may process it before `tell` returns.
+                self.gate.backlog.fetch_add(1, Ordering::AcqRel);
+                if !self.resolver.tell(TerminalResolverTell::Ingest(ingress)) {
+                    self.gate.backlog.fetch_sub(1, Ordering::AcqRel);
+                    accepted = false;
+                }
             }
         }
         if queue.slots.is_empty() {
@@ -1593,6 +1622,7 @@ impl SyncActor for TerminalResolverActor {
                     event,
                     delivered_steps,
                 } = *ingress;
+                self.gate.backlog.fetch_sub(1, Ordering::AcqRel);
                 // A quarantine of a run this resolver already owns resolves its
                 // waiters whoever raised it (participant, delivery shortfall, ...).
                 let known_quarantine =
@@ -1852,7 +1882,14 @@ impl Drop for BusInner {
 
 const DEFAULT_TERMINAL_RETENTION_LIMIT: usize = 1024;
 const DEFAULT_TERMINAL_WATCHDOG_TICK_MS: u64 = 100;
-const RESOLVER_MAILBOX_CAPACITY: usize = 1024;
+/// A full mailbox quarantines the affected saga, so it is far larger than the
+/// backlog at which new starts are refused.
+const RESOLVER_MAILBOX_CAPACITY: usize = 1 << 14;
+/// Unprocessed resolver events at which new starts are refused.
+const RESOLVER_START_BACKLOG_LIMIT: usize = 1024;
+/// A durable resolver writes every event to storage, so its backlog is also
+/// delay. A longer one runs admitted sagas into their own timeouts.
+const DURABLE_RESOLVER_START_BACKLOG_LIMIT: usize = 256;
 const DEFAULT_WAITER_CAPACITY: usize = 1 << 18;
 const DEFAULT_WAITER_TTL: Duration = Duration::from_secs(300);
 
@@ -2223,7 +2260,7 @@ impl SagaChoreographyBus {
         }
         let ticket = resolver
             .as_ref()
-            .map(|(resolver, gate)| gate.ingress.open(resolver, &context));
+            .map(|(resolver, gate)| gate.open_ingress(resolver, &context));
         let publication = Publication {
             event,
             delivered_steps: Mutex::default(),
@@ -2775,6 +2812,7 @@ impl SagaChoreographyBus {
             activated: AtomicBool::new(!durable),
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
+            backlog: AtomicUsize::new(0),
         });
         let mut resolver_actor = TerminalResolverActor {
             resolver,
@@ -5694,6 +5732,7 @@ mod admission_tests {
             activated: AtomicBool::new(false),
             admission: Mutex::new(AdmissionIndex::durable(limits(32, 128))),
             ingress: super::IngressOrder::default(),
+            backlog: AtomicUsize::new(0),
         });
         let mut actor = super::TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),

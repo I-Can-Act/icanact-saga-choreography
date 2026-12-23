@@ -231,7 +231,14 @@ application's responsibility.
   others. Before reopening a path, drop every same-path handle (and observe bus-owned
   release as above). heed handles opened outside this crate on the same path are not
   counted by the crate's registry.
-- Each attached terminal resolver ingests through a mailbox bounded at 1,024 events.
+- A new start is refused before anything is journaled or fanned out while the resolver has
+  1,024 unprocessed events (256 with a durable journal, whose backlog drains at storage
+  speed). `publish_strict` returns `AdmissionRejected` with a reason starting "terminal
+  resolver is overloaded"; no participant saw the start, so retry it after a delay. Sagas
+  already running are not refused. This limit does not cover **participant channels**: one
+  that fills still quarantines the affected saga, so size each for the peak number of
+  concurrent sagas times the events per saga.
+- Each attached terminal resolver ingests through a mailbox bounded at 16,384 events.
   An event the saturated resolver cannot accept is reported as **not delivered**, so
   required-path shortfall handling and `publish_strict` errors surface it instead of
   counting phantom delivery.
