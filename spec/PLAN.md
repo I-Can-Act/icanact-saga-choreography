@@ -110,7 +110,7 @@ never fabricates failure for an existing owner:
 2. a terminal policy/resolver is attached (`attach_terminal_resolver*`, durable in
    production);
 3. a workflow contract is registered, the start step equals `first_step`, and every
-   declared step is bound (`register_bound_workflow_step` or strict binding helpers) —
+   declared step is bound (`subscribe_workflow_step_fn` or strict binding helpers) —
    violations publish a diagnostic `SagaFailed` and make `publish_strict` return an
    admission error;
 4. for durable resolvers, recovery has been activated

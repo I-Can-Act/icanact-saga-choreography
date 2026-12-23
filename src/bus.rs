@@ -2720,6 +2720,7 @@ impl SagaChoreographyBus {
                 }
                 return Err("conflicting terminal resolver attachment".into());
             }
+            Self::check_journal_unshared(&state, &saga_type_topic, &journal)?;
         }
         let responder: Arc<str> = Arc::from(responder);
         let (resolver, recovery_events, admission, recovery_history) = match &journal {
@@ -2861,8 +2862,10 @@ impl SagaChoreographyBus {
         };
         let loser = {
             let mut state = self.write_state();
-            if state.runtimes.contains_key(saga_type_topic.as_ref()) {
-                Some(runtime)
+            let unshared =
+                Self::check_journal_unshared(&state, &saga_type_topic, &runtime.gate.journal);
+            if state.runtimes.contains_key(saga_type_topic.as_ref()) || unshared.is_err() {
+                Some((runtime, unshared))
             } else {
                 state
                     .terminal_policies_by_saga_type
@@ -2873,9 +2876,10 @@ impl SagaChoreographyBus {
                 None
             }
         };
-        if let Some(loser) = loser {
+        if let Some((loser, unshared)) = loser {
             self.unsubscribe(loser.subscription);
             shutdown_resolver_handle(&loser.handle);
+            unshared?;
             let state = self.read_state();
             let winner = state
                 .runtimes
@@ -2894,6 +2898,32 @@ impl SagaChoreographyBus {
             return Err("conflicting terminal resolver attachment".into());
         }
         Ok(subscription)
+    }
+
+    /// Refuses a journal another saga type already uses. Recovery rejects foreign
+    /// rows, so a shared journal would block both types from restarting.
+    fn check_journal_unshared(
+        state: &BusState,
+        saga_type: &str,
+        journal: &Option<Arc<dyn TerminalResolverJournal>>,
+    ) -> Result<(), String> {
+        let Some(journal) = journal else {
+            return Ok(());
+        };
+        let owner = state.runtimes.iter().find(|(owner, runtime)| {
+            owner.as_ref() != saga_type
+                && runtime
+                    .gate
+                    .journal
+                    .as_ref()
+                    .is_some_and(|used| Arc::ptr_eq(used, journal))
+        });
+        match owner {
+            Some((owner, _)) => Err(format!(
+                "terminal resolver journal is already used by saga_type={owner}; use a separate journal for saga_type={saga_type}"
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn attach_terminal_resolver_for_contract<C: SagaWorkflowContract>(
@@ -3543,13 +3573,13 @@ mod tests {
         )
         .unwrap();
         drop(bus);
-        assert!(
-            lifecycle.upgrade().is_none(),
-            "resolver must not keep its lifecycle owner alive forever"
-        );
+        // The watchdog may hold the bus for the rest of its current pass.
+        wait_until(Instant::now() + Duration::from_secs(3), || {
+            lifecycle.upgrade().is_none()
+        });
         // The registry calls pooled shutdown from a scheduler callback; pinned
         // core intentionally initiates stop without waiting there. Keep the
-        // immediate no-cycle assertion above, and require bounded actual release
+        // no-cycle check above, and require bounded actual release
         // rather than assuming the resolver has already drained at reply time.
         wait_until(Instant::now() + Duration::from_secs(3), || {
             Arc::strong_count(&journal) == 1

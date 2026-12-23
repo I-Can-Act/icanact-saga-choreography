@@ -16,7 +16,7 @@ Before publishing `SagaStarted`, register all of the following on the saga bus:
 
 1. workflow contract (`register_workflow_contract_provider`)
 2. durable terminal resolver/policy (`attach_durable_terminal_resolver_for_contract` in production)
-3. participant step bindings (strict workflow binding or explicit bound step registration)
+3. participant step bindings (strict workflow binding or `subscribe_workflow_step_fn`)
 4. resolver recovery activation (`activate_terminal_resolver_recovery_for_contract`)
 
 Registering a workflow contract alone is not enough; `attach_terminal_resolver*` must succeed.
@@ -63,9 +63,11 @@ let _resolver = bus.attach_durable_terminal_resolver_for_contract::<
     _,
 >("resolver", journal)?;
 
-// Register bound steps if not using strict workflow binding helpers.
-bus.register_bound_workflow_step("open_position", "risk_check")?;
-bus.register_bound_workflow_step("open_position", "create_order")?;
+// Bind every declared step to a live participant. Replace these closures with your
+// actor forwarding; return true only when the event was accepted. The `*_strict`
+// workflow binding helpers do this for you.
+bus.subscribe_workflow_step_fn("open_position", "risk_check", |_event| true)?;
+bus.subscribe_workflow_step_fn("open_position", "create_order", |_event| true)?;
 bus.activate_terminal_resolver_recovery_for_contract::<OpenPositionContract>()?;
 Ok(())
 }
