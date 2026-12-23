@@ -120,7 +120,7 @@ impl SagaParticipant for SyncParticipant {
     }
 
     fn depends_on(&self) -> DependencySpec {
-        self.dependency.clone()
+        self.dependency
     }
 
     fn execute_step(

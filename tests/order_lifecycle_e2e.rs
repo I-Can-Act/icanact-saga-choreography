@@ -282,7 +282,7 @@ impl SagaParticipant for ConfigurableParticipant {
     }
 
     fn depends_on(&self) -> DependencySpec {
-        self.dependency_spec.clone()
+        self.dependency_spec
     }
 
     fn execute_step(

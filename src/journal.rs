@@ -1025,7 +1025,6 @@ pub mod lmdb {
     impl LmdbParticipantStore {
         pub fn open(path: &Path, participant_key: &str) -> Result<Self, JournalError> {
             Self::with_owner(
-                path,
                 participant_key,
                 LmdbEnvOwner::acquire(path).map_err(storage)?,
             )
@@ -1042,23 +1041,14 @@ pub mod lmdb {
                     .map_size(map_size_bytes),
             )
             .map_err(storage)?;
-            Self::with_owner(path, participant_key, owner)
+            Self::with_owner(participant_key, owner)
         }
-        fn with_owner(
-            path: &Path,
-            participant_key: &str,
-            owner: LmdbEnvOwner,
-        ) -> Result<Self, JournalError> {
+        fn with_owner(participant_key: &str, owner: LmdbEnvOwner) -> Result<Self, JournalError> {
             if participant_key.is_empty() || participant_key.len() > 100 {
                 return Err(storage("invalid participant key"));
             }
-            let db = IndexedStore::open(
-                owner,
-                path,
-                "participant",
-                format!("{}:", hex(participant_key)),
-            )
-            .map_err(storage)?;
+            let db = IndexedStore::open(owner, "participant", format!("{}:", hex(participant_key)))
+                .map_err(storage)?;
             let txn = db.env.read_txn().map_err(storage)?;
             let dedupe = db
                 .env

@@ -2402,33 +2402,13 @@ pub fn apply_sync_participant_saga_ingress_with_hooks<P, FApplyTerminal, FOnInva
         apply_terminal_side_effects(participant, &terminal_event);
     }
 
-    let saga_bus = participant.saga_support().bus.clone();
-    for next_event in emitted {
-        if !is_valid_emitted_transition(
-            participant
-                .saga_states_ref()
-                .get(&next_event.context().saga_id),
-            &next_event,
-        ) {
-            on_invalid_transition(&next_event);
-            continue;
-        }
-
-        if matches!(next_event, SagaChoreographyEvent::StepStarted { .. }) {
-            continue;
-        }
-        on_emitted_transition(participant, &next_event);
-
-        if let Some(bus) = &saga_bus
-            && let Err(err) = bus.publish_strict(next_event)
-        {
-            tracing::error!(
-                target: "core::saga",
-                event = "participant_ingress_emit_publish_failed",
-                error = ?err
-            );
-        }
-    }
+    publish_emitted(
+        participant,
+        emitted,
+        "participant_ingress_emit_publish_failed",
+        on_invalid_transition,
+        on_emitted_transition,
+    );
 }
 
 fn workflow_for_event<A>(
@@ -2538,6 +2518,26 @@ pub fn apply_sync_workflow_participant_saga_ingress_with_hooks<
         apply_terminal_side_effects(actor, &terminal_event);
     }
 
+    publish_emitted(
+        actor,
+        emitted,
+        "workflow_participant_ingress_emit_publish_failed",
+        on_invalid_transition,
+        on_emitted_transition,
+    );
+}
+
+/// Validates, hooks and strictly publishes what a handled event emitted. Managed
+/// `StepStarted` events were already published before the work and are skipped.
+fn publish_emitted<A>(
+    actor: &mut A,
+    emitted: Vec<SagaChoreographyEvent>,
+    failure_event: &'static str,
+    mut on_invalid_transition: impl FnMut(&SagaChoreographyEvent),
+    mut on_emitted_transition: impl FnMut(&mut A, &SagaChoreographyEvent),
+) where
+    A: HasSagaParticipantSupport,
+{
     let saga_bus = actor.saga_support().bus.clone();
     for next_event in emitted {
         if !is_valid_emitted_transition(
@@ -2556,11 +2556,7 @@ pub fn apply_sync_workflow_participant_saga_ingress_with_hooks<
         if let Some(bus) = &saga_bus
             && let Err(err) = bus.publish_strict(next_event)
         {
-            tracing::error!(
-                target: "core::saga",
-                event = "workflow_participant_ingress_emit_publish_failed",
-                error = ?err
-            );
+            tracing::error!(target: "core::saga", event = failure_event, error = ?err);
         }
     }
 }
@@ -2649,33 +2645,13 @@ pub async fn apply_async_participant_saga_ingress_with_hooks<
         apply_terminal_side_effects(participant, &terminal_event);
     }
 
-    let saga_bus = participant.saga_support().bus.clone();
-    for next_event in emitted {
-        if !is_valid_emitted_transition(
-            participant
-                .saga_states_ref()
-                .get(&next_event.context().saga_id),
-            &next_event,
-        ) {
-            on_invalid_transition(&next_event);
-            continue;
-        }
-
-        if matches!(next_event, SagaChoreographyEvent::StepStarted { .. }) {
-            continue;
-        }
-        on_emitted_transition(participant, &next_event);
-
-        if let Some(bus) = &saga_bus
-            && let Err(err) = bus.publish_strict(next_event)
-        {
-            tracing::error!(
-                target: "core::saga",
-                event = "async_participant_ingress_emit_publish_failed",
-                error = ?err
-            );
-        }
-    }
+    publish_emitted(
+        participant,
+        emitted,
+        "async_participant_ingress_emit_publish_failed",
+        on_invalid_transition,
+        on_emitted_transition,
+    );
 }
 
 pub fn run_participant_phase_with_panic_quarantine<A, R, F>(
@@ -4200,7 +4176,7 @@ mod tests {
             Ok(crate::CompensationOutput::Completed)
         }
         fn depends_on(&self) -> DependencySpec {
-            self.0.clone()
+            self.0
         }
 
         fn dispatch_effect(
@@ -4280,7 +4256,7 @@ mod tests {
             ]
         }
         fn depends_on(&self) -> DependencySpec {
-            self.dependencies.clone()
+            self.dependencies
         }
         fn execute_step(
             &mut self,
@@ -4318,7 +4294,7 @@ mod tests {
             <Self as crate::SagaParticipant>::saga_types(self)
         }
         fn depends_on(&self) -> DependencySpec {
-            self.dependencies.clone()
+            self.dependencies
         }
         fn execute_step<'a>(
             &'a mut self,
@@ -4408,7 +4384,7 @@ mod tests {
                     for mode in 0..3 {
                         let mut actor = WorkflowTestActor {
                             kind,
-                            dependencies: dependency.clone(),
+                            dependencies: dependency,
                             ..Default::default()
                         };
                         let context = DeterministicContextBuilder::default()

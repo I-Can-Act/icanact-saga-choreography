@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use crate::{
-    AcceptedStepTimeoutOutcome, SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId,
-    SagaWorkflowStepContract, StepExecutionId, WorkflowDependencySpec,
+    AcceptedStepTimeoutOutcome, ParticipantTerminalKind, SagaChoreographyEvent, SagaContext,
+    SagaFailureDetails, SagaId, SagaWorkflowStepContract, StepExecutionId, WorkflowDependencySpec,
 };
 
 pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
@@ -229,9 +229,8 @@ struct SagaResolutionState {
     overall_anchor_millis: u64,
     last_progress_at_millis: u64,
     last_context: SagaContext,
-    terminal_latched: bool,
-    /// Event type of the first terminal outcome latched for this saga.
-    terminal_outcome: Option<&'static str>,
+    /// Terminal outcome latched for this saga; `None` while it is unresolved.
+    terminal: Option<ParticipantTerminalKind>,
 }
 
 /// Rollback phase: reverse-ordered queue with a single outstanding undo.
@@ -288,8 +287,7 @@ impl SagaResolutionState {
             overall_anchor_millis: now_millis,
             last_progress_at_millis: now_millis,
             last_context: seed_context.clone(),
-            terminal_latched: false,
-            terminal_outcome: None,
+            terminal: None,
         }
     }
 }
@@ -382,13 +380,12 @@ impl TerminalResolver {
                 // Uncertainty in any retained run fences the whole saga id. It
                 // cannot be treated as a stale ordinary acknowledgement while
                 // a successor is active (or during legacy reconciliation).
-                if existing.terminal_outcome == Some("saga_quarantined") {
+                if existing.terminal == Some(ParticipantTerminalKind::Quarantined) {
                     return Vec::new();
                 }
                 let context = terminal_context(&existing.last_context);
                 let state = self.states.get_mut(&saga_id).expect("existing saga state");
-                state.terminal_latched = true;
-                state.terminal_outcome = Some("saga_quarantined");
+                state.terminal = Some(ParticipantTerminalKind::Quarantined);
                 self.latch_terminal(saga_id);
                 return vec![SagaChoreographyEvent::SagaQuarantined {
                     context,
@@ -408,8 +405,8 @@ impl TerminalResolver {
                 return Vec::new();
             }
             if run_started_at > existing.run_started_at_millis {
-                if !existing.terminal_latched
-                    || existing.terminal_outcome == Some("saga_quarantined")
+                if existing.terminal.is_none()
+                    || existing.terminal == Some(ParticipantTerminalKind::Quarantined)
                 {
                     // Active or quarantined ownership cannot be reset by a newer
                     // timestamp. Durable fences cover terminal cache eviction.
@@ -419,7 +416,7 @@ impl TerminalResolver {
                         event_type = event.event_type(),
                         "ignoring newer-run event while the earlier run is unresolved"
                     );
-                    if existing.terminal_outcome == Some("saga_quarantined")
+                    if existing.terminal == Some(ParticipantTerminalKind::Quarantined)
                         && matches!(event, SagaChoreographyEvent::SagaStarted { .. })
                     {
                         // The older quarantined owner stays unresolved; its newer,
@@ -449,14 +446,14 @@ impl TerminalResolver {
             .entry(saga_id)
             .or_insert_with(|| SagaResolutionState::new(event.context(), now_millis));
 
-        if state.terminal_latched {
+        if state.terminal.is_some() {
             // An accepted effect can materialise after its undo and ordinary
             // failure. Terminal absorption must not hide this new obligation.
             // Any ordinary failure (with or without a rollback plan, and also
             // when restored from compacted terminal-only history) can be
             // followed by an effect the resolver never saw.
-            if (state.rollback.is_some() || state.terminal_outcome == Some("saga_failed"))
-                && state.terminal_outcome != Some("saga_quarantined")
+            if (state.rollback.is_some() || state.terminal == Some(ParticipantTerminalKind::Failed))
+                && state.terminal != Some(ParticipantTerminalKind::Quarantined)
                 && let SagaChoreographyEvent::StepCompleted {
                     context,
                     compensation_available: true,
@@ -465,7 +462,7 @@ impl TerminalResolver {
                 && !state.completed_steps.contains(&context.step_name)
             {
                 state.completed_steps.insert(context.step_name.clone());
-                state.terminal_outcome = Some("saga_quarantined");
+                state.terminal = Some(ParticipantTerminalKind::Quarantined);
                 return vec![SagaChoreographyEvent::SagaQuarantined {
                     context: terminal_context(context),
                     reason: "a compensable effect materialised after rollback resolved".into(),
@@ -573,7 +570,7 @@ impl TerminalResolver {
                                     .cloned()
                                     .unwrap_or_else(|| "unknown".into()),
                             });
-                            state.terminal_latched = true;
+                            state.terminal = Some(ParticipantTerminalKind::Quarantined);
                         }
                     } else if !state.compensable_steps.contains(&step_name) {
                         state.compensable_steps.push(step_name.clone());
@@ -600,7 +597,7 @@ impl TerminalResolver {
                         out.push(SagaChoreographyEvent::SagaCompleted {
                             context: terminal_context(context),
                         });
-                        state.terminal_latched = true;
+                        state.terminal = Some(ParticipantTerminalKind::Completed);
                     }
                 }
             }
@@ -684,7 +681,7 @@ impl TerminalResolver {
                     step: context.step_name.clone(),
                     participant_id: participant_id.clone(),
                 });
-                state.terminal_latched = true;
+                state.terminal = Some(ParticipantTerminalKind::Quarantined);
             }
             SagaChoreographyEvent::CompensationRequested {
                 context,
@@ -735,30 +732,16 @@ impl TerminalResolver {
             | SagaChoreographyEvent::SagaQuarantined { .. } => {
                 // An authoritative terminal event is absorbing: latch before
                 // any timeout evaluation can emit a competing outcome.
-                state.terminal_latched = true;
-                state.terminal_outcome = Some(event.event_type());
+                state.terminal = event.terminal_kind();
             }
             SagaChoreographyEvent::CompensationStarted { .. } => {}
         }
 
-        if state.terminal_latched && state.terminal_outcome.is_none() {
-            state.terminal_outcome = out
-                .iter()
-                .find(|e| is_terminal_event(e))
-                .map(SagaChoreographyEvent::event_type);
-        }
-
-        if evaluate_timeouts && !state.terminal_latched {
+        if evaluate_timeouts && state.terminal.is_none() {
             out.extend(timeout_events(&self.policy, state, now_millis));
-            if state.terminal_latched && state.terminal_outcome.is_none() {
-                state.terminal_outcome = out
-                    .iter()
-                    .find(|e| is_terminal_event(e))
-                    .map(SagaChoreographyEvent::event_type);
-            }
         }
 
-        if state.terminal_latched {
+        if state.terminal.is_some() {
             self.latch_terminal(saga_id);
         }
 
@@ -769,16 +752,11 @@ impl TerminalResolver {
         let mut out = Vec::new();
         let mut newly_latched = Vec::new();
         for (saga_id, state) in self.states.iter_mut() {
-            if state.terminal_latched {
+            if state.terminal.is_some() {
                 continue;
             }
-            let before = out.len();
             out.extend(timeout_events(&self.policy, state, now_millis));
-            if state.terminal_latched {
-                state.terminal_outcome = out[before..]
-                    .iter()
-                    .find(|e| is_terminal_event(e))
-                    .map(SagaChoreographyEvent::event_type);
+            if state.terminal.is_some() {
                 newly_latched.push(*saga_id);
             }
         }
@@ -884,7 +862,7 @@ fn advance_rollback(
         reason,
         failure,
     });
-    state.terminal_latched = true;
+    state.terminal = Some(ParticipantTerminalKind::Failed);
 }
 
 /// Starts the rollback phase for `failure` over every known compensable effect.
@@ -915,30 +893,21 @@ fn begin_rollback(
     });
 }
 
-fn is_terminal_event(event: &SagaChoreographyEvent) -> bool {
-    matches!(
-        event,
-        SagaChoreographyEvent::SagaCompleted { .. }
-            | SagaChoreographyEvent::SagaFailed { .. }
-            | SagaChoreographyEvent::SagaQuarantined { .. }
-    )
-}
-
 fn warn_if_contradictory_terminal(
     state: Option<&SagaResolutionState>,
     event: &SagaChoreographyEvent,
 ) {
-    if !is_terminal_event(event) {
+    if !event.is_terminal() {
         return;
     }
-    let Some(latched) = state.and_then(|state| state.terminal_outcome) else {
+    let Some(latched) = state.and_then(|state| state.terminal) else {
         return;
     };
-    if latched != event.event_type() {
+    if Some(latched) != event.terminal_kind() {
         tracing::warn!(
             event = "saga_contradictory_terminal_ignored",
             saga_id = %event.context().saga_id,
-            latched,
+            latched = ?latched,
             incoming = event.event_type(),
             "ignoring contradictory terminal event after terminal latch"
         );
@@ -1084,7 +1053,7 @@ fn timeout_events(
     now_millis: u64,
 ) -> Vec<SagaChoreographyEvent> {
     if let Some(event) = accepted_compensation_timeout_event(state, now_millis) {
-        state.terminal_latched = true;
+        state.terminal = Some(ParticipantTerminalKind::Quarantined);
         return vec![event];
     }
     if let Some(events) = accepted_step_timeout_events(policy, state, now_millis) {
@@ -1093,7 +1062,7 @@ fn timeout_events(
     if !state.accepted_compensations.is_empty() {
         if let Some(event) = accepted_compensation_overall_timeout_event(policy, state, now_millis)
         {
-            state.terminal_latched = true;
+            state.terminal = Some(ParticipantTerminalKind::Quarantined);
             return vec![event];
         }
         return Vec::new();
@@ -1231,12 +1200,12 @@ fn accepted_step_timeout_events(
                     requires_compensation,
                     &mut timeout_events,
                 );
-                if state.terminal_latched {
+                if state.terminal.is_some() {
                     break;
                 }
             }
             AcceptedStepTimeoutOutcome::QuarantineSaga => {
-                state.terminal_latched = true;
+                state.terminal = Some(ParticipantTerminalKind::Quarantined);
                 return Some(vec![SagaChoreographyEvent::SagaQuarantined {
                     context: terminal_context_at(&context, now_millis),
                     reason,
@@ -1389,7 +1358,7 @@ fn quarantine_uncertain(
         step,
         participant_id,
     });
-    state.terminal_latched = true;
+    state.terminal = Some(ParticipantTerminalKind::Quarantined);
 }
 
 /// Ordinary failure when no undo is owed, unless forward work is unresolved.
@@ -1407,7 +1376,7 @@ fn resolve_without_undo(
             reason,
             failure: Some(failure),
         });
-        state.terminal_latched = true;
+        state.terminal = Some(ParticipantTerminalKind::Failed);
     } else {
         quarantine_uncertain(state, terminal_context(context), &uncertain, &reason, out);
     }
@@ -1460,16 +1429,6 @@ fn sorted_set_values(values: &HashSet<Box<str>>) -> String {
 
 fn step_label(step: &SagaWorkflowStepContract) -> String {
     format!("{}({})", step.step_name, step.participant_id)
-}
-
-fn dependency_names(depends_on: WorkflowDependencySpec) -> Vec<&'static str> {
-    match depends_on {
-        WorkflowDependencySpec::OnSagaStart => Vec::new(),
-        WorkflowDependencySpec::After(step) => vec![step],
-        WorkflowDependencySpec::AnyOf(steps) | WorkflowDependencySpec::AllOf(steps) => {
-            steps.to_vec()
-        }
-    }
 }
 
 fn missing_dependencies(
@@ -1536,7 +1495,7 @@ fn collect_step_blockers(
     }
 
     blocked_steps.push(format!("{}<-{}", step_label(step), missing_deps.join("+")));
-    for dependency in dependency_names(step.depends_on) {
+    for dependency in crate::workflow_contract::dependency_steps(step.depends_on) {
         collect_step_blockers(
             dependency,
             by_step,
@@ -1677,7 +1636,7 @@ fn resolve_generic_timeout(
             .map(|accepted| accepted.participant_id.clone())
             .or_else(|| state.accepted_participants.get(&step).cloned())
             .unwrap_or_else(|| TERMINAL_RESOLVER_STEP.into());
-        state.terminal_latched = true;
+        state.terminal = Some(ParticipantTerminalKind::Quarantined);
         return vec![SagaChoreographyEvent::SagaQuarantined {
             context,
             reason: format!("{reason} with unresolved rollback").into(),
@@ -1686,11 +1645,7 @@ fn resolve_generic_timeout(
         }];
     }
 
-    let has_effects = state
-        .compensable_steps
-        .iter()
-        .any(|step| !state.completed_compensation_steps.contains(step));
-    if has_effects {
+    if has_pending_effects(state) {
         let failure = SagaFailureDetails {
             step_name: TERMINAL_RESOLVER_STEP.into(),
             participant_id: TERMINAL_RESOLVER_STEP.into(),
@@ -1716,7 +1671,7 @@ fn resolve_generic_timeout(
     let uncertain = uncertain_steps(state);
     let mut out = Vec::new();
     if uncertain.is_empty() {
-        state.terminal_latched = true;
+        state.terminal = Some(ParticipantTerminalKind::Failed);
         out.push(SagaChoreographyEvent::SagaFailed {
             context,
             reason,

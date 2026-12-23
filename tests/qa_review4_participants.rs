@@ -756,3 +756,89 @@ fn startup_ignores_unproved_no_effect_completion_and_open_undo() {
         assert_eq!(world.undos(), 0);
     }
 }
+
+/// A restarted plain participant resolves its accepted undo exactly once: durable
+/// completion first, then its own completion hook, with no second physical undo.
+#[test]
+fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
+    for mode in [Mode::Sync, Mode::Async] {
+        let world = World::new();
+        let c = context_for(TYPE, "a");
+        // Recovery only restores an undo whose deadline has not already passed.
+        let now = SagaContext::now_millis();
+        let seed = world.actor();
+        seed.admit_participant_event_strict(&c).unwrap();
+        append(
+            &seed,
+            ParticipantEvent::CompensationRequestRecorded {
+                context: c.clone(),
+                failed_step: "z".into(),
+                reason: "downstream failed".into(),
+                failure: SagaFailureDetails {
+                    step_name: "z".into(),
+                    participant_id: "z".into(),
+                    error_code: None,
+                    error_message: "downstream failed".into(),
+                    at_millis: now,
+                },
+                steps_to_compensate: vec!["a".into()],
+                requested_at_millis: now,
+            },
+        );
+        append(
+            &seed,
+            ParticipantEvent::AcceptedCompensationRecorded {
+                context: c.clone(),
+                participant_id: "a".into(),
+                execution_id: StepExecutionId::new("undo-1"),
+                saga_input: vec![1],
+                compensation_data: vec![42],
+                idle_timeout_millis: 60_000,
+                hard_timeout_millis: 120_000,
+                accepted_at_millis: now,
+                deadline_at_millis: now + 60_000,
+                hard_deadline_at_millis: now + 120_000,
+            },
+        );
+        let mut actor = world.restarted_actor();
+        recover_accepted_workflow_steps_for_saga_type(actor.saga_support_mut(), "a", TYPE).unwrap();
+        let mut complete = |execution_id: &str| {
+            let execution_id = StepExecutionId::new(execution_id);
+            let completion = AcceptedCompensationCompletion {
+                completed_at_millis: now + 100,
+            };
+            match mode {
+                Mode::Sync => complete_accepted_participant_compensation(
+                    &mut actor,
+                    c.saga_id,
+                    execution_id,
+                    completion,
+                ),
+                Mode::Async => complete_accepted_async_participant_compensation(
+                    &mut actor,
+                    c.saga_id,
+                    execution_id,
+                    completion,
+                ),
+            }
+        };
+
+        assert!(
+            matches!(
+                complete("someone-elses-undo"),
+                Err(AcceptedStepError::ExecutionIdMismatch { .. })
+            ),
+            "{mode:?}"
+        );
+        assert_eq!(world.completed_hooks(), 0, "{mode:?}");
+        let event = complete("undo-1").unwrap();
+        assert!(
+            matches!(&event, SagaChoreographyEvent::CompensationCompleted { context }
+                if context.saga_id == c.saga_id && context.step_name == c.step_name),
+            "{mode:?}: {event:?}"
+        );
+        assert_eq!(world.completed_hooks(), 1, "{mode:?}");
+        assert_eq!(world.undos(), 0, "{mode:?}");
+        assert_eq!(world.count("CompensationCompleted"), 1, "{mode:?}");
+    }
+}

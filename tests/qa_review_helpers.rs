@@ -120,7 +120,7 @@ impl SagaParticipant for Actor {
         &["order"]
     }
     fn depends_on(&self) -> DependencySpec {
-        self.deps.clone()
+        self.deps
     }
     fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
         self.effect()
@@ -156,7 +156,7 @@ impl AsyncSagaParticipant for Actor {
         &["order"]
     }
     fn depends_on(&self) -> DependencySpec {
-        self.deps.clone()
+        self.deps
     }
     fn execute_step<'a>(
         &'a mut self,
