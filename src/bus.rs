@@ -229,10 +229,8 @@ impl BusState {
 struct ResolverGate {
     journal: Option<Arc<dyn TerminalResolverJournal>>,
     activated: AtomicBool,
-    /// Bounded run index. Authoritative when the journal supports per-saga
-    /// lookup (misses reload; ordinarily resolved ids are evictable); otherwise
-    /// every fence stays resident and admission is refused at capacity.
-    /// Serializes start admission.
+    /// Bounded run index that serializes start admission. With a journal it is
+    /// only a cache: misses reload and ordinarily resolved ids are evictable.
     admission: Mutex<AdmissionIndex>,
     // Last: journal and all other gate-owned fields are released first.
     _release: ReleaseGuard,
@@ -401,11 +399,9 @@ struct AdmissionIndex {
     /// Refuse new ownership thereafter rather than manufacture missing fences.
     overflowed: bool,
     limits: AdmissionLimits,
-    /// The journal can reload an evicted id, so ordinarily resolved ids may be
-    /// dropped from memory. Without it nothing is ever forgotten.
-    can_evict: bool,
     /// Rebuilding from history must be complete, so limits are not enforced.
     loading: bool,
+    /// No journal backs this index, so evicted or lost runs cannot be reloaded.
     ephemeral: bool,
     ordinary_runs: VecDeque<(SagaId, u64)>,
     pending_durable_quarantine: VecDeque<SagaContext>,
@@ -413,20 +409,26 @@ struct AdmissionIndex {
 }
 
 impl AdmissionIndex {
-    fn new(limits: AdmissionLimits, can_evict: bool) -> Self {
+    fn durable(limits: AdmissionLimits) -> Self {
         Self {
             limits,
-            can_evict,
+            ..Self::default()
+        }
+    }
+
+    fn ephemeral(limits: AdmissionLimits) -> Self {
+        Self {
+            limits,
+            ephemeral: true,
             ..Self::default()
         }
     }
 
     fn from_events<'a>(
         limits: AdmissionLimits,
-        can_evict: bool,
         events: impl Iterator<Item = &'a SagaChoreographyEvent>,
     ) -> Self {
-        let mut index = Self::new(limits, can_evict);
+        let mut index = Self::durable(limits);
         index.loading = true;
         for event in events {
             let _ = index.observe_row(event);
@@ -548,9 +550,6 @@ impl AdmissionIndex {
             }
             return;
         }
-        if !self.can_evict {
-            return;
-        }
         let candidates = self.evictable.len();
         for _ in 0..candidates {
             if self.ids.len() < self.limits.max_ids
@@ -607,7 +606,7 @@ impl AdmissionIndex {
             if self.runs >= self.limits.max_ids
                 || (!self.ids.contains_key(&saga_id) && self.ids.len() >= self.limits.max_ids)
             {
-                if !self.can_evict {
+                if self.ephemeral {
                     // Nothing can be reloaded: the lost run is permanent.
                     self.overflowed = true;
                 } else if let Some(entry) = self.ids.get_mut(&saga_id) {
@@ -653,7 +652,7 @@ impl AdmissionIndex {
             run.completed.clear();
             run.accepted.clear();
         }
-        if self.can_evict && !entry.queued_for_eviction && entry.evictable() {
+        if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
             entry.queued_for_eviction = true;
             self.evictable.push_back(saga_id);
         }
@@ -906,19 +905,10 @@ impl ResolverGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn can_reload(&self) -> bool {
-        self.journal
-            .as_ref()
-            .is_some_and(|journal| journal.supports_saga_lookup())
-    }
-
     /// Makes the id's complete durable history resident. Indexed resident ids
     /// marked incomplete by capacity pressure are merged before callers trust
     /// them; an absent id reloads whole. Lookup/merge errors remain fail-closed.
     fn ensure_resident(&self, index: &mut AdmissionIndex, saga_id: SagaId) -> Result<(), Box<str>> {
-        if !self.can_reload() {
-            return Ok(());
-        }
         let Some(journal) = &self.journal else {
             return Ok(());
         };
@@ -2607,51 +2597,34 @@ impl SagaChoreographyBus {
         let responder: Arc<str> = Arc::from(responder);
         let (resolver, recovery_events, admission, recovery_history) = match &journal {
             Some(journal) => {
-                match journal.max_run_start_millis() {
-                    Ok(high_water) => SagaContext::observe_run_start_millis(high_water),
-                    Err(crate::TerminalResolverJournalError::Unsupported(_)) => {}
-                    Err(error) => {
-                        return Err(format!("terminal resolver high-water read failed: {error}"));
-                    }
-                }
+                let high_water = journal.max_run_start_millis().map_err(|error| {
+                    format!("terminal resolver high-water read failed: {error}")
+                })?;
+                SagaContext::observe_run_start_millis(high_water);
                 let mut entries = Vec::new();
-                match journal.visit_unresolved_runs(&mut |entry| {
-                    entries.push(entry.clone());
-                    Ok(())
-                }) {
-                    Ok(()) => {
-                        if journal.supports_saga_lookup() {
-                            // Load closed siblings only for IDs with unresolved
-                            // evidence, so old quarantines can fence successors
-                            // without scanning cleanly resolved IDs at attach.
-                            let ids: std::collections::BTreeSet<_> = entries
-                                .iter()
-                                .map(|entry| entry.event.context().saga_id)
-                                .collect();
-                            let row_budget = limits.max_saga_lookup_rows();
-                            for saga_id in ids {
-                                entries.extend(journal.read_saga_bounded(saga_id, row_budget).map_err(
-                                    |error| format!("terminal resolver recovery lookup failed saga_id={saga_id}: {error}"),
-                                )?);
-                            }
-                        }
-                    }
-                    Err(crate::TerminalResolverJournalError::Unsupported(_)) => {
-                        // Compatibility for append/read_all-only custom journals.
-                        // Discard any partial visit before taking the legacy path.
-                        entries = journal.read_all().map_err(|error| {
-                            format!(
-                                "terminal resolver recovery read failed saga_type={}: {error}",
-                                policy.saga_type
-                            )
-                        })?;
-                    }
-                    Err(error) => {
-                        return Err(format!(
+                journal
+                    .visit_unresolved_runs(&mut |entry| {
+                        entries.push(entry.clone());
+                        Ok(())
+                    })
+                    .map_err(|error| {
+                        format!(
                             "terminal resolver recovery stream failed saga_type={}: {error}",
                             policy.saga_type
-                        ));
-                    }
+                        )
+                    })?;
+                // Load closed siblings only for IDs with unresolved evidence, so
+                // old quarantines can fence successors without scanning cleanly
+                // resolved IDs at attach.
+                let ids: std::collections::BTreeSet<_> = entries
+                    .iter()
+                    .map(|entry| entry.event.context().saga_id)
+                    .collect();
+                let row_budget = limits.max_saga_lookup_rows();
+                for saga_id in ids {
+                    entries.extend(journal.read_saga_bounded(saga_id, row_budget).map_err(
+                        |error| format!("terminal resolver recovery lookup failed saga_id={saga_id}: {error}"),
+                    )?);
                 }
                 // Stores may stream in run-index order; cross-run quarantine
                 // reconstruction requires the original durable sequence order.
@@ -2674,11 +2647,7 @@ impl SagaChoreographyBus {
                 }
                 // Streaming stores retain unresolved/quarantined IDs and their
                 // bounded sibling history. Unrelated closed IDs stay unloaded.
-                let admission = AdmissionIndex::from_events(
-                    limits,
-                    journal.supports_saga_lookup(),
-                    events.iter(),
-                );
+                let admission = AdmissionIndex::from_events(limits, events.iter());
                 if admission.exceeds_capacity() {
                     return Err("terminal resolver recovery exceeds admission capacity; increase SAGA_ADMISSION_CAPACITY or maintain resolved journal detail without deleting fences".into());
                 }
@@ -2705,10 +2674,7 @@ impl SagaChoreographyBus {
             None => (
                 TerminalResolver::new(policy.clone()),
                 Vec::new(),
-                AdmissionIndex {
-                    ephemeral: true,
-                    ..AdmissionIndex::new(limits, false)
-                },
+                AdmissionIndex::ephemeral(limits),
                 Vec::new(),
             ),
         };
@@ -3099,6 +3065,64 @@ impl Default for SagaChoreographyBus {
     }
 }
 
+/// Delegates the listed `TerminalResolverJournal` methods to a wrapped journal,
+/// so test journals spell out only the behavior they change.
+#[cfg(test)]
+macro_rules! delegate_journal {
+    ($field:tt: $($method:ident),+ $(,)?) => {
+        $(delegate_journal!(@method $field $method);)+
+    };
+    (@method $field:tt append) => {
+        fn append(&self, event: SagaChoreographyEvent) -> Result<u64, crate::TerminalResolverJournalError> {
+            self.$field.append(event)
+        }
+    };
+    (@method $field:tt read_all) => {
+        fn read_all(&self) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError> {
+            self.$field.read_all()
+        }
+    };
+    (@method $field:tt max_run_start_millis) => {
+        fn max_run_start_millis(&self) -> Result<u64, crate::TerminalResolverJournalError> {
+            self.$field.max_run_start_millis()
+        }
+    };
+    (@method $field:tt read_saga_bounded) => {
+        fn read_saga_bounded(
+            &self,
+            saga_id: SagaId,
+            max_entries: usize,
+        ) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError> {
+            self.$field.read_saga_bounded(saga_id, max_entries)
+        }
+    };
+    (@method $field:tt visit_unresolved_runs) => {
+        fn visit_unresolved_runs(
+            &self,
+            visitor: &mut dyn FnMut(
+                &crate::TerminalResolverJournalEntry,
+            ) -> Result<(), crate::TerminalResolverJournalError>,
+        ) -> Result<(), crate::TerminalResolverJournalError> {
+            self.$field.visit_unresolved_runs(visitor)
+        }
+    };
+    (@method $field:tt maintenance) => {
+        fn compact_terminal_detail_batched(
+            &self,
+            batch_limit: usize,
+        ) -> Result<usize, crate::TerminalResolverJournalError> {
+            self.$field.compact_terminal_detail_batched(batch_limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff_millis: u64,
+            batch_limit: usize,
+        ) -> Result<usize, crate::TerminalResolverJournalError> {
+            self.$field.prune_resolved_before(cutoff_millis, batch_limit)
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -3114,7 +3138,7 @@ mod tests {
         SagaChoreographyEvent, SagaContext, SagaId, SagaReplyToResult, SagaTerminalOutcome,
         SagaWorkflowContract, SagaWorkflowStepContract, StepExecutionId, SuccessCriteria,
         TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolverJournal,
-        TerminalResolverJournalEntry, TerminalResolverJournalError, WorkflowDependencySpec,
+        TerminalResolverJournalError, WorkflowDependencySpec,
     };
 
     use super::{DEFAULT_TERMINAL_RETENTION_LIMIT, SagaChoreographyBus};
@@ -3218,12 +3242,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
             self.0.append(event)
         }
-
-        fn read_all(
-            &self,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.0.read_all()
-        }
+        delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, visit_unresolved_runs, maintenance);
     }
 
     #[test]
@@ -3374,7 +3393,8 @@ mod tests {
         )));
     }
 
-    struct RejectingTerminalResolverJournal;
+    #[derive(Default)]
+    struct RejectingTerminalResolverJournal(InMemoryTerminalResolverJournal);
 
     impl TerminalResolverJournal for RejectingTerminalResolverJournal {
         fn append(
@@ -3385,12 +3405,7 @@ mod tests {
                 "injected resolver journal failure".into(),
             ))
         }
-
-        fn read_all(
-            &self,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            Ok(Vec::new())
-        }
+        delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, visit_unresolved_runs, maintenance);
     }
 
     #[test]
@@ -3516,7 +3531,7 @@ mod tests {
             .attach_durable_terminal_resolver(
                 TerminalPolicy::order_lifecycle_default(),
                 "terminal-resolver",
-                Arc::new(RejectingTerminalResolverJournal),
+                Arc::new(RejectingTerminalResolverJournal::default()),
             )
             .expect("durable resolver should attach");
         bus.activate_terminal_resolver_recovery("order_lifecycle")
@@ -4839,11 +4854,11 @@ mod admission_tests {
         }
     }
 
-    /// Journal with an honest per-saga lookup that counts and can fail it.
+    /// Journal that counts history scans and per-saga lookups, and can fail them.
     #[derive(Default)]
     struct LookupJournal {
         inner: InMemoryTerminalResolverJournal,
-        read_alls: AtomicUsize,
+        history_scans: AtomicUsize,
         lookups: AtomicUsize,
         fail_lookup: AtomicBool,
         fail_append: AtomicBool,
@@ -4851,10 +4866,6 @@ mod admission_tests {
     }
 
     impl TerminalResolverJournal for LookupJournal {
-        fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
-            self.inner.max_run_start_millis()
-        }
-
         fn append(
             &self,
             event: SagaChoreographyEvent,
@@ -4868,21 +4879,8 @@ mod admission_tests {
         fn read_all(
             &self,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.read_alls.fetch_add(1, Ordering::SeqCst);
+            self.history_scans.fetch_add(1, Ordering::SeqCst);
             self.inner.read_all()
-        }
-        fn supports_saga_lookup(&self) -> bool {
-            true
-        }
-        fn read_saga(
-            &self,
-            saga_id: SagaId,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            if self.fail_lookup.load(Ordering::SeqCst) {
-                return Err(TerminalResolverJournalError::Storage("lookup down".into()));
-            }
-            self.inner.read_saga(saga_id)
         }
         fn read_saga_bounded(
             &self,
@@ -4895,6 +4893,16 @@ mod admission_tests {
             }
             self.inner.read_saga_bounded(saga_id, max_entries)
         }
+        fn visit_unresolved_runs(
+            &self,
+            visitor: &mut dyn FnMut(
+                &TerminalResolverJournalEntry,
+            ) -> Result<(), TerminalResolverJournalError>,
+        ) -> Result<(), TerminalResolverJournalError> {
+            self.history_scans.fetch_add(1, Ordering::SeqCst);
+            self.inner.visit_unresolved_runs(visitor)
+        }
+        delegate_journal!(inner: max_run_start_millis, maintenance);
     }
 
     type Seen = Arc<Mutex<Vec<SagaChoreographyEvent>>>;
@@ -5236,9 +5244,9 @@ mod admission_tests {
             "only the published step is seen"
         );
         assert_eq!(
-            journal.read_alls.load(Ordering::SeqCst),
+            journal.history_scans.load(Ordering::SeqCst),
             1,
-            "history read once at attach"
+            "history streamed once at attach"
         );
         assert!(journal.lookups.load(Ordering::SeqCst) > 0);
     }
@@ -5295,34 +5303,6 @@ mod admission_tests {
         assert!(wait_until(Duration::from_secs(2), || count(
             &seen, is_start
         ) == 1));
-    }
-
-    #[test]
-    fn custom_journal_without_lookup_keeps_every_fence_and_refuses_at_capacity() {
-        struct NoLookup(InMemoryTerminalResolverJournal);
-        impl TerminalResolverJournal for NoLookup {
-            fn append(
-                &self,
-                e: SagaChoreographyEvent,
-            ) -> Result<u64, TerminalResolverJournalError> {
-                self.0.append(e)
-            }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>
-            {
-                self.0.read_all()
-            }
-        }
-        let journal: Arc<dyn TerminalResolverJournal> =
-            Arc::new(NoLookup(InMemoryTerminalResolverJournal::default()));
-        let (bus, seen) = bus_with::<Chain>(Some(journal), limits(2, 1_000));
-        let base = SagaContext::now_millis();
-        complete_chain(&bus, &ctx("adm_chain", 401, "a", base), &seen, 1);
-        complete_chain(&bus, &ctx("adm_chain", 402, "a", base), &seen, 2);
-        let reason =
-            rejected_reason(bus.publish_strict(started(&ctx("adm_chain", 403, "a", base))));
-        assert!(reason.contains("capacity"), "{reason}");
     }
 
     #[test]
@@ -5454,9 +5434,8 @@ mod admission_tests {
     fn index_with_failed_run(
         fingerprint_budget: usize,
         failed_id: u64,
-        can_evict: bool,
     ) -> (super::AdmissionIndex, SagaContext) {
-        let mut index = super::AdmissionIndex::new(limits(100, fingerprint_budget), can_evict);
+        let mut index = super::AdmissionIndex::durable(limits(100, fingerprint_budget));
         let failed = ctx("adm_chain", failed_id, "a", 1_000);
         assert!(index.observe(&started(&failed)));
         assert!(index.observe(&completed(&failed, "a", 1, true)));
@@ -5467,7 +5446,7 @@ mod admission_tests {
 
     #[test]
     fn steady_state_failed_fingerprints_are_reclaimed_for_an_active_run() {
-        let (mut index, _failed) = index_with_failed_run(3, 1, true);
+        let (mut index, _failed) = index_with_failed_run(3, 1);
         let active = ctx("adm_chain", 2, "a", 1_000);
         assert!(index.observe(&started(&active)));
         assert!(index.observe(&completed(&active, "a", 1, true)));
@@ -5490,7 +5469,7 @@ mod admission_tests {
 
     #[test]
     fn reclamation_never_evicts_the_current_ids_complete_history() {
-        let (mut index, failed) = index_with_failed_run(3, 1, true);
+        let (mut index, failed) = index_with_failed_run(3, 1);
         // A newer run of the same id needs room; its own older failed run is protected.
         let newer = ctx("adm_chain", 1, "a", 2_000);
         assert!(index.observe(&started(&newer)));
@@ -5504,19 +5483,6 @@ mod admission_tests {
             "older failed fence is still resident"
         );
         assert!(index.run(&newer).is_some());
-    }
-
-    #[test]
-    fn nonlookup_durable_index_never_reclaims_failed_fingerprints() {
-        let (mut index, failed) = index_with_failed_run(3, 1, false);
-        let active = ctx("adm_chain", 2, "a", 1_000);
-        assert!(index.observe(&started(&active)));
-        assert!(index.observe(&completed(&active, "a", 1, true)));
-        assert!(!index.observe(&completed(&active, "b", 2, true)));
-        assert!(
-            index.run(&failed).is_some(),
-            "non-lookup durable fences are never forgotten"
-        );
     }
 
     #[test]
@@ -5575,12 +5541,7 @@ mod admission_tests {
                 }
                 self.inner.append(event)
             }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>
-            {
-                self.inner.read_all()
-            }
+            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_bounded, visit_unresolved_runs, maintenance);
         }
         struct Unpark(Arc<ParkJournal>);
         impl Drop for Unpark {
@@ -5646,7 +5607,7 @@ mod admission_tests {
             journal: Some(journal.clone()),
             _release: bus.inner.release.guard(),
             activated: AtomicBool::new(false),
-            admission: Mutex::new(AdmissionIndex::new(limits(32, 128), true)),
+            admission: Mutex::new(AdmissionIndex::durable(limits(32, 128))),
         });
         let mut actor = super::TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
@@ -5846,7 +5807,7 @@ mod admission_tests {
         let old = ctx("adm_chain", 731, "a", base);
         let new = ctx("adm_chain", 731, "a", base + 1);
         let other = ctx("adm_chain", 732, "a", base);
-        let mut index = AdmissionIndex::new(limits(2, 100), true);
+        let mut index = AdmissionIndex::durable(limits(2, 100));
         assert!(index.observe(&started(&old)));
         index.mark_prejournaled(&old);
         assert!(index.observe(&saga_failed(&old)));
@@ -5874,7 +5835,7 @@ mod admission_tests {
         assert!(!index.ids.contains_key(&other.saga_id));
         assert!(index.take_prejournaled(&old));
         assert_eq!(journal.lookups.load(Ordering::SeqCst), 1);
-        assert_eq!(journal.read_alls.load(Ordering::SeqCst), 0);
+        assert_eq!(journal.history_scans.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -6025,7 +5986,7 @@ mod admission_tests {
         let base = SagaContext::now_millis();
         let (bus, run) = evicted_resolved_run(&journal, 1_100, base);
         let waiter = register_run_waiter(&bus, &run);
-        let global_reads = journal.read_alls.load(Ordering::SeqCst);
+        let global_reads = journal.history_scans.load(Ordering::SeqCst);
         let point_reads = journal.lookups.load(Ordering::SeqCst);
 
         bus.publish_strict(participant_quarantine(&run, "late participant uncertainty"))
@@ -6036,7 +5997,7 @@ mod admission_tests {
             "durable history proves the run, so its later waiter must be quarantined"
         );
         assert_eq!(
-            journal.read_alls.load(Ordering::SeqCst),
+            journal.history_scans.load(Ordering::SeqCst),
             global_reads,
             "classification is a bounded point read, never a global scan"
         );
@@ -6094,7 +6055,7 @@ mod admission_tests {
                 context: run.next_step(TERMINAL_RESOLVER_STEP.into()),
             })
             .unwrap();
-        let global_reads = journal.read_alls.load(Ordering::SeqCst);
+        let global_reads = journal.history_scans.load(Ordering::SeqCst);
         let point_reads = journal.lookups.load(Ordering::SeqCst);
         assert!(!gate.index().contains(run.saga_id));
         assert!(gate.known_run(&run));
@@ -6125,7 +6086,7 @@ mod admission_tests {
         assert!(!gate.known_run(&oversized));
         assert!(!gate.index().contains(oversized.saga_id));
         assert!(gate.known_run(&run));
-        assert_eq!(journal.read_alls.load(Ordering::SeqCst), global_reads);
+        assert_eq!(journal.history_scans.load(Ordering::SeqCst), global_reads);
     }
 
     #[test]
@@ -6263,7 +6224,8 @@ mod wave1b_tests {
 
     #[test]
     fn every_rejected_start_settles_run_and_eligible_legacy_waiters() {
-        struct RefuseJournal;
+        #[derive(Default)]
+        struct RefuseJournal(crate::InMemoryTerminalResolverJournal);
         impl TerminalResolverJournal for RefuseJournal {
             fn append(
                 &self,
@@ -6273,12 +6235,7 @@ mod wave1b_tests {
                     "injected".into(),
                 ))
             }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError>
-            {
-                Ok(Vec::new())
-            }
+            delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, visit_unresolved_runs, maintenance);
         }
         for case in 0..6 {
             let bus = SagaChoreographyBus::new();
@@ -6286,7 +6243,7 @@ mod wave1b_tests {
                 if case == 5 {
                     bus.attach_durable_terminal_resolver_for_contract::<Workflow, _>(
                         "qa",
-                        Arc::new(RefuseJournal),
+                        Arc::new(RefuseJournal::default()),
                     )
                     .unwrap();
                     bus.activate_terminal_resolver_recovery("wave1b").unwrap();
@@ -6414,6 +6371,7 @@ mod wave1b_tests {
     #[test]
     fn resolver_shutdown_and_journal_drop_run_outside_state_lock() {
         struct Journal {
+            inner: crate::InMemoryTerminalResolverJournal,
             state: Weak<RwLock<BusState>>,
             dropped: mpsc::Sender<bool>,
         }
@@ -6427,22 +6385,12 @@ mod wave1b_tests {
             }
         }
         impl TerminalResolverJournal for Journal {
-            fn append(
-                &self,
-                _: SagaChoreographyEvent,
-            ) -> Result<u64, crate::TerminalResolverJournalError> {
-                Ok(1)
-            }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError>
-            {
-                Ok(Vec::new())
-            }
+            delegate_journal!(inner: append, max_run_start_millis, read_all, read_saga_bounded, visit_unresolved_runs, maintenance);
         }
         let bus = SagaChoreographyBus::new();
         let (tx, rx) = mpsc::channel();
         let journal = Arc::new(Journal {
+            inner: Default::default(),
             state: Arc::downgrade(&bus.inner.state),
             dropped: tx,
         });
@@ -6458,10 +6406,7 @@ mod wave1b_tests {
 
     #[test]
     fn ephemeral_fifo_evicts_failed_fingerprints_but_pins_active_and_quarantined() {
-        let mut index = AdmissionIndex {
-            ephemeral: true,
-            ..AdmissionIndex::new(AdmissionLimits::with_capacity(3), false)
-        };
+        let mut index = AdmissionIndex::ephemeral(AdmissionLimits::with_capacity(3));
         let active = context(1);
         let quarantine = context(2);
         let failed = context(3);
@@ -6667,30 +6612,10 @@ mod streaming_attach_tests {
     }
 
     impl<J: TerminalResolverJournal> TerminalResolverJournal for StreamingOnly<J> {
-        fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
-            self.inner.max_run_start_millis()
-        }
-
-        fn append(
-            &self,
-            event: SagaChoreographyEvent,
-        ) -> Result<u64, TerminalResolverJournalError> {
-            self.inner.append(event)
-        }
         fn read_all(
             &self,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             panic!("resolver attach must stream, never read_all")
-        }
-        fn supports_saga_lookup(&self) -> bool {
-            self.inner.supports_saga_lookup()
-        }
-        fn read_saga_bounded(
-            &self,
-            id: SagaId,
-            max: usize,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.inner.read_saga_bounded(id, max)
         }
         fn visit_unresolved_runs(
             &self,
@@ -6703,6 +6628,7 @@ mod streaming_attach_tests {
                 visitor(entry)
             })
         }
+        delegate_journal!(inner: max_run_start_millis, append, read_saga_bounded, maintenance);
     }
 
     fn context(id: u64) -> SagaContext {
@@ -6822,14 +6748,9 @@ mod streaming_attach_tests {
     }
     #[test]
     fn streaming_storage_error_does_not_fall_back_to_read_all() {
-        struct Broken;
+        #[derive(Default)]
+        struct Broken(InMemoryTerminalResolverJournal);
         impl TerminalResolverJournal for Broken {
-            fn append(
-                &self,
-                _: SagaChoreographyEvent,
-            ) -> Result<u64, TerminalResolverJournalError> {
-                unreachable!()
-            }
             fn read_all(
                 &self,
             ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>
@@ -6846,65 +6767,17 @@ mod streaming_attach_tests {
                     "injected streaming failure".into(),
                 ))
             }
+            delegate_journal!(0: max_run_start_millis, append, read_saga_bounded, maintenance);
         }
         let bus = SagaChoreographyBus::new();
         let err = bus
             .attach_durable_terminal_resolver(
                 TerminalPolicy::order_lifecycle_default(),
                 "error-test",
-                Arc::new(Broken),
+                Arc::new(Broken::default()),
             )
             .unwrap_err();
         assert!(err.contains("injected streaming failure"), "{err}");
         assert!(bus.read_state().runtimes.is_empty());
-    }
-
-    #[test]
-    fn unsupported_streaming_discards_partial_visit_before_legacy_fallback() {
-        struct Legacy;
-        impl TerminalResolverJournal for Legacy {
-            fn append(
-                &self,
-                _: SagaChoreographyEvent,
-            ) -> Result<u64, TerminalResolverJournalError> {
-                unreachable!()
-            }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>
-            {
-                Ok(vec![])
-            }
-            fn visit_unresolved_runs(
-                &self,
-                visitor: &mut dyn FnMut(
-                    &TerminalResolverJournalEntry,
-                )
-                    -> Result<(), TerminalResolverJournalError>,
-            ) -> Result<(), TerminalResolverJournalError> {
-                visitor(&TerminalResolverJournalEntry {
-                    sequence: 1,
-                    event: SagaChoreographyEvent::SagaStarted {
-                        context: context(1),
-                        payload: vec![],
-                    },
-                })?;
-                Err(TerminalResolverJournalError::Unsupported("legacy".into()))
-            }
-        }
-        let bus = SagaChoreographyBus::new();
-        bus.attach_durable_terminal_resolver(
-            TerminalPolicy::order_lifecycle_default(),
-            "legacy-test",
-            Arc::new(Legacy),
-        )
-        .unwrap();
-        assert_eq!(
-            bus.read_state().runtimes["order_lifecycle"]
-                .gate
-                .index()
-                .resident_ids(),
-            0
-        );
     }
 }

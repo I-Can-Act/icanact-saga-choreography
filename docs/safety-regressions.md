@@ -155,7 +155,7 @@ not a replacement for the subsequent independent verdict or production validatio
   active full run; ambiguous multi-type ownership and stale history remain unbound.
 - **P2-d:** admission tests cover ID **and run** limits, active fingerprint overflow,
   oversized unresolved restore, protected current-ID eviction, failure-on-lookup, and
-  durable reload with one global history read at attach. Journal tests verify bounded
+  durable reload with one unresolved-history stream at attach. Journal tests verify bounded
   per-ID reads, schema-1 transactional backfill and row/index consistency on map exhaustion.
 - **P2-e:** plain and accepted completion use one full tag-15 proof append. Declared
   dispatch keeps its pre-handoff raw result and post-handoff proof. Faults preserve typed

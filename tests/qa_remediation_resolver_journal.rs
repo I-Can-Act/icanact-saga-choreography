@@ -179,28 +179,6 @@ fn compaction_keeps_unresolved_runs_and_terminal_fences() {
 }
 
 #[test]
-fn custom_journals_report_unsupported_maintenance() {
-    struct Custom;
-    impl TerminalResolverJournal for Custom {
-        fn append(&self, _: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
-            Ok(1)
-        }
-        fn read_all(
-            &self,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            Ok(Vec::new())
-        }
-    }
-    let journal = Custom;
-    let result = journal.compact_terminal_detail();
-    assert!(
-        matches!(result, Err(TerminalResolverJournalError::Unsupported(_))),
-        "{result:?}"
-    );
-    assert!(journal.read_all().unwrap().is_empty());
-}
-
-#[test]
 fn small_map_size_fails_visibly_without_losing_old_records() {
     let dir = tempfile::tempdir().unwrap();
     let map_size = 256 * 1024;
@@ -250,7 +228,6 @@ fn sequences(entries: &[TerminalResolverJournalEntry]) -> Vec<u64> {
 #[test]
 fn in_memory_journal_reads_one_saga_in_sequence_order() {
     let journal = InMemoryTerminalResolverJournal::default();
-    assert!(journal.supports_saga_lookup());
     journal.append(started(1, "a", 1, 1)).unwrap(); // 0
     journal.append(started(2, "a", 1, 1)).unwrap(); // 1
     journal.append(step(1, "a", 1)).unwrap(); // 2
@@ -267,30 +244,9 @@ fn in_memory_journal_reads_one_saga_in_sequence_order() {
 }
 
 #[test]
-fn custom_journals_default_to_honest_unsupported_lookup() {
-    struct Custom;
-    impl TerminalResolverJournal for Custom {
-        fn append(&self, _: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
-            Ok(0)
-        }
-        fn read_all(
-            &self,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            Ok(Vec::new())
-        }
-    }
-    assert!(!Custom.supports_saga_lookup());
-    assert!(matches!(
-        Custom.read_saga(SagaId::new(1)),
-        Err(TerminalResolverJournalError::Unsupported(_))
-    ));
-}
-
-#[test]
 fn lmdb_per_saga_lookup_is_bounded_ordered_and_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let journal = LmdbTerminalResolverJournal::open(dir.path()).unwrap();
-    assert!(journal.supports_saga_lookup());
     // Ids that share a decimal prefix must not bleed into each other.
     for id in [1u64, 10, 100, 1] {
         journal.append(started(id, "a", id, 1)).unwrap();

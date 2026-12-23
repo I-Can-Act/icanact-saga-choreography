@@ -62,15 +62,16 @@ operation.
    cleanup targets. Resolver compaction preserves fences and all quarantined/unresolved
    history. `prune_saga*` and backend pruning remove replay protection.
 
-9. **Resolver LMDB schema is now 2.** Opening schema 1 transactionally backfills
-   `resolver_saga_index` and commits the index/version together. Older schema-1
-   binaries refuse the migrated store; do not roll them back onto it. Budget backup,
-   map capacity and startup scan time before opening an existing store.
-10. **Admission lookups and capacity are explicit.** `TerminalResolverJournal` has
-    default `supports_saga_lookup`, `read_saga` and `read_saga_bounded` methods.
-    A custom journal advertising lookup must implement the bounded method; the
-    default returns `Unsupported`, not a global scan. Without lookup, fences remain
-    resident and new runs are refused at capacity. `SAGA_ADMISSION_CAPACITY` bounds
+9. **The shared LMDB schema is 3 and there is no automatic upgrade.** Participant and
+   resolver stores share one environment. Opening a schema 1 or 2 store, an unversioned
+   store, or the old split `journal`/`dedupe` layout fails without modifying it. Drain
+   in-flight sagas and start with a new path; keep the old store for reconciliation.
+10. **Admission lookups and capacity are explicit.** A custom
+    `TerminalResolverJournal` must implement every method except `read_saga` and
+    `compact_terminal_detail`, which have defaults. Append/read-only journals no longer
+    compile; the lookup-capability flag and the journal error's `Unsupported` variant
+    were removed. `read_saga_bounded` must return the complete history or an error,
+    never a truncated one. `SAGA_ADMISSION_CAPACITY` bounds
     resident IDs **and runs**, including multiple runs reusing an ID; oversized
     unresolved recovery or a per-ID miss fails visibly rather than forgetting fences.
 11. **Accepted timeout output includes the step disposition.** `FailStep` publishes
@@ -136,7 +137,7 @@ expect a built-in safe-clear.
 - Ephemeral resolvers refuse new admission at capacity; durable caches reclaim reloadable
   ordinary terminals/failed fingerprints while protecting the whole current ID. Temporary
   durable shortage recovers only after real room and a complete bounded history merge.
-  Active/quarantined ownership, oversize IDs, non-indexed/ephemeral lifetime fences and
+  Active/quarantined ownership, oversize IDs, ephemeral lifetime fences and
   unrepresented/unpersisted uncertainty still fail closed; permanent storage is not bounded.
 - A resolver write failure latches live quarantine before loopback. Once writable,
   a known quarantine fence precedes retained new evidence. Unwritable storage cannot
