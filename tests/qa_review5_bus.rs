@@ -225,15 +225,6 @@ impl TerminalResolverJournal for FaultJournal {
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_all()
     }
-    fn supports_saga_lookup(&self) -> bool {
-        self.inner.supports_saga_lookup()
-    }
-    fn read_saga(
-        &self,
-        saga_id: SagaId,
-    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.inner.read_saga(saga_id)
-    }
     fn read_saga_bounded(
         &self,
         saga_id: SagaId,
@@ -241,8 +232,26 @@ impl TerminalResolverJournal for FaultJournal {
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_saga_bounded(saga_id, max_entries)
     }
-    fn compact_terminal_detail(&self) -> Result<usize, TerminalResolverJournalError> {
-        self.inner.compact_terminal_detail()
+    fn visit_unresolved_runs(
+        &self,
+        visitor: &mut dyn FnMut(
+            &TerminalResolverJournalEntry,
+        ) -> Result<(), TerminalResolverJournalError>,
+    ) -> Result<(), TerminalResolverJournalError> {
+        self.inner.visit_unresolved_runs(visitor)
+    }
+    fn compact_terminal_detail_batched(
+        &self,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.compact_terminal_detail_batched(batch_limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.prune_resolved_before(cutoff_millis, batch_limit)
     }
 }
 

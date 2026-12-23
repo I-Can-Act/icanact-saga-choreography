@@ -15,62 +15,44 @@ pub enum TerminalResolverJournalError {
     Storage(Box<str>),
     #[error("terminal resolver journal sequence space exhausted")]
     SequenceExhausted,
-    #[error("terminal resolver journal maintenance unsupported: {0}")]
-    Unsupported(Box<str>),
 }
 
+/// Durable authority for one resolver's run admission and recovery.
+///
+/// Every method without a default is required: admission, eviction and recovery
+/// rely on all of them, so an incomplete journal must not compile.
 pub trait TerminalResolverJournal: Send + Sync + 'static {
     /// Monotonic run-token high water, independent of replay retention.
-    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported(
-            "run token high water".into(),
-        ))
-    }
-
+    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError>;
     fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError>;
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>;
-    fn supports_saga_lookup(&self) -> bool {
-        false
-    }
     fn read_saga(
         &self,
-        _saga_id: SagaId,
+        saga_id: SagaId,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported(
-            "per-saga lookup".into(),
-        ))
+        self.read_saga_bounded(saga_id, usize::MAX)
     }
+    /// Every retained row of one saga id in sequence order. More than
+    /// `max_entries` rows is an error, never a truncated history.
     fn read_saga_bounded(
         &self,
-        _saga_id: SagaId,
-        _max_entries: usize,
-    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported(
-            "bounded per-saga lookup".into(),
-        ))
-    }
-    /// Streams unresolved/quarantined evidence without a read_all fallback.
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>;
+    /// Streams unresolved/quarantined evidence without loading resolved runs.
     /// Visitors must not reenter a writing method on this journal.
     fn visit_unresolved_runs(
         &self,
-        _visitor: &mut dyn FnMut(
+        visitor: &mut dyn FnMut(
             &TerminalResolverJournalEntry,
         ) -> Result<(), TerminalResolverJournalError>,
-    ) -> Result<(), TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported(
-            "streaming unresolved runs".into(),
-        ))
-    }
+    ) -> Result<(), TerminalResolverJournalError>;
     /// At most 256 runs and 256 detail deletions in a write transaction.
     /// Failed-run effect fingerprints and the first terminal fence survive.
     fn compact_terminal_detail_batched(
         &self,
-        _batch_limit: usize,
-    ) -> Result<usize, TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported(
-            "compaction".into(),
-        ))
-    }
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError>;
     /// Compatibility entry point. Each iteration commits a bounded batch.
     fn compact_terminal_detail(&self) -> Result<usize, TerminalResolverJournalError> {
         let mut total = 0;
@@ -85,11 +67,9 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
     /// Explicitly ends replay protection for ordinary runs older than cutoff.
     fn prune_resolved_before(
         &self,
-        _cutoff_millis: u64,
-        _batch_limit: usize,
-    ) -> Result<usize, TerminalResolverJournalError> {
-        Err(TerminalResolverJournalError::Unsupported("pruning".into()))
-    }
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError>;
 }
 
 fn phase(event: &SagaChoreographyEvent) -> u8 {
@@ -163,15 +143,6 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
         );
         state.next = next;
         Ok(sequence)
-    }
-    fn supports_saga_lookup(&self) -> bool {
-        true
-    }
-    fn read_saga(
-        &self,
-        saga_id: SagaId,
-    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.read_saga_bounded(saga_id, usize::MAX)
     }
     fn read_saga_bounded(
         &self,
@@ -335,15 +306,6 @@ pub mod lmdb {
                 .map_err(storage)?;
             txn.commit().map_err(storage)?;
             Ok(sequence)
-        }
-        fn supports_saga_lookup(&self) -> bool {
-            true
-        }
-        fn read_saga(
-            &self,
-            saga_id: SagaId,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.read_saga_bounded(saga_id, usize::MAX)
         }
         fn read_saga_bounded(
             &self,
@@ -790,33 +752,6 @@ mod wave1c_tests {
         assert_eq!(journal.compact_terminal_detail_batched(256).unwrap(), 1);
         assert_eq!(journal.read_all().unwrap().len(), 1);
         assert_eq!(journal.append(start(2)).unwrap(), 602);
-    }
-    #[test]
-    fn custom_streaming_reports_unsupported_without_read_all_fallback() {
-        struct Custom;
-        impl TerminalResolverJournal for Custom {
-            fn append(
-                &self,
-                _: SagaChoreographyEvent,
-            ) -> Result<u64, TerminalResolverJournalError> {
-                unreachable!()
-            }
-            fn read_all(
-                &self,
-            ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>
-            {
-                panic!("must not load history")
-            }
-        }
-        let journal: &dyn TerminalResolverJournal = &Custom;
-        assert!(matches!(
-            journal.visit_unresolved_runs(&mut |_| Ok(())),
-            Err(TerminalResolverJournalError::Unsupported(_))
-        ));
-        assert!(matches!(
-            journal.compact_terminal_detail(),
-            Err(TerminalResolverJournalError::Unsupported(_))
-        ));
     }
     #[cfg(feature = "lmdb")]
     #[test]

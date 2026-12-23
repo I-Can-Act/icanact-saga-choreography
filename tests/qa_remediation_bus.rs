@@ -298,22 +298,45 @@ struct ReadFailJournal {
 }
 
 impl TerminalResolverJournal for ReadFailJournal {
-    fn append(
-        &self,
-        event: SagaChoreographyEvent,
-    ) -> Result<u64, icanact_saga_choreography::TerminalResolverJournalError> {
+    fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
         self.inner.append(event)
     }
-    fn read_all(
+    fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        self.inner.read_all()
+    }
+    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
+        self.inner.max_run_start_millis()
+    }
+    fn read_saga_bounded(
         &self,
-    ) -> Result<
-        Vec<TerminalResolverJournalEntry>,
-        icanact_saga_choreography::TerminalResolverJournalError,
-    > {
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        self.inner.read_saga_bounded(saga_id, max_entries)
+    }
+    fn visit_unresolved_runs(
+        &self,
+        visitor: &mut dyn FnMut(
+            &TerminalResolverJournalEntry,
+        ) -> Result<(), TerminalResolverJournalError>,
+    ) -> Result<(), TerminalResolverJournalError> {
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(TerminalResolverJournalError::Storage("read down".into()));
         }
-        self.inner.read_all()
+        self.inner.visit_unresolved_runs(visitor)
+    }
+    fn compact_terminal_detail_batched(
+        &self,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.compact_terminal_detail_batched(batch_limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.prune_resolved_before(cutoff_millis, batch_limit)
     }
 }
 

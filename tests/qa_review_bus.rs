@@ -116,11 +116,11 @@ fn durable_bus<J: TerminalResolverJournal>(journal: Arc<J>) -> (SagaChoreography
     (bus, seen)
 }
 
-/// Journal that counts `read_all` calls and can fail appends on demand.
+/// Journal that counts whole-history scans and can fail appends on demand.
 #[derive(Default)]
 struct ProbeJournal {
     inner: InMemoryTerminalResolverJournal,
-    reads: AtomicUsize,
+    scans: AtomicUsize,
     fail_appends: AtomicBool,
 }
 
@@ -136,8 +136,37 @@ impl TerminalResolverJournal for ProbeJournal {
         self.inner.append(event)
     }
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.scans.fetch_add(1, Ordering::SeqCst);
         self.inner.read_all()
+    }
+    fn read_saga_bounded(
+        &self,
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        self.inner.read_saga_bounded(saga_id, max_entries)
+    }
+    fn visit_unresolved_runs(
+        &self,
+        visitor: &mut dyn FnMut(
+            &TerminalResolverJournalEntry,
+        ) -> Result<(), TerminalResolverJournalError>,
+    ) -> Result<(), TerminalResolverJournalError> {
+        self.scans.fetch_add(1, Ordering::SeqCst);
+        self.inner.visit_unresolved_runs(visitor)
+    }
+    fn compact_terminal_detail_batched(
+        &self,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.compact_terminal_detail_batched(batch_limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        self.inner.prune_resolved_before(cutoff_millis, batch_limit)
     }
 }
 
@@ -296,7 +325,7 @@ fn back_to_back_start_for_active_id_is_refused_without_waiting_for_the_journal()
 }
 
 #[test]
-fn start_admission_reads_history_once_not_per_start() {
+fn start_admission_scans_history_once_not_per_start() {
     let journal = Arc::new(ProbeJournal::default());
     let (bus, seen) = durable_bus(Arc::clone(&journal));
     let base = SagaContext::now_millis();
@@ -313,9 +342,9 @@ fn start_admission_reads_history_once_not_per_start() {
         &seen, is_start
     ) == 25));
     assert_eq!(
-        journal.reads.load(Ordering::SeqCst),
+        journal.scans.load(Ordering::SeqCst),
         1,
-        "history is read once at attach, never per start"
+        "history is streamed once at attach, never scanned per start"
     );
 }
 
@@ -558,22 +587,57 @@ fn refused_start_rejects_only_its_own_run_waiter() {
 
 #[test]
 fn unreadable_history_fails_attach_so_no_start_can_be_admitted() {
-    struct Unreadable;
+    #[derive(Default)]
+    struct Unreadable(InMemoryTerminalResolverJournal);
     impl TerminalResolverJournal for Unreadable {
-        fn append(&self, _: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
-            Ok(0)
+        fn append(
+            &self,
+            event: SagaChoreographyEvent,
+        ) -> Result<u64, TerminalResolverJournalError> {
+            self.0.append(event)
         }
         fn read_all(
             &self,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             Err(TerminalResolverJournalError::Storage("read down".into()))
         }
+        fn visit_unresolved_runs(
+            &self,
+            _: &mut dyn FnMut(
+                &TerminalResolverJournalEntry,
+            ) -> Result<(), TerminalResolverJournalError>,
+        ) -> Result<(), TerminalResolverJournalError> {
+            Err(TerminalResolverJournalError::Storage("read down".into()))
+        }
+        fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
+            self.0.max_run_start_millis()
+        }
+        fn read_saga_bounded(
+            &self,
+            saga_id: SagaId,
+            max_entries: usize,
+        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+            self.0.read_saga_bounded(saga_id, max_entries)
+        }
+        fn compact_terminal_detail_batched(
+            &self,
+            batch_limit: usize,
+        ) -> Result<usize, TerminalResolverJournalError> {
+            self.0.compact_terminal_detail_batched(batch_limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff_millis: u64,
+            batch_limit: usize,
+        ) -> Result<usize, TerminalResolverJournalError> {
+            self.0.prune_resolved_before(cutoff_millis, batch_limit)
+        }
     }
     let (bus, seen) = prepared_bus();
     assert!(
         bus.attach_durable_terminal_resolver_for_contract::<ReviewContract, _>(
             "qa",
-            Arc::new(Unreadable)
+            Arc::new(Unreadable::default())
         )
         .is_err()
     );
@@ -935,18 +999,6 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
     );
 }
 
-/// Compatibility journal deliberately implementing only append/read_all.
-#[derive(Default)]
-struct LegacyJournal(InMemoryTerminalResolverJournal);
-impl TerminalResolverJournal for LegacyJournal {
-    fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
-        self.0.append(event)
-    }
-    fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.0.read_all()
-    }
-}
-
 fn record_closed_journal(journal: &impl TerminalResolverJournal, ctx: &SagaContext) {
     journal.append(started(ctx)).unwrap();
     journal
@@ -1005,7 +1057,7 @@ fn assert_fresh_store_run(store: impl ParticipantStore, old: u64) {
 }
 
 #[test]
-fn closed_memory_and_legacy_history_seed_run_allocator() {
+fn closed_memory_history_seeds_run_allocator() {
     const CHILD: &str = "PR57_MEMORY_HIGH_WATER";
     if let Ok(kind) = std::env::var(CHILD) {
         // Simulate retained logical tokens ahead of this process's allocator.
@@ -1014,11 +1066,6 @@ fn closed_memory_and_legacy_history_seed_run_allocator() {
         match kind.as_str() {
             "memory" => {
                 let journal = InMemoryTerminalResolverJournal::default();
-                record_closed_journal(&journal, &ctx);
-                assert_fresh_journal_run(journal, old);
-            }
-            "legacy" => {
-                let journal = LegacyJournal::default();
                 record_closed_journal(&journal, &ctx);
                 assert_fresh_journal_run(journal, old);
             }
@@ -1068,7 +1115,6 @@ fn closed_memory_and_legacy_history_seed_run_allocator() {
     let mut failures = Vec::new();
     for kind in [
         "memory",
-        "legacy",
         "participant",
         "memory-pruned",
         "participant-pruned",
@@ -1079,7 +1125,7 @@ fn closed_memory_and_legacy_history_seed_run_allocator() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "closed_memory_and_legacy_history_seed_run_allocator",
+                "closed_memory_history_seeds_run_allocator",
                 "--nocapture",
             ])
             .env(CHILD, kind)

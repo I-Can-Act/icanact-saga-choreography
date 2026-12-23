@@ -226,8 +226,8 @@ application's responsibility.
   quarantine retains actual quarantine rows for fencing and admitted-successor propagation,
   not fresh outputs from gapped detail. Failed runs keep known compensable-completion/
   acceptance fingerprints, distinguishing harmless replay from new uncertainty after
-  compaction/reopen. Corruption aborts maintenance. Unsupported journals return
-  `Unsupported`, not pretend success.
+  compaction/reopen. Corruption aborts maintenance. Custom journals must
+  implement compaction and pruning.
 - In-process admission caches (runs, completions, accepted fingerprints) are bounded and
   miss to bounded durable point/range lookups instead of scanning all history. An
   ephemeral resolver cannot forget replay fences, so at capacity it **refuses new
@@ -236,9 +236,9 @@ application's responsibility.
   per resolver, with a fingerprint budget of four times that value. Reusing one ID
   does not bypass the run budget. Active fingerprint overflow quarantines visibly;
   unresolved recovery above capacity refuses attach. A bounded per-ID miss that cannot
-  fit refuses admission rather than retaining a partial history. Custom lookup journals
-  must implement `read_saga_bounded`; no global-read fallback is used. Attach still
-  scans retained history once, so startup time/temporary memory require planning.
+  fit refuses admission rather than retaining a partial history. Custom journals
+  must implement `read_saga_bounded`; no global-read fallback is used. Attach streams
+  only unresolved/quarantined runs, then reads the full history of those IDs.
   Durable starts still fsync under per-type admission serialization; that cost protects
   admission authority and is not removable without replacing the fence.
   Reloadable ordinary terminals, including failed-run fingerprints, can be reclaimed
@@ -253,7 +253,7 @@ application's responsibility.
   replay-fence cost; capacity exhaustion is an error, never permission to forget IDs.
   Participant journals have no automatic safe-compaction API. Alert on storage errors,
   quarantine growth and held recovery output before capacity is exhausted. Active and
-  quarantined resident ownership, non-indexed/ephemeral lifetime fences, per-ID histories,
+  quarantined resident ownership, ephemeral lifetime fences, per-ID histories,
   and retained failed fingerprints all have irreducible costs; no hard limit guarantees
   every workload fits. Cache recovery is not a safe-clear API.
 - A resolver write failure latches live quarantine before publication/loopback; restored
