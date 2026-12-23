@@ -232,6 +232,8 @@ struct ResolverGate {
     /// Bounded run index that serializes start admission. With a journal it is
     /// only a cache: misses reload and ordinarily resolved ids are evictable.
     admission: Mutex<AdmissionIndex>,
+    /// Orders resolver ingress by publication within each run.
+    ingress: IngressOrder,
     // Last: journal and all other gate-owned fields are released first.
     _release: ReleaseGuard,
 }
@@ -1186,9 +1188,115 @@ fn shutdown_resolver_handle(handle: &Mutex<Option<local_sync::ActorHandle>>) {
     }
 }
 
+/// An event and the workflow steps its fanout reached.
+#[derive(Clone, Debug)]
+struct ResolverIngress {
+    event: SagaChoreographyEvent,
+    delivered_steps: HashSet<Box<str>>,
+}
+
+/// Hands each run's events to the resolver in publication order.
+///
+/// Fanout reaches participants before the resolver, so a fast participant can
+/// publish its reaction before the publisher of the cause reaches the resolver.
+/// Each publication takes a ticket before its fanout. A finished publication
+/// waits here (its publisher does not) until all earlier ones of its run finish.
+#[derive(Default)]
+struct IngressOrder {
+    runs: Mutex<HashMap<(SagaId, u64), RunIngress>>,
+}
+
+#[derive(Default)]
+struct RunIngress {
+    /// Ticket of the front slot.
+    first: u64,
+    slots: VecDeque<IngressSlot>,
+}
+
+enum IngressSlot {
+    FanningOut,
+    Ready(Box<ResolverIngress>),
+    Abandoned,
+}
+
+/// Place of one publication in its run. Dropping it unfilled (fanout panicked or
+/// the resolver was not selected) lets later events pass.
+struct IngressTicket<'a> {
+    order: &'a IngressOrder,
+    resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
+    run: (SagaId, u64),
+    ticket: u64,
+    filled: bool,
+}
+
+impl IngressOrder {
+    fn open<'a>(
+        &'a self,
+        resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
+        context: &SagaContext,
+    ) -> IngressTicket<'a> {
+        let run = (context.saga_id, context.saga_started_at_millis);
+        let mut runs = self.lock();
+        let queue = runs.entry(run).or_default();
+        let ticket = queue.first + queue.slots.len() as u64;
+        queue.slots.push_back(IngressSlot::FanningOut);
+        IngressTicket {
+            order: self,
+            resolver,
+            run,
+            ticket,
+            filled: false,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(SagaId, u64), RunIngress>> {
+        // Slots are written whole, so a poisoned guard is still consistent.
+        self.runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl IngressTicket<'_> {
+    /// Queues the event in publication order. `false` means the resolver refused
+    /// an event of this run, which the caller must fence.
+    fn deliver(mut self, ingress: ResolverIngress) -> bool {
+        self.filled = true;
+        self.fill(IngressSlot::Ready(Box::new(ingress)))
+    }
+
+    fn fill(&self, slot: IngressSlot) -> bool {
+        let mut runs = self.order.lock();
+        let Some(queue) = runs.get_mut(&self.run) else {
+            return false;
+        };
+        queue.slots[(self.ticket - queue.first) as usize] = slot;
+        let mut accepted = true;
+        while !matches!(queue.slots.front(), None | Some(IngressSlot::FanningOut)) {
+            queue.first += 1;
+            // The enqueue never blocks; holding the lock keeps the order.
+            if let Some(IngressSlot::Ready(ingress)) = queue.slots.pop_front() {
+                accepted &= self.resolver.tell(TerminalResolverTell::Ingest(ingress));
+            }
+        }
+        if queue.slots.is_empty() {
+            runs.remove(&self.run);
+        }
+        accepted
+    }
+}
+
+impl Drop for IngressTicket<'_> {
+    fn drop(&mut self) {
+        if !self.filled {
+            self.fill(IngressSlot::Abandoned);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum TerminalResolverTell {
-    Ingest(Box<SagaChoreographyEvent>),
+    Ingest(Box<ResolverIngress>),
     ActivateRecovery,
     PollTimeouts,
 }
@@ -1480,13 +1588,17 @@ impl SyncActor for TerminalResolverActor {
 
     fn handle_tell(&mut self, msg: Self::Tell) {
         let terminal_events = match msg {
-            TerminalResolverTell::Ingest(event) => {
+            TerminalResolverTell::Ingest(ingress) => {
+                let ResolverIngress {
+                    event,
+                    delivered_steps,
+                } = *ingress;
                 // A quarantine of a run this resolver already owns resolves its
                 // waiters whoever raised it (participant, delivery shortfall, ...).
                 let known_quarantine =
-                    matches!(*event, SagaChoreographyEvent::SagaQuarantined { .. })
+                    matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
                         && self.gate.known_run(event.context());
-                self.ingest_event(&event);
+                self.ingest_event(&event, &delivered_steps);
                 // Ingress may create pending durable work after publication's
                 // earlier wake, including an activation output append failure.
                 if let Some(inner) = self.bus.upgrade() {
@@ -1505,7 +1617,7 @@ impl SyncActor for TerminalResolverActor {
                         let context = event.context();
                         self.held_quarantine_replies
                             .entry((context.saga_id, context.saga_started_at_millis))
-                            .or_insert_with(|| (*event).clone());
+                            .or_insert_with(|| event.clone());
                     }
                 }
                 return;
@@ -1558,7 +1670,7 @@ impl SyncActor for TerminalResolverActor {
 }
 
 impl TerminalResolverActor {
-    fn ingest_event(&mut self, event: &SagaChoreographyEvent) {
+    fn ingest_event(&mut self, event: &SagaChoreographyEvent, delivered_steps: &HashSet<Box<str>>) {
         match self.gate.fence(event) {
             Fence::Pass => {}
             Fence::Drop => {
@@ -1652,7 +1764,7 @@ impl TerminalResolverActor {
             // Appended successfully above: this exact run's quarantine is durable.
             self.gate.mark_quarantine_durable(event.context());
         }
-        let outputs = self.resolver.ingest(event);
+        let outputs = self.resolver.ingest_delivered(event, delivered_steps);
         self.publish_terminal_events(outputs);
     }
 }
@@ -2109,6 +2221,9 @@ impl SagaChoreographyBus {
             }
             self.store_terminal_outcome(&context, outcome);
         }
+        let ticket = resolver
+            .as_ref()
+            .map(|(resolver, gate)| gate.ingress.open(resolver, &context));
         let publication = Publication {
             event,
             delivered_steps: Mutex::default(),
@@ -2158,9 +2273,12 @@ impl SagaChoreographyBus {
                 required_path: contract.required_path_description,
             });
         }
-        if let Some((resolver, _)) = resolver {
+        if let Some(ticket) = ticket {
             let delivered = receipt.resolver_selected
-                && resolver.tell(TerminalResolverTell::Ingest(Box::new(publication.event)));
+                && ticket.deliver(ResolverIngress {
+                    event: publication.event,
+                    delivered_steps: receipt.steps,
+                });
             if delivered && let Some(count) = stats.delivered.checked_add(1) {
                 stats.delivered = count;
             } else {
@@ -2656,6 +2774,7 @@ impl SagaChoreographyBus {
             _release: self.inner.release.guard(),
             activated: AtomicBool::new(!durable),
             admission: Mutex::new(admission),
+            ingress: IngressOrder::default(),
         });
         let mut resolver_actor = TerminalResolverActor {
             resolver,
@@ -5574,6 +5693,7 @@ mod admission_tests {
             _release: bus.inner.release.guard(),
             activated: AtomicBool::new(false),
             admission: Mutex::new(AdmissionIndex::durable(limits(32, 128))),
+            ingress: super::IngressOrder::default(),
         });
         let mut actor = super::TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
@@ -5590,7 +5710,7 @@ mod admission_tests {
         let base = SagaContext::now_millis();
         for id in 0..20 {
             let context = ctx("adm_chain", 800 + id, "a", base);
-            actor.ingest_event(&started(&context));
+            actor.ingest_event(&started(&context), &HashSet::new());
             actor.fence_live(&context);
             let quarantine = actor.fence_event(&context);
             actor.resolver.ingest(&quarantine);
