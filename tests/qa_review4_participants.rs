@@ -842,3 +842,185 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
         assert_eq!(world.count("CompensationCompleted"), 1, "{mode:?}");
     }
 }
+
+fn failed_event() -> SagaChoreographyEvent {
+    SagaChoreographyEvent::SagaFailed {
+        context: context_for(TYPE, "terminal_resolver"),
+        reason: "downstream failed".into(),
+        failure: None,
+    }
+}
+
+/// A healthy confirmed run stored next to the run under test.
+fn seed_healthy_run(world: &World) -> SagaId {
+    let mut healthy = run_ctx();
+    healthy.saga_id = SagaId::new(SAGA + 1);
+    let id = healthy.saga_id;
+    handle_saga_event_with_emit(
+        &mut world.actor(),
+        SagaChoreographyEvent::SagaStarted {
+            context: healthy,
+            payload: vec![1],
+        },
+        |_| {},
+    );
+    id
+}
+
+#[test]
+fn startup_recovers_a_rejected_undo_interrupted_before_its_completion_was_saved() {
+    for mode in MODES {
+        let world = World::new();
+        let mut actor = world.actor();
+        seed_rejection(&actor, "a");
+        let healthy = seed_healthy_run(&world);
+        // Storage dies right after the owned request: neither the completion
+        // nor a quarantine row is retained.
+        world.journal.fail_always(
+            JournalOp::Append,
+            FaultTrigger::EventKind("CompensationCompleted"),
+        );
+        world.journal.fail_always(
+            JournalOp::Append,
+            FaultTrigger::EventKind("ParticipantTerminalRecorded"),
+        );
+        world.journal.fail_always(
+            JournalOp::Append,
+            FaultTrigger::EventKind("ParticipantReconciliationEvidence"),
+        );
+        world
+            .journal
+            .fail_always(JournalOp::Append, FaultTrigger::EventKind("Quarantined"));
+        drive(mode, &mut actor, request_event(&run_ctx(), "a"));
+        drop(actor);
+        world.journal.disarm();
+
+        let mut cold = world.restarted_actor();
+        durability::recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "a", TYPE)
+            .unwrap();
+        let events = durability::collect_startup_recovery_events_for_participants(
+            &mut cold.saga,
+            &[("a", TYPE)],
+        )
+        .unwrap();
+        assert!(
+            events.iter().any(|e| e.context().saga_id == healthy
+                && matches!(e, SagaChoreographyEvent::StepCompleted { .. })),
+            "{mode:?}: healthy run recovered: {events:?}"
+        );
+        let request = events
+            .into_iter()
+            .find(|e| matches!(e, SagaChoreographyEvent::CompensationRequested { .. }))
+            .expect("the owned request is replayed");
+        let out = drive(mode, &mut cold, request);
+        assert_eq!(acks(&out), 1, "{mode:?}: {out:?}");
+        assert_eq!(world.undos(), 0, "{mode:?}: no business undo");
+    }
+}
+
+#[test]
+fn missing_undo_state_quarantines_only_its_own_run() {
+    let world = World::new();
+    let actor = world.actor();
+    let c = run_ctx();
+    actor.admit_participant_event_strict(&c).unwrap();
+    let SagaChoreographyEvent::CompensationRequested {
+        context,
+        failed_step,
+        reason,
+        failure,
+        steps_to_compensate,
+    } = request_event(&c, "a")
+    else {
+        unreachable!()
+    };
+    append(
+        &actor,
+        ParticipantEvent::CompensationRequestRecorded {
+            context,
+            failed_step,
+            reason,
+            failure,
+            steps_to_compensate,
+            requested_at_millis: 110,
+        },
+    );
+    let healthy = seed_healthy_run(&world);
+
+    let mut cold = world.restarted_actor();
+    let events = durability::collect_startup_recovery_events_for_participants(
+        &mut cold.saga,
+        &[("a", TYPE)],
+    )
+    .unwrap();
+    assert!(events.iter().any(|e| e.context().saga_id == c.saga_id
+        && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })));
+    assert!(events.iter().any(|e| e.context().saga_id == healthy
+        && matches!(e, SagaChoreographyEvent::StepCompleted { .. })));
+
+    // The restore-only entry point has no event to report, so it stays loud,
+    // but only after restoring the healthy run.
+    let mut cold = world.restarted_actor();
+    assert!(matches!(
+        durability::recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "a", TYPE),
+        Err(durability::RecoveryCollectionError::MissingCompensationState { saga_id })
+            if saga_id == c.saga_id
+    ));
+    assert!(cold.saga.saga_states.contains_key(&healthy));
+}
+
+#[test]
+fn safe_accepted_timeout_during_downtime_still_fails_ordinarily() {
+    for mode in MODES {
+        let world = World::new();
+        let actor = world.actor();
+        let c = context_for(TYPE, "a");
+        actor.admit_participant_event_strict(&c).unwrap();
+        append(&actor, accepted_row(&c, "a"));
+        drop(actor);
+
+        // The disposition is never published unless it was saved.
+        world.journal.fail_once(
+            JournalOp::Append,
+            FaultTrigger::EventKind("StepExecutionFailed"),
+        );
+        let mut cold = world.restarted_actor();
+        assert!(matches!(
+            durability::collect_startup_recovery_events_for_participants(
+                &mut cold.saga,
+                &[("a", TYPE)],
+            ),
+            Err(durability::RecoveryCollectionError::PersistRecovery { .. })
+        ));
+
+        let mut cold = world.restarted_actor();
+        let events = durability::collect_startup_recovery_events_for_participants(
+            &mut cold.saga,
+            &[("a", TYPE)],
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SagaChoreographyEvent::StepFailed {
+                    requires_compensation: false,
+                    ..
+                }]
+            ),
+            "{mode:?}: {events:?}"
+        );
+        let out = drive(mode, &mut cold, failed_event());
+        assert!(out.is_empty(), "{mode:?}: {out:?}");
+        assert_eq!(world.quarantine_hooks(), 0, "{mode:?}");
+        assert!(
+            world.rows().iter().any(|e| matches!(
+                e,
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    outcome: ParticipantTerminalKind::Failed,
+                    ..
+                }
+            )),
+            "{mode:?}"
+        );
+    }
+}

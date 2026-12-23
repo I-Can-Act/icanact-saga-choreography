@@ -31,6 +31,11 @@ pub enum RecoveryCollectionError {
     MissingCompensationState {
         saga_id: SagaId,
     },
+    /// A recovery decision could not be made durable, so it was not published.
+    PersistRecovery {
+        saga_id: SagaId,
+        source: JournalError,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1228,6 +1233,11 @@ fn hydrate_run_fence<S>(
     }
 }
 
+/// Restores accepted work into `support` for one saga type.
+///
+/// A run whose undo state is missing does not stop the others: every run is
+/// visited, then the first [`RecoveryCollectionError::MissingCompensationState`]
+/// is returned.
 pub fn recover_accepted_workflow_steps_for_saga_type<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     step_name: &str,
@@ -1238,15 +1248,21 @@ pub fn recover_accepted_workflow_steps_for_saga_type<S: ParticipantStore>(
         .unresolved_saga_ids()
         .map_err(RecoveryCollectionError::ListSagas)?;
     let now = SagaContext::now_millis();
+    let mut missing = None;
     for saga_id in ids {
         let entries = support
             .store
             .read(saga_id)
             .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
-        hydrate_recovered_run(support, saga_id, &entries, step_name, saga_type, now)?;
+        match hydrate_recovered_run(support, saga_id, &entries, step_name, saga_type, now) {
+            Err(error @ RecoveryCollectionError::MissingCompensationState { .. }) => {
+                missing.get_or_insert(error);
+            }
+            other => other?,
+        }
     }
     support.prune_orphan_run_markers();
-    Ok(())
+    missing.map_or(Ok(()), Err)
 }
 
 fn hydrate_recovered_run<S: ParticipantStore>(
@@ -1302,6 +1318,15 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         && compensation_request_targets_step(&request, step_name)
         && recover_accepted_workflow_step_from_entries(entries).is_none()
     {
+        // The step was rejected without an effect, but the crash came before the
+        // no-op undo proof. There is no effect to restore: the replayed request
+        // completes the obligation from durable evidence.
+        if run
+            .identity
+            .is_some_and(|identity| rejected_without_effect_in_entries(entries, identity))
+        {
+            return Ok(());
+        }
         let Some((output, compensation_data, completed_at_millis)) =
             recover_completed_step_effect_for_unstarted_compensation(entries)
         else {
@@ -3024,7 +3049,12 @@ pub fn collect_startup_recovery_events_for_participants<S: ParticipantStore>(
                 false,
                 now,
             )?);
-            hydrate_recovered_run(support, saga_id, &entries, step_name, saga_type, now)?;
+            match hydrate_recovered_run(support, saga_id, &entries, step_name, saga_type, now) {
+                // Already reported above as this run's own quarantine; one
+                // unrecoverable run must not block the rest of the store.
+                Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
+                other => other?,
+            }
         }
         if recorded.is_none() && !entries.is_empty() {
             return Err(unidentified_run_error(saga_id, "startup history"));
@@ -3215,6 +3245,30 @@ fn collect_recovered_run<S: ParticipantStore>(
                     context.event_timestamp_millis,
                 ));
             } else {
+                // A no-undo failure closes the accepted work, so it must be
+                // durable before it is published, as in the live timeout path.
+                // Otherwise the later `SagaFailed` finds the work still open.
+                if let SagaChoreographyEvent::StepFailed {
+                    context,
+                    error,
+                    requires_compensation: false,
+                    ..
+                } = &timeout_event
+                {
+                    journal
+                        .append(
+                            saga_id,
+                            ParticipantEvent::StepExecutionFailed {
+                                error: error.clone(),
+                                requires_compensation: false,
+                                failed_at_millis: context.event_timestamp_millis,
+                            },
+                        )
+                        .map_err(|source| RecoveryCollectionError::PersistRecovery {
+                            saga_id,
+                            source,
+                        })?;
+                }
                 out.push(timeout_event);
             }
             return Ok(out);
