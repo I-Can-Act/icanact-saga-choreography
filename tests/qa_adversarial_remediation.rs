@@ -2180,3 +2180,188 @@ fn fix17_validate_workflow_contract_rejects_terminal_resolver_step_name() {
         "unexpected error: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 2: success_criteria macro forms & owned workflow_steps end-to-end
+// ---------------------------------------------------------------------------
+
+define_saga_workflow_contract! {
+    struct AnyOfBusContract {
+        saga_type: "wave2_any_of",
+        first_step: branch_a,
+        failure_authority: any (),
+        success_criteria: any_of [branch_a, branch_b],
+        overall_timeout_ms: 10_000,
+        stalled_timeout_ms: 5_000,
+        steps: {
+            branch_a => { participant: "p-a", depends_on: on_start () },
+            branch_b => { participant: "p-b", depends_on: on_start () }
+        }
+    }
+}
+
+define_saga_workflow_contract! {
+    struct QuorumBusContract {
+        saga_type: "wave2_quorum",
+        first_step: branch_a,
+        failure_authority: any (),
+        success_criteria: quorum (2, [branch_a, branch_b, branch_c]),
+        overall_timeout_ms: 10_000,
+        stalled_timeout_ms: 5_000,
+        steps: {
+            branch_a => { participant: "p-a", depends_on: on_start () },
+            branch_b => { participant: "p-b", depends_on: on_start () },
+            branch_c => { participant: "p-c", depends_on: on_start () }
+        }
+    }
+}
+
+#[test]
+fn wave2_define_contract_any_of_completes_on_first_branch_on_bus() {
+    let bus = SagaChoreographyBus::new();
+    bus.register_workflow_contract_provider::<AnyOfBusContract>()
+        .unwrap();
+    let _sa = bus
+        .subscribe_workflow_step_fn("wave2_any_of", "branch_a", |_| true)
+        .unwrap();
+    let _sb = bus
+        .subscribe_workflow_step_fn("wave2_any_of", "branch_b", |_| true)
+        .unwrap();
+    let _resolver = bus
+        .attach_terminal_resolver_for_contract::<AnyOfBusContract>("any-of-res")
+        .unwrap();
+
+    let root = SagaContext::new_root(SagaId::new(20_001), "wave2_any_of", "branch_a");
+    bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: root.clone(),
+        payload: vec![],
+    })
+    .unwrap();
+    bus.publish_strict(SagaChoreographyEvent::StepCompleted {
+        context: root.next_step("branch_a".into()),
+        output: b"a".to_vec(),
+        saga_input: vec![],
+        compensation_available: false,
+    })
+    .unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        bus.take_terminal_outcome_for_run(&root)
+            .is_some_and(|outcome| matches!(outcome, SagaTerminalOutcome::Completed { .. }))
+    });
+}
+
+#[test]
+fn wave2_define_contract_quorum_completes_after_two_of_three_branches_on_bus() {
+    let bus = SagaChoreographyBus::new();
+    bus.register_workflow_contract_provider::<QuorumBusContract>()
+        .unwrap();
+    let _sa = bus
+        .subscribe_workflow_step_fn("wave2_quorum", "branch_a", |_| true)
+        .unwrap();
+    let _sb = bus
+        .subscribe_workflow_step_fn("wave2_quorum", "branch_b", |_| true)
+        .unwrap();
+    let _sc = bus
+        .subscribe_workflow_step_fn("wave2_quorum", "branch_c", |_| true)
+        .unwrap();
+    let _resolver = bus
+        .attach_terminal_resolver_for_contract::<QuorumBusContract>("quorum-res")
+        .unwrap();
+
+    let root = SagaContext::new_root(SagaId::new(20_002), "wave2_quorum", "branch_a");
+    bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: root.clone(),
+        payload: vec![],
+    })
+    .unwrap();
+    bus.publish_strict(SagaChoreographyEvent::StepCompleted {
+        context: root.next_step("branch_a".into()),
+        output: b"a".to_vec(),
+        saga_input: vec![],
+        compensation_available: false,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        bus.take_terminal_outcome_for_run(&root).is_none(),
+        "quorum(2, 3) must not complete after only 1 branch"
+    );
+
+    bus.publish_strict(SagaChoreographyEvent::StepCompleted {
+        context: root.next_step("branch_b".into()),
+        output: b"b".to_vec(),
+        saga_input: vec![],
+        compensation_available: false,
+    })
+    .unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        bus.take_terminal_outcome_for_run(&root)
+            .is_some_and(|outcome| matches!(outcome, SagaTerminalOutcome::Completed { .. }))
+    });
+}
+
+#[test]
+fn wave2_terminal_policy_with_owned_workflow_steps_attaches_without_leak() {
+    let dynamic_steps = vec![SagaWorkflowStepContract {
+        step_name: "dyn_step",
+        participant_id: "dyn-p",
+        depends_on: DependencySpec::OnSagaStart,
+    }];
+    let policy = TerminalPolicy::new(
+        "wave2_owned".into(),
+        "owned-policy".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(std::collections::HashSet::from([Box::<str>::from(
+            "dyn_step",
+        )])),
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        &[],
+    )
+    .with_owned_workflow_steps(dynamic_steps);
+    assert_eq!(policy.workflow_steps().len(), 1);
+    assert_eq!(policy.workflow_steps()[0].step_name, "dyn_step");
+
+    define_saga_workflow_contract! {
+        struct OwnedBusContract {
+            saga_type: "wave2_owned",
+            first_step: dyn_step,
+            failure_authority: any (),
+            required_steps: [dyn_step],
+            overall_timeout_ms: 10_000,
+            stalled_timeout_ms: 5_000,
+            steps: {
+                dyn_step => { participant: "dyn-p", depends_on: on_start () }
+            }
+        }
+    }
+
+    let bus = SagaChoreographyBus::new();
+    bus.register_workflow_contract_provider::<OwnedBusContract>()
+        .unwrap();
+    let _step = bus
+        .subscribe_workflow_step_fn("wave2_owned", "dyn_step", |_| true)
+        .unwrap();
+    let _resolver = bus.attach_terminal_resolver(policy, "owned-res").unwrap();
+
+    let root = SagaContext::new_root(SagaId::new(20_003), "wave2_owned", "dyn_step");
+    bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: root.clone(),
+        payload: vec![],
+    })
+    .unwrap();
+    bus.publish_strict(SagaChoreographyEvent::StepCompleted {
+        context: root.next_step("dyn_step".into()),
+        output: b"ok".to_vec(),
+        saga_input: vec![],
+        compensation_available: false,
+    })
+    .unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        bus.take_terminal_outcome_for_run(&root)
+            .is_some_and(|outcome| matches!(outcome, SagaTerminalOutcome::Completed { .. }))
+    });
+}

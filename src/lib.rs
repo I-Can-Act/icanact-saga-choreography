@@ -9,7 +9,14 @@
 //!
 //! # Quick Start
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! use icanact_saga_choreography::{
+//!     CompensationError, CompensationOutput, HasSagaParticipantSupport, InMemoryParticipantStore,
+//!     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaParticipant,
+//!     SagaParticipantSupport, SagaParticipantSupportExt, StepError, StepOutput,
+//!     apply_sync_participant_saga_ingress,
+//! };
+//!
 //! // 1. Add one embedded saga support field to your actor
 //! pub struct MyActor {
 //!     saga: SagaParticipantSupport<InMemoryParticipantStore>,
@@ -28,16 +35,48 @@
 //! }
 //!
 //! // 3. Implement SagaParticipant (business logic)
-//! impl SagaParticipant for MyActor { /* ... */ }
+//! impl SagaParticipant for MyActor {
+//!     fn step_name(&self) -> &str {
+//!         "create_order"
+//!     }
+//!     fn saga_types(&self) -> &[&'static str] {
+//!         &["order_workflow"]
+//!     }
+//!     fn execute_step(
+//!         &mut self,
+//!         _ctx: &SagaContext,
+//!         _input: &[u8],
+//!     ) -> Result<StepOutput, StepError> {
+//!         Ok(StepOutput::Completed {
+//!             output: Vec::new(),
+//!             compensation_data: Vec::new(),
+//!         })
+//!     }
+//!     fn compensate_step(
+//!         &mut self,
+//!         _ctx: &SagaContext,
+//!         _data: &[u8],
+//!     ) -> Result<CompensationOutput, CompensationError> {
+//!         Ok(CompensationOutput::Completed)
+//!     }
+//! }
 //!
-//! // 4. Attach the bus so ingress can republish emitted events
-//! //    (spawn_and_bind_* and SagaTestWorld::spawn_* do this automatically):
-//! actor.attach_saga_bus(bus.clone());
+//! impl MyActor {
+//!     pub fn handle_saga_event(&mut self, event: SagaChoreographyEvent) {
+//!         // 5. Route saga events through the ingress helper, which validates emitted
+//!         //    transitions and republishes them through the attached bus:
+//!         apply_sync_participant_saga_ingress(self, event, |_actor, _incoming| {}, |_invalid| {});
+//!     }
+//! }
 //!
-//! // 5. Route saga events through the ingress helper, which validates emitted
-//! //    transitions and republishes them through the attached bus:
-//! MyActorCommand::SagaEvent { event } => {
-//!     apply_sync_participant_saga_ingress(self, event, |_actor, _incoming| {}, |_invalid| {})
+//! fn main() {
+//!     let bus = SagaChoreographyBus::new();
+//!     let mut actor = MyActor {
+//!         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+//!     };
+//!     // 4. Attach the bus so ingress can republish emitted events
+//!     //    (spawn_and_bind_* and SagaTestWorld::spawn_* do this automatically):
+//!     actor.attach_saga_bus(bus);
 //! }
 //! ```
 
@@ -138,7 +177,7 @@ pub use errors::{
 
 // Traits
 pub use state_ext::{
-    ParticipantAdmission, ParticipantRunEvidence, RunDedupe, SagaStateExt, SagaStateStoreError,
+    ParticipantAdmission, ParticipantRunEvidence, SagaStateExt, SagaStateStoreError,
 };
 pub use traits::{
     AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
@@ -177,3 +216,7 @@ pub use workflow_contract::{
     SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract, WorkflowDependencySpec,
     required_steps_from_success_criteria, validate_workflow_contract,
 };
+
+#[cfg(all(doctest, feature = "lmdb"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

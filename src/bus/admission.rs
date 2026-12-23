@@ -1,0 +1,1075 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use icanact_core::local_sync;
+
+use super::ingress::{IngressOrder, ResolverIngress};
+use super::resolver_actor::{TerminalResolverActor, TerminalResolverTell};
+use super::{
+    DURABLE_RESOLVER_START_BACKLOG_LIMIT, RESOLVER_MAILBOX_CAPACITY, RESOLVER_START_BACKLOG_LIMIT,
+    ReleaseGuard,
+};
+use crate::{SagaChoreographyEvent, SagaContext, SagaId, TerminalResolverJournal};
+
+/// Admission state shared between a resolver runtime and the bus.
+///
+/// A durable resolver is `activated == false` from attachment until the
+/// application explicitly activates recovery after binding participants.
+pub(super) struct ResolverGate {
+    pub(super) saga_type: Box<str>,
+    pub(super) journal: Option<Arc<dyn TerminalResolverJournal>>,
+    pub(super) activated: AtomicBool,
+    pub(super) backlog: AtomicUsize,
+    pub(super) has_watchdog_work: AtomicBool,
+    /// Bounded run index that serializes start admission. With a journal it is
+    /// only a cache: misses reload and ordinarily resolved ids are evictable.
+    pub(super) admission: Mutex<AdmissionIndex>,
+    /// Orders resolver ingress by publication within each run.
+    pub(super) ingress: IngressOrder,
+    // Last: journal and all other gate-owned fields are released first.
+    pub(super) _release: ReleaseGuard,
+}
+
+/// Bounds of the in-memory admission index.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdmissionLimits {
+    /// Saga ids and full-run fences resident at once (each bounded by this value).
+    pub(super) max_ids: usize,
+    /// Effect fingerprints of unresolved or failed runs resident at once.
+    pub(super) max_fingerprints: usize,
+}
+
+const DEFAULT_ADMISSION_CAPACITY: usize = 1 << 18;
+const DEFAULT_SAGA_LOOKUP_ROW_LIMIT: usize = 1 << 16;
+
+impl Default for AdmissionLimits {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_ADMISSION_CAPACITY)
+    }
+}
+
+impl AdmissionLimits {
+    pub(super) fn with_capacity(max_ids: usize) -> Self {
+        Self {
+            max_ids,
+            max_fingerprints: max_ids.saturating_mul(4),
+        }
+    }
+
+    /// Raw journal rows include repeated heartbeats that add no fingerprints.
+    pub(super) fn max_saga_lookup_rows(&self) -> usize {
+        DEFAULT_SAGA_LOOKUP_ROW_LIMIT.max(self.max_ids.saturating_add(self.max_fingerprints))
+    }
+
+    /// Fingerprint room kept free when admitting a run, so a healthy run can
+    /// record its first effects without immediately hitting the hard budget.
+    /// Bounded and small: it is practical slack, not a future-run reservation.
+    fn fingerprint_headroom(&self) -> usize {
+        (self.max_fingerprints / 4).min(64)
+    }
+
+    /// `SAGA_ADMISSION_CAPACITY` bounds resident saga ids and runs per resolver.
+    pub(super) fn from_env() -> Self {
+        match std::env::var("SAGA_ADMISSION_CAPACITY") {
+            Ok(raw) => match raw.parse::<usize>() {
+                Ok(value) if value > 0 => Self::with_capacity(value),
+                Ok(_) => Self::default(),
+                Err(error) => {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "saga_admission_capacity_parse_failed",
+                        env = "SAGA_ADMISSION_CAPACITY",
+                        value = %raw,
+                        error = %error
+                    );
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+}
+
+/// Lifecycle phase of one run as known from retained durable history.
+///
+/// A successful and a failed terminal are different: a successful run keeps
+/// its business effects, so later sibling or trailing work is healthy, while
+/// new uncertainty after a failure needs reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunPhase {
+    Active,
+    Completed,
+    Failed,
+    Quarantined,
+}
+
+impl RunPhase {
+    /// Quarantine dominates; the first ordinary terminal is never replaced.
+    pub(super) fn merge(self, new: Self) -> Self {
+        match (self, new) {
+            (Self::Quarantined, _) | (_, Self::Quarantined) => Self::Quarantined,
+            (Self::Active, new) => new,
+            (current, _) => current,
+        }
+    }
+
+    fn is_ordinary_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
+/// What the resolver does with a non-start event, given durable history.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Fence {
+    /// Unknown or active run: the resolver handles it normally.
+    Pass,
+    /// Ordinarily resolved run: stale replay or healthy trailing work after
+    /// success; no journal, no output.
+    Drop,
+    /// Quarantined run (or a quarantine of a resolved run): keep the evidence
+    /// but never feed a resolver whose cache may have been evicted.
+    RetainOnly,
+    /// New compensable effect after a *failed* terminal: retain it and escalate.
+    Escalate,
+}
+
+/// Why a start was refused, and which waiters the refusal may fail.
+pub(super) struct Refusal {
+    pub(super) reason: Box<str>,
+    /// The refused run is not an admitted run, so its own waiter may fail.
+    pub(super) reject_run_waiter: bool,
+    /// No run of the id is open, so an id-scoped waiter cannot belong to an owner.
+    pub(super) reject_id_waiter: bool,
+}
+
+type CompletedFingerprint = (Box<str>, u64);
+type AcceptedFingerprint = (Box<str>, crate::StepExecutionId);
+
+pub(super) struct RunEntry {
+    started_at_millis: u64,
+    phase: RunPhase,
+    /// The start's admission intent is already journaled; the resolver must not
+    /// append it a second time when the fanned-out event reaches it.
+    prejournaled: bool,
+    /// A `SagaQuarantined` row of this exact run is known to be in the journal
+    /// (read back from it, or appended successfully). A quarantined run without
+    /// it is only a live fence whose durable copy is still pending.
+    quarantine_durable: bool,
+    /// Compensable effects known while the run was open. Dropped once the run
+    /// succeeded, because success never escalates later siblings.
+    completed: HashSet<CompletedFingerprint>,
+    accepted: HashSet<AcceptedFingerprint>,
+}
+
+#[derive(Default)]
+pub(super) struct IdEntry {
+    runs: Vec<RunEntry>,
+    queued_for_eviction: bool,
+    /// A durable run of this id could not be made resident for lack of room.
+    /// The journal holds it; it is merged back in place once room returns.
+    pub(super) incomplete: bool,
+}
+
+impl IdEntry {
+    fn fingerprints(&self) -> usize {
+        self.runs
+            .iter()
+            .map(|run| run.completed.len() + run.accepted.len())
+            .sum()
+    }
+
+    fn evictable(&self) -> bool {
+        self.runs.iter().all(|run| run.phase.is_ordinary_terminal())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AdmissionIndex {
+    pub(super) ids: HashMap<SagaId, IdEntry>,
+    evictable: VecDeque<SagaId>,
+    pub(super) runs: usize,
+    active_runs: usize,
+    pub(super) fingerprints: usize,
+    /// Unidentified excess evidence cannot be forgotten in an ephemeral index.
+    /// Refuse new ownership thereafter rather than manufacture missing fences.
+    overflowed: bool,
+    limits: AdmissionLimits,
+    /// Rebuilding from history must be complete, so limits are not enforced.
+    loading: bool,
+    /// No journal backs this index, so evicted or lost runs cannot be reloaded.
+    ephemeral: bool,
+    pub(super) ordinary_runs: VecDeque<(SagaId, u64)>,
+    pub(super) pending_durable_quarantine: VecDeque<SagaContext>,
+    pub(super) pending_fence_keys: HashSet<(SagaId, u64)>,
+}
+
+impl AdmissionIndex {
+    pub(super) fn durable(limits: AdmissionLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn ephemeral(limits: AdmissionLimits) -> Self {
+        Self {
+            limits,
+            ephemeral: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn from_events<'a>(
+        limits: AdmissionLimits,
+        events: impl Iterator<Item = &'a SagaChoreographyEvent>,
+    ) -> Self {
+        let mut index = Self::durable(limits);
+        index.loading = true;
+        for event in events {
+            let _ = index.observe_row(event);
+        }
+        index.loading = false;
+        index.make_room();
+        index
+    }
+
+    pub(super) fn resident_ids(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(super) fn fingerprint_count(&self) -> usize {
+        self.fingerprints
+    }
+
+    pub(super) fn contains(&self, saga_id: SagaId) -> bool {
+        self.ids.contains_key(&saga_id)
+    }
+
+    fn is_incomplete(&self, saga_id: SagaId) -> bool {
+        self.ids.get(&saga_id).is_some_and(|entry| entry.incomplete)
+    }
+
+    fn clear_incomplete(&mut self, saga_id: SagaId) {
+        if let Some(entry) = self.ids.get_mut(&saga_id) {
+            entry.incomplete = false;
+        }
+    }
+
+    /// Evidence that is neither resident nor persisted can never be recovered:
+    /// refuse new ownership permanently rather than forget it.
+    fn mark_unpersisted(&mut self, context: &SagaContext) {
+        if self.run(context).is_none() {
+            self.overflowed = true;
+        }
+    }
+
+    pub(super) fn active_runs(&self) -> usize {
+        self.active_runs
+    }
+
+    fn run_by_key(&self, saga_id: SagaId, started_at_millis: u64) -> Option<&RunEntry> {
+        self.ids
+            .get(&saga_id)?
+            .runs
+            .iter()
+            .find(|run| run.started_at_millis == started_at_millis)
+    }
+
+    fn run_mut_by_key(&mut self, saga_id: SagaId, started_at_millis: u64) -> Option<&mut RunEntry> {
+        self.ids
+            .get_mut(&saga_id)?
+            .runs
+            .iter_mut()
+            .find(|run| run.started_at_millis == started_at_millis)
+    }
+
+    pub(super) fn run(&self, context: &SagaContext) -> Option<&RunEntry> {
+        self.run_by_key(context.saga_id, context.saga_started_at_millis)
+    }
+
+    pub(super) fn phase(&self, context: &SagaContext) -> Option<RunPhase> {
+        self.run(context).map(|run| run.phase)
+    }
+
+    fn run_mut(&mut self, context: &SagaContext) -> Option<&mut RunEntry> {
+        self.run_mut_by_key(context.saga_id, context.saga_started_at_millis)
+    }
+
+    /// Only a validated journal row or a successful append counts as durable.
+    fn mark_quarantine_durable(&mut self, context: &SagaContext) {
+        if let Some(run) = self.run_mut(context) {
+            run.quarantine_durable = true;
+        }
+    }
+
+    pub(super) fn quarantine_durable(&self, context: &SagaContext) -> bool {
+        self.run(context).is_some_and(|run| run.quarantine_durable)
+    }
+
+    pub(super) fn exceeds_capacity(&self) -> bool {
+        self.ids.len() > self.limits.max_ids
+            || self.runs > self.limits.max_ids
+            || self.fingerprints > self.limits.max_fingerprints
+    }
+
+    pub(super) fn has_watchdog_work(&self) -> bool {
+        self.active_runs > 0 || !self.pending_fence_keys.is_empty()
+    }
+
+    fn remove_id(&mut self, saga_id: SagaId) {
+        if let Some(entry) = self.ids.remove(&saga_id) {
+            let active_removed = entry
+                .runs
+                .iter()
+                .filter(|run| run.phase == RunPhase::Active)
+                .count();
+            self.runs = self.runs.saturating_sub(entry.runs.len());
+            self.active_runs = self.active_runs.saturating_sub(active_removed);
+            self.fingerprints = self.fingerprints.saturating_sub(entry.fingerprints());
+            if entry.queued_for_eviction {
+                // Explicit rejection of an oversized reload must not leave stale
+                // queue entries that accumulate on every subsequent cache miss.
+                self.evictable.retain(|candidate| *candidate != saga_id);
+            }
+        }
+    }
+
+    fn make_room(&mut self) {
+        self.make_room_for(None);
+    }
+
+    /// Evict only reloadable ordinary ids, never the complete id currently used
+    /// by an admission/fence decision. Evicting that id and then reserving only
+    /// its new run would silently turn a complete resident history into a partial one.
+    pub(super) fn make_room_for(&mut self, protected: Option<SagaId>) {
+        if self.ephemeral {
+            while (self.ids.len() >= self.limits.max_ids
+                || self.runs >= self.limits.max_ids
+                || self
+                    .fingerprints
+                    .saturating_add(self.limits.fingerprint_headroom())
+                    >= self.limits.max_fingerprints)
+                && !self.ordinary_runs.is_empty()
+            {
+                let (id, started) = self.ordinary_runs.pop_front().unwrap();
+                if let Some(entry) = self.ids.get_mut(&id)
+                    && let Some(position) = entry.runs.iter().position(|r| {
+                        r.started_at_millis == started && r.phase.is_ordinary_terminal()
+                    })
+                {
+                    let run = entry.runs.remove(position);
+                    self.runs -= 1;
+                    self.fingerprints -= run.completed.len() + run.accepted.len();
+                    if entry.runs.is_empty() {
+                        self.ids.remove(&id);
+                    }
+                }
+            }
+            return;
+        }
+        let candidates = self.evictable.len();
+        for _ in 0..candidates {
+            if self.ids.len() < self.limits.max_ids
+                && self.runs < self.limits.max_ids
+                && self
+                    .fingerprints
+                    .saturating_add(self.limits.fingerprint_headroom())
+                    < self.limits.max_fingerprints
+            {
+                break;
+            }
+            let Some(candidate) = self.evictable.pop_front() else {
+                break;
+            };
+            if protected == Some(candidate) {
+                self.evictable.push_back(candidate);
+                continue;
+            }
+            let Some(entry) = self.ids.get_mut(&candidate) else {
+                continue;
+            };
+            entry.queued_for_eviction = false;
+            if entry.evictable() {
+                self.remove_id(candidate);
+            }
+        }
+    }
+
+    /// Bound both ids and full-run fences. Reusing one id must not bypass the
+    /// capacity of an ephemeral resolver by growing its run vector forever.
+    pub(super) fn has_capacity_for(&mut self, context: &SagaContext) -> bool {
+        self.make_room_for(Some(context.saga_id));
+        if self.run(context).is_some() {
+            return true;
+        }
+        !self.overflowed
+            && (self.ids.contains_key(&context.saga_id) || self.ids.len() < self.limits.max_ids)
+            && self.runs < self.limits.max_ids
+            && self
+                .fingerprints
+                .saturating_add(self.limits.fingerprint_headroom())
+                < self.limits.max_fingerprints
+    }
+
+    pub(super) fn raise(&mut self, saga_id: SagaId, started: u64, phase: RunPhase) -> bool {
+        let known = self.run_by_key(saga_id, started).is_some();
+        if !known && !self.loading {
+            self.make_room_for(Some(saga_id));
+            if self.runs >= self.limits.max_ids
+                || (!self.ids.contains_key(&saga_id) && self.ids.len() >= self.limits.max_ids)
+            {
+                if self.ephemeral {
+                    // Nothing can be reloaded: the lost run is permanent.
+                    self.overflowed = true;
+                } else if let Some(entry) = self.ids.get_mut(&saga_id) {
+                    // The durable journal keeps the run; the resident id is just
+                    // not complete until room returns. An absent id reloads whole.
+                    entry.incomplete = true;
+                }
+                return false;
+            }
+        }
+        let entry = self.ids.entry(saga_id).or_default();
+        let position = match entry
+            .runs
+            .iter()
+            .position(|run| run.started_at_millis == started)
+        {
+            Some(position) => position,
+            None => {
+                self.runs += 1;
+                self.active_runs += 1;
+                entry.runs.push(RunEntry {
+                    started_at_millis: started,
+                    phase: RunPhase::Active,
+                    prejournaled: false,
+                    quarantine_durable: false,
+                    completed: HashSet::new(),
+                    accepted: HashSet::new(),
+                });
+                entry.runs.len() - 1
+            }
+        };
+        let run = &mut entry.runs[position];
+        let was_active = run.phase == RunPhase::Active;
+        let was_terminal = run.phase.is_ordinary_terminal();
+        run.phase = run.phase.merge(phase);
+        if was_active && run.phase != RunPhase::Active {
+            self.active_runs = self.active_runs.saturating_sub(1);
+        }
+        if self.ephemeral && !was_terminal && run.phase.is_ordinary_terminal() {
+            self.ordinary_runs.push_back((saga_id, started));
+        }
+        if matches!(run.phase, RunPhase::Completed | RunPhase::Quarantined)
+            && !(run.completed.is_empty() && run.accepted.is_empty())
+        {
+            self.fingerprints = self
+                .fingerprints
+                .saturating_sub(run.completed.len() + run.accepted.len());
+            run.completed.clear();
+            run.accepted.clear();
+        }
+        if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
+            entry.queued_for_eviction = true;
+            self.evictable.push_back(saga_id);
+        }
+        true
+    }
+
+    /// False means excess evidence could not be represented safely; the caller
+    /// must visibly quarantine, not publish an ordinary outcome or silently grow.
+    pub(super) fn observe(&mut self, event: &SagaChoreographyEvent) -> bool {
+        self.observe_with(event, false)
+    }
+
+    /// Observes a row that was read back from the journal: a quarantine row
+    /// also proves that run's quarantine is durable.
+    pub(super) fn observe_row(&mut self, event: &SagaChoreographyEvent) -> bool {
+        self.observe_with(event, true)
+    }
+
+    fn observe_with(&mut self, event: &SagaChoreographyEvent, journal_row: bool) -> bool {
+        let context = event.context();
+        let phase = match event {
+            SagaChoreographyEvent::SagaCompleted { .. } => RunPhase::Completed,
+            SagaChoreographyEvent::SagaFailed { .. } => RunPhase::Failed,
+            SagaChoreographyEvent::SagaQuarantined { .. } => RunPhase::Quarantined,
+            _ => RunPhase::Active,
+        };
+        // Phase first: a run that is not (yet) known is created Active.
+        if !self.raise(context.saga_id, context.saga_started_at_millis, phase) {
+            return false;
+        }
+        if journal_row && phase == RunPhase::Quarantined {
+            self.mark_quarantine_durable(context);
+        }
+        let Some(run) = self.run_mut(context) else {
+            return false;
+        };
+        // Fingerprints matter only while the run can still fail: success never
+        // escalates later siblings, and quarantine already dominates.
+        if run.phase != RunPhase::Active {
+            return true;
+        }
+        let new_fingerprint = match event {
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: true,
+                ..
+            } => !run
+                .completed
+                .contains(&(context.step_name.clone(), context.trace_id)),
+            SagaChoreographyEvent::StepAccepted { execution_id, .. } => !run
+                .accepted
+                .contains(&(context.step_name.clone(), execution_id.clone())),
+            _ => false,
+        };
+        if new_fingerprint && !self.loading && self.fingerprints >= self.limits.max_fingerprints {
+            // Reloadable ordinary terminal ids are cache, not authority: reclaim
+            // them (never this id) before declaring the evidence unrepresentable.
+            self.make_room_for(Some(context.saga_id));
+            if self.fingerprints >= self.limits.max_fingerprints {
+                return false;
+            }
+        }
+        let Some(run) = self.run_mut(context) else {
+            return false;
+        };
+        let inserted = match event {
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: true,
+                ..
+            } => run
+                .completed
+                .insert((context.step_name.clone(), context.trace_id)),
+            SagaChoreographyEvent::StepAccepted { execution_id, .. } => run
+                .accepted
+                .insert((context.step_name.clone(), execution_id.clone())),
+            _ => false,
+        };
+        if inserted {
+            self.fingerprints += 1;
+        }
+        true
+    }
+
+    pub(super) fn mark_prejournaled(&mut self, context: &SagaContext) {
+        if let Some(run) = self.run_mut(context) {
+            run.prejournaled = true;
+        }
+    }
+
+    pub(super) fn take_prejournaled(&mut self, context: &SagaContext) -> bool {
+        self.run_mut(context)
+            .is_some_and(|run| std::mem::take(&mut run.prejournaled))
+    }
+
+    fn has_open_run(&self, saga_id: SagaId) -> bool {
+        self.ids.get(&saga_id).is_some_and(|entry| {
+            entry
+                .runs
+                .iter()
+                .any(|run| matches!(run.phase, RunPhase::Active | RunPhase::Quarantined))
+        })
+    }
+
+    /// Starts of the id's runs that are still open (not resolved, not quarantined).
+    fn active_starts(&self, saga_id: SagaId) -> impl Iterator<Item = u64> + '_ {
+        self.ids.get(&saga_id).into_iter().flat_map(|entry| {
+            entry
+                .runs
+                .iter()
+                .filter(|run| run.phase == RunPhase::Active)
+                .map(|run| run.started_at_millis)
+        })
+    }
+
+    /// Replay, quarantine and active-ownership rules for a new start.
+    fn start_refusal(&self, start: &SagaContext) -> Option<String> {
+        let runs = &self.ids.get(&start.saga_id)?.runs;
+        if runs.iter().any(|run| run.phase == RunPhase::Quarantined) {
+            return Some(format!(
+                "saga id is quarantined and unresolved; saga_id={}",
+                start.saga_id.get()
+            ));
+        }
+        if runs.iter().any(|run| {
+            run.phase.is_ordinary_terminal()
+                && run.started_at_millis >= start.saga_started_at_millis
+        }) {
+            return Some(format!(
+                "terminal saga run replay; saga_id={} run_started_at_millis={}",
+                start.saga_id.get(),
+                start.saga_started_at_millis
+            ));
+        }
+        if runs.iter().any(|run| {
+            run.phase == RunPhase::Active && run.started_at_millis != start.saga_started_at_millis
+        }) {
+            return Some(format!(
+                "saga id has an unresolved active run; saga_id={}",
+                start.saga_id.get()
+            ));
+        }
+        if self.phase(start).is_some() {
+            return Some(format!(
+                "saga run was already admitted; saga_id={} run_started_at_millis={}",
+                start.saga_id.get(),
+                start.saga_started_at_millis
+            ));
+        }
+        None
+    }
+
+    fn has_successor(&self, context: &SagaContext) -> bool {
+        self.ids.get(&context.saga_id).is_some_and(|entry| {
+            entry.runs.iter().any(|run| {
+                run.started_at_millis > context.saga_started_at_millis
+                    && run.phase != RunPhase::Quarantined
+            })
+        })
+    }
+
+    /// Older uncertainty also supersedes a successor's ordinary terminal, even
+    /// when the resolver's volatile state/detail for that successor is gone.
+    fn successor_starts(&self, context: &SagaContext) -> Vec<u64> {
+        self.ids
+            .get(&context.saga_id)
+            .map_or_else(Vec::new, |entry| {
+                entry
+                    .runs
+                    .iter()
+                    .filter_map(|run| {
+                        (run.started_at_millis > context.saga_started_at_millis
+                            && run.phase != RunPhase::Quarantined)
+                            .then_some(run.started_at_millis)
+                    })
+                    .collect()
+            })
+    }
+
+    fn fence(&self, event: &SagaChoreographyEvent) -> Fence {
+        let context = event.context();
+        let Some(run) = self.run(context) else {
+            return if self.overflowed || self.is_incomplete(context.saga_id) {
+                Fence::RetainOnly
+            } else {
+                Fence::Pass
+            };
+        };
+        match run.phase {
+            RunPhase::Active => Fence::Pass,
+            RunPhase::Quarantined => Fence::RetainOnly,
+            RunPhase::Completed | RunPhase::Failed
+                if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) =>
+            {
+                Fence::RetainOnly
+            }
+            // Healthy trailing, sibling or replayed work of a successful run.
+            RunPhase::Completed => Fence::Drop,
+            RunPhase::Failed => match event {
+                SagaChoreographyEvent::StepCompleted {
+                    compensation_available: true,
+                    ..
+                } if !run
+                    .completed
+                    .contains(&(context.step_name.clone(), context.trace_id)) =>
+                {
+                    Fence::Escalate
+                }
+                SagaChoreographyEvent::StepAccepted { execution_id, .. }
+                    if !run
+                        .accepted
+                        .contains(&(context.step_name.clone(), execution_id.clone())) =>
+                {
+                    Fence::Escalate
+                }
+                _ => Fence::Drop,
+            },
+        }
+    }
+}
+
+impl ResolverGate {
+    pub(super) fn index(&self) -> std::sync::MutexGuard<'_, AdmissionIndex> {
+        // Entries only ever merge toward stronger phases, so a poisoned guard
+        // is still a safe (conservative) view for the resolver actor.
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn sync_watchdog_work(&self, index: &AdmissionIndex) {
+        self.has_watchdog_work
+            .store(index.has_watchdog_work(), Ordering::Release);
+    }
+
+    pub(super) fn start_backlog_limit(&self) -> usize {
+        if self.journal.is_some() {
+            DURABLE_RESOLVER_START_BACKLOG_LIMIT
+        } else {
+            RESOLVER_START_BACKLOG_LIMIT
+        }
+    }
+
+    pub(super) fn enqueue_ingest(
+        &self,
+        resolver: &local_sync::SyncActorRef<TerminalResolverActor>,
+        ingress: Box<ResolverIngress>,
+    ) -> Result<(), Box<SagaContext>> {
+        let context = ingress.event.context().clone();
+        self.backlog.fetch_add(1, Ordering::AcqRel);
+        if resolver.tell(TerminalResolverTell::Ingest(ingress)) {
+            Ok(())
+        } else {
+            self.backlog.fetch_sub(1, Ordering::AcqRel);
+            Err(Box::new(context))
+        }
+    }
+
+    /// Makes the id's complete durable history resident. Indexed resident ids
+    /// marked incomplete by capacity pressure are merged before callers trust
+    /// them; an absent id reloads whole. Lookup/merge errors remain fail-closed.
+    pub(super) fn ensure_resident(
+        &self,
+        index: &mut AdmissionIndex,
+        saga_id: SagaId,
+    ) -> Result<(), Box<str>> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        if index.contains(saga_id) {
+            if !index.is_incomplete(saga_id) {
+                return Ok(());
+            }
+            let res =
+                Self::complete_resident(journal.as_ref(), self.saga_type.as_ref(), index, saga_id);
+            // `complete_resident` mutates `index` incrementally; keep the
+            // watchdog flag synchronized even when loading stops on error.
+            self.sync_watchdog_work(index);
+            return res;
+        }
+        let row_budget = index.limits.max_saga_lookup_rows();
+        let entries = journal
+            .read_saga_for_type_bounded(self.saga_type.as_ref(), saga_id, row_budget)
+            .map_err(|error| {
+                Box::<str>::from(format!(
+                    "terminal resolver journal lookup failed; saga_type={} saga_id={}: {error}",
+                    self.saga_type,
+                    saga_id.get()
+                ))
+            })?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        index.make_room_for(Some(saga_id));
+        index.loading = true;
+        for entry in &entries {
+            let _ = index.observe_row(&entry.event);
+        }
+        index.loading = false;
+        index.make_room_for(Some(saga_id));
+        if index.exceeds_capacity() {
+            // The requested id alone may exceed the run/fingerprint budget. Do
+            // not keep a partial id or forget any fence: refuse the lookup visibly.
+            index.remove_id(saga_id);
+            self.sync_watchdog_work(index);
+            return Err(format!(
+                "terminal resolver admission history exceeds capacity; saga_type={} saga_id={}",
+                self.saga_type,
+                saga_id.get()
+            )
+            .into());
+        }
+        self.sync_watchdog_work(index);
+        Ok(())
+    }
+
+    /// Merges durable runs that earlier lacked room into a resident id, in
+    /// place (so in-flight flags such as prejournaled starts survive). The id
+    /// stays incomplete, and the caller is refused, unless every run fits.
+    pub(super) fn complete_resident(
+        journal: &dyn TerminalResolverJournal,
+        saga_type: &str,
+        index: &mut AdmissionIndex,
+        saga_id: SagaId,
+    ) -> Result<(), Box<str>> {
+        let row_budget = index.limits.max_saga_lookup_rows();
+        let entries = journal
+            .read_saga_for_type_bounded(saga_type, saga_id, row_budget)
+            .map_err(|error| {
+                Box::<str>::from(format!(
+                    "terminal resolver journal lookup failed; saga_type={saga_type} saga_id={}: {error}",
+                    saga_id.get()
+                ))
+            })?;
+        for entry in &entries {
+            if !index.observe_row(&entry.event) {
+                return Err(format!(
+                    "terminal resolver admission history exceeds capacity; saga_type={saga_type} saga_id={}",
+                    saga_id.get()
+                )
+                .into());
+            }
+        }
+        index.clear_incomplete(saga_id);
+        Ok(())
+    }
+
+    /// Fence for a non-start event. A storage failure never feeds a resolver
+    /// blindly: the evidence is retained and nothing is answered.
+    pub(super) fn fence(&self, event: &SagaChoreographyEvent) -> Fence {
+        let saga_id = event.context().saga_id;
+        let mut index = self.index();
+        if let Err(reason) = self.ensure_resident(&mut index, saga_id) {
+            tracing::error!(target: "core::saga", event = "terminal_resolver_fence_lookup_failed", reason = %reason);
+            return Fence::RetainOnly;
+        }
+        index.fence(event)
+    }
+
+    pub(super) fn observe(&self, event: &SagaChoreographyEvent) -> bool {
+        let saga_id = event.context().saga_id;
+        let mut index = self.index();
+        match self.ensure_resident(&mut index, saga_id) {
+            Ok(()) => {
+                let ok = index.observe(event);
+                self.sync_watchdog_work(&index);
+                ok
+            }
+            // The event is already journaled (or the journal is down); a later
+            // admission reloads authoritative history from the journal.
+            Err(reason) => {
+                tracing::error!(target: "core::saga", event = "terminal_resolver_index_reload_failed", reason = %reason);
+                false
+            }
+        }
+    }
+
+    pub(super) fn mark_unpersisted(&self, context: &SagaContext) {
+        self.index().mark_unpersisted(context);
+    }
+
+    pub(super) fn mark_quarantine_durable(&self, context: &SagaContext) {
+        let mut index = self.index();
+        index.mark_quarantine_durable(context);
+        index
+            .pending_fence_keys
+            .remove(&(context.saga_id, context.saga_started_at_millis));
+        self.sync_watchdog_work(&index);
+    }
+
+    /// Resident quarantined run whose durable quarantine row is not yet proven.
+    pub(super) fn quarantine_pending(&self, context: &SagaContext) -> bool {
+        let index = self.index();
+        index.phase(context) == Some(RunPhase::Quarantined) && !index.quarantine_durable(context)
+    }
+
+    pub(super) fn quarantine_durable(&self, context: &SagaContext) -> bool {
+        self.index().quarantine_durable(context)
+    }
+
+    pub(super) fn phase(&self, context: &SagaContext) -> Option<RunPhase> {
+        self.index().phase(context)
+    }
+
+    /// Run authority within this resolver's saga type: preserve a resident hit,
+    /// otherwise consult complete bounded durable history before the incoming
+    /// event is journaled. Failed/oversize lookup or absent exact-run evidence
+    /// cannot prove ownership; the incoming event cannot vouch for itself.
+    pub(super) fn known_run(&self, context: &SagaContext) -> bool {
+        let mut index = self.index();
+        if index.phase(context).is_some() {
+            return true;
+        }
+        if let Err(reason) = self.ensure_resident(&mut index, context.saga_id) {
+            tracing::error!(target: "core::saga", event = "terminal_resolver_known_run_lookup_failed", reason = %reason);
+            return false;
+        }
+        index.phase(context).is_some()
+    }
+
+    pub(super) fn raise(&self, context: &SagaContext, phase: RunPhase) {
+        {
+            let mut index = self.index();
+            let _ = index.raise(context.saga_id, context.saga_started_at_millis, phase);
+            self.sync_watchdog_work(&index);
+        }
+        if phase == RunPhase::Quarantined {
+            self.track_pending_fence(context);
+        }
+    }
+    pub(super) fn track_pending_fence(&self, context: &SagaContext) {
+        if self.journal.is_none() {
+            return;
+        }
+        let mut index = self.index();
+        if index.phase(context) == Some(RunPhase::Quarantined)
+            && !index.quarantine_durable(context)
+            && index
+                .pending_fence_keys
+                .insert((context.saga_id, context.saga_started_at_millis))
+        {
+            index.pending_durable_quarantine.push_back(context.clone());
+            self.sync_watchdog_work(&index);
+        }
+    }
+
+    pub(super) fn has_successor(&self, context: &SagaContext) -> bool {
+        self.index().has_successor(context)
+    }
+
+    pub(super) fn successor_starts(&self, context: &SagaContext) -> Vec<u64> {
+        self.index().successor_starts(context)
+    }
+
+    pub(super) fn take_prejournaled(&self, context: &SagaContext) -> bool {
+        self.index().take_prejournaled(context)
+    }
+
+    /// Active runs of the id (all open runs of this resolver's saga type).
+    pub(super) fn active_starts(&self, saga_id: SagaId) -> Vec<u64> {
+        self.index().active_starts(saga_id).collect()
+    }
+
+    fn check_start_preconditions(&self, context: &SagaContext) -> Result<(), Refusal> {
+        if !self.activated.load(Ordering::Acquire) {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver recovery is not activated; saga_type={} saga_id={}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        let backlog = self.backlog.load(Ordering::Acquire);
+        let limit = self.start_backlog_limit();
+        if backlog >= limit {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver is overloaded; retry later; saga_type={} saga_id={} backlog={backlog}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_index_admissible(
+        &self,
+        index: &mut AdmissionIndex,
+        context: &SagaContext,
+    ) -> Result<(), Refusal> {
+        if let Err(reason) = self.ensure_resident(index, context.saga_id) {
+            return Err(Refusal {
+                reason,
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        if let Some(reason) = index.start_refusal(context) {
+            return Err(Refusal {
+                reason: reason.into(),
+                reject_run_waiter: true,
+                reject_id_waiter: !index.has_open_run(context.saga_id)
+                    || index.phase(context).is_some(),
+            });
+        }
+        if !index.has_capacity_for(context) {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver admission capacity reached; saga_type={} saga_id={} resident_ids={} fingerprints={}",
+                    context.saga_type,
+                    context.saga_id.get(),
+                    index.resident_ids(),
+                    index.fingerprint_count()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        let backlog = self.backlog.load(Ordering::Acquire);
+        let active_runs = index.active_runs();
+        if active_runs.saturating_mul(4).saturating_add(backlog) >= RESOLVER_MAILBOX_CAPACITY {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver is overloaded; retry later; saga_type={} saga_id={} active_runs={active_runs} backlog={backlog}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Read-only admission check used when a start also has a contract violation,
+    /// so existing owner/replay/overload refusals take precedence without
+    /// journaling or reserving an invalid start.
+    pub(super) fn check_start_admissible(&self, context: &SagaContext) -> Result<(), Refusal> {
+        self.check_start_preconditions(context)?;
+        let Ok(mut index) = self.admission.lock() else {
+            return Err(Refusal {
+                reason: "terminal resolver admission index unavailable".into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        };
+        self.check_index_admissible(&mut index, context)
+    }
+
+    /// Serialized start admission: check, journal the intent strictly, then
+    /// reserve the run. Nothing is fanned out unless this returns `Ok`.
+    ///
+    /// The strict append (an fsync for durable journals) stays inside the
+    /// critical section: admission authority requires check-then-append to be
+    /// atomic per resolver, so durable starts of one saga type are serialized.
+    pub(super) fn admit_start(
+        &self,
+        event: &SagaChoreographyEvent,
+        context: &SagaContext,
+    ) -> Result<(), Refusal> {
+        self.check_start_preconditions(context)?;
+        let Ok(mut index) = self.admission.lock() else {
+            return Err(Refusal {
+                reason: "terminal resolver admission index unavailable".into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        };
+        self.check_index_admissible(&mut index, context)?;
+        if let Some(journal) = &self.journal
+            && let Err(error) = journal.append(event.clone())
+        {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver could not journal start admission; saga_id={}: {error}",
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+                reject_id_waiter: true,
+            });
+        }
+        index.raise(
+            context.saga_id,
+            context.saga_started_at_millis,
+            RunPhase::Active,
+        );
+        if self.journal.is_some() {
+            index.mark_prejournaled(context);
+        }
+        self.sync_watchdog_work(&index);
+        Ok(())
+    }
+}

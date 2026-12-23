@@ -187,6 +187,7 @@ impl icanact_core::TellAskTell for TranscriptTell {}
 #[derive(Clone, Debug)]
 enum TranscriptAsk {
     Snapshot,
+    SnapshotSince(usize),
     EnsureCapture(Box<str>),
 }
 
@@ -196,10 +197,20 @@ enum TranscriptReply {
     CaptureWasNew(bool),
 }
 
-#[derive(Default)]
 struct TranscriptActor {
     events: Vec<SagaChoreographyEvent>,
     captured_saga_types: HashSet<Box<str>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl TranscriptActor {
+    fn new(notify: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            events: Vec::new(),
+            captured_saga_types: HashSet::new(),
+            notify,
+        }
+    }
 }
 
 impl icanact_core::local_sync::SyncActor for TranscriptActor {
@@ -213,13 +224,20 @@ impl icanact_core::local_sync::SyncActor for TranscriptActor {
 
     fn handle_tell(&mut self, msg: Self::Tell) {
         match msg {
-            TranscriptTell::Record(event) => self.events.push(event),
+            TranscriptTell::Record(event) => {
+                self.events.push(event);
+                self.notify.notify_waiters();
+            }
         }
     }
 
     fn handle_ask(&mut self, msg: Self::Ask) -> Self::Reply {
         match msg {
             TranscriptAsk::Snapshot => TranscriptReply::Snapshot(self.events.clone()),
+            TranscriptAsk::SnapshotSince(start) => {
+                let slice = self.events.get(start..).unwrap_or(&[]);
+                TranscriptReply::Snapshot(slice.to_vec())
+            }
             TranscriptAsk::EnsureCapture(saga_type) => {
                 TranscriptReply::CaptureWasNew(self.captured_saga_types.insert(saga_type))
             }
@@ -231,17 +249,20 @@ impl icanact_core::local_sync::SyncActor for TranscriptActor {
 pub struct SagaTestWorld {
     bus: SagaChoreographyBus,
     transcript_ref: icanact_core::local_sync::SyncActorRef<TranscriptActor>,
+    transcript_notify: Arc<tokio::sync::Notify>,
     transcript_handle: Option<icanact_core::local_sync::ActorHandle>,
     capture_subscriptions: Mutex<Vec<FirehoseSubscription>>,
 }
 
 impl SagaTestWorld {
     pub fn new() -> Self {
+        let transcript_notify = Arc::new(tokio::sync::Notify::new());
         let (transcript_ref, transcript_handle) =
-            icanact_core::local_sync::spawn(TranscriptActor::default());
+            icanact_core::local_sync::spawn(TranscriptActor::new(Arc::clone(&transcript_notify)));
         Self {
             bus: SagaChoreographyBus::new(),
             transcript_ref,
+            transcript_notify,
             transcript_handle: Some(transcript_handle),
             capture_subscriptions: Mutex::new(Vec::new()),
         }
@@ -461,6 +482,17 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    fn transcript_since(&self, start: usize) -> Vec<SagaChoreographyEvent> {
+        match self
+            .transcript_ref
+            .ask(TranscriptAsk::SnapshotSince(start))
+            .expect("saga transcript actor should reply")
+        {
+            TranscriptReply::Snapshot(events) => events,
+            TranscriptReply::CaptureWasNew(_) => unreachable!("snapshot ask must return events"),
+        }
+    }
+
     pub async fn wait_for_event_async<P>(
         &self,
         predicate: P,
@@ -470,15 +502,22 @@ impl SagaTestWorld {
         P: Fn(&SagaChoreographyEvent) -> bool + Send + 'static,
     {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut next_index = 0usize;
         loop {
-            if let Some(found) = self.transcript().into_iter().find(|event| predicate(event)) {
+            // Register before reading so a Record + notify_waiters between the
+            // snapshot check and awaiting cannot lose a wakeup.
+            let mut notified = std::pin::pin!(self.transcript_notify.notified());
+            notified.as_mut().enable();
+
+            let batch = self.transcript_since(next_index);
+            next_index = next_index.saturating_add(batch.len());
+            if let Some(found) = batch.into_iter().find(|event| predicate(event)) {
                 return found;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for saga testkit event"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("timed out waiting for saga testkit event");
         }
     }
 

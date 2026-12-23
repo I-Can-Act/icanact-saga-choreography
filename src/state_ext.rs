@@ -48,13 +48,6 @@ impl ParticipantAdmission {
     }
 }
 
-/// Result of a run-scoped dedupe mark. Storage failures are `Err`, never `Duplicate`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunDedupe {
-    First,
-    Duplicate,
-}
-
 /// Journal-derived current-run evidence. Confirmation is distinct from a raw
 /// result written before a declared effect dispatch. No volatile cache is authority.
 #[derive(Clone, Debug, Default)]
@@ -145,12 +138,17 @@ pub(crate) fn bound_orphan_map<V>(
     }
 }
 
+mod private {
+    pub trait Sealed {}
+    impl<T: crate::HasSagaParticipantSupport + ?Sized> Sealed for T {}
+}
+
 /// Extension trait providing common saga state management operations.
 ///
 /// This trait is only available to types that implement
 /// [`crate::HasSagaParticipantSupport`]. Manual `SagaStateExt` implementations
 /// are intentionally not supported.
-pub trait SagaStateExt: HasSagaParticipantSupport {
+pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
     /// Returns mutable access to the workflow-scoped saga state map.
     fn saga_states(&mut self) -> &mut HashMap<SagaScopeKey, SagaStateEntry> {
         &mut self.saga_support_mut().saga_states

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
@@ -101,7 +102,7 @@ pub struct TerminalPolicy {
     /// This window resets on each non-terminal participant progress event.
     pub(crate) stalled_timeout: Duration,
     /// Declared workflow graph used to diagnose stalled required paths.
-    pub(crate) workflow_steps: &'static [SagaWorkflowStepContract],
+    pub(crate) workflow_steps: Cow<'static, [SagaWorkflowStepContract]>,
 }
 
 impl TerminalPolicy {
@@ -121,7 +122,7 @@ impl TerminalPolicy {
             success_criteria,
             overall_timeout,
             stalled_timeout,
-            workflow_steps,
+            workflow_steps: Cow::Borrowed(workflow_steps),
         }
     }
 
@@ -190,12 +191,20 @@ impl TerminalPolicy {
         mut self,
         workflow_steps: &'static [SagaWorkflowStepContract],
     ) -> Self {
-        self.workflow_steps = workflow_steps;
+        self.workflow_steps = Cow::Borrowed(workflow_steps);
         self
     }
 
-    pub fn workflow_steps(&self) -> &'static [SagaWorkflowStepContract] {
-        self.workflow_steps
+    pub fn with_owned_workflow_steps(
+        mut self,
+        workflow_steps: Vec<SagaWorkflowStepContract>,
+    ) -> Self {
+        self.workflow_steps = Cow::Owned(workflow_steps);
+        self
+    }
+
+    pub fn workflow_steps(&self) -> &[SagaWorkflowStepContract] {
+        &self.workflow_steps
     }
 }
 
@@ -1608,7 +1617,7 @@ fn expect_ready_steps(
         SagaChoreographyEvent::StepCompleted { context, .. } => Some(context.step_name.as_ref()),
         _ => return,
     };
-    for step in policy.workflow_steps {
+    for step in policy.workflow_steps.iter() {
         let triggered = match trigger {
             None => step.depends_on.is_on_saga_start(),
             Some(completed) => step.depends_on.is_satisfied_by(completed),
@@ -1924,7 +1933,7 @@ fn timeout_diagnostics(policy: &TerminalPolicy, state: &SagaResolutionState) -> 
     missing.sort_unstable();
 
     let mut by_step: HashMap<&'static str, &SagaWorkflowStepContract> = HashMap::new();
-    for step in policy.workflow_steps {
+    for step in policy.workflow_steps.iter() {
         by_step.insert(step.step_name, step);
     }
 
@@ -2154,7 +2163,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required_steps),
             overall_timeout: Duration::from_secs(5),
             stalled_timeout,
-            workflow_steps: OPEN_POSITION_STEPS,
+            workflow_steps: std::borrow::Cow::Borrowed(OPEN_POSITION_STEPS),
         }
     }
 
@@ -2415,7 +2424,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required),
             overall_timeout: Duration::from_secs(60),
             stalled_timeout: Duration::from_secs(60),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let mut resolver = TerminalResolver::new(policy);
 
@@ -2466,7 +2475,7 @@ mod tests {
             success_criteria: SuccessCriteria::AnyOf(HashSet::new()),
             overall_timeout: Duration::from_secs(30),
             stalled_timeout: Duration::from_secs(30),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let mut resolver = TerminalResolver::new(policy);
         let out = resolver.ingest(&SagaChoreographyEvent::StepFailed {
@@ -2490,7 +2499,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required_steps),
             overall_timeout: Duration::from_millis(100),
             stalled_timeout: Duration::from_secs(60),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let started = SagaChoreographyEvent::SagaStarted {
             context: ctx_at("risk_check", 9, 1_000, 1_000),
@@ -2541,7 +2550,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required_steps),
             overall_timeout: Duration::from_millis(100),
             stalled_timeout: Duration::from_secs(60),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let mut resolver = TerminalResolver::new(policy);
         let start = SagaChoreographyEvent::SagaStarted {
@@ -2639,7 +2648,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required_steps),
             overall_timeout: Duration::from_secs(5),
             stalled_timeout: Duration::from_secs(5),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let mut resolver = TerminalResolver::new(policy);
         let start = SagaChoreographyEvent::SagaStarted {
@@ -2681,7 +2690,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required),
             overall_timeout: Duration::from_secs(5),
             stalled_timeout: Duration::from_secs(5),
-            workflow_steps: OPEN_POSITION_STEPS,
+            workflow_steps: std::borrow::Cow::Borrowed(OPEN_POSITION_STEPS),
         };
         let mut resolver = TerminalResolver::new(policy);
         let _ = resolver.ingest_at(
@@ -3210,7 +3219,7 @@ mod tests {
             success_criteria: SuccessCriteria::AllOf(required_steps),
             overall_timeout: Duration::from_secs(5),
             stalled_timeout: Duration::from_millis(100),
-            workflow_steps: &[],
+            workflow_steps: std::borrow::Cow::Borrowed(&[]),
         };
         let mut resolver = TerminalResolver::new(policy);
         let start = SagaChoreographyEvent::SagaStarted {
@@ -4059,5 +4068,13 @@ mod tests {
             ),
             "expected timeout-attributed quarantine with deterministic timestamp: {out:?}"
         );
+    }
+
+    #[test]
+    fn with_owned_workflow_steps_stores_dynamic_steps_without_leaking() {
+        let dynamic_steps = OPEN_POSITION_STEPS.to_vec();
+        let policy = TerminalPolicy::order_lifecycle_default()
+            .with_owned_workflow_steps(dynamic_steps.clone());
+        assert_eq!(policy.workflow_steps(), dynamic_steps.as_slice());
     }
 }

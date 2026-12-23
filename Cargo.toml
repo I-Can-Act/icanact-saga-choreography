@@ -27,6 +27,11 @@ path = "tests/durability_lmdb_integration.rs"
 required-features = ["lmdb"]
 
 [[test]]
+name = "qa_shared_lmdb_adversarial"
+path = "tests/qa_shared_lmdb_adversarial.rs"
+required-features = ["lmdb"]
+
+[[test]]
 name = "saga_testkit_smoke"
 path = "tests/saga_testkit_smoke.rs"
 required-features = ["test-harness"]

@@ -18,22 +18,40 @@ use icanact_core::{ActorId, ActorIdError};
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use icanact_saga_choreography::{
+///     CompensationError, CompensationOutput, SagaContext, SagaParticipant, StepError, StepOutput,
+/// };
+///
+/// pub struct OrderManagerActor;
+///
 /// impl SagaParticipant for OrderManagerActor {
-///     
-///     fn step_name(&self) -> &str { "create_order" }
-///     fn saga_types(&self) -> &[&'static str] { &["order_workflow"] }
-///     
-///     fn execute_step(&mut self, ctx: &SagaContext, input: &[u8])
-///         -> Result<StepOutput, StepError>
-///     {
-///         // Use self.deribit_ws.ask() to place order
+///     fn step_name(&self) -> &str {
+///         "create_order"
 ///     }
-///     
-///     fn compensate_step(&mut self, ctx: &SagaContext, data: &[u8])
-///         -> Result<CompensationOutput, CompensationError>
-///     {
+///     fn saga_types(&self) -> &[&'static str] {
+///         &["order_workflow"]
+///     }
+///
+///     fn execute_step(
+///         &mut self,
+///         _ctx: &SagaContext,
+///         _input: &[u8],
+///     ) -> Result<StepOutput, StepError> {
+///         // Use your actor client/handle here to place the order
+///         Ok(StepOutput::Completed {
+///             output: Vec::new(),
+///             compensation_data: Vec::new(),
+///         })
+///     }
+///
+///     fn compensate_step(
+///         &mut self,
+///         _ctx: &SagaContext,
+///         _data: &[u8],
+///     ) -> Result<CompensationOutput, CompensationError> {
 ///         // Cancel the order and return Completed or Accepted
+///         Ok(CompensationOutput::Completed)
 ///     }
 /// }
 /// ```
