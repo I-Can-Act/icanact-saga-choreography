@@ -10,6 +10,9 @@ load, Linux/Windows or external-service certification.
 1. Attach a durable resolver with
    `SagaChoreographyBus::attach_durable_terminal_resolver_for_contract` and a persistent
    `TerminalResolverJournal`, one journal per saga type. Attachment holds recovery output.
+   Attaching a journal instance that another saga type on this bus uses is refused. Separate
+   LMDB handles opened on the same path are not detected, so give each type its own path:
+   sharing one blocks both resolvers from attaching after a crash.
 2. Open participant stores and restore projections before binding ingress.
    With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call
    `durability::collect_startup_recovery_events_for_saga_type` for the startup events to
@@ -220,9 +223,9 @@ application's responsibility.
 
 ## Capacity and maintenance
 
-- Participant LMDB journal/dedupe maps use `SAGA_LMDB_MAP_SIZE_BYTES` (default 1 GiB).
-  Resolver LMDB uses `LmdbTerminalResolverJournal::open_with_map_size(path, bytes)`;
-  `open` defaults to 256 MiB. Choose capacity at startup, monitor retained usage, and
+- Participant LMDB journal/dedupe maps use `SAGA_LMDB_MAP_SIZE_BYTES` (default 1 GiB),
+  as does `LmdbTerminalResolverJournal::open`. `open_with_map_size(path, bytes)` overrides
+  it; every handle open on one path must use the same size. Choose capacity at startup, monitor retained usage, and
   follow backend/backup procedures for resizing; there is no implied live-resize API.
 - LMDB environments are path-keyed within the process. Crate-owned participant
   journal/dedupe and resolver-journal handles for the same path share one environment

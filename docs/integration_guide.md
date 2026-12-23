@@ -168,10 +168,11 @@ let _resolver =
         resolver_journal,
     )?;
 
-// If you do not use strict workflow bind helpers, register steps explicitly:
-bus.register_bound_workflow_step("example_workflow", "step_a")?;
-bus.register_bound_workflow_step("example_workflow", "step_b")?;
-bus.register_bound_workflow_step("example_workflow", "step_c")?;
+// If you do not use the strict workflow bind helpers, bind each step explicitly.
+// Each forwarder sends the event to its participant and returns true only if accepted.
+bus.subscribe_workflow_step_fn("example_workflow", "step_a", forward_to_step_a)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_b", forward_to_step_b)?;
+bus.subscribe_workflow_step_fn("example_workflow", "step_c", forward_to_step_c)?;
 bus.activate_terminal_resolver_recovery_for_contract::<ExampleWorkflowContract>()?;
 ```
 
@@ -181,10 +182,11 @@ For actors implementing `HasSagaWorkflowParticipants`, prefer:
 - `bind_sync_workflow_participant_channel_lazy_strict(...)`
 - `bind_sync_workflow_participant_tell_strict(...)`
 
-These bind the subscriber path and auto-register workflow steps as bound. They do
+These bind the subscriber path and count as live coverage of their workflow steps. The
+plain `bind_*_participant_*` helpers only observe events and never cover a step. The strict helpers do
 not attach the bus to the actor's embedded support; the actor must do that itself
 (step 5 above) or ingress output cannot be republished.
-Do not register steps as bound unless a real participant is wired for that step; otherwise the saga can still stall after start.
+Do not subscribe a step unless a real participant is wired for it; otherwise the saga can still stall after start.
 Production restart recovery requires the durable resolver attachment above. The
 non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolated tests.
 Activate recovery only after strict participant binding is complete; attachment retains
@@ -317,9 +319,7 @@ let bus = world.bus();
 bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
 let _resolver =
     bus.attach_terminal_resolver_for_contract::<ExampleWorkflowContract>("testkit")?;
-bus.register_bound_workflow_step("example_workflow", "step_a")?;
-bus.register_bound_workflow_step("example_workflow", "step_b")?;
-bus.register_bound_workflow_step("example_workflow", "step_c")?;
+// Spawning binds the step named by the actor. Spawn one participant for every step.
 let actor = world.spawn_sync_participant(MyActor::default(), MyCmd::SagaEvent);
 
 let ctx = DeterministicContextBuilder::default()

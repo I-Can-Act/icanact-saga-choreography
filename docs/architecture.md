@@ -121,8 +121,8 @@ sequenceDiagram
    step identity, forward execution, compensation, and dependencies.
 5. Add a saga event variant to the actor command enum and route it through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)`.
 6. On startup, register the workflow contract and attach one durable terminal resolver journal per saga type.
-7. Bind participants and register bound steps:
-   use strict workflow bind helpers for `HasSagaWorkflowParticipants`, otherwise register steps explicitly.
+7. Bind a participant to every step:
+   use strict workflow bind helpers for `HasSagaWorkflowParticipants`, otherwise `subscribe_workflow_step_fn`.
 8. Activate terminal-resolver recovery for each contract after all participant bindings are live.
 9. Start sagas by publishing `SagaStarted` with context step name exactly equal to contract `first_step`.
 10. Run recovery/reconciliation on startup via your durability layer and expose stats/admin commands.
