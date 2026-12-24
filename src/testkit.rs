@@ -291,7 +291,7 @@ impl SagaTestWorld {
         &self,
         policy: TerminalPolicy,
         responder: &'static str,
-    ) -> Result<FirehoseSubscription, SagaBusSetupError> {
+    ) -> Result<(), SagaBusSetupError> {
         self.ensure_capture_saga_type(policy.saga_type());
         self.bus.attach_terminal_resolver(policy, responder)
     }
