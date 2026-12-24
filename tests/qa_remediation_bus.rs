@@ -387,10 +387,13 @@ impl SyncActor for ParkedActor {
 }
 
 struct Parked {
+    // Drop `release` before `bus` so disconnecting the channel unblocks every
+    // queued `ParkedActor::handle_channel` call on the shared sync worker pool
+    // before `BusInner::drop` waits for `TerminalResolverActor` shutdown.
+    release: mpsc::Sender<()>,
     bus: SagaChoreographyBus,
     seen: Seen,
     journal: Arc<InMemoryTerminalResolverJournal>,
-    release: mpsc::Sender<()>,
     _handle: local_sync::ActorHandle,
 }
 
