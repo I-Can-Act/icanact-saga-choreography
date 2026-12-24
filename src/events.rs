@@ -232,9 +232,6 @@ impl SagaChoreographyEvent {
         }
     }
 
-    /// Returns a static string identifier for this event type.
-    ///
-    /// @return A `&'static str` representing the event type name (e.g., "saga_started", "step_completed").
     /// The run outcome a terminal event announces; `None` for any other event.
     pub(crate) fn terminal_kind(&self) -> Option<ParticipantTerminalKind> {
         match self {
@@ -249,6 +246,9 @@ impl SagaChoreographyEvent {
         self.terminal_kind().is_some()
     }
 
+    /// Returns a static string identifier for this event type.
+    ///
+    /// @return A `&'static str` representing the event type name (e.g., "saga_started", "step_completed").
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::SagaStarted { .. } => "saga_started",
@@ -479,6 +479,18 @@ pub enum ParticipantEvent {
     /// execution evidence: a history of only these rows is idle.
     ParticipantDependencyCompletedRecorded {
         context: SagaContext,
+        recorded_at_millis: u64,
+    },
+    /// Typed recovery evidence when forward outcome persistence failed after a
+    /// declared external effect was dispatched. Preserves `effect` and `receipt`
+    /// for operator reconciliation without authorizing automatic replay. Appended tag 17.
+    ParticipantEffectReconciliationEvidence {
+        context: SagaContext,
+        output: Vec<u8>,
+        compensation_data: Vec<u8>,
+        effect: Option<Box<str>>,
+        receipt: Option<Box<str>>,
+        reason: Box<str>,
         recorded_at_millis: u64,
     },
 }

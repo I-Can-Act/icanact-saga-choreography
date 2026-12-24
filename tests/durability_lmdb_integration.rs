@@ -355,7 +355,7 @@ fn prune_saga_removes_lmdb_journal_and_dedupe_state() {
     assert!(
         actor
             .saga
-            .store
+            .store()
             .read(saga_a)
             .expect("read pruned saga should succeed")
             .is_empty(),
@@ -364,19 +364,23 @@ fn prune_saga_removes_lmdb_journal_and_dedupe_state() {
     assert_eq!(
         actor
             .saga
-            .store
+            .store()
             .list_sagas()
             .expect("list after prune should succeed"),
         vec![saga_b],
         "terminal cleanup must remove only the pruned saga index"
     );
     assert!(
-        actor.saga.store.check_and_mark(saga_a, "started").is_err(),
+        actor
+            .saga
+            .store()
+            .check_and_mark(saga_a, "started")
+            .is_err(),
         "pruned run cannot retain a dedupe namespace"
     );
     actor
         .saga
-        .store
+        .store()
         .append(
             saga_a,
             ParticipantEvent::StepExecutionStarted {
@@ -386,7 +390,11 @@ fn prune_saga_removes_lmdb_journal_and_dedupe_state() {
         )
         .unwrap();
     assert!(
-        actor.saga.store.check_and_mark(saga_a, "started").unwrap(),
+        actor
+            .saga
+            .store()
+            .check_and_mark(saga_a, "started")
+            .unwrap(),
         "explicit reuse after administrative prune must not retain old dedupe rows"
     );
 }
@@ -503,7 +511,7 @@ fn lmdb_journal_rejects_unversioned_persisted_rows() {
     let err = LmdbParticipantStore::open(&journal_path, "test_participant")
         .expect_err("unversioned persisted rows must fail closed before decoding");
     assert!(
-        err.to_string().contains("required=3"),
+        err.to_string().contains("required=4"),
         "unexpected schema error: {err}"
     );
 }
@@ -596,7 +604,7 @@ mod workflow_reopen {
             icanact_saga_choreography::EffectDispatchOutcome,
             icanact_saga_choreography::EffectDispatchError,
         > {
-            let rows = actor.saga.store.read(request.context.saga_id).unwrap();
+            let rows = actor.saga.store().read(request.context.saga_id).unwrap();
             assert!(
                 rows.iter().any(|row| matches!(&row.event,
                 ParticipantEvent::StepExecutionCompleted { output, compensation_data, .. }
@@ -742,10 +750,10 @@ mod workflow_reopen {
         }
         assert_eq!(reopened.pay_calls, 0, "recovery must never re-run the step");
         assert!(matches!(
-            reopened.saga.saga_states.get(&run.saga_id),
+            reopened.saga.saga_state(run.saga_id),
             Some(icanact_saga_choreography::SagaStateEntry::Completed(_))
         ));
-        assert!(reopened.saga.dependency_fired.contains(&run.saga_id));
+        assert!(reopened.saga.has_dependency_fired(run.saga_id));
 
         // A re-delivered start (new trace) still cannot repeat the effect.
         let mut retry = run.clone();
@@ -909,7 +917,7 @@ mod workflow_reopen {
             reopened.saga.take_startup_recovery_events().is_empty(),
             "restart must not auto-resolve quarantined work"
         );
-        let entries = reopened.saga.store.read(run.saga_id).expect("read");
+        let entries = reopened.saga.store().read(run.saga_id).expect("read");
         // A plain completion's single proof append retains the compensation bytes.
         assert!(entries.iter().any(|e| matches!(
             &e.event,
@@ -932,7 +940,7 @@ mod workflow_reopen {
         assert!(
             reopened
                 .saga
-                .store
+                .store()
                 .read(run.saga_id)
                 .unwrap()
                 .iter()
@@ -972,7 +980,7 @@ mod workflow_reopen {
             assert_eq!(env.info().last_txn_id - before, 3);
         }
         let reopened = Actor::open(temp.path());
-        let rows = reopened.saga.store.read(run.saga_id).unwrap();
+        let rows = reopened.saga.store().read(run.saga_id).unwrap();
         let raw = rows
             .iter()
             .position(|row| matches!(row.event, ParticipantEvent::StepExecutionCompleted { .. }))
@@ -1005,7 +1013,7 @@ mod workflow_reopen {
             );
         }
         let reopened = Actor::open(temp.path());
-        let rows = reopened.saga.store.read(run.saga_id).expect("read");
+        let rows = reopened.saga.store().read(run.saga_id).expect("read");
         assert!(
             !rows
                 .iter()
@@ -1044,7 +1052,7 @@ mod workflow_reopen {
             "{resent:?}"
         );
         assert_eq!(reopened.comp_calls, 0, "startup must not undo again");
-        let rows = reopened.saga.store.read(run.saga_id).expect("read");
+        let rows = reopened.saga.store().read(run.saga_id).expect("read");
         let count = |kind: &str| {
             rows.iter()
                 .filter(|e| format!("{:?}", e.event).starts_with(kind))
@@ -1438,13 +1446,13 @@ fn open_lmdb_participant_support_for_saga_types(
         .iter()
         .map(|kind| (participant_key, *kind))
         .collect();
-    support.startup_recovery_events =
+    let events =
         icanact_saga_choreography::durability::collect_startup_recovery_events_for_participants(
             &mut support,
             &registrations,
         )
         .map_err(|err| format!("{err:?}"))?;
-    Ok(support)
+    Ok(support.with_startup_recovery_events(events))
 }
 
 #[cfg(feature = "lmdb")]
@@ -1633,7 +1641,11 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
             compensation.clone(),
         )
         .unwrap();
-        let old = actor.saga.accepted_workflow_steps[&step.saga_id].deadline_at_millis;
+        let old = actor
+            .saga
+            .accepted_step(step.saga_id)
+            .unwrap()
+            .deadline_at_millis;
         forward_deadline = old + 30_000;
         let heartbeat = record_accepted_workflow_step_progress(
             &mut actor,
@@ -1647,7 +1659,7 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
         );
         actor
             .saga
-            .store
+            .store()
             .append_batch(
                 undo.saga_id,
                 vec![
@@ -1699,7 +1711,7 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
         for (context, execution, is_compensation) in
             [(&step, &forward_id, false), (&undo, &undo_id, true)]
         {
-            let rows = actor.saga.store.read(context.saga_id).unwrap();
+            let rows = actor.saga.store().read(context.saga_id).unwrap();
             assert_eq!(
                 rows.iter()
                     .filter(|row| matches!(
@@ -1728,11 +1740,11 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
             .iter()
             .any(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
     );
-    let forward = &support.accepted_workflow_steps[&step.saga_id];
+    let forward = support.accepted_step(step.saga_id).unwrap();
     assert_eq!(forward.deadline_at_millis, forward_deadline);
     assert_eq!(forward.saga_input, payload);
     assert_eq!(forward.compensation_data, compensation);
-    let recovered_undo = &support.accepted_workflow_compensations[&undo.saga_id];
+    let recovered_undo = support.accepted_compensation(undo.saga_id).unwrap();
     assert_eq!(recovered_undo.deadline_at_millis, undo_deadline);
     assert_eq!(recovered_undo.hard_deadline_at_millis, now + 180_000);
     assert_eq!(recovered_undo.saga_input, payload);

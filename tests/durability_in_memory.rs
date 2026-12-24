@@ -205,7 +205,7 @@ fn stale_accepted_timeout_cannot_resolve_a_new_run_with_the_same_execution_id() 
         ),
     );
     assert!(
-        actor.saga.accepted_workflow_steps.contains_key(&c.saga_id),
+        actor.saga.has_accepted_workflow_step(c.saga_id),
         "stale timeout must not remove the later run's accepted owner"
     );
 }
@@ -394,11 +394,12 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
 
     let mut support = SagaParticipantSupport::new(journal.clone());
     recover_accepted_workflow_steps_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
-    assert!(
-        support.accepted_workflow_steps.is_empty(),
+    assert_eq!(
+        support.accepted_workflow_step_count(),
+        0,
         "old accepted metadata hydrated into the current run"
     );
-    assert!(support.saga_states.is_empty());
+    assert_eq!(support.saga_state_count(), 0);
 }
 
 #[test]
@@ -417,8 +418,8 @@ fn recovery_skips_resolved_run_but_durable_fence_survives() {
     recover_accepted_workflow_steps_for_saga_type(&mut support, "pay", "wf_pay").unwrap();
     // Startup scans only unresolved runs, so resolved fences stay in storage,
     // not in an eagerly warmed (bounded) cache.
-    assert!(support.terminal_sagas.is_empty());
-    assert!(support.saga_run_started_at.is_empty());
+    assert_eq!(support.terminal_latched_count(), 0);
+    assert_eq!(support.run_started_at_count(), 0);
     let actor = Actor {
         saga: support,
         comp_calls: 0,
@@ -457,7 +458,7 @@ fn restart_never_auto_resolves_quarantined_accepted_work() {
     );
     let mut support = SagaParticipantSupport::new(journal.clone());
     recover_accepted_workflow_steps_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
-    assert!(support.accepted_workflow_steps.is_empty());
+    assert_eq!(support.accepted_workflow_step_count(), 0);
     assert_eq!(journal.read(id).unwrap().len(), before, "evidence mutated");
 }
 
@@ -499,14 +500,15 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     );
     // The request was already dedupe-marked before the crash.
     let probe = Actor::new(&journal);
-    let key = probe.run_dedupe_key(
-        &request_ctx,
-        &format!(
-            "{}:{}:compensation_requested:{}:ship",
-            request_ctx.trace_id, request_ctx.saga_started_at_millis, request_ctx.step_name
-        ),
+    let key = format!(
+        "{}:{}:compensation_requested:{}:ship",
+        request_ctx.trace_id, request_ctx.saga_started_at_millis, request_ctx.step_name
     );
-    journal.mark_processed(id, &key).unwrap();
+    probe
+        .saga
+        .store()
+        .check_and_mark_for_run(&request_ctx, &key)
+        .unwrap();
 
     let events = collect_startup_recovery_events_for_saga_type(&journal, "pay", "wf_pay").unwrap();
     let [

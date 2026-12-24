@@ -7,33 +7,106 @@ pub mod markers {
 // State types
 pub struct Idle;
 pub struct Triggered {
-    pub triggered_at_millis: u64,
-    pub triggering_event: Box<str>,
+    pub(crate) triggered_at_millis: u64,
+    pub(crate) triggering_event: Box<str>,
 }
+impl Triggered {
+    pub fn triggered_at_millis(&self) -> u64 {
+        self.triggered_at_millis
+    }
+
+    pub fn triggering_event(&self) -> &str {
+        &self.triggering_event
+    }
+}
+
 pub struct Executing {
-    pub started_at_millis: u64,
-    pub attempt: u32,
+    pub(crate) started_at_millis: u64,
+    pub(crate) attempt: u32,
 }
+impl Executing {
+    pub fn started_at_millis(&self) -> u64 {
+        self.started_at_millis
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
 pub struct Completed {
-    pub completed_at_millis: u64,
-    pub output: Vec<u8>,
-    pub compensation_data: Vec<u8>,
+    pub(crate) completed_at_millis: u64,
+    pub(crate) output: Vec<u8>,
+    pub(crate) compensation_data: Vec<u8>,
 }
+impl Completed {
+    pub fn completed_at_millis(&self) -> u64 {
+        self.completed_at_millis
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    pub fn compensation_data(&self) -> &[u8] {
+        &self.compensation_data
+    }
+}
+
 pub struct Failed {
-    pub failed_at_millis: u64,
-    pub error: Box<str>,
-    pub requires_compensation: bool,
+    pub(crate) failed_at_millis: u64,
+    pub(crate) error: Box<str>,
+    pub(crate) requires_compensation: bool,
 }
+impl Failed {
+    pub fn failed_at_millis(&self) -> u64 {
+        self.failed_at_millis
+    }
+
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    pub fn requires_compensation(&self) -> bool {
+        self.requires_compensation
+    }
+}
+
 pub struct Compensating {
-    pub started_at_millis: u64,
-    pub attempt: u32,
+    pub(crate) started_at_millis: u64,
+    pub(crate) attempt: u32,
 }
+impl Compensating {
+    pub fn started_at_millis(&self) -> u64 {
+        self.started_at_millis
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
 pub struct Compensated {
-    pub completed_at_millis: u64,
+    pub(crate) completed_at_millis: u64,
 }
+impl Compensated {
+    pub fn completed_at_millis(&self) -> u64 {
+        self.completed_at_millis
+    }
+}
+
 pub struct Quarantined {
-    pub quarantined_at_millis: u64,
-    pub reason: Box<str>,
+    pub(crate) quarantined_at_millis: u64,
+    pub(crate) reason: Box<str>,
+}
+impl Quarantined {
+    pub fn quarantined_at_millis(&self) -> u64 {
+        self.quarantined_at_millis
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 impl markers::StepState for Idle {}
@@ -45,26 +118,73 @@ impl markers::StepState for Compensating {}
 impl markers::StepState for Compensated {}
 impl markers::StepState for Quarantined {}
 
-use super::ParticipantEvent;
-
-/// Timestamped event for journal
-pub struct TimestampedEvent {
-    pub recorded_at_millis: u64,
-    pub event: ParticipantEvent,
-}
-
 /// State container with typestate
 pub struct SagaParticipantState<S: markers::StepState> {
-    pub saga_id: super::SagaId,
-    pub saga_type: Box<str>,
-    pub step_name: Box<str>,
-    pub correlation_id: u64,
-    pub trace_id: u64,
-    pub initiator_peer_id: super::PeerId,
-    pub saga_started_at_millis: u64,
-    pub last_updated_at_millis: u64,
-    pub state: S,
-    pub events: Vec<TimestampedEvent>,
+    pub(crate) saga_id: super::SagaId,
+    pub(crate) saga_type: Box<str>,
+    pub(crate) step_name: Box<str>,
+    pub(crate) correlation_id: u64,
+    pub(crate) trace_id: u64,
+    pub(crate) initiator_peer_id: super::PeerId,
+    pub(crate) saga_started_at_millis: u64,
+    pub(crate) last_updated_at_millis: u64,
+    pub(crate) state: S,
+}
+
+impl<S: markers::StepState> SagaParticipantState<S> {
+    pub fn saga_id(&self) -> super::SagaId {
+        self.saga_id
+    }
+
+    pub fn saga_type(&self) -> &str {
+        &self.saga_type
+    }
+
+    pub fn step_name(&self) -> &str {
+        &self.step_name
+    }
+
+    pub fn correlation_id(&self) -> u64 {
+        self.correlation_id
+    }
+
+    pub fn trace_id(&self) -> u64 {
+        self.trace_id
+    }
+
+    pub fn initiator_peer_id(&self) -> super::PeerId {
+        self.initiator_peer_id
+    }
+
+    pub fn saga_started_at_millis(&self) -> u64 {
+        self.saga_started_at_millis
+    }
+
+    pub fn last_updated_at_millis(&self) -> u64 {
+        self.last_updated_at_millis
+    }
+
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    fn transition<T: markers::StepState>(
+        self,
+        state: T,
+        now_millis: u64,
+    ) -> SagaParticipantState<T> {
+        SagaParticipantState {
+            saga_id: self.saga_id,
+            saga_type: self.saga_type,
+            step_name: self.step_name,
+            correlation_id: self.correlation_id,
+            trace_id: self.trace_id,
+            initiator_peer_id: self.initiator_peer_id,
+            saga_started_at_millis: self.saga_started_at_millis,
+            last_updated_at_millis: now_millis,
+            state,
+        }
+    }
 }
 
 impl SagaParticipantState<Idle> {
@@ -87,7 +207,6 @@ impl SagaParticipantState<Idle> {
             saga_started_at_millis,
             last_updated_at_millis: saga_started_at_millis,
             state: Idle,
-            events: Vec::new(),
         }
     }
 
@@ -96,61 +215,65 @@ impl SagaParticipantState<Idle> {
         triggering_event: &str,
         now_millis: u64,
     ) -> SagaParticipantState<Triggered> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Triggered {
+        self.transition(
+            Triggered {
                 triggered_at_millis: now_millis,
                 triggering_event: triggering_event.into(),
             },
-            events: self.events,
-        }
+            now_millis,
+        )
+    }
+
+    pub fn quarantine(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        self.transition(
+            Quarantined {
+                quarantined_at_millis: now_millis,
+                reason,
+            },
+            now_millis,
+        )
     }
 }
 
 impl SagaParticipantState<Triggered> {
     pub fn start_execution(self, now_millis: u64) -> SagaParticipantState<Executing> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Executing {
+        self.transition(
+            Executing {
                 started_at_millis: now_millis,
                 attempt: 1,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
+    }
+
+    pub fn quarantine(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        self.transition(
+            Quarantined {
+                quarantined_at_millis: now_millis,
+                reason,
+            },
+            now_millis,
+        )
     }
 }
 
 impl SagaParticipantState<Executing> {
     pub fn start_compensation(self, now_millis: u64) -> SagaParticipantState<Compensating> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Compensating {
+        self.transition(
+            Compensating {
                 started_at_millis: now_millis,
                 attempt: 1,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 
     pub fn complete(
@@ -159,22 +282,14 @@ impl SagaParticipantState<Executing> {
         compensation_data: Vec<u8>,
         now_millis: u64,
     ) -> SagaParticipantState<Completed> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Completed {
+        self.transition(
+            Completed {
                 completed_at_millis: now_millis,
                 output,
                 compensation_data,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 
     pub fn fail(
@@ -183,22 +298,14 @@ impl SagaParticipantState<Executing> {
         requires_compensation: bool,
         now_millis: u64,
     ) -> SagaParticipantState<Failed> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Failed {
+        self.transition(
+            Failed {
                 failed_at_millis: now_millis,
                 error,
                 requires_compensation,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 
     pub fn quarantine(
@@ -206,60 +313,66 @@ impl SagaParticipantState<Executing> {
         reason: Box<str>,
         now_millis: u64,
     ) -> SagaParticipantState<Quarantined> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Quarantined {
+        self.transition(
+            Quarantined {
                 quarantined_at_millis: now_millis,
                 reason,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 }
 
 impl SagaParticipantState<Completed> {
     pub fn start_compensation(self, now_millis: u64) -> SagaParticipantState<Compensating> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Compensating {
+        self.transition(
+            Compensating {
                 started_at_millis: now_millis,
                 attempt: 1,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
+    }
+
+    pub fn quarantine(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        self.transition(
+            Quarantined {
+                quarantined_at_millis: now_millis,
+                reason,
+            },
+            now_millis,
+        )
+    }
+}
+
+impl SagaParticipantState<Failed> {
+    pub fn quarantine(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        self.transition(
+            Quarantined {
+                quarantined_at_millis: now_millis,
+                reason,
+            },
+            now_millis,
+        )
     }
 }
 
 impl SagaParticipantState<Compensating> {
     pub fn complete_compensation(self, now_millis: u64) -> SagaParticipantState<Compensated> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Compensated {
+        self.transition(
+            Compensated {
                 completed_at_millis: now_millis,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 
     pub fn fail(
@@ -268,22 +381,14 @@ impl SagaParticipantState<Compensating> {
         requires_compensation: bool,
         now_millis: u64,
     ) -> SagaParticipantState<Failed> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Failed {
+        self.transition(
+            Failed {
                 failed_at_millis: now_millis,
                 error,
                 requires_compensation,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
     }
 
     pub fn quarantine(
@@ -291,21 +396,29 @@ impl SagaParticipantState<Compensating> {
         reason: Box<str>,
         now_millis: u64,
     ) -> SagaParticipantState<Quarantined> {
-        SagaParticipantState {
-            saga_id: self.saga_id,
-            saga_type: self.saga_type,
-            step_name: self.step_name,
-            correlation_id: self.correlation_id,
-            trace_id: self.trace_id,
-            initiator_peer_id: self.initiator_peer_id,
-            saga_started_at_millis: self.saga_started_at_millis,
-            last_updated_at_millis: now_millis,
-            state: Quarantined {
+        self.transition(
+            Quarantined {
                 quarantined_at_millis: now_millis,
                 reason,
             },
-            events: self.events,
-        }
+            now_millis,
+        )
+    }
+}
+
+impl SagaParticipantState<Compensated> {
+    pub fn quarantine(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        self.transition(
+            Quarantined {
+                quarantined_at_millis: now_millis,
+                reason,
+            },
+            now_millis,
+        )
     }
 }
 
@@ -335,6 +448,32 @@ impl SagaStateEntry {
         }
     }
 
+    pub fn saga_type(&self) -> &str {
+        match self {
+            Self::Idle(s) => &s.saga_type,
+            Self::Triggered(s) => &s.saga_type,
+            Self::Executing(s) => &s.saga_type,
+            Self::Completed(s) => &s.saga_type,
+            Self::Failed(s) => &s.saga_type,
+            Self::Compensating(s) => &s.saga_type,
+            Self::Compensated(s) => &s.saga_type,
+            Self::Quarantined(s) => &s.saga_type,
+        }
+    }
+
+    pub fn saga_started_at_millis(&self) -> u64 {
+        match self {
+            Self::Idle(s) => s.saga_started_at_millis,
+            Self::Triggered(s) => s.saga_started_at_millis,
+            Self::Executing(s) => s.saga_started_at_millis,
+            Self::Completed(s) => s.saga_started_at_millis,
+            Self::Failed(s) => s.saga_started_at_millis,
+            Self::Compensating(s) => s.saga_started_at_millis,
+            Self::Compensated(s) => s.saga_started_at_millis,
+            Self::Quarantined(s) => s.saga_started_at_millis,
+        }
+    }
+
     pub fn last_updated_at_millis(&self) -> u64 {
         match self {
             Self::Idle(s) => s.last_updated_at_millis,
@@ -348,8 +487,33 @@ impl SagaStateEntry {
         }
     }
 
+    pub fn into_quarantined(
+        self,
+        reason: Box<str>,
+        now_millis: u64,
+    ) -> SagaParticipantState<Quarantined> {
+        match self {
+            Self::Idle(s) => s.quarantine(reason, now_millis),
+            Self::Triggered(s) => s.quarantine(reason, now_millis),
+            Self::Executing(s) => s.quarantine(reason, now_millis),
+            Self::Completed(s) => s.quarantine(reason, now_millis),
+            Self::Failed(s) => s.quarantine(reason, now_millis),
+            Self::Compensating(s) => s.quarantine(reason, now_millis),
+            Self::Compensated(s) => s.quarantine(reason, now_millis),
+            Self::Quarantined(mut s) => {
+                s.last_updated_at_millis = now_millis;
+                s.state = Quarantined {
+                    quarantined_at_millis: now_millis,
+                    reason,
+                };
+                s
+            }
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Compensated(_) | Self::Quarantined(_))
+            || matches!(self, Self::Failed(s) if !s.state.requires_compensation)
     }
 
     pub fn step_name(&self) -> &str {

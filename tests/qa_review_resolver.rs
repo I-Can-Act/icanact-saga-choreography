@@ -247,13 +247,33 @@ fn held_failure_absorbs_success_and_keeps_the_first_failure() {
     assert!(resolver.ingest(&failed(&ctx, "b", true)).is_empty());
     assert!(resolver.ingest(&failed(&ctx, "c", true)).is_empty());
     // z alone satisfies the success criteria, but the saga already failed.
+    // Secondary failure `c` had requires_compensation=true, so rollback
+    // compensates `c` under first failure `b` before emitting SagaFailed(b).
     let out = resolver.ingest(&completed(&ctx, "z", false));
     assert!(
         matches!(
             out.as_slice(),
-            [SagaChoreographyEvent::SagaFailed { failure: Some(f), .. }] if f.step_name.as_ref() == "b"
+            [SagaChoreographyEvent::CompensationRequested {
+                failed_step,
+                failure: f,
+                steps_to_compensate,
+                ..
+            }] if failed_step.as_ref() == "b"
+                && f.step_name.as_ref() == "b"
+                && steps_to_compensate.len() == 1
+                && steps_to_compensate[0].as_ref() == "c"
         ),
         "{out:?}"
+    );
+    let final_out = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted {
+        context: ctx.next_step("c".into()),
+    });
+    assert!(
+        matches!(
+            final_out.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { failure: Some(f), .. }] if f.step_name.as_ref() == "b"
+        ),
+        "{final_out:?}"
     );
 }
 

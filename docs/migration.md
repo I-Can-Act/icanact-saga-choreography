@@ -2,10 +2,10 @@
 
 Baseline: `583cd830fda8b4518a7aa7a6a6d7e8f654079a1f`. This change set is merged on
 `main` as `394a5e2` (PR #54), with the actor-resource-lifecycle follow-up `5af675f`
-(PR #55) covered in item 15 below. It is **not released**: the crate version in
-`Cargo.toml` remains `0.1.0` and the repository contains no publication step. Before
-any publication, choose a semver-appropriate version bump and complete release
-validation. Nothing in these notes authorizes publication or certifies production
+(PR #55) covered in item 15 below. The crate version in `Cargo.toml` is now bumped to
+`0.2.0` to reflect the remediated API and storage schema (see the 0.2.0 section below).
+The repository contains no automated publication step; complete release validation
+before publishing. Nothing in these notes authorizes publication or certifies production
 operation.
 
 ## Breaking changes
@@ -124,6 +124,42 @@ operation.
     mailbox and quarantined sagas that were already running. Handle `AdmissionRejected`
     from `publish_strict` and retry later; see the limits in
     [operations.md](operations.md).
+
+## 0.2.0 remediation (PB-01..PB-08)
+
+1. **Crate version bump:** `Cargo.toml` bumped from `0.1.0` to `0.2.0`.
+2. **Shared LMDB schema 4 (no automatic upgrade):** bumped from schema `3` to `4`.
+   Participant keys are now `{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:` and
+   multiple workflows can share one LMDB directory via
+   `LmdbTerminalResolverJournal::open_for_saga_type(path, saga_type)`
+   (`rt:{hex(saga_type)}:` prefix-disjoint from `"r:"`). `open()` defaults to
+   `SAGA_LMDB_MAP_SIZE_BYTES` (`1 GiB`) and reuses an already-open environment on the
+   same canonical path; conflicting explicit `open_with_map_size` calls or `map_size == 0`
+   fail closed. Drain in-flight sagas and open a fresh schema-4 directory; unversioned,
+   v1, v2, v3, and split layouts are refused without modification.
+3. **Appended archive tag 17 & reconciliation evidence:** appended
+   `ParticipantEvent::ParticipantEffectReconciliationEvidence` (tag `17`; tags `0..=16`
+   unchanged) and `ParticipantRunEvidence::{reconciliation_effect, reconciliation_receipt}`
+   to retain declared `effect` and `receipt` when tag-15
+   `ParticipantForwardOutcomeRecorded` persistence fails after `dispatch_effect` succeeded.
+4. **Encapsulation & narrowed visibility:** encapsulated fields on
+   `SagaParticipantSupport`, `SagaParticipantState` / typestate structs (dead
+   `TimestampedEvent` removed), and `TerminalPolicy` (construct with
+   `TerminalPolicy::new` / `try_new` and read via getters). Narrowed
+   `complete_terminal_reply_for_run`, `reject_terminal_reply_for_run`,
+   `publish_to_saga_type`, and `handle_*_saga_event_with_emit` to `pub(crate)`.
+5. **Typed `thiserror` errors:** added `SagaContractError`, `SagaBusSetupError`,
+   `SagaBindError`, and `SagaSupportPublishError`; implemented `Display` /
+   `std::error::Error` on `SagaBusPublishError`, `AcceptedStepError`,
+   `AcceptedStepPolicyError`, `StepError`, `CompensationError`, and
+   `RecoveryCollectionError`; removed dead
+   `SagaBusPublishError::TerminalEscalationPartialDelivery`. Invalid `saga_type` topics
+   (must be `1..=100` ASCII bytes, no whitespace/control chars) return typed `Err(...)`
+   instead of panicking.
+6. **Additive async workflow & ergonomics APIs:** added `AsyncSagaWorkflowParticipant`,
+   `HasAsyncSagaWorkflowParticipants`, `bind_async_workflow_participant_*_strict`,
+   `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
+   `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.
 
 ## Drain before upgrading from baseline
 

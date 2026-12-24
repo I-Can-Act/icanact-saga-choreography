@@ -22,8 +22,8 @@ use icanact_saga_choreography::{
     EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore, ParticipantEvent,
     ParticipantStore, ParticipantTerminalKind, PeerId, SagaBoxFuture, SagaChoreographyEvent,
     SagaContext, SagaFailureDetails, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
-    StepError, StepExecutionId, StepOutput, handle_async_saga_event_with_emit,
-    handle_saga_event_with_emit,
+    StepError, StepExecutionId, StepOutput, apply_async_participant_saga_ingress_with_hooks,
+    apply_sync_participant_saga_ingress_with_hooks,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -315,11 +315,23 @@ fn drive(
 ) -> Vec<SagaChoreographyEvent> {
     let mut out = Vec::new();
     match mode {
-        Mode::Sync => handle_saga_event_with_emit(actor, event, |e| out.push(e)),
+        Mode::Sync => {
+            apply_sync_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            );
+        }
         Mode::Async => {
-            let mut fut = std::pin::pin!(handle_async_saga_event_with_emit(actor, event, |e| {
-                out.push(e)
-            }));
+            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -467,10 +479,10 @@ fn saga_failed_evidence_read_failure_fails_closed_visibly() {
     for mode in MODES {
         let world = World::new();
         world.seed(vec![]);
-        // Read 1 is admission; read 2 is the evidence load.
+        // Single unified read covers both admission and evidence load.
         world
             .journal
-            .fail_once(JournalOp::Read, FaultTrigger::NthCall(2));
+            .fail_once(JournalOp::Read, FaultTrigger::NthCall(1));
         let mut actor = world.actor();
         let out = drive(mode, &mut actor, saga_failed());
         assert!(has_quarantine(&out), "{mode:?}: unreadable evidence");
@@ -639,11 +651,11 @@ fn undo_request_recovery_survives_read_failure_by_quarantining() {
         let world = World::new();
         let mut first = world.actor();
         drive(mode, &mut first, start());
-        // Cold actor reads: admission, then the evidence load.
+        // Cold actor performs a single unified read for admission + evidence load.
         let base = world.journal.call_count(JournalOp::Read);
         world
             .journal
-            .fail_once(JournalOp::Read, FaultTrigger::NthCall(base + 2));
+            .fail_once(JournalOp::Read, FaultTrigger::NthCall(base + 1));
         let mut cold = world.actor();
         let out = drive(mode, &mut cold, comp_request("b"));
         assert_eq!(world.undos(), 0, "{mode:?}");

@@ -38,10 +38,10 @@ pub struct AcceptedStepPolicy {
 
 impl AcceptedStepPolicy {
     pub fn validate(&self) -> Result<(), AcceptedStepPolicyError> {
-        if self.idle_timeout.is_zero() {
+        if self.idle_timeout < Duration::from_millis(1) {
             return Err(AcceptedStepPolicyError::ZeroIdleTimeout);
         }
-        if self.hard_timeout.is_zero() {
+        if self.hard_timeout < Duration::from_millis(1) {
             return Err(AcceptedStepPolicyError::ZeroHardTimeout);
         }
         if self.idle_timeout > self.hard_timeout {
@@ -54,10 +54,15 @@ impl AcceptedStepPolicy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepPolicyError {
+    #[error("accepted step idle timeout must be at least 1ms")]
     ZeroIdleTimeout,
+    #[error("accepted step hard timeout must be at least 1ms")]
     ZeroHardTimeout,
+    #[error(
+        "accepted step idle timeout ({idle_timeout:?}) exceeds hard timeout ({hard_timeout:?})"
+    )]
     IdleTimeoutExceedsHardTimeout {
         idle_timeout: Duration,
         hard_timeout: Duration,
@@ -78,38 +83,49 @@ pub struct AcceptedStepFailure {
     pub requires_compensation: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepError {
+    #[error("step execution {execution_id} for saga {saga_id} is already accepted")]
     AlreadyAccepted {
         saga_id: super::SagaId,
         execution_id: StepExecutionId,
     },
+    #[error("step execution {execution_id} for saga {saga_id} was not found")]
     NotFound {
         saga_id: super::SagaId,
         execution_id: StepExecutionId,
     },
+    #[error("execution id mismatch for saga {saga_id}: expected {expected}, actual {actual}")]
     ExecutionIdMismatch {
         saga_id: super::SagaId,
         expected: StepExecutionId,
         actual: StepExecutionId,
     },
+    #[error(
+        "workflow participant not found for saga {saga_id} (type `{saga_type}`, step `{step_name}`)"
+    )]
     WorkflowNotFound {
         saga_id: super::SagaId,
         saga_type: Box<str>,
         step_name: Box<str>,
     },
+    #[error("step execution {execution_id} for saga {saga_id} is already resolved")]
     AlreadyResolved {
         saga_id: super::SagaId,
         execution_id: StepExecutionId,
     },
+    #[error("step execution {execution_id} for saga {saga_id} is already terminal")]
     AlreadyTerminal {
         saga_id: super::SagaId,
         execution_id: StepExecutionId,
     },
+    #[error("invalid policy for step execution {execution_id}: {source}")]
     InvalidPolicy {
         execution_id: StepExecutionId,
+        #[source]
         source: AcceptedStepPolicyError,
     },
+    #[error("durability error for step execution {execution_id} in saga {saga_id}: {error}")]
     Durability {
         saga_id: super::SagaId,
         execution_id: StepExecutionId,
@@ -229,14 +245,16 @@ pub struct AcceptedCompensationFailure {
 }
 
 /// Error from step execution
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StepError {
     /// Permanent error - fail saga without compensation
+    #[error("terminal step error: {reason}")]
     Terminal {
         /// Error description
         reason: Box<str>,
     },
     /// Error that requires compensation
+    #[error("step error requiring compensation: {reason}")]
     RequireCompensation {
         /// Error description
         reason: Box<str>,
@@ -251,14 +269,16 @@ impl StepError {
 }
 
 /// Error from compensation execution
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompensationError {
     /// Ambiguous state - compensation may or may not have applied
+    #[error("ambiguous compensation error: {reason}")]
     Ambiguous {
         /// Error description
         reason: Box<str>,
     },
     /// Terminal failure - cannot compensate
+    #[error("terminal compensation error: {reason}")]
     Terminal {
         /// Error description
         reason: Box<str>,

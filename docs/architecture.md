@@ -10,7 +10,7 @@ The key idea is simple: actors already represent service boundaries, so saga par
 
 - Each saga participant is a normal actor that handles business messages plus saga events.
 - Participants communicate through saga event bus events (`SagaChoreographyEvent`).
-- Each participant should embed one `SagaParticipantSupport<S>` field that owns local choreography state keyed by `SagaId`.
+- Each participant should embed one `SagaParticipantSupport<S>` field that owns local choreography state keyed by `(saga_type, SagaId)` (`SagaScopeKey`).
 - Each participant persists participant-local events to a journal and deduplicates incoming events.
 - Failure handling is compensation-driven, with quarantine for ambiguous compensation outcomes.
 - Startup is contract-gated: the bus requires workflow contract + terminal policy + bound participant steps before accepting `SagaStarted`.
@@ -57,12 +57,12 @@ flowchart LR
 | Identity and context | `SagaId`, `SagaContext` | Populate context at saga start and across steps |
 | State model | Typestate containers and transitions (`Idle`, `Executing`, `Completed`, etc.) plus `SagaParticipantSupport<S>` | Embed one `saga` field on the actor |
 | Events | `SagaChoreographyEvent`, `ParticipantEvent` | Publish/consume events for the saga type |
-| Execution contract | `SagaParticipant` trait | Implement `execute_step`, `compensate_step`, and dependencies |
+| Execution contract | `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant` traits | Implement `execute_step`, `compensate_step`, and dependencies |
 | Workflow contract | `SagaWorkflowContract`, `validate_workflow_contract`, `define_saga_workflow_contract!` | Declare stable saga graph (`first_step`, step dependencies, terminal criteria) |
 | Start gating | Saga bus enforces registered contract + terminal policy + bound steps before accepting `SagaStarted` | Ensure startup registers all required contracts/bindings |
 | State access contract | `HasSagaParticipantSupport` + blanket `SagaStateExt` | Expose the embedded `saga` field |
 | Persistence contract | `ParticipantStore` trait (events and dedupe markers), plus provided `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`) | Choose a provided backend or implement the trait for a custom store |
-| Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, strict workflow binding helpers (`bind_*_workflow_participant_*_strict`) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
+| Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, `apply_async_workflow_participant_saga_ingress`, strict workflow binding helpers (`bind_*_workflow_participant_*_strict`), `spawn_and_bind_*` (`handle_*_saga_event_with_emit` are `pub(crate)` internal protocol core) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
 | Observability | `tracing` events, participant/terminal hooks | Collect traces and export metrics from the hooks |
 | E2E test harness | `SagaTestWorld`, transcript capture, terminal waits | Spawn real actors and assert through actor refs, transcript, and shared stores |
 
@@ -142,10 +142,12 @@ sequenceDiagram
 - Dedupe store prevents duplicate processing for the same saga event.
 - For incoming events the framework builds an event key of
   `trace_id:saga_started_at_millis:event_type:step_name`, with `failed_step` appended
-  for compensation requests, and stores it run-scoped as
-  `run\u{1f}<saga_started_at_millis>\u{1f}<saga_type>\u{1f}<event key>` (see
-  `SagaStateExt::check_run_dedupe_strict`), so a later run of the same saga ID never
-  collides with an earlier run's markers.
+  for compensation requests, and stores it in run-scoped `ParticipantStore` dedupe keys
+  (`run\u{1f}<saga_started_at_millis>\u{1f}<saga_type>\u{1f}<event key>`), so a later run
+  of the same saga ID never collides with an earlier run's markers.
+- Shared LMDB schema **4** uses `(saga_id, saga_type, start)` participant keys and
+  supports multiple per-workflow `LmdbTerminalResolverJournal::open_for_saga_type`
+  handles in one LMDB directory; older schemas are refused fail-closed on open.
 - In this repository, in-memory implementations are available for tests/examples.
 - For production, use the provided LMDB/Heed backend (`LmdbParticipantStore`, feature
   `lmdb`) or implement `ParticipantStore` for another durable store.

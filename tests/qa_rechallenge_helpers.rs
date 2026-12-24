@@ -320,9 +320,23 @@ fn drive_with(
     mut sink: impl FnMut(SagaChoreographyEvent),
 ) {
     match mode {
-        Mode::Sync => handle_saga_event_with_emit(actor, event, &mut sink),
+        Mode::Sync => {
+            apply_sync_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| sink(e.clone()),
+            );
+        }
         Mode::Async => {
-            let mut fut = std::pin::pin!(handle_async_saga_event_with_emit(actor, event, sink));
+            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| sink(e.clone()),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }

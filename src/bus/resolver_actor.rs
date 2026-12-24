@@ -1,0 +1,667 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+use icanact_core::local::FirehoseSubscription;
+use icanact_core::local_sync::{self, SyncActor};
+
+use super::admission::{Fence, ResolverGate, RunPhase};
+use super::ingress::ResolverIngress;
+use super::{BusInner, ReleaseGuard, SagaChoreographyBus};
+use crate::{
+    SagaChoreographyEvent, SagaContext, SagaId, TERMINAL_RESOLVER_STEP, TerminalPolicy,
+    TerminalResolver,
+};
+
+pub(super) struct TerminalResolverRuntime {
+    pub(super) gate: Arc<ResolverGate>,
+    pub(super) subscription: FirehoseSubscription,
+    pub(super) resolver_ref: local_sync::SyncActorRef<TerminalResolverActor>,
+    pub(super) handle: Arc<Mutex<Option<local_sync::ActorHandle>>>,
+    pub(super) policy: TerminalPolicy,
+    pub(super) responder: String,
+}
+
+pub(super) fn shutdown_resolver_handle(handle: &Mutex<Option<local_sync::ActorHandle>>) {
+    let handle = handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ActivationSignal {
+    completed: AtomicBool,
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl ActivationSignal {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            completed: AtomicBool::new(false),
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn finish(&self, ok: bool) {
+        if ok {
+            self.completed.store(true, Ordering::Release);
+        }
+        *self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+
+    pub(super) fn wait(&self) -> bool {
+        let guard = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            self.wake
+                .wait_while(guard, |done| !*done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.completed.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ActivationAck(pub(super) Arc<ActivationSignal>);
+
+impl Drop for ActivationAck {
+    fn drop(&mut self) {
+        self.0.finish(false);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum TerminalResolverTell {
+    Ingest(Box<ResolverIngress>),
+    ActivateRecovery(Arc<ActivationAck>),
+    PollTimeouts,
+}
+
+impl icanact_core::TellAskTell for TerminalResolverTell {}
+
+pub(super) struct TerminalResolverActor {
+    pub(super) resolver: TerminalResolver,
+    pub(super) recovery_events: Vec<SagaChoreographyEvent>,
+    /// Resolver output computed before recovery activation; delivered once at
+    /// activation so watchdog and ingress recovery cannot precede binding.
+    pub(super) held_events: Vec<SagaChoreographyEvent>,
+    /// Incoming known-run quarantine replies held until activation. One per
+    /// represented quarantined run: bounded by admission capacity, no replay of
+    /// the input event or duplicate journal append merely to notify a waiter.
+    pub(super) held_quarantine_replies: HashMap<(SagaId, u64), SagaChoreographyEvent>,
+    pub(super) activated: bool,
+    pub(super) gate: Arc<ResolverGate>,
+    pub(super) bus: Weak<BusInner>,
+    pub(super) responder: Arc<str>,
+    pub(super) saga_type: Box<str>,
+    // Last, including the internal bus's subscriber resources, not just its gate.
+    pub(super) _release: ReleaseGuard,
+}
+
+/// Pending quarantine fences retried per watchdog tick (bounded, no spinning).
+const PENDING_FENCE_RETRIES_PER_TICK: usize = 8;
+
+impl TerminalResolverActor {
+    fn is_authoritative_resolver_output(event: &SagaChoreographyEvent) -> bool {
+        matches!(
+            event,
+            SagaChoreographyEvent::SagaCompleted { .. }
+                | SagaChoreographyEvent::SagaFailed { .. }
+                | SagaChoreographyEvent::SagaQuarantined { .. }
+                | SagaChoreographyEvent::CompensationRequested { .. }
+                | SagaChoreographyEvent::StepFailed { .. }
+        )
+    }
+
+    fn publish_terminal_events(&mut self, terminal_events: Vec<SagaChoreographyEvent>) {
+        if !self.activated {
+            self.held_events.extend(terminal_events);
+            return;
+        }
+        let Some(inner) = self.bus.upgrade() else {
+            return;
+        };
+        let bus = SagaChoreographyBus { inner };
+        for terminal_event in terminal_events {
+            let is_quarantine = matches!(
+                terminal_event,
+                SagaChoreographyEvent::SagaQuarantined { .. }
+            );
+            if !is_quarantine
+                && self.gate.phase(terminal_event.context()) == Some(RunPhase::Quarantined)
+            {
+                continue;
+            }
+            let authoritative = Self::is_authoritative_resolver_output(&terminal_event);
+            let mut prepersisted = false;
+            if authoritative && let Some(journal) = &self.gate.journal {
+                let skip_duplicate_quarantine =
+                    is_quarantine && self.gate.quarantine_durable(terminal_event.context());
+                if !skip_duplicate_quarantine {
+                    if let Err(error) = journal.append(terminal_event.clone()) {
+                        tracing::error!(
+                            target: "core::saga",
+                            event = "terminal_resolver_output_append_failed",
+                            saga_type = self.saga_type.as_ref(),
+                            saga_id = %terminal_event.context().saga_id,
+                            error = ?error
+                        );
+                        self.gate.mark_unpersisted(terminal_event.context());
+                        let quarantine = if is_quarantine {
+                            terminal_event
+                        } else {
+                            SagaChoreographyEvent::SagaQuarantined {
+                                context: terminal_event
+                                    .context()
+                                    .next_step(TERMINAL_RESOLVER_STEP.into()),
+                                reason: format!(
+                                    "terminal resolver output durability failed: {error}"
+                                )
+                                .into(),
+                                step: TERMINAL_RESOLVER_STEP.into(),
+                                participant_id: self.responder.as_ref().into(),
+                            }
+                        };
+                        self.fence_live(quarantine.context());
+                        let cross_run = self.resolver.ingest(&quarantine);
+                        let _ = bus.complete_terminal_reply_from_event(
+                            &quarantine,
+                            self.responder.as_ref(),
+                        );
+                        bus.publish_without_resolver_ingress(quarantine.clone());
+                        let extra = self.fence_outputs(cross_run);
+                        if !extra.is_empty() {
+                            self.publish_terminal_events(extra);
+                        }
+                        if self.gate.has_successor(quarantine.context()) {
+                            self.fence_successors(&quarantine);
+                        }
+                        continue;
+                    }
+                    let _ = self.gate.observe(&terminal_event);
+                    if is_quarantine {
+                        self.gate.mark_quarantine_durable(terminal_event.context());
+                    }
+                    prepersisted = true;
+                } else {
+                    prepersisted = true;
+                }
+            } else if authoritative {
+                let _ = self.gate.observe(&terminal_event);
+            }
+            let is_terminal = terminal_event.terminal_outcome().is_some();
+            if is_terminal {
+                let _ = bus
+                    .complete_terminal_reply_from_event(&terminal_event, self.responder.as_ref());
+            }
+            if is_quarantine && self.gate.has_successor(terminal_event.context()) {
+                self.fence_successors(&terminal_event);
+            }
+            if is_terminal {
+                bus.publish_without_resolver_ingress(terminal_event);
+            } else if prepersisted {
+                let topic = terminal_event.context().saga_type.clone();
+                if let Some(err) = bus
+                    .fanout_with_resolver(topic.as_ref(), terminal_event, false)
+                    .1
+                {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "terminal_resolver_publish_failed",
+                        saga_type = self.saga_type.as_ref(),
+                        error = ?err
+                    );
+                }
+            } else if let Err(err) = bus.publish_strict(terminal_event) {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "terminal_resolver_publish_failed",
+                    saga_type = self.saga_type.as_ref(),
+                    error = ?err
+                );
+            }
+        }
+    }
+}
+
+impl TerminalResolverActor {
+    pub(super) fn fence_event(&self, context: &SagaContext) -> SagaChoreographyEvent {
+        SagaChoreographyEvent::SagaQuarantined {
+            context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+            reason: "terminal resolver retained quarantined ownership; reconciliation required"
+                .into(),
+            step: context.step_name.clone(),
+            participant_id: self.responder.as_ref().into(),
+        }
+    }
+
+    /// Strictly appends the quarantine fence of a run; only success proves it durable.
+    fn append_fence(&mut self, context: &SagaContext) -> bool {
+        let Some(journal) = &self.gate.journal else {
+            return true;
+        };
+        let fence = self.fence_event(context);
+        if let Err(error) = journal.append(fence) {
+            tracing::error!(target: "core::saga", event = "terminal_resolver_quarantine_fence_append_failed",
+                saga_type = self.saga_type.as_ref(), saga_id = %context.saga_id, error = ?error);
+            self.track_pending_fence(context);
+            return false;
+        }
+        self.gate.mark_quarantine_durable(context);
+
+        true
+    }
+
+    /// Remembers a live quarantine whose durable row is not yet proven. Runs the
+    /// index cannot represent are not tracked (they stay conservatively fenced).
+    pub(super) fn track_pending_fence(&mut self, context: &SagaContext) {
+        if self.gate.journal.is_none() || !self.gate.quarantine_pending(context) {
+            return;
+        }
+        self.gate.track_pending_fence(context);
+    }
+
+    /// Fences a run live (admission and resolver view) and tracks its durable copy.
+    pub(super) fn fence_live(&mut self, context: &SagaContext) {
+        self.gate.raise(context, RunPhase::Quarantined);
+        self.track_pending_fence(context);
+    }
+
+    /// Raises and keeps resolver outputs; a quarantine for a run that is already
+    /// fenced is a duplicate and is dropped.
+    fn fence_outputs(&mut self, outputs: Vec<SagaChoreographyEvent>) -> Vec<SagaChoreographyEvent> {
+        let mut kept = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                if self.gate.phase(output.context()) == Some(RunPhase::Quarantined) {
+                    continue;
+                }
+                self.fence_live(output.context());
+            }
+            kept.push(output);
+        }
+        kept
+    }
+
+    /// Bounded retry of pending quarantine fences from the watchdog tick, so a
+    /// recovered journal receives them without any later evidence event.
+    pub(super) fn retry_pending_fences(&mut self) {
+        if !self.activated {
+            return;
+        }
+        let count =
+            PENDING_FENCE_RETRIES_PER_TICK.min(self.gate.index().pending_durable_quarantine.len());
+        for _ in 0..count {
+            let context = self.gate.index().pending_durable_quarantine.pop_front();
+            let Some(context) = context else {
+                break;
+            };
+            let key = (context.saga_id, context.saga_started_at_millis);
+            if !self.gate.quarantine_pending(&context) && self.gate.phase(&context).is_some() {
+                let mut index = self.gate.index();
+                index.pending_fence_keys.remove(&key);
+                self.gate.sync_watchdog_work(&index);
+                continue;
+            }
+            if !self.append_fence(&context) {
+                self.gate
+                    .index()
+                    .pending_durable_quarantine
+                    .push_back(context);
+                break;
+            }
+        }
+    }
+
+    /// Reconstruct successor fences from actual retained quarantine rows, never
+    /// from gapped ordinary detail. The earliest quarantine per ID subsumes the
+    /// others, so history is scanned once rather than once per duplicate row.
+    /// Outputs remain held until activation; already-derived recovery outputs
+    /// are latched first so they are not synthesized twice.
+    pub(super) fn recover_successor_fences(&mut self, history: &[SagaChoreographyEvent]) {
+        let derived: Vec<_> = self
+            .recovery_events
+            .iter()
+            .filter(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
+            .cloned()
+            .collect();
+        for event in &derived {
+            self.fence_live(event.context());
+        }
+        let mut oldest: HashMap<SagaId, &SagaChoreographyEvent> = HashMap::new();
+        for event in history.iter().chain(&derived) {
+            if !matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
+                || self.gate.phase(event.context()) != Some(RunPhase::Quarantined)
+            {
+                continue;
+            }
+            oldest
+                .entry(event.context().saga_id)
+                .and_modify(|prior| {
+                    if event.context().saga_started_at_millis
+                        < prior.context().saga_started_at_millis
+                    {
+                        *prior = event;
+                    }
+                })
+                .or_insert(event);
+        }
+        for event in oldest.into_values() {
+            self.fence_successors(event);
+        }
+    }
+
+    /// A quarantine row for the run was retained: older-run uncertainty also
+    /// fences every admitted successor. Evaluated AFTER the retained quarantine
+    /// raised the older run, so admission (which serializes on the index) either
+    /// refused the successor or is seen here.
+    fn fence_successors(&mut self, event: &SagaChoreographyEvent) {
+        let SagaChoreographyEvent::SagaQuarantined {
+            context,
+            reason,
+            step,
+            participant_id,
+        } = event
+        else {
+            return;
+        };
+        if !self.gate.has_successor(context) {
+            return;
+        }
+        let outputs = self.resolver.ingest(event);
+        let mut out = self.fence_outputs(outputs);
+        for start in self.gate.successor_starts(context) {
+            let mut successor = context.next_step(TERMINAL_RESOLVER_STEP.into());
+            successor.saga_started_at_millis = start;
+            let quarantine = SagaChoreographyEvent::SagaQuarantined {
+                context: successor,
+                reason: format!(
+                    "unresolved quarantine in run {}: {reason}",
+                    context.saga_started_at_millis
+                )
+                .into(),
+                step: step.clone(),
+                participant_id: participant_id.clone(),
+            };
+            self.fence_live(quarantine.context());
+            // Latch the resolver's own view; its cross-run echo is a duplicate.
+            let _ = self.resolver.ingest(&quarantine);
+            out.push(quarantine);
+        }
+        self.publish_terminal_events(out);
+    }
+
+    /// Journals evidence for a fenced run without involving the resolver.
+    fn retain_evidence(&mut self, event: &SagaChoreographyEvent) {
+        // A quarantine may have been latched while the journal was unwritable.
+        // Until its durable row is proven, the fence must precede new retained
+        // evidence; otherwise a restart could reconstruct an ordinary success
+        // from that evidence and forget the already-published quarantine. Once
+        // durable it is never re-appended per late event.
+        let context = event.context();
+        let incoming_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+        if !incoming_quarantine
+            && self.gate.journal.is_some()
+            && self.gate.quarantine_pending(context)
+            && !self.append_fence(context)
+        {
+            return;
+        }
+        let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+            && self.gate.journal.is_some()
+            && self.gate.take_prejournaled(context);
+        let mut persisted = true;
+        if !already_journaled
+            && let Some(journal) = &self.gate.journal
+            && let Err(error) = journal.append(event.clone())
+        {
+            persisted = false;
+            tracing::error!(target: "core::saga", event = "terminal_resolver_evidence_append_failed",
+                saga_type = self.saga_type.as_ref(), saga_id = %event.context().saga_id, error = ?error);
+        }
+        // Storage failure cannot weaken the live fence; restart reconciliation
+        // still requires a writable journal/application-owned durable evidence.
+        if !self.gate.observe(event) && !persisted {
+            // Neither resident nor persisted: never recoverable from the journal.
+            self.gate.mark_unpersisted(event.context());
+        }
+        if incoming_quarantine && self.gate.journal.is_some() {
+            if persisted {
+                self.gate.mark_quarantine_durable(context);
+            } else {
+                self.track_pending_fence(context);
+            }
+        }
+    }
+
+    /// A compensable effect materialised after an ordinary terminal. The
+    /// evidence is retained and the run escalates to quarantine. The index is
+    /// raised first so a second queued late effect cannot escalate twice.
+    fn escalate_late_effect(&mut self, event: &SagaChoreographyEvent) {
+        let context = event.context();
+        self.retain_evidence(event);
+        self.fence_live(context);
+        self.publish_terminal_events(vec![SagaChoreographyEvent::SagaQuarantined {
+            context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+            reason: "a compensable effect materialised after the saga resolved".into(),
+            step: context.step_name.clone(),
+            participant_id: "unknown".into(),
+        }]);
+    }
+}
+
+impl SyncActor for TerminalResolverActor {
+    type Contract = local_sync::contract::TellOnly;
+    type Tell = TerminalResolverTell;
+    type Ask = ();
+    type Reply = ();
+    type Channel = ();
+    type PubSub = ();
+    type Broadcast = ();
+
+    fn handle_tell(&mut self, msg: Self::Tell) {
+        let terminal_events = match msg {
+            TerminalResolverTell::Ingest(ingress) => {
+                self.gate.backlog.fetch_sub(1, Ordering::AcqRel);
+                let ResolverIngress {
+                    event,
+                    delivered_steps,
+                } = *ingress;
+                // A quarantine of a run this resolver already owns resolves its
+                // waiters whoever raised it (participant, delivery shortfall, ...).
+                let known_quarantine =
+                    matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
+                        && self.gate.known_run(event.context());
+                self.ingest_event(&event, &delivered_steps);
+                // Ingress may create pending durable work after publication's
+                // earlier wake, including an activation output append failure.
+                if let Some(inner) = self.bus.upgrade() {
+                    SagaChoreographyBus { inner }.notify_watchdog();
+                }
+                if known_quarantine {
+                    if self.activated {
+                        if let Some(inner) = self.bus.upgrade() {
+                            let _ = SagaChoreographyBus { inner }
+                                .complete_quarantine_reply_from_event(
+                                    &event,
+                                    self.responder.as_ref(),
+                                );
+                        }
+                    } else {
+                        let context = event.context();
+                        self.held_quarantine_replies
+                            .entry((context.saga_id, context.saga_started_at_millis))
+                            .or_insert_with(|| event.clone());
+                    }
+                }
+                return;
+            }
+            TerminalResolverTell::ActivateRecovery(ack) => {
+                self.activated = true;
+                let settled = self.resolver.settle_restored_unstarted_steps();
+                self.held_events.extend(settled);
+                let mut pending = std::mem::take(&mut self.recovery_events);
+                pending.append(&mut self.held_events);
+                // Exact quarantine outputs now own persistence through publish_terminal_events.
+                // An already-queued watchdog poll must not append a generic
+                // fence first. Failed append will re-enqueue the retry without
+                // weakening the live run fence.
+                let handed_off: HashSet<_> = pending
+                    .iter()
+                    .filter(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
+                    .map(|event| {
+                        (
+                            event.context().saga_id,
+                            event.context().saga_started_at_millis,
+                        )
+                    })
+                    .collect();
+                {
+                    let mut index = self.gate.index();
+                    index.pending_durable_quarantine.retain(|context| {
+                        !handed_off.contains(&(context.saga_id, context.saga_started_at_millis))
+                    });
+                    index
+                        .pending_fence_keys
+                        .retain(|key| !handed_off.contains(key));
+                    self.gate.sync_watchdog_work(&index);
+                }
+                self.publish_terminal_events(pending);
+                for event in std::mem::take(&mut self.held_quarantine_replies).into_values() {
+                    if let Some(inner) = self.bus.upgrade() {
+                        let _ = SagaChoreographyBus { inner }
+                            .complete_quarantine_reply_from_event(&event, self.responder.as_ref());
+                    }
+                }
+                self.gate.activated.store(true, Ordering::Release);
+                ack.0.finish(true);
+                return;
+            }
+            TerminalResolverTell::PollTimeouts => {
+                if self.activated && self.gate.activated.load(Ordering::Acquire) {
+                    self.retry_pending_fences();
+                }
+                self.resolver.poll_timeouts()
+            }
+        };
+        self.publish_terminal_events(terminal_events);
+    }
+}
+
+impl TerminalResolverActor {
+    pub(super) fn ingest_event(
+        &mut self,
+        event: &SagaChoreographyEvent,
+        delivered_steps: &HashSet<Box<str>>,
+    ) {
+        match self.gate.fence(event) {
+            Fence::Pass => {}
+            Fence::Drop => {
+                tracing::warn!(
+                    target: "core::saga",
+                    event = "terminal_resolver_fenced_stale_event",
+                    saga_type = self.saga_type.as_ref(),
+                    saga_id = %event.context().saga_id,
+                    event_type = event.event_type()
+                );
+                return;
+            }
+            Fence::RetainOnly => {
+                // Retain (and raise the index) first; only then is the successor
+                // check ordered against concurrent start admission.
+                self.retain_evidence(event);
+                self.fence_successors(event);
+                return;
+            }
+            Fence::Escalate => {
+                self.escalate_late_effect(event);
+                return;
+            }
+        }
+        let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+            && self.gate.journal.is_some()
+            && self.gate.take_prejournaled(event.context());
+        if !already_journaled
+            && let Some(journal) = &self.gate.journal
+            && let Err(error) = journal.append(event.clone())
+        {
+            tracing::error!(
+                target: "core::saga",
+                event = "terminal_resolver_journal_append_failed",
+                saga_type = self.saga_type.as_ref(),
+                saga_id = %event.context().saga_id,
+                error = ?error
+            );
+            self.gate.mark_unpersisted(event.context());
+            let incoming_quarantine =
+                matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+            let quarantine = if incoming_quarantine {
+                event.clone()
+            } else {
+                SagaChoreographyEvent::SagaQuarantined {
+                    context: event.context().next_step(TERMINAL_RESOLVER_STEP.into()),
+                    reason: format!("terminal resolver durability failed: {error}").into(),
+                    step: TERMINAL_RESOLVER_STEP.into(),
+                    participant_id: self.responder.as_ref().into(),
+                }
+            };
+            // Publication/loopback is not the live authority, especially
+            // when its own append also fails. Fence both admission and
+            // resolver state before any later queued completion/watchdog.
+            self.fence_live(quarantine.context());
+            let raw_outputs = self.resolver.ingest(&quarantine);
+            let mut outputs =
+                Vec::with_capacity(raw_outputs.len() + usize::from(!incoming_quarantine));
+            if !incoming_quarantine {
+                outputs.push(quarantine);
+            }
+            outputs.extend(self.fence_outputs(raw_outputs));
+            self.publish_terminal_events(outputs);
+            return;
+        }
+        if !already_journaled && !self.gate.observe(event) {
+            let context = event.context();
+            let quarantine = SagaChoreographyEvent::SagaQuarantined {
+                context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+                reason: "terminal resolver admission evidence capacity unavailable; reconciliation required".into(),
+                step: context.step_name.clone(),
+                participant_id: "terminal_resolver".into(),
+            };
+            // Latch the resolver itself and retain the strong fence before
+            // replying. Cross-run outputs (an active older run fenced by this
+            // unrepresentable newer run) are raised, retained and published too,
+            // so a later watchdog cannot emit an ordinary outcome.
+            let cross_run = self.resolver.ingest(&quarantine);
+            let mut outputs = vec![quarantine.clone()];
+            outputs.extend(self.fence_outputs(cross_run));
+            if !self.activated {
+                self.retain_evidence(&quarantine);
+            } else {
+                self.fence_live(quarantine.context());
+            }
+            self.publish_terminal_events(outputs);
+            return;
+        }
+        if !already_journaled
+            && matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
+            && self.gate.journal.is_some()
+        {
+            // Appended successfully above: this exact run's quarantine is durable.
+            self.gate.mark_quarantine_durable(event.context());
+        }
+        let outputs = self.resolver.ingest_delivered(event, delivered_steps);
+        self.publish_terminal_events(outputs);
+    }
+}

@@ -5,7 +5,7 @@ Choreography-based saga coordination for `icanact-core` actors.
 ## What It Provides
 
 - Saga event model (`SagaChoreographyEvent`)
-- Participant traits (`SagaParticipant`, `SagaWorkflowParticipant`)
+- Participant traits (`SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant`)
 - Embedded participant-local saga state (`SagaParticipantSupport<S>`)
 - Ingress helpers and terminal resolver
 - Contract-driven startup hardening for workflow safety
@@ -36,7 +36,7 @@ use icanact_saga_choreography::{
     LmdbTerminalResolverJournal, SagaChoreographyBus, define_saga_workflow_contract,
 };
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
 define_saga_workflow_contract! {
     pub struct OpenPositionContract {
         saga_type: "open_position",
@@ -54,18 +54,17 @@ define_saga_workflow_contract! {
 
 let bus = SagaChoreographyBus::new();
 bus.register_workflow_contract_provider::<OpenPositionContract>()?;
-let journal = Arc::new(
-    LmdbTerminalResolverJournal::open(Path::new("./runtime/open-position-resolver"))
-        .map_err(|error| error.to_string())?,
-);
+let journal = Arc::new(LmdbTerminalResolverJournal::open(Path::new(
+    "./runtime/open-position-resolver",
+))?);
 let _resolver = bus.attach_durable_terminal_resolver_for_contract::<
     OpenPositionContract,
     _,
 >("resolver", journal)?;
 
-// Bind every declared step to a live participant. Replace these closures with your
-// actor forwarding; return true only when the event was accepted. The `*_strict`
-// workflow binding helpers do this for you.
+// Low-level step route registration; in real applications prefer
+// `bind_sync_workflow_participant_*_strict` / `bind_async_workflow_participant_*_strict`
+// or `spawn_and_bind_*`, which bind the actor and register the step route in one step.
 bus.subscribe_workflow_step_fn("open_position", "risk_check", |_event| true)?;
 bus.subscribe_workflow_step_fn("open_position", "create_order", |_event| true)?;
 bus.activate_terminal_resolver_recovery_for_contract::<OpenPositionContract>()?;
@@ -85,7 +84,10 @@ for the saga type fail closed until a replacement is attached (and, for durable
 resolvers, recovery is activated).
 
 Startup order is: attach resolver -> bind/hydrate participants -> activate recovery -> accept
-new starts. Terminal and quarantine state is durably fenced so restarts do not repeat
+new starts. Shared LMDB schema v4 supports multiple participants and multiple per-workflow
+`LmdbTerminalResolverJournal::open_for_saga_type` handles in one LMDB directory. Under
+resolver overload, `SagaStarted` backpressure refuses new starts before journaling or
+fanout. Terminal and quarantine state is durably fenced so restarts do not repeat
 managed terminal ingress side effects (managed ingress fences stale or replayed
 terminal side-effect hooks; arbitrary application hooks must still be idempotent); rollback is serialized in reverse order; effect dispatch is explicit and
 fails closed by default; terminal retention needs capacity/compaction maintenance

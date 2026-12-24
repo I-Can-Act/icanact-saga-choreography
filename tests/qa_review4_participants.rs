@@ -262,14 +262,24 @@ fn drive(
     event: SagaChoreographyEvent,
 ) -> Vec<SagaChoreographyEvent> {
     let mut out = Vec::new();
-    let sink = |e| out.push(e);
     match mode {
         Mode::Sync => {
-            let mut sink = sink;
-            handle_saga_event_with_emit(actor, event, &mut sink);
+            apply_sync_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            );
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(handle_async_saga_event_with_emit(actor, event, sink));
+            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
+                actor,
+                event,
+                |_, _| {},
+                |_| {},
+                |_, e| out.push(e.clone()),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -434,7 +444,7 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
                 .forward_definitively_rejected
         );
         assert!(matches!(
-            actor.saga_states_ref().get(&c.saga_id),
+            actor.saga_support().saga_state(c.saga_id),
             Some(SagaStateEntry::Executing(_))
         ));
         let out = drive(mode, &mut actor, request_event(&c, "a"));
@@ -446,12 +456,7 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
         assert_eq!(acks(&out), 1, "{mode:?}: {out:?}");
         assert_eq!(world.count("CompensationCompleted"), 1);
         assert_eq!(world.count("CompensationStarted"), 0);
-        assert!(
-            !actor
-                .saga_support()
-                .accepted_workflow_steps
-                .contains_key(&c.saga_id)
-        );
+        assert!(!actor.saga_support().has_accepted_workflow_step(c.saga_id));
     }
 }
 
@@ -856,13 +861,15 @@ fn seed_healthy_run(world: &World) -> SagaId {
     let mut healthy = run_ctx();
     healthy.saga_id = SagaId::new(SAGA + 1);
     let id = healthy.saga_id;
-    handle_saga_event_with_emit(
+    apply_sync_participant_saga_ingress_with_hooks(
         &mut world.actor(),
         SagaChoreographyEvent::SagaStarted {
             context: healthy,
             payload: vec![1],
         },
+        |_, _| {},
         |_| {},
+        |_, _| {},
     );
     id
 }
@@ -966,7 +973,7 @@ fn missing_undo_state_quarantines_only_its_own_run() {
         Err(durability::RecoveryCollectionError::MissingCompensationState { saga_id })
             if saga_id == c.saga_id
     ));
-    assert!(cold.saga.saga_states.contains_key(&healthy));
+    assert!(cold.saga.saga_state(healthy).is_some());
 }
 
 #[test]

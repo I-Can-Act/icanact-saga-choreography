@@ -18,22 +18,40 @@ use icanact_core::{ActorId, ActorIdError};
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use icanact_saga_choreography::{
+///     CompensationError, CompensationOutput, SagaContext, SagaParticipant, StepError, StepOutput,
+/// };
+///
+/// pub struct OrderManagerActor;
+///
 /// impl SagaParticipant for OrderManagerActor {
-///     
-///     fn step_name(&self) -> &str { "create_order" }
-///     fn saga_types(&self) -> &[&'static str] { &["order_workflow"] }
-///     
-///     fn execute_step(&mut self, ctx: &SagaContext, input: &[u8])
-///         -> Result<StepOutput, StepError>
-///     {
-///         // Use self.deribit_ws.ask() to place order
+///     fn step_name(&self) -> &str {
+///         "create_order"
 ///     }
-///     
-///     fn compensate_step(&mut self, ctx: &SagaContext, data: &[u8])
-///         -> Result<CompensationOutput, CompensationError>
-///     {
+///     fn saga_types(&self) -> &[&'static str] {
+///         &["order_workflow"]
+///     }
+///
+///     fn execute_step(
+///         &mut self,
+///         _ctx: &SagaContext,
+///         _input: &[u8],
+///     ) -> Result<StepOutput, StepError> {
+///         // Use your actor client/handle here to place the order
+///         Ok(StepOutput::Completed {
+///             output: Vec::new(),
+///             compensation_data: Vec::new(),
+///         })
+///     }
+///
+///     fn compensate_step(
+///         &mut self,
+///         _ctx: &SagaContext,
+///         _data: &[u8],
+///     ) -> Result<CompensationOutput, CompensationError> {
 ///         // Cancel the order and return Completed or Accepted
+///         Ok(CompensationOutput::Completed)
 ///     }
 /// }
 /// ```
@@ -276,6 +294,68 @@ pub trait AsyncSagaParticipant {
     fn depends_on(&self) -> DependencySpec {
         DependencySpec::OnSagaStart
     }
+}
+
+/// Async workflow-scoped participant contract for actors that join multiple saga workflows.
+pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
+    fn step_name(&self) -> &'static str;
+
+    fn participant_id(&self) -> &'static str {
+        self.step_name()
+    }
+
+    fn participant_actor_id(&self) -> Result<ActorId, ActorIdError> {
+        ActorId::new(self.participant_id())
+    }
+
+    fn participant_id_owned(&self) -> Box<str> {
+        match self.participant_actor_id() {
+            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
+            Err(_) => self.participant_id().to_string().into_boxed_str(),
+        }
+    }
+
+    fn saga_types(&self) -> &[&'static str];
+
+    fn execute_step<'a>(
+        &'a self,
+        actor: &'a mut A,
+        context: &'a SagaContext,
+        input: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<StepOutput, StepError>>;
+
+    fn compensate_step<'a>(
+        &'a self,
+        actor: &'a mut A,
+        context: &'a SagaContext,
+        compensation_data: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<CompensationOutput, CompensationError>>;
+
+    fn dispatch_effect<'a>(
+        &'a self,
+        _actor: &'a mut A,
+        request: &'a EffectDispatchRequest<'a>,
+    ) -> SagaBoxFuture<'a, Result<EffectDispatchOutcome, EffectDispatchError>> {
+        Box::pin(async move {
+            Err(EffectDispatchError::Unsupported {
+                effect: request.effect.into(),
+            })
+        })
+    }
+
+    fn on_saga_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    fn on_saga_failed(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
+    fn on_compensation_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    fn on_quarantined(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
+
+    fn depends_on(&self) -> DependencySpec {
+        DependencySpec::OnSagaStart
+    }
+}
+
+/// Access trait for actors that register distinct async workflow-scoped participant contracts.
+pub trait HasAsyncSagaWorkflowParticipants: Sized + Send + 'static {
+    fn async_saga_workflows() -> &'static [&'static dyn AsyncSagaWorkflowParticipant<Self>];
 }
 
 /// Dependency specification - when does this step execute?

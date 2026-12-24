@@ -105,7 +105,7 @@ impl<S: ParticipantStore> SagaParticipant for TestParticipant<S> {
         _input: &[u8],
     ) -> Result<StepOutput, StepError> {
         if self.mode == ExecuteMode::DropStateBeforeReturn {
-            self.saga.saga_states.clear();
+            self.saga.clear_volatile_state();
         }
 
         Ok(StepOutput::Completed {
@@ -249,16 +249,8 @@ fn lmdb_open_recovers_accepted_steps_for_each_declared_saga_type() {
         &[OPEN_POSITION, CLOSE_POSITION],
     )
     .expect("multi-workflow support should reopen after restart");
-    assert!(
-        support
-            .accepted_workflow_steps
-            .contains_key(&open_context.saga_id)
-    );
-    assert!(
-        support
-            .accepted_workflow_steps
-            .contains_key(&close_context.saga_id)
-    );
+    assert!(support.has_accepted_workflow_step_for_type(OPEN_POSITION, open_context.saga_id));
+    assert!(support.has_accepted_workflow_step_for_type(CLOSE_POSITION, close_context.saga_id));
 }
 
 #[cfg(feature = "lmdb")]
@@ -275,7 +267,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
     )
     .expect("multi-workflow support should open");
     support
-        .store
+        .store()
         .append(
             SagaId::new(192),
             ParticipantEvent::Quarantined {
@@ -288,7 +280,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         )
         .expect("untyped legacy event should persist");
     support
-        .store
+        .store()
         .append(
             SagaId::new(193),
             ParticipantEvent::ParticipantRunRecorded {
@@ -299,7 +291,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         )
         .expect("typed run identity should persist");
     support
-        .store
+        .store()
         .append(
             SagaId::new(193),
             ParticipantEvent::Quarantined {
@@ -335,7 +327,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
     )
     .expect("multi-workflow support should reopen");
     assert!(matches!(
-        support.startup_recovery_events.as_slice(),
+        support.startup_recovery_events(),
         [SagaChoreographyEvent::SagaQuarantined { context, .. }]
             if context.saga_id == SagaId::new(193)
                 && context.saga_type.as_ref() == OPEN_POSITION
@@ -353,7 +345,7 @@ fn lmdb_open_does_not_rehydrate_expired_accepted_step() {
         open_lmdb_participant_support_for_saga_type(temp.path(), TEST_STEP, ORDER_LIFECYCLE)
             .expect("support should open before restart");
     support
-        .store
+        .store()
         .append(
             ctx.saga_id,
             ParticipantEvent::AcceptedStepRecorded {
@@ -380,10 +372,13 @@ fn lmdb_open_does_not_rehydrate_expired_accepted_step() {
             .expect("support should reopen after restart");
     assert_eq!(support.accepted_workflow_step_count(), 0);
     assert!(
-        support.startup_recovery_events.iter().any(|event| matches!(
-            event,
-            SagaChoreographyEvent::StepFailed { context, .. } if context.saga_id == ctx.saga_id
-        )),
+        support
+            .startup_recovery_events()
+            .iter()
+            .any(|event| matches!(
+                event,
+                SagaChoreographyEvent::StepFailed { context, .. } if context.saga_id == ctx.saga_id
+            )),
         "expired accepted step should recover as timeout event"
     );
     let mut reopened = LmdbAcceptedStepActor { saga: support };
@@ -408,7 +403,7 @@ fn lmdb_open_rehydrates_expired_compensable_step_with_forward_tombstone() {
         open_lmdb_participant_support_for_saga_type(temp.path(), TEST_STEP, ORDER_LIFECYCLE)
             .expect("support should open before restart");
     support
-        .store
+        .store()
         .append(
             ctx.saga_id,
             ParticipantEvent::AcceptedStepRecorded {
@@ -437,20 +432,24 @@ fn lmdb_open_rehydrates_expired_compensable_step_with_forward_tombstone() {
     assert_eq!(support.resolved_workflow_step_count(), 1);
     assert_eq!(
         support
-            .accepted_workflow_steps
-            .get(&ctx.saga_id)
+            .accepted_step(ctx.saga_id)
             .expect("expired compensable step must recover")
             .compensation_data,
         b"cancel-order-92"
     );
-    assert!(support.startup_recovery_events.iter().any(|event| matches!(
-        event,
-        SagaChoreographyEvent::StepFailed {
-            context,
-            requires_compensation: true,
-            ..
-        } if context.saga_id == ctx.saga_id
-    )));
+    assert!(
+        support
+            .startup_recovery_events()
+            .iter()
+            .any(|event| matches!(
+                event,
+                SagaChoreographyEvent::StepFailed {
+                    context,
+                    requires_compensation: true,
+                    ..
+                } if context.saga_id == ctx.saga_id
+            ))
+    );
 
     let mut reopened = LmdbAcceptedStepActor { saga: support };
     assert!(matches!(
@@ -511,7 +510,9 @@ fn ingress_applies_side_effects_and_publishes_valid_emitted_events() {
     assert_eq!(emitted_transition_calls, 2);
     assert_eq!(DELIVERED_STEP_COMPLETED.load(Ordering::Relaxed), 1);
     assert!(matches!(
-        participant.saga_states_ref().get(&SagaId::new(10)),
+        participant
+            .saga
+            .saga_state_for_type(ORDER_LIFECYCLE, SagaId::new(10)),
         Some(SagaStateEntry::Completed(_))
     ));
 }
@@ -556,8 +557,8 @@ fn ingress_suppresses_invalid_emitted_transition_when_state_is_missing() {
     assert_eq!(DELIVERED_STEP_COMPLETED.load(Ordering::Relaxed), 0);
     assert!(
         participant
-            .saga_states_ref()
-            .get(&SagaId::new(11))
+            .saga
+            .saga_state_for_type(ORDER_LIFECYCLE, SagaId::new(11))
             .is_none()
     );
 }
@@ -599,7 +600,7 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
 
     let entries = participant
         .saga
-        .store
+        .store()
         .read(saga_context.saga_id)
         .expect("journal read should succeed");
     let panic_reason = panic_quarantine_reason_from_entries(&entries)
@@ -609,7 +610,7 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
     assert!(
         participant
             .saga
-            .store
+            .store()
             .check_and_mark(saga_context.saga_id, PANIC_QUARANTINE_PUBLISH_KEY,)
             .map(|fresh| !fresh)
             .expect("dedupe contains should succeed")
@@ -1105,7 +1106,9 @@ fn helper_and_wrapper_apis_cover_default_branches() {
         |_invalid| {},
     );
     assert!(matches!(
-        participant.saga_states_ref().get(&SagaId::new(77)),
+        participant
+            .saga
+            .saga_state_for_type(ORDER_LIFECYCLE, SagaId::new(77)),
         Some(SagaStateEntry::Completed(_))
     ));
 
@@ -1296,7 +1299,7 @@ fn helper_propagates_open_errors_and_honors_env_runtime_dir() {
     );
     assert!(
         !support_without_bus
-            .store
+            .store()
             .check_and_mark(no_bus_context.saga_id, PANIC_QUARANTINE_PUBLISH_KEY)
             .map(|fresh| !fresh)
             .expect("dedupe contains should succeed"),
@@ -1317,13 +1320,13 @@ fn open_lmdb_participant_support_for_saga_types(
         .iter()
         .map(|kind| (participant_key, *kind))
         .collect();
-    support.startup_recovery_events =
+    let events =
         icanact_saga_choreography::durability::collect_startup_recovery_events_for_participants(
             &mut support,
             &registrations,
         )
         .map_err(|err| format!("{err:?}"))?;
-    Ok(support)
+    Ok(support.with_startup_recovery_events(events))
 }
 
 #[cfg(feature = "lmdb")]
@@ -1348,15 +1351,20 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
         |_, _| panic!("nonterminal must not invoke terminal side effects"),
         |_| {},
     );
-    let rows = original.saga.store.read(ctx.saga_id).unwrap();
+    let rows = original.saga.store().read(ctx.saga_id).unwrap();
     let mut participant = TestParticipant {
         step_name: TEST_STEP,
         mode: ExecuteMode::Normal,
         saga: SagaParticipantSupport::new(StaticJournal::new(vec![(ctx.saga_id, rows.clone())])),
         active_saga_execution: None,
     };
-    participant.saga.saga_states = original.saga.saga_states;
-    participant.saga.saga_run_started_at = original.saga.saga_run_started_at;
+    let started_at = original
+        .saga
+        .run_started_at_for_type(&ctx.saga_type, ctx.saga_id);
+    *participant.saga_states() = std::mem::take(original.saga_states());
+    if let Some(started_at) = started_at {
+        participant.record_saga_run_start_for_type(&ctx.saga_type, ctx.saga_id, started_at);
+    }
     for terminal in [
         SagaChoreographyEvent::SagaCompleted {
             context: ctx.clone(),
@@ -1367,7 +1375,11 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
             failure: None,
         },
     ] {
-        let before_attempts = participant.saga.store.failed_appends.load(Ordering::SeqCst);
+        let before_attempts = participant
+            .saga
+            .store()
+            .failed_appends
+            .load(Ordering::SeqCst);
         let mut calls = 0;
         apply_sync_participant_saga_ingress(&mut participant, terminal, |_, _| calls += 1, |_| {});
         assert_eq!(
@@ -1375,13 +1387,18 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
             "failed terminal retention never authorizes business cleanup"
         );
         assert!(
-            participant.saga.store.failed_appends.load(Ordering::SeqCst) > before_attempts,
+            participant
+                .saga
+                .store()
+                .failed_appends
+                .load(Ordering::SeqCst)
+                > before_attempts,
             "test must actually inject terminal persistence failure"
         );
-        assert!(participant.saga.saga_states.contains_key(&ctx.saga_id));
-        assert!(!participant.saga.terminal_sagas.contains(&ctx.saga_id));
+        assert!(participant.saga.saga_state(ctx.saga_id).is_some());
+        assert!(!participant.saga.is_terminal_latched(ctx.saga_id));
         assert_eq!(
-            participant.saga.store.read(ctx.saga_id).unwrap().len(),
+            participant.saga.store().read(ctx.saga_id).unwrap().len(),
             rows.len()
         );
     }

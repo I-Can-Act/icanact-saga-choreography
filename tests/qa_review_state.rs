@@ -249,10 +249,39 @@ fn explicit_effect_even_without_compensation_bytes_is_not_resolved_by_failure() 
 }
 #[test]
 fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
-    let mut actor = actor();
+    struct SharedActor(SagaParticipantSupport<std::sync::Arc<InMemoryParticipantStore>>);
+    impl HasSagaParticipantSupport for SharedActor {
+        type Store = std::sync::Arc<InMemoryParticipantStore>;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.0
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.0
+        }
+    }
+    let store = std::sync::Arc::new(InMemoryParticipantStore::new());
+    let mut actor = SharedActor(SagaParticipantSupport::new(std::sync::Arc::clone(&store)));
     let old = ctx(100);
-    started(&actor, &old);
-    result(&actor, &old);
+    actor.admit_participant_event_strict(&old).unwrap();
+    actor
+        .record_event_strict(
+            old.saga_id,
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 101,
+            },
+        )
+        .unwrap();
+    actor
+        .record_event_strict(
+            old.saga_id,
+            ParticipantEvent::StepExecutionCompleted {
+                output: vec![7],
+                compensation_data: vec![42],
+                completed_at_millis: 102,
+            },
+        )
+        .unwrap();
     actor
         .record_forward_outcome_strict(&proof(&old, true))
         .unwrap();
@@ -261,7 +290,7 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
         .unwrap();
     let mut new = ctx(200);
     actor.admit_participant_event_strict(&new).unwrap();
-    let restarted = Actor(SagaParticipantSupport::new(actor.0.store));
+    let restarted = SharedActor(SagaParticipantSupport::new(store));
     let recovered = restarted.participant_run_evidence_strict(&old).unwrap();
     assert_eq!(recovered.compensation_data, vec![42]);
     assert_eq!(recovered.forward_outcome.unwrap().saga_input, vec![8, 9]);

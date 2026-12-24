@@ -61,7 +61,7 @@ impl SyncParticipant {
             .last_saga_id
             .map(|saga_id| {
                 self.saga
-                    .store
+                    .store()
                     .read(saga_id)
                     .expect("participant journal should be readable")
                     .len()
@@ -70,19 +70,14 @@ impl SyncParticipant {
         let start_dedupe_present = self
             .last_saga_id
             .map(|saga_id| {
+                let ctx = DeterministicContextBuilder::default()
+                    .with_saga_id(saga_id.get())
+                    .with_saga_type("order_lifecycle")
+                    .with_step_name("start")
+                    .build();
                 self.saga
-                    .store
-                    .check_and_mark(
-                        saga_id,
-                        &self.run_dedupe_key(
-                            &DeterministicContextBuilder::default()
-                                .with_saga_id(saga_id.get())
-                                .with_saga_type("order_lifecycle")
-                                .with_step_name("start")
-                                .build(),
-                            "1:1700000000000:saga_started:start",
-                        ),
-                    )
+                    .store()
+                    .check_and_mark_for_run(&ctx, "forward")
                     .map(|fresh| !fresh)
                     .expect("dedupe contains should succeed")
             })
@@ -313,29 +308,29 @@ impl AsyncActor for AsyncParticipant {
 fn test_terminal_policy() -> TerminalPolicy {
     let mut required = HashSet::new();
     required.insert("step_b".into());
-    TerminalPolicy {
-        saga_type: "order_lifecycle".into(),
-        policy_id: "order_lifecycle/test".into(),
-        failure_authority: FailureAuthority::AnyParticipant,
-        success_criteria: SuccessCriteria::AllOf(required),
-        overall_timeout: Duration::from_secs(60),
-        stalled_timeout: Duration::from_secs(60),
-        workflow_steps: &[],
-    }
+    TerminalPolicy::new(
+        "order_lifecycle".into(),
+        "order_lifecycle/test".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(required),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        &[],
+    )
 }
 
 fn workflow_terminal_policy() -> TerminalPolicy {
     let mut required = HashSet::new();
     required.insert("beta_step".into());
-    TerminalPolicy {
-        saga_type: "workflow_beta".into(),
-        policy_id: "workflow_beta/test".into(),
-        failure_authority: FailureAuthority::AnyParticipant,
-        success_criteria: SuccessCriteria::AllOf(required),
-        overall_timeout: Duration::from_secs(60),
-        stalled_timeout: Duration::from_secs(60),
-        workflow_steps: WorkflowBetaTestContract::steps(),
-    }
+    TerminalPolicy::new(
+        "workflow_beta".into(),
+        "workflow_beta/test".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(required),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        WorkflowBetaTestContract::steps(),
+    )
 }
 
 define_saga_workflow_contract! {

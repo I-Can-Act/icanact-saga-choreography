@@ -9,10 +9,12 @@ load, Linux/Windows or external-service certification.
 
 1. Attach a durable resolver with
    `SagaChoreographyBus::attach_durable_terminal_resolver_for_contract` and a persistent
-   `TerminalResolverJournal`, one journal per saga type. Attachment holds recovery output.
-   Attaching a journal instance that another saga type on this bus uses is refused. Separate
-   LMDB handles opened on the same path are not detected, so give each type its own path:
-   sharing one blocks both resolvers from attaching after a crash.
+   `TerminalResolverJournal` per saga type. Attaching the same journal instance that
+   another saga type on this bus already uses is refused; when sharing one LMDB v4
+   directory across multiple workflows, open a per-type handle with
+   `LmdbTerminalResolverJournal::open_for_saga_type(path, saga_type)` rather than
+   sharing an un-scoped `LmdbTerminalResolverJournal::open` handle across types.
+   Attachment holds recovery output.
 2. Open participant stores and restore projections before binding ingress.
    With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call
    `durability::collect_startup_recovery_events_for_saga_type` for the startup events to
@@ -50,8 +52,9 @@ bus-owned resource release with the completion waiter described below before clo
 
 `SagaChoreographyBus::detach_terminal_resolver(saga_type)` is the supported removal
 path for an attached resolver: it unsubscribes the resolver and stops its actor and
-watchdog, returning `false` when none was attached. Merely releasing the
-`FirehoseSubscription` returned by attachment is not a full detach. In-flight sagas of
+watchdog, returning `false` when none was attached. `bus.unsubscribe(resolver_sub)`
+also routes through `detach_terminal_resolver` so unsubscribing a resolver subscription
+never leaves an orphaned resolver actor or dangling gate. In-flight sagas of
 that type lose terminal resolution and their waiters are not resolved by the detach.
 A later attach for the same type starts fresh. New saga starts for the type fail
 closed while detached, until a replacement resolver is attached and, for durable
@@ -183,8 +186,11 @@ and quarantines rather than becoming automatically confirmed. Old raw results ar
 silently promoted to confirmed proof.
 
 Implement durable outbox/idempotency semantics in the hook. After successful dispatch,
-`ParticipantForwardOutcomeRecorded` retains the returned receipt along with the original
-completion context, input, output and compensation data, strictly before publication. It is
+`ParticipantForwardOutcomeRecorded` (tag 15) retains the returned receipt along with the original
+completion context, input, output and compensation data, strictly before publication. If
+tag-15 persistence fails after `dispatch_effect` succeeded, tag 17
+`ParticipantEffectReconciliationEvidence` preserves the declared `effect` and `receipt`
+(in addition to the typed reconciliation evidence) for out-of-band reconciliation. It is
 a local confirmation record, **not** a library-managed external outbox. Persist application
 receipts at handoff and reconcile the crash window before local confirmation. Accepted
 execution IDs must remain stable within a run and distinguish different runs; a callback ID
@@ -223,10 +229,20 @@ application's responsibility.
 
 ## Capacity and maintenance
 
-- Participant LMDB journal/dedupe maps use `SAGA_LMDB_MAP_SIZE_BYTES` (default 1 GiB),
-  as does `LmdbTerminalResolverJournal::open`. `open_with_map_size(path, bytes)` overrides
-  it; every handle open on one path must use the same size. Choose capacity at startup, monitor retained usage, and
-  follow backend/backup procedures for resizing; there is no implied live-resize API.
+- Shared LMDB schema is **v4**; opening an unversioned, v1, v2, v3, or split
+  `journal`/`dedupe` layout fails closed without modifying it.
+- Both `LmdbParticipantStore::open` and `LmdbTerminalResolverJournal::open` /
+  `open_for_saga_type` default to `SAGA_LMDB_MAP_SIZE_BYTES` (`1 GiB`), and
+  `SAGA_LMDB_MAX_READERS` optionally overrides LMDB's TLS reader-slot table size for
+  high-thread-count shared directories. `open()` reuses
+  an already-open environment on the same canonical path regardless of the initial
+  opener's map size, while two explicit `open_with_map_size` calls with conflicting sizes
+  fail with a clear error (and `map_size == 0` is rejected). Choose capacity at startup,
+  monitor retained usage, and follow backend/backup procedures for resizing; there is no
+  implied live-resize API.
+- Multiple workflows can share one LMDB directory via `(saga_id, saga_type, start)`
+  participant keys and `LmdbTerminalResolverJournal::open_for_saga_type(path, saga_type)`
+  (`rt:{hex(saga_type)}:` prefix-disjoint from `"r:"`).
 - LMDB environments are path-keyed within the process. Crate-owned participant
   journal/dedupe and resolver-journal handles for the same path share one environment
   registration: the environment is prepared for closing only when the **last**
@@ -234,17 +250,12 @@ application's responsibility.
   others. Before reopening a path, drop every same-path handle (and observe bus-owned
   release as above). heed handles opened outside this crate on the same path are not
   counted by the crate's registry.
-- A new start is refused before anything is journaled or fanned out while the resolver has
-  1,024 unprocessed events (256 with a durable journal, whose backlog drains at storage
-  speed). `publish_strict` returns `AdmissionRejected` with a reason starting "terminal
-  resolver is overloaded"; no participant saw the start, so retry it after a delay. Sagas
-  already running are not refused. This limit does not cover **participant channels**: one
-  that fills still quarantines the affected saga, so size each for the peak number of
-  concurrent sagas times the events per saga.
-- Each attached terminal resolver ingests through a mailbox bounded at 16,384 events.
-  An event the saturated resolver cannot accept is reported as **not delivered**, so
-  required-path shortfall handling and `publish_strict` errors surface it instead of
-  counting phantom delivery.
+- Each attached terminal resolver ingests through a mailbox bounded at `16,384` events.
+  `SagaStarted` overload backpressure (`1,024` ephemeral / `256` durable pending resolver
+  backlog) refuses new starts before journaling or fanout, and authoritative resolver
+  terminal outputs are persisted before waking terminal waiters. An event the saturated
+  resolver cannot accept is reported as **not delivered**, so required-path shortfall
+  handling and `publish_strict` errors surface it instead of counting phantom delivery.
 - `TerminalResolverJournal::compact_terminal_detail()` returns removed-row count.
   LMDB removes obsolete detail of ordinarily resolved runs but keeps their terminal
   fences and monotonic sequence. Every unresolved **or quarantined** run keeps all
@@ -345,11 +356,9 @@ Never prune or fabricate identity to unblock an old store; preserve it (see belo
 ## Release and migration
 
 The production-safety change set contains breaking changes (exhaustive enums, appended
-archive tags, fail-closed default effect hook, legacy-identity reconciliation). It is
-merged on `main` (`394a5e2`, PR #54, with the resource-lifecycle follow-up `5af675f`,
-PR #55), but the crate version in `Cargo.toml` is still `0.1.0`; a semver-appropriate
-version bump and release validation remain prerequisites before publication. See
-[migration.md](migration.md).
+archive tags, fail-closed default effect hook, legacy-identity reconciliation). The
+crate version in `Cargo.toml` is bumped to `0.2.0` for the remediated contract (see
+[migration.md](migration.md)).
 
 ## Administrative reconciliation
 

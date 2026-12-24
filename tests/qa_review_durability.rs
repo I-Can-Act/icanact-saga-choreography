@@ -647,10 +647,10 @@ fn confirmed_forward_proof_resends_the_original_completion_without_effects() {
     recover_accepted_workflow_steps_for_saga_type(&mut restarted.saga, "notify", "wf_notify")
         .unwrap();
     assert!(matches!(
-        restarted.saga.saga_states.get(&c.saga_id),
+        restarted.saga.saga_state(c.saga_id),
         Some(SagaStateEntry::Completed(_))
     ));
-    assert!(restarted.saga.dependency_fired.contains(&c.saga_id));
+    assert!(restarted.saga.has_dependency_fired(c.saga_id));
     assert_eq!(restarted.dispatched, 0, "recovery must never re-dispatch");
 }
 
@@ -778,7 +778,7 @@ fn ordinary_failure_with_accepted_work_escalates_visibly_and_keeps_late_evidence
     let c = ctx("wf_acc", "acc", 100);
     let mut actor = Actor::new(&journal);
     deliver(&mut actor, started(&c));
-    assert!(actor.saga.accepted_workflow_steps.contains_key(&c.saga_id));
+    assert!(actor.saga.has_accepted_workflow_step(c.saga_id));
 
     let out = deliver(&mut actor, failed(&c, "timeout"));
     assert_eq!(
@@ -794,7 +794,7 @@ fn ordinary_failure_with_accepted_work_escalates_visibly_and_keeps_late_evidence
         Some(ParticipantTerminalKind::Quarantined)
     );
     assert!(
-        actor.saga.accepted_workflow_steps.contains_key(&c.saga_id),
+        actor.saga.has_accepted_workflow_step(c.saga_id),
         "accepted work stays retained"
     );
 
@@ -855,7 +855,7 @@ fn ordinary_failure_of_an_idle_participant_stays_ordinary() {
 
 fn accept(actor: &mut Actor, c: &SagaContext) {
     deliver(actor, started(c));
-    assert!(actor.saga.accepted_workflow_steps.contains_key(&c.saga_id));
+    assert!(actor.saga.has_accepted_workflow_step(c.saga_id));
 }
 
 fn completion() -> AcceptedStepCompletion {
@@ -1106,7 +1106,7 @@ fn workflow_terminal_callback_runs_once_for_duplicate_ordinary_terminals() {
         0
     );
     assert!(entries(&journal).is_empty());
-    assert!(actor.saga.saga_run_started_at.is_empty());
+    assert_eq!(actor.saga.run_started_at_count(), 0);
     assert_eq!(deliver(&mut actor, failed(&c, "x")).terminal_callbacks, 1);
     assert_eq!(
         deliver(&mut actor, failed(&c, "x")).terminal_callbacks,
@@ -1221,7 +1221,7 @@ fn sync_participant_terminal_callback_is_fenced_for_duplicates_and_foreign_types
         "nonterminal and foreign events never authorize callbacks"
     );
     assert!(entries(&journal).is_empty());
-    assert!(p.saga.saga_run_started_at.is_empty());
+    assert_eq!(p.saga.run_started_at_count(), 0);
     for _ in 0..2 {
         apply_sync_participant_saga_ingress(
             &mut p,
@@ -1310,7 +1310,7 @@ fn async_participant_terminal_callback_is_fenced_for_duplicates() {
         "nonterminal and foreign events never authorize callbacks"
     );
     assert!(entries(&journal).is_empty());
-    assert!(p.saga.saga_run_started_at.is_empty());
+    assert_eq!(p.saga.run_started_at_count(), 0);
     for _ in 0..2 {
         let mut fut = std::pin::pin!(apply_async_participant_saga_ingress(
             &mut p,
@@ -1412,11 +1412,7 @@ fn late_old_accepted_result_does_not_become_the_successors_generic_result() {
     );
     assert!(current.accepted_forward_pending);
     assert_eq!(
-        cold.saga
-            .accepted_workflow_steps
-            .get(&old.saga_id)
-            .unwrap()
-            .execution_id,
+        cold.saga.accepted_step(old.saga_id).unwrap().execution_id,
         StepExecutionId::new("ext-2")
     );
     assert!(matches!(
@@ -1498,18 +1494,32 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
     let old = ctx("wf_acc", "acc", 100);
     let new = ctx("wf_acc", "acc", 200);
     let mut actor = Actor::new(&journal);
-    actor.admit_participant_event_strict(&old).unwrap();
+    let execution = StepExecutionId::new("reused");
+    accept_workflow_step(
+        &mut actor,
+        old.clone(),
+        "acc".into(),
+        execution.clone(),
+        AcceptedStepPolicy {
+            idle_timeout: Duration::from_secs(1),
+            hard_timeout: Duration::from_secs(10),
+            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+        },
+        vec![7],
+        vec![9],
+    )
+    .unwrap();
+    complete_accepted_workflow_step(&mut actor, old.saga_id, execution.clone(), completion())
+        .unwrap();
     actor
         .retain_terminal_saga_strict(&old, ParticipantTerminalKind::Completed, "done")
         .unwrap();
-    let execution = StepExecutionId::new("reused");
-    actor
-        .saga
-        .resolved_workflow_steps
-        .entry(old.saga_id)
-        .or_default()
-        .insert(execution.clone());
-    assert!(actor.saga.terminal_sagas.contains(&old.saga_id));
+    assert!(
+        actor
+            .saga
+            .has_resolved_workflow_step(old.saga_id, &execution)
+    );
+    assert!(actor.saga.is_terminal_latched(old.saga_id));
     let accepted = accept_workflow_step(
         &mut actor,
         new.clone(),
@@ -1527,16 +1537,18 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
     assert!(
         matches!(accepted, SagaChoreographyEvent::StepAccepted { execution_id, .. } if execution_id == execution)
     );
-    assert!(!actor.saga.terminal_sagas.contains(&new.saga_id));
+    assert!(!actor.saga.is_terminal_latched(new.saga_id));
     assert!(
         !actor
             .saga
-            .resolved_workflow_steps
-            .contains_key(&new.saga_id)
+            .has_resolved_workflow_step(new.saga_id, &execution)
     );
-    assert_eq!(actor.saga.saga_run_started_at.get(&new.saga_id), Some(&200));
+    assert_eq!(actor.saga.run_started_at(new.saga_id), Some(200));
     assert_eq!(
-        actor.saga.accepted_workflow_steps[&new.saga_id]
+        actor
+            .saga
+            .accepted_step(new.saga_id)
+            .unwrap()
             .context
             .saga_started_at_millis,
         200
@@ -1550,11 +1562,10 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
         let mut actor = Actor::new(&journal);
         let c = ctx("wf_idle", "idle", 100);
         actor.admit_participant_event_strict(&c).unwrap();
-        actor.record_saga_run_start(c.saga_id, c.saga_started_at_millis);
+        actor.record_saga_run_start_for_type(&c.saga_type, c.saga_id, c.saga_started_at_millis);
         actor
-            .saga
-            .dependency_completions
-            .entry(c.saga_id)
+            .dependency_completions()
+            .entry((c.saga_type.clone(), c.saga_id))
             .or_default()
             .insert("upstream".into());
         let terminal = if failed_terminal {
@@ -1568,11 +1579,16 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
         );
         assert_eq!(deliver(&mut actor, terminal.clone()).terminal_callbacks, 0);
         assert_eq!(actor.failed_hooks, 0);
-        assert!(!actor.saga.terminal_sagas.contains(&c.saga_id));
-        assert!(actor.saga.dependency_completions[&c.saga_id].contains("upstream"));
+        assert!(!actor.saga.is_terminal_latched(c.saga_id));
+        assert!(
+            actor
+                .saga
+                .dependency_completions_for_type(&c.saga_type, c.saga_id)
+                .is_some_and(|deps| deps.contains("upstream"))
+        );
         assert_eq!(actor.terminal_run_outcome_strict(&c).unwrap(), None);
         assert_eq!(deliver(&mut actor, terminal.clone()).terminal_callbacks, 1);
-        assert!(!actor.saga.dependency_completions.contains_key(&c.saga_id));
+        assert!(!actor.saga.has_dependency_completions(c.saga_id));
         assert_eq!(actor.failed_hooks, usize::from(failed_terminal));
         assert_eq!(deliver(&mut actor, terminal).terminal_callbacks, 0);
         assert_eq!(actor.failed_hooks, usize::from(failed_terminal));
@@ -1596,7 +1612,7 @@ fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_surviv
     let mut actor = Actor::new(&journal);
     let c = ctx("wf_acc", "acc", 100);
     accept(&mut actor, &c);
-    let before = actor.saga.accepted_workflow_steps[&c.saga_id].clone();
+    let before = actor.saga.accepted_step(c.saga_id).unwrap().clone();
     let rows_before = entries(&journal).len();
     journal.fail_once(
         JournalOp::Append,
@@ -1612,7 +1628,7 @@ fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_surviv
         progress,
         Err(AcceptedStepError::Durability { .. })
     ));
-    let unchanged = &actor.saga.accepted_workflow_steps[&c.saga_id];
+    let unchanged = actor.saga.accepted_step(c.saga_id).unwrap();
     assert_eq!(unchanged.deadline_at_millis, before.deadline_at_millis);
     assert_eq!(
         unchanged.context.event_timestamp_millis,
@@ -1648,7 +1664,7 @@ fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_surviv
     );
     let mut cold = Actor::new(&journal);
     recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "acc", "wf_acc").unwrap();
-    let recovered = &cold.saga.accepted_workflow_steps[&c.saga_id];
+    let recovered = cold.saga.accepted_step(c.saga_id).unwrap();
     assert_eq!(recovered.deadline_at_millis, before.hard_deadline_at_millis);
     assert_eq!(recovered.saga_input, before.saga_input);
     assert_eq!(recovered.compensation_data, before.compensation_data);

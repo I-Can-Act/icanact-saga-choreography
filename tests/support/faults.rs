@@ -109,6 +109,9 @@ fn event_kind(event: &ParticipantEvent) -> &'static str {
         ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {
             "ParticipantDependencyCompletedRecorded"
         }
+        ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
+            "ParticipantEffectReconciliationEvidence"
+        }
     }
 }
 
@@ -268,6 +271,57 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
     ) -> Result<usize, JournalError> {
         self.check(JournalOp::PruneResolvedBefore, &[])?;
         self.inner.prune_resolved_before(cutoff_millis, batch_limit)
+    }
+
+    fn append_for_run(
+        &self,
+        context: &SagaContext,
+        event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
+        self.check(JournalOp::Append, &[event_kind(&event)])?;
+        self.inner.append_for_run(context, event)
+    }
+
+    fn append_batch_for_run(
+        &self,
+        context: &SagaContext,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, JournalError> {
+        let kinds: Vec<_> = events.iter().map(event_kind).collect();
+        self.check(JournalOp::AppendBatch, &kinds)?;
+        self.inner.append_batch_for_run(context, events)
+    }
+
+    fn read_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        self.check(JournalOp::Read, &[])?;
+        self.inner.read_for_saga_type(saga_type, saga_id)
+    }
+
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
+        self.check(JournalOp::Prune, &[])?;
+        self.inner.prune_for_saga_type(saga_type, saga_id)
+    }
+
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
+        self.check(JournalOp::CheckAndMark, &[])?;
+        self.inner.check_and_mark_for_run(context, key)
+    }
+
+    fn remove_processed_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<(), JournalError> {
+        self.check(JournalOp::RemoveProcessed, &[])?;
+        self.inner.remove_processed_for_run(context, key)
     }
 }
 

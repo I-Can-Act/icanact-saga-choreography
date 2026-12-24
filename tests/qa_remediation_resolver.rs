@@ -158,8 +158,10 @@ fn undo_is_singleton_reverse_order_and_ignores_duplicates() {
     let first = resolver.ingest(&failed(&ctx, "d", true));
     assert_eq!(requested_steps(&first), step_names(&["c"]));
 
-    // An unrelated second failure must not alter the failure of record or skip ahead.
-    assert!(resolver.ingest(&failed(&ctx, "e", true)).is_empty());
+    // An unrelated second failure without a new effect must not alter the failure
+    // of record or skip ahead. (Secondary failures with requires_compensation=true
+    // are added to the rollback plan instead.)
+    assert!(resolver.ingest(&failed(&ctx, "e", false)).is_empty());
 
     let second = resolver.ingest(&comp_done(&ctx, "c"));
     assert_eq!(requested_steps(&second), step_names(&["b"]));
@@ -195,12 +197,12 @@ fn non_compensating_failure_during_rollback_does_not_bypass_obligations() {
 fn forward_overall_and_stalled_timeouts_compensate_or_quarantine() {
     for overall in [true, false] {
         for rollback_pending in [false, true] {
-            let mut p = policy(all_of(&["b"]));
-            if overall {
-                p.overall_timeout = Duration::from_millis(100);
+            let p = policy(all_of(&["b"]));
+            let p = if overall {
+                p.with_overall_timeout(Duration::from_millis(100))
             } else {
-                p.stalled_timeout = Duration::from_millis(100);
-            }
+                p.with_stalled_timeout(Duration::from_millis(100))
+            };
             let mut resolver = TerminalResolver::new(p);
             let ctx = context(120, "a");
             resolver.ingest(&started(&ctx));
@@ -237,8 +239,7 @@ fn forward_overall_and_stalled_timeouts_compensate_or_quarantine() {
 
 #[test]
 fn forward_timeout_without_effects_still_fails_plainly() {
-    let mut p = policy(all_of(&["b"]));
-    p.stalled_timeout = Duration::from_millis(50);
+    let p = policy(all_of(&["b"])).with_stalled_timeout(Duration::from_millis(50));
     let mut resolver = TerminalResolver::new(p);
     let ctx = context(121, "a");
     resolver.ingest(&started(&ctx));
