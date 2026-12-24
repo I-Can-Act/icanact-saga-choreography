@@ -1064,13 +1064,14 @@ fn compensation_request_suppresses_forward_timeout_for_the_same_step() {
             ..
         }] if steps_to_compensate.as_slice() == [Box::<str>::from("reserve")]
     ));
+    // Replaying the already-seen execution_id while rollback owns the step is ignored.
     assert!(
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepAccepted {
                     context: context.clone(),
                     participant_id: "reserve-participant".into(),
-                    execution_id: StepExecutionId::new("reserve-24-replayed"),
+                    execution_id: StepExecutionId::new("reserve-24"),
                     deadline_at_millis: 1_100,
                     hard_deadline_at_millis: 1_200,
                     timeouts_enabled: true,
@@ -1663,6 +1664,20 @@ fn delayed_step_accepted_on_settled_step_is_ignored() {
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("risk_check", 93, 1_000, 1_000);
+    // Record seen execution_ids before each step settles so delayed replays are ignored.
+    for step in ["risk_check", "positions_check"] {
+        let accepted = SagaChoreographyEvent::StepAccepted {
+            context: base.next_step(step),
+            participant_id: step.into(),
+            execution_id: StepExecutionId::new(format!("late-{step}")),
+            deadline_at_millis: 1_010,
+            hard_deadline_at_millis: 1_020,
+            timeouts_enabled: true,
+            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: false,
+        };
+        assert!(resolver.ingest_at(&accepted, 1_000).is_empty());
+    }
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
             context: base.next_step("risk_check"),
@@ -1691,6 +1706,7 @@ fn delayed_step_accepted_on_settled_step_is_ignored() {
     let state = &resolver.states[&SagaId::new(93)];
     assert!(state.accepted_steps.is_empty());
     assert!(state.compensable_steps.is_empty());
+    assert!(state.compensable_steps_set.is_empty());
     assert!(resolver.poll_timeouts_at(2_000).is_empty());
 }
 
@@ -3756,6 +3772,7 @@ fn perf03a_terminal_frees_step_tracking_and_evict_reconciled_quarantine() {
     assert_eq!(s_ok.completed_steps.capacity(), 0);
     assert_eq!(s_ok.failed_steps.capacity(), 0);
     assert_eq!(s_ok.compensable_steps.capacity(), 0);
+    assert_eq!(s_ok.compensable_steps_set.capacity(), 0);
     assert_eq!(s_ok.irreversible_effect_steps.capacity(), 0);
     assert_eq!(s_ok.started_compensation_steps.capacity(), 0);
     assert_eq!(s_ok.completed_compensation_steps.capacity(), 0);
@@ -3782,6 +3799,7 @@ fn perf03a_terminal_frees_step_tracking_and_evict_reconciled_quarantine() {
     let s_q = &resolver.states[&SagaId::new(1051)];
     assert_eq!(s_q.completed_steps.capacity(), 0);
     assert_eq!(s_q.compensable_steps.capacity(), 0);
+    assert_eq!(s_q.compensable_steps_set.capacity(), 0);
     assert_eq!(s_q.accepted_participants.capacity(), 0);
     assert_eq!(s_q.seen_accepted_executions.capacity(), 0);
     assert!(resolver.evict_reconciled_quarantine(SagaId::new(1051)));
@@ -3994,5 +4012,534 @@ fn simp03_post_failure_event_escalates_helper_matrix() {
         |_| false,
         |_, _| false,
         |_| true,
+    ));
+}
+
+#[test]
+fn pb04a_primary_failure_upgrade_during_rolling_back_compensates_step_idempotently() {
+    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps(&[]);
+    policy.failure_authority = FailureAuthority::AnyParticipant;
+    let mut resolver = TerminalResolver::new(policy);
+    let base = ctx_at("a", 1200, 1_000, 1_000);
+
+    // Step `a` completes with a compensable effect.
+    assert!(
+        resolver
+            .ingest_at(&completed_effect(&base, "a"), 1_001)
+            .is_empty()
+    );
+    // Step `b` is accepted with FailStep { requires_compensation: false }.
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::StepAccepted {
+                    context: base.next_step("b"),
+                    participant_id: "pb".into(),
+                    execution_id: StepExecutionId::new("exec-b-1"),
+                    deadline_at_millis: 1_050,
+                    hard_deadline_at_millis: 1_100,
+                    timeouts_enabled: true,
+                    timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                        requires_compensation: false,
+                    },
+                    compensation_available: true,
+                },
+                1_002,
+            )
+            .is_empty()
+    );
+    // Timeout emits StepFailed(b, false) and enters RollingBack requesting `a`.
+    let timed_out = resolver.poll_timeouts_at(1_051);
+    assert!(matches!(
+        timed_out.as_slice(),
+        [
+            SagaChoreographyEvent::StepFailed {
+                requires_compensation: false,
+                ..
+            },
+            SagaChoreographyEvent::CompensationRequested {
+                steps_to_compensate,
+                ..
+            }
+        ] if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
+    ));
+
+    // Late StepFailed(b, requires_compensation: true) upgrades the primary failure during RollingBack.
+    assert!(
+        resolver
+            .ingest_at(&compensating_failure(&base, "b"), 1_052)
+            .is_empty()
+    );
+    let state = &resolver.states[&SagaId::new(1200)];
+    assert!(state.has_compensable_step("b"));
+    assert!(matches!(
+        &state.phase,
+        ResolutionPhase::RollingBack {
+            primary_requires_compensation: true,
+            plan,
+            ..
+        } if plan.queue.iter().any(|s| s.as_ref() == "b")
+    ));
+
+    // Duplicate StepFailed(b, true) is strictly idempotent.
+    assert!(
+        resolver
+            .ingest_at(&compensating_failure(&base, "b"), 1_053)
+            .is_empty()
+    );
+    let state = &resolver.states[&SagaId::new(1200)];
+    assert_eq!(
+        state
+            .compensable_steps
+            .iter()
+            .filter(|s| s.as_ref() == "b")
+            .count(),
+        1
+    );
+
+    // Completing compensation for `a` must request compensation for `b` instead of finishing.
+    let after_a = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step("a"),
+        },
+        1_054,
+    );
+    assert!(
+        singleton_request("b")(&after_a),
+        "expected compensation request for upgraded primary failure b: {after_a:?}"
+    );
+
+    // Completing compensation for `b` finishes the saga cleanly as Failed.
+    let after_b = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step("b"),
+        },
+        1_055,
+    );
+    assert!(matches!(
+        after_b.as_slice(),
+        [SagaChoreographyEvent::SagaFailed { .. }]
+    ));
+}
+
+#[test]
+fn pb04b_unseen_step_accepted_execution_quarantines_rollback_owned_and_settled_steps() {
+    // 1) Rollback-owned step with unseen execution_id quarantines.
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let base = ctx_at("risk_check", 1210, 1_000, 1_000);
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::StepAccepted {
+                    context: base.next_step("risk_check"),
+                    participant_id: "risk".into(),
+                    execution_id: StepExecutionId::new("risk-1"),
+                    deadline_at_millis: 2_000,
+                    hard_deadline_at_millis: 3_000,
+                    timeouts_enabled: true,
+                    timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                    compensation_available: true,
+                },
+                1_001,
+            )
+            .is_empty()
+    );
+    let rb = resolver.ingest_at(&safe_rejection(&base, "create_order"), 1_002);
+    assert!(singleton_request("risk_check")(&rb));
+    // Conflicting unseen execution_id on rollback-owned step must quarantine.
+    let q = resolver.ingest_at(
+        &SagaChoreographyEvent::StepAccepted {
+            context: base.next_step("risk_check"),
+            participant_id: "risk".into(),
+            execution_id: StepExecutionId::new("risk-2-split-brain"),
+            deadline_at_millis: 2_000,
+            hard_deadline_at_millis: 3_000,
+            timeouts_enabled: true,
+            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: true,
+        },
+        1_003,
+    );
+    assert!(matches!(
+        q.as_slice(),
+        [SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+
+    // 2) Forward completed_steps with unseen execution_id quarantines.
+    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps(&[]);
+    policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
+    let mut resolver = TerminalResolver::new(policy.clone());
+    let base = ctx_at("risk_check", 1211, 1_000, 1_000);
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::StepCompleted {
+            context: base.next_step("risk_check"),
+            output: vec![],
+            saga_input: vec![],
+            compensation_available: false,
+            has_declared_effect: false,
+        },
+        1_001,
+    );
+    let q = resolver.ingest_at(
+        &SagaChoreographyEvent::StepAccepted {
+            context: base.next_step("risk_check"),
+            participant_id: "risk".into(),
+            execution_id: StepExecutionId::new("unseen-after-complete"),
+            deadline_at_millis: 2_000,
+            hard_deadline_at_millis: 3_000,
+            timeouts_enabled: true,
+            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: false,
+        },
+        1_002,
+    );
+    assert!(matches!(
+        q.as_slice(),
+        [SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+
+    // 3) Forward failed_steps with unseen execution_id quarantines.
+    let mut resolver = TerminalResolver::new(policy);
+    let base = ctx_at("risk_check", 1212, 1_000, 1_000);
+    let _ = resolver.ingest_at(&safe_rejection(&base, "positions_check"), 1_001);
+    let q = resolver.ingest_at(
+        &SagaChoreographyEvent::StepAccepted {
+            context: base.next_step("positions_check"),
+            participant_id: "positions".into(),
+            execution_id: StepExecutionId::new("unseen-after-fail"),
+            deadline_at_millis: 2_000,
+            hard_deadline_at_millis: 3_000,
+            timeouts_enabled: true,
+            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: false,
+        },
+        1_002,
+    );
+    assert!(matches!(
+        q.as_slice(),
+        [SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+}
+
+#[test]
+fn pb04c_late_unauthorized_failure_upstream_of_completed_step_does_not_abort() {
+    static CHAIN: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "a",
+            participant_id: "pa",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "mid",
+            participant_id: "pm",
+            depends_on: DependencySpec::After("a"),
+        },
+        SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "po",
+            depends_on: DependencySpec::After("mid"),
+        },
+    ];
+    let policy = TerminalPolicy::order_lifecycle_default()
+        .with_workflow_steps(CHAIN)
+        .with_failure_authority(FailureAuthority::OnlySteps(HashSet::from([
+            "create_order".into()
+        ])));
+    let mut resolver = TerminalResolver::try_new(policy).expect("valid policy");
+    let base = ctx_at("a", 1220, 1_000, 1_000);
+
+    assert!(
+        resolver
+            .ingest_at(&completed_effect(&base, "mid"), 1_001)
+            .is_empty()
+    );
+    // Late unauthorized failure of upstream `a` must not declare the saga unwinnable.
+    assert!(
+        resolver
+            .ingest_at(&safe_rejection(&base, "a"), 1_002)
+            .is_empty()
+    );
+    let done = resolver.ingest_at(&completed_effect(&base, "create_order"), 1_003);
+    assert!(matches!(
+        done.as_slice(),
+        [SagaChoreographyEvent::SagaCompleted { .. }]
+    ));
+}
+
+#[test]
+fn pb04d_poll_timeouts_at_clamps_anchors_on_backward_clock_jump() {
+    let policy = TerminalPolicy::order_lifecycle_default()
+        .with_overall_timeout(Duration::from_millis(100))
+        .with_stalled_timeout(Duration::from_millis(100));
+    let mut resolver = TerminalResolver::try_new(policy).expect("valid policy");
+    let base = ctx_at("start", 1230, 2_000, 2_000);
+
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::SagaStarted {
+                    context: base,
+                    payload: vec![],
+                },
+                2_000,
+            )
+            .is_empty()
+    );
+    assert!(resolver.poll_timeouts_at(2_000).is_empty());
+
+    // Simulate a backward NTP wall-clock jump from 2_000 to 500.
+    assert!(resolver.poll_timeouts_at(500).is_empty());
+    let state = &resolver.states[&SagaId::new(1230)];
+    assert_eq!(state.overall_anchor_millis, 500);
+    assert_eq!(state.last_progress_at_millis, 500);
+
+    // Timeout fires promptly at 500 + 100 + 1 instead of waiting for 2_101.
+    let expired = resolver.poll_timeouts_at(601);
+    assert!(matches!(
+        expired.as_slice(),
+        [SagaChoreographyEvent::SagaFailed { .. }]
+    ));
+}
+
+#[test]
+fn pb04e_policy_validate_and_try_new_reject_malformed_and_cyclic_workflow_steps() {
+    use super::TerminalPolicyError;
+
+    let base = TerminalPolicy::order_lifecycle_default();
+
+    let cyclic = vec![
+        SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "p1",
+            depends_on: DependencySpec::After("b"),
+        },
+        SagaWorkflowStepContract {
+            step_name: "b",
+            participant_id: "p2",
+            depends_on: DependencySpec::After("create_order"),
+        },
+    ];
+    assert!(matches!(
+        TerminalResolver::try_new(base.clone().with_owned_workflow_steps(cyclic)),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let dup = vec![
+        SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "p1",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "p2",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+    ];
+    assert!(matches!(
+        base.clone().with_owned_workflow_steps(dup).validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let empty_name = vec![SagaWorkflowStepContract {
+        step_name: "",
+        participant_id: "p1",
+        depends_on: DependencySpec::OnSagaStart,
+    }];
+    assert!(matches!(
+        base.clone()
+            .with_owned_workflow_steps(empty_name)
+            .validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let reserved = vec![SagaWorkflowStepContract {
+        step_name: TERMINAL_RESOLVER_STEP,
+        participant_id: "p1",
+        depends_on: DependencySpec::OnSagaStart,
+    }];
+    assert!(matches!(
+        base.clone().with_owned_workflow_steps(reserved).validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let empty_dep_group = vec![
+        SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "p1",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "b",
+            participant_id: "p2",
+            depends_on: DependencySpec::AnyOf(&[]),
+        },
+    ];
+    assert!(matches!(
+        base.clone()
+            .with_owned_workflow_steps(empty_dep_group)
+            .validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let undeclared_dep = vec![SagaWorkflowStepContract {
+        step_name: "create_order",
+        participant_id: "p1",
+        depends_on: DependencySpec::After("missing"),
+    }];
+    assert!(matches!(
+        base.clone()
+            .with_owned_workflow_steps(undeclared_dep)
+            .validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let missing_criteria = vec![SagaWorkflowStepContract {
+        step_name: "other",
+        participant_id: "p1",
+        depends_on: DependencySpec::OnSagaStart,
+    }];
+    assert!(matches!(
+        base.clone()
+            .with_owned_workflow_steps(missing_criteria)
+            .validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+
+    let valid = vec![SagaWorkflowStepContract {
+        step_name: "create_order",
+        participant_id: "p1",
+        depends_on: DependencySpec::OnSagaStart,
+    }];
+    let missing_auth = base
+        .with_owned_workflow_steps(valid)
+        .with_failure_authority(FailureAuthority::OnlySteps(HashSet::from(["ghost".into()])));
+    assert!(matches!(
+        missing_auth.validate(),
+        Err(TerminalPolicyError::InvalidWorkflowGraph(_))
+    ));
+}
+
+#[test]
+fn simp04b_unseen_compensation_accepted_after_completed_quarantines_while_replay_ignored() {
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let base = ctx_at("risk_check", 1240, 1_000, 1_000);
+    assert!(
+        resolver
+            .ingest_at(&completed_effect(&base, "risk_check"), 1_001)
+            .is_empty()
+    );
+    assert!(
+        resolver
+            .ingest_at(&completed_effect(&base, "positions_check"), 1_002)
+            .is_empty()
+    );
+    // Reverse order rollback: positions_check first, then risk_check.
+    let rb = resolver.ingest_at(&safe_rejection(&base, "create_order"), 1_003);
+    assert!(singleton_request("positions_check")(&rb));
+
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::CompensationAccepted {
+                    context: base.next_step("positions_check"),
+                    participant_id: "positions".into(),
+                    execution_id: StepExecutionId::new("comp-pos-1"),
+                    deadline_at_millis: 2_000,
+                    hard_deadline_at_millis: 3_000,
+                },
+                1_004,
+            )
+            .is_empty()
+    );
+    let after_pos = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step("positions_check"),
+        },
+        1_005,
+    );
+    assert!(singleton_request("risk_check")(&after_pos));
+
+    // Replay of already-seen comp execution_id after completion is ignored.
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::CompensationAccepted {
+                    context: base.next_step("positions_check"),
+                    participant_id: "positions".into(),
+                    execution_id: StepExecutionId::new("comp-pos-1"),
+                    deadline_at_millis: 2_000,
+                    hard_deadline_at_millis: 3_000,
+                },
+                1_006,
+            )
+            .is_empty()
+    );
+
+    // Unseen conflicting comp execution_id after completion must quarantine.
+    let q = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationAccepted {
+            context: base.next_step("positions_check"),
+            participant_id: "positions".into(),
+            execution_id: StepExecutionId::new("comp-pos-2-split-brain"),
+            deadline_at_millis: 2_000,
+            hard_deadline_at_millis: 3_000,
+        },
+        1_007,
+    );
+    assert!(matches!(
+        q.as_slice(),
+        [SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+}
+
+#[test]
+fn perf04_accepted_compensation_timeout_selects_earliest_expired_entry() {
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let base = ctx_at("risk_check", 1250, 1_000, 1_000);
+    let _ = resolver.ingest_at(&completed_effect(&base, "risk_check"), 1_001);
+    let _ = resolver.ingest_at(&completed_effect(&base, "positions_check"), 1_002);
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationRequested {
+            context: base.next_step("orchestrator"),
+            failed_step: "create_order".into(),
+            reason: "external rollback".into(),
+            failure: crate::SagaFailureDetails {
+                step_name: "create_order".into(),
+                participant_id: "order-manager".into(),
+                error_code: None,
+                error_message: "boom".into(),
+                at_millis: 1_003,
+            },
+            steps_to_compensate: vec!["risk_check".into(), "positions_check".into()],
+        },
+        1_003,
+    );
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationAccepted {
+            context: base.next_step("risk_check"),
+            participant_id: "risk".into(),
+            execution_id: StepExecutionId::new("comp-risk"),
+            deadline_at_millis: 1_200,
+            hard_deadline_at_millis: 1_500,
+        },
+        1_004,
+    );
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationAccepted {
+            context: base.next_step("positions_check"),
+            participant_id: "positions".into(),
+            execution_id: StepExecutionId::new("comp-pos"),
+            deadline_at_millis: 1_100,
+            hard_deadline_at_millis: 1_400,
+        },
+        1_005,
+    );
+
+    // At 1_300 both idle deadlines have expired; positions_check (1_100) must win.
+    let expired = resolver.poll_timeouts_at(1_300);
+    assert!(matches!(
+        expired.as_slice(),
+        [SagaChoreographyEvent::SagaQuarantined { step, .. }] if step.as_ref() == "positions_check"
     ));
 }
