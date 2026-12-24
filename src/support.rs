@@ -256,7 +256,8 @@ where
 {
     pub fn try_new(store: S) -> Result<Self, crate::JournalError> {
         let high_water = store.max_run_start_millis()?;
-        SagaContext::observe_run_start_millis(high_water);
+        SagaContext::observe_durable_high_water_millis(high_water)
+            .map_err(|error| crate::JournalError::Storage(error.into()))?;
         Ok(Self {
             runs: HashMap::new(),
             terminal_saga_order: VecDeque::new(),
@@ -272,10 +273,18 @@ where
 
     pub fn new(store: S) -> Self {
         let high_water_error = match store.max_run_start_millis() {
-            Ok(high_water) => {
-                SagaContext::observe_run_start_millis(high_water);
-                None
-            }
+            Ok(high_water) => match SagaContext::observe_durable_high_water_millis(high_water) {
+                Ok(()) => None,
+                Err(error) => {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "participant_high_water_ceiling_exceeded",
+                        high_water,
+                        error
+                    );
+                    Some(format!("participant high-water check failed: {error}").into())
+                }
+            },
             Err(error) => {
                 tracing::error!(target: "core::saga", event = "participant_high_water_read_failed", %error);
                 Some(format!("participant high-water read failed: {error}").into())

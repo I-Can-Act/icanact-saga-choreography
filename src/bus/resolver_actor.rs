@@ -149,7 +149,7 @@ impl TerminalResolverActor {
             event.clone()
         } else {
             SagaChoreographyEvent::SagaQuarantined {
-                context: event.context().next_step(TERMINAL_RESOLVER_STEP.into()),
+                context: event.context().next_step(TERMINAL_RESOLVER_STEP),
                 reason: format!("{reason_prefix}: {error}").into(),
                 step: TERMINAL_RESOLVER_STEP.into(),
                 participant_id: self.responder.as_ref().into(),
@@ -248,7 +248,7 @@ impl TerminalResolverActor {
 impl TerminalResolverActor {
     pub(super) fn fence_event(&self, context: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaQuarantined {
-            context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: context.next_step(TERMINAL_RESOLVER_STEP),
             reason: "terminal resolver retained quarantined ownership; reconciliation required"
                 .into(),
             step: context.step_name.clone(),
@@ -416,7 +416,7 @@ impl TerminalResolverActor {
         let outputs = self.resolver.ingest(event);
         let mut out = self.fence_outputs(outputs);
         for start in self.gate.successor_starts(context) {
-            let mut successor = context.next_step(TERMINAL_RESOLVER_STEP.into());
+            let mut successor = context.next_step(TERMINAL_RESOLVER_STEP);
             successor.saga_started_at_millis = start;
             let quarantine = SagaChoreographyEvent::SagaQuarantined {
                 context: successor,
@@ -487,7 +487,7 @@ impl TerminalResolverActor {
         self.retain_evidence(event);
         self.fence_live(context);
         self.publish_terminal_events(vec![SagaChoreographyEvent::SagaQuarantined {
-            context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: context.next_step(TERMINAL_RESOLVER_STEP),
             reason: "a compensable effect materialised after the saga resolved".into(),
             step: context.step_name.clone(),
             participant_id: "unknown".into(),
@@ -659,7 +659,7 @@ impl TerminalResolverActor {
         if !already_journaled && !self.gate.observe(event) {
             let context = event.context();
             let quarantine = SagaChoreographyEvent::SagaQuarantined {
-                context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+                context: context.next_step(TERMINAL_RESOLVER_STEP),
                 reason: "terminal resolver admission evidence capacity unavailable; reconciliation required".into(),
                 step: context.step_name.clone(),
                 participant_id: "terminal_resolver".into(),

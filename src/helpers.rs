@@ -2869,7 +2869,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: first_context.next_step("risk_check".into()),
+                context: first_context.next_step("risk_check"),
                 output: vec![9],
                 saga_input: vec![7],
                 compensation_available: false,
@@ -2895,7 +2895,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: second_context.next_step("positions_check".into()),
+                context: second_context.next_step("positions_check"),
                 output: vec![8],
                 saga_input: vec![7],
                 compensation_available: false,
@@ -2920,7 +2920,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: context.next_step("risk_check".into()),
+                context: context.next_step("risk_check"),
                 output: vec![9],
                 saga_input: vec![7],
                 compensation_available: false,
@@ -2931,7 +2931,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: context.next_step("positions_check".into()),
+                context: context.next_step("positions_check"),
                 output: vec![8],
                 saga_input: vec![7],
                 compensation_available: false,
@@ -2954,7 +2954,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: context.next_step("risk_check".into()),
+                context: context.next_step("risk_check"),
                 output: vec![9],
                 saga_input: vec![7, 7, 7],
                 compensation_available: false,
@@ -2965,7 +2965,7 @@ mod tests {
         handle_saga_event_with_emit(
             &mut participant,
             SagaChoreographyEvent::StepCompleted {
-                context: context.next_step("positions_check".into()),
+                context: context.next_step("positions_check"),
                 output: vec![8],
                 saga_input: vec![7, 7, 7],
                 compensation_available: false,

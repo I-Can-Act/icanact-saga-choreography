@@ -1832,7 +1832,7 @@ fn read_terminal_latch_retention_env() -> usize {
 }
 
 fn terminal_context(context: &SagaContext) -> SagaContext {
-    context.next_step(TERMINAL_RESOLVER_STEP.into())
+    context.next_step(TERMINAL_RESOLVER_STEP)
 }
 
 fn make_terminal_context(context: &SagaContext, timestamp_override: Option<u64>) -> SagaContext {

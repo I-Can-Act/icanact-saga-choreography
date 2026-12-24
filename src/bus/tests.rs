@@ -562,7 +562,7 @@ mod tests {
             })
             .expect("saga start should be admitted");
             bus.publish_strict(SagaChoreographyEvent::StepCompleted {
-                context: start.next_step("first_effect".into()),
+                context: start.next_step("first_effect"),
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: true,
@@ -570,7 +570,7 @@ mod tests {
             })
             .expect("first effect completion should publish");
             bus.publish_strict(SagaChoreographyEvent::StepAccepted {
-                context: start.next_step("second_effect".into()),
+                context: start.next_step("second_effect"),
                 participant_id: "second-participant".into(),
                 execution_id: StepExecutionId::new("external-812"),
                 deadline_at_millis: SagaContext::now_millis().saturating_add(30_000),
@@ -613,7 +613,7 @@ mod tests {
         bus.activate_terminal_resolver_recovery("durable_multi_step")
             .unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: start.next_step("second_effect".into()),
+            context: start.next_step("second_effect"),
             participant_id: "second-participant".into(),
             error_code: Some("exchange_reject".into()),
             error: "authoritative exchange failure".into(),
@@ -635,7 +635,7 @@ mod tests {
             Some([Box::<str>::from("second_effect")].as_slice())
         );
         bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-            context: start.next_step("second_effect".into()),
+            context: start.next_step("second_effect"),
         })
         .unwrap();
         wait_until(Instant::now() + Duration::from_secs(5), || {
@@ -661,7 +661,7 @@ mod tests {
             .expect("saga start should be journaled");
         journal
             .append(SagaChoreographyEvent::StepCompleted {
-                context: start.next_step("create_order".into()),
+                context: start.next_step("create_order"),
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
@@ -1816,7 +1816,7 @@ mod tests {
         assert!(bus.unsubscribe(finalize_sub));
 
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: start_ctx.next_step("second_effect".into()),
+            context: start_ctx.next_step("second_effect"),
             participant_id: "second-participant".into(),
             error_code: None,
             error: "downstream boom".into(),
@@ -1829,7 +1829,7 @@ mod tests {
             .expect("compensation owner must receive CompensationRequested");
 
         bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-            context: start_ctx.next_step("first_effect".into()),
+            context: start_ctx.next_step("first_effect"),
         })
         .expect("CompensationCompleted must not quarantine when downstream forward step is dead");
 
@@ -2337,7 +2337,7 @@ mod admission_tests {
         trace: u64,
         compensable: bool,
     ) -> SagaChoreographyEvent {
-        let mut context = c.next_step(step.into());
+        let mut context = c.next_step(step);
         context.trace_id = trace;
         SagaChoreographyEvent::StepCompleted {
             context,
@@ -2350,7 +2350,7 @@ mod admission_tests {
 
     fn accepted(c: &SagaContext, step: &str, execution: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepAccepted {
-            context: c.next_step(step.into()),
+            context: c.next_step(step),
             participant_id: step.into(),
             execution_id: StepExecutionId::new(execution),
             deadline_at_millis: u64::MAX / 2,
@@ -2365,7 +2365,7 @@ mod admission_tests {
 
     fn saga_failed(c: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaFailed {
-            context: c.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: c.next_step(TERMINAL_RESOLVER_STEP),
             reason: "ordinary".into(),
             failure: None,
         }
@@ -2624,7 +2624,7 @@ mod admission_tests {
         let rows = journal.inner.read_all().unwrap().len();
         let outputs = count(&seen, |_| true);
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: ctx("adm_chain", 101, "a", base).next_step("a".into()),
+            context: ctx("adm_chain", 101, "a", base).next_step("a"),
             participant_id: "a".into(),
             error: "late".into(),
             error_code: None,
@@ -3222,7 +3222,7 @@ mod admission_tests {
         journal
             .inner
             .append(SagaChoreographyEvent::SagaQuarantined {
-                context: new.next_step(TERMINAL_RESOLVER_STEP.into()),
+                context: new.next_step(TERMINAL_RESOLVER_STEP),
                 reason: "original durable quarantine".into(),
                 step: "a".into(),
                 participant_id: "a".into(),
@@ -3333,7 +3333,7 @@ mod admission_tests {
 
     fn participant_quarantine(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaQuarantined {
-            context: c.next_step("a".into()),
+            context: c.next_step("a"),
             reason: reason.into(),
             step: "a".into(),
             participant_id: "a".into(),
@@ -3458,7 +3458,7 @@ mod admission_tests {
         journal
             .inner
             .append(SagaChoreographyEvent::SagaCompleted {
-                context: run.next_step(TERMINAL_RESOLVER_STEP.into()),
+                context: run.next_step(TERMINAL_RESOLVER_STEP),
             })
             .unwrap();
         let global_reads = journal.history_scans.load(Ordering::SeqCst);
@@ -3711,7 +3711,7 @@ mod admission_tests {
         let c = ctx("adm_chain", 9501, "a", SagaContext::now_millis());
         bus.publish_strict(started(&c)).unwrap();
         let spoofed = SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("a".into()),
+            context: c.next_step("a"),
         };
         let err = bus
             .publish_strict(spoofed)
@@ -3721,7 +3721,7 @@ mod admission_tests {
 
         assert!(bus.detach_terminal_resolver("adm_chain"));
         let spoofed_after_detach = SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("a".into()),
+            context: c.next_step("a"),
         };
         let err = bus
             .publish_strict(spoofed_after_detach)
@@ -3737,7 +3737,7 @@ mod admission_tests {
         bus.publish_strict(started(&c)).unwrap();
         bus.publish_strict(completed(&c, "a", 1, true)).unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: c.next_step("b".into()),
+            context: c.next_step("b"),
             participant_id: "b".into(),
             error_code: None,
             error: "boom".into(),
@@ -4009,7 +4009,7 @@ mod admission_tests {
             .unwrap();
 
         let pre_activation_quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: active.next_step("a".into()),
+            context: active.next_step("a"),
             reason: "pre-activation participant quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -4037,7 +4037,7 @@ mod admission_tests {
         ));
 
         let spoofed_quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: spoofed.next_step("a".into()),
+            context: spoofed.next_step("a"),
             reason: "spoofed unknown run quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -4405,6 +4405,7 @@ mod wave1b_tests {
                 .wait()
                 .unwrap()
                 .unwrap_err()
+                .as_str()
                 .contains("already registered")
         );
         let (full, result, h3) = waiter(&bus, &context(2));
@@ -4412,7 +4413,7 @@ mod wave1b_tests {
             result,
             Err(SagaBusPublishError::WaiterRegistryFull)
         ));
-        assert!(full.wait().unwrap().unwrap_err().contains("full"));
+        assert!(full.wait().unwrap().unwrap_err().as_str().contains("full"));
         assert!(bus.cancel_terminal_reply_for_run(&first));
         assert!(pending.wait().is_err());
         let (_pending, result, h4) = waiter(&bus, &context(2));

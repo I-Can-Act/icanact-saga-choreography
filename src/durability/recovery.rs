@@ -682,7 +682,7 @@ impl<'a> RunSnapshot<'a> {
             && request.saga_type.as_ref() == run_type
             && request.saga_started_at_millis == run_started)
             .then(|| SagaChoreographyEvent::CompensationCompleted {
-                context: request.next_step(step_name.into()),
+                context: request.next_step(step_name),
             })
     }
 }

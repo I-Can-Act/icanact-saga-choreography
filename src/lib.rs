@@ -129,7 +129,7 @@ pub use bus::{
     SagaBusConfig, SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError,
     SagaChoreographyBus,
 };
-pub use context::{PeerId, SagaContext, SagaId};
+pub use context::{PeerId, SagaContext, SagaContextError, SagaId};
 pub use durability::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution, RecoveryCollectionError,
     RecoveryDecision, accept_workflow_step, apply_async_participant_saga_ingress,
@@ -170,7 +170,8 @@ pub use support::{
 // Events
 pub use events::{
     ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind, SagaChoreographyEvent,
-    SagaFailureDetails, SagaReplyTo, SagaReplyToHandle, SagaReplyToResult, SagaTerminalOutcome,
+    SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle, SagaReplyToResult,
+    SagaTerminalOutcome,
 };
 
 // Errors

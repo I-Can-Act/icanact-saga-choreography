@@ -299,9 +299,7 @@ fn handle_workflow_resolution_failure<A>(
     A: HasSagaParticipantSupport,
 {
     let framework_failure = SagaChoreographyEvent::SagaFailed {
-        context: event
-            .context()
-            .next_step(crate::TERMINAL_RESOLVER_STEP.into()),
+        context: event.context().next_step(crate::TERMINAL_RESOLVER_STEP),
         reason: format!("workflow_participant_resolution_failed: {err}").into(),
         failure: None,
     };

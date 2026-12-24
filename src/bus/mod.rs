@@ -19,7 +19,7 @@ use self::resolver_actor::{
     ActivationAck, ActivationSignal, TerminalResolverActor, TerminalResolverRuntime,
     TerminalResolverTell, shutdown_resolver_handle,
 };
-use crate::events::{SagaReplyToHandle, SagaReplyToResult};
+use crate::events::{SagaReplyError, SagaReplyToHandle, SagaReplyToResult};
 use crate::workflow_contract::required_path_steps_from_success_criteria;
 use crate::{
     DependencySpec, SagaChoreographyEvent, SagaContext, SagaId, SagaReplyTo, SagaTerminalOutcome,
@@ -568,7 +568,7 @@ impl Drop for BusInner {
             shutdown_resolver_handle(&runtime.handle);
         }
         for reply in run_replies {
-            let _ = reply.reply(Err("saga bus dropped".into()));
+            let _ = reply.reply(Err(SagaReplyError::BusShutdown));
         }
         let handle = self
             .watchdog_handle
@@ -1023,7 +1023,12 @@ impl SagaChoreographyBus {
                 Ok(became_active) => became_active,
                 Err(refusal) => {
                     if refusal.reject_run_waiter {
-                        self.reject_terminal_reply_for_run(context, refusal.reason.to_string());
+                        self.reject_terminal_reply_for_run(
+                            context,
+                            SagaReplyError::StartRejected {
+                                reason: refusal.reason.clone(),
+                            },
+                        );
                     }
                     return (
                         PublishStats::default(),
@@ -1040,12 +1045,17 @@ impl SagaChoreographyBus {
             }
             if let Some(reason) = violation {
                 let terminal = SagaChoreographyEvent::SagaFailed {
-                    context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+                    context: context.next_step(TERMINAL_RESOLVER_STEP),
                     reason: reason.clone().into(),
                     failure: None,
                 };
                 self.store_terminal_outcome(context, terminal.terminal_outcome().unwrap());
-                self.resolve_run_waiters(context, Err(reason.clone()));
+                self.resolve_run_waiters(
+                    context,
+                    Err(SagaReplyError::StartRejected {
+                        reason: reason.clone().into(),
+                    }),
+                );
                 // Deliver diagnostic failure to subscribers without feeding an
                 // unadmitted start into the resolver or journal.
                 let stats = self.publish_without_resolver_ingress(terminal);
@@ -1552,7 +1562,7 @@ impl SagaChoreographyBus {
         }
         if let Err(error) = self.start_watchdog() {
             let message = error.to_string();
-            let _ = reply.reply(Err(message.clone()));
+            let _ = reply.reply(Err(SagaReplyError::Closed(message.clone().into())));
             return Err(SagaBusPublishError::WatchdogUnavailable(
                 message.into_boxed_str(),
             ));
@@ -1575,11 +1585,15 @@ impl SagaChoreographyBus {
                 Ok(())
             }
             Err(RegisterRunWaiterError::Duplicate(reply)) => {
-                let _ = reply.reply(Err("terminal reply already registered for saga run".into()));
+                let _ = reply.reply(Err(SagaReplyError::Closed(
+                    "terminal reply already registered for saga run".into(),
+                )));
                 Err(SagaBusPublishError::DuplicateWaiter)
             }
             Err(RegisterRunWaiterError::AtCapacity(reply)) => {
-                let _ = reply.reply(Err("terminal waiter registry full".into()));
+                let _ = reply.reply(Err(SagaReplyError::Closed(
+                    "terminal waiter registry full".into(),
+                )));
                 Err(SagaBusPublishError::WaiterRegistryFull)
             }
         }
@@ -1617,10 +1631,10 @@ impl SagaChoreographyBus {
     pub(crate) fn reject_terminal_reply_for_run(
         &self,
         context: &SagaContext,
-        reason: impl Into<String>,
+        error: SagaReplyError,
     ) -> bool {
         let reply = self.lock_run_waiters().remove(&RunKey::of(context));
-        reply.is_some_and(|reply| reply.reply(Err(reason.into())).is_ok())
+        reply.is_some_and(|reply| reply.reply(Err(error)).is_ok())
     }
 
     fn resolve_run_waiters(&self, context: &SagaContext, result: SagaReplyToResult) -> bool {
@@ -2128,7 +2142,7 @@ impl SagaChoreographyBus {
             self.wake_watchdog();
         }
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: context.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: context.next_step(TERMINAL_RESOLVER_STEP),
             reason: reason.into(),
             step: context.step_name.clone(),
             participant_id: TERMINAL_RESOLVER_STEP.into(),

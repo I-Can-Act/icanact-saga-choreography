@@ -99,7 +99,7 @@ fn ctx_at(
 
 fn completed_effect(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
         output: Vec::new(),
         saga_input: Vec::new(),
         compensation_available: true,
@@ -109,7 +109,7 @@ fn completed_effect(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
 
 fn completed_irreversible_effect(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
         output: Vec::new(),
         saga_input: Vec::new(),
         compensation_available: false,
@@ -119,7 +119,7 @@ fn completed_irreversible_effect(base: &SagaContext, step: &str) -> SagaChoreogr
 
 fn compensating_failure(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
         participant_id: step.into(),
         error_code: None,
         error: "boom".into(),
@@ -139,7 +139,7 @@ fn singleton_request(step: &str) -> impl Fn(&[SagaChoreographyEvent]) -> bool + 
 
 fn accepted_potential(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepAccepted {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
         participant_id: step.into(),
         execution_id: StepExecutionId::new(format!("exec-{step}")),
         deadline_at_millis: u64::MAX / 2,
@@ -152,7 +152,7 @@ fn accepted_potential(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
 
 fn safe_rejection(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
         participant_id: step.into(),
         error_code: None,
         error: "safe rejection".into(),
@@ -162,7 +162,7 @@ fn safe_rejection(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
 
 fn undone(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationCompleted {
-        context: base.next_step(step.into()),
+        context: base.next_step(step),
     }
 }
 
@@ -860,7 +860,7 @@ fn accepted_undo_blocks_successor_until_it_resolves() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::CompensationAccepted {
-                    context: base.next_step("b".into()),
+                    context: base.next_step("b"),
                     participant_id: "b".into(),
                     execution_id: StepExecutionId::new("undo-b"),
                     deadline_at_millis: 5_000,
@@ -874,7 +874,7 @@ fn accepted_undo_blocks_successor_until_it_resolves() {
     assert!(resolver.poll_timeouts_at(1_500).is_empty());
     let next = resolver.ingest_at(
         &SagaChoreographyEvent::CompensationCompleted {
-            context: base.next_step("b".into()),
+            context: base.next_step("b"),
         },
         1_600,
     );
@@ -891,7 +891,7 @@ fn late_accepted_effect_during_rollback_joins_queue_first() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepAccepted {
-                    context: base.next_step("late".into()),
+                    context: base.next_step("late"),
                     participant_id: "late-p".into(),
                     execution_id: StepExecutionId::new("late-1"),
                     deadline_at_millis: 9_000,
@@ -906,7 +906,7 @@ fn late_accepted_effect_during_rollback_joins_queue_first() {
     );
     let after_a = resolver.ingest_at(
         &SagaChoreographyEvent::CompensationCompleted {
-            context: base.next_step("a".into()),
+            context: base.next_step("a"),
         },
         1_004,
     );
@@ -919,7 +919,7 @@ fn effect_completing_after_its_undo_quarantines() {
     let base = ctx_at("a", 32, 1_000, 1_000);
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepAccepted {
-            context: base.next_step("a".into()),
+            context: base.next_step("a"),
             participant_id: "a-p".into(),
             execution_id: StepExecutionId::new("a-1"),
             deadline_at_millis: 9_000,
@@ -935,7 +935,7 @@ fn effect_completing_after_its_undo_quarantines() {
     let _ = resolver.ingest_at(&completed_effect(&base, "b"), 1_003);
     let out = resolver.ingest_at(
         &SagaChoreographyEvent::CompensationCompleted {
-            context: base.next_step("a".into()),
+            context: base.next_step("a"),
         },
         1_004,
     );
@@ -957,7 +957,7 @@ fn failed_undo_with_remaining_obligations_quarantines() {
     let _ = resolver.ingest_at(&compensating_failure(&base, "x"), 1_010);
     let out = resolver.ingest_at(
         &SagaChoreographyEvent::CompensationFailed {
-            context: base.next_step("b".into()),
+            context: base.next_step("b"),
             participant_id: "b-p".into(),
             error: "undo failed".into(),
             is_ambiguous: false,
@@ -994,7 +994,7 @@ fn duplicate_compensation_request_does_not_reopen_a_completed_step() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::CompensationCompleted {
-                    context: context.next_step("reserve".into()),
+                    context: context.next_step("reserve"),
                 },
                 1_020,
             )
@@ -1005,7 +1005,7 @@ fn duplicate_compensation_request_does_not_reopen_a_completed_step() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::CompensationCompleted {
-                    context: context.next_step("create_order".into()),
+                    context: context.next_step("create_order"),
                 },
                 1_040,
             )
@@ -1049,7 +1049,7 @@ fn compensation_request_suppresses_forward_timeout_for_the_same_step() {
 
     let failure_events = resolver.ingest_at(
         &SagaChoreographyEvent::StepFailed {
-            context: context.next_step("create_order".into()),
+            context: context.next_step("create_order"),
             participant_id: "order-manager".into(),
             error_code: Some("exchange_rejected".into()),
             error: "create failed".into(),
@@ -1656,7 +1656,7 @@ fn delayed_step_accepted_on_settled_step_is_ignored() {
     let base = ctx_at("risk_check", 93, 1_000, 1_000);
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base.next_step("risk_check".into()),
+            context: base.next_step("risk_check"),
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
@@ -1668,7 +1668,7 @@ fn delayed_step_accepted_on_settled_step_is_ignored() {
 
     for step in ["risk_check", "positions_check"] {
         let delayed = SagaChoreographyEvent::StepAccepted {
-            context: base.next_step(step.into()),
+            context: base.next_step(step),
             participant_id: step.into(),
             execution_id: StepExecutionId::new(format!("late-{step}")),
             deadline_at_millis: 1_010,
@@ -1697,7 +1697,7 @@ fn late_accepted_compensable_effect_after_failure_quarantines_and_unlatches() {
     assert!(resolver.terminal_latched_set.contains(&SagaId::new(94)));
 
     let late = SagaChoreographyEvent::StepAccepted {
-        context: base.next_step("positions_check".into()),
+        context: base.next_step("positions_check"),
         participant_id: "positions".into(),
         execution_id: StepExecutionId::new("late-94"),
         deadline_at_millis: 5_000,
@@ -1765,7 +1765,7 @@ fn stale_non_compensable_completion_after_failure_does_not_satisfy_success() {
     ));
     let out = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base.next_step("create_order".into()),
+            context: base.next_step("create_order"),
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
@@ -1811,7 +1811,7 @@ fn duplicate_started_and_completed_do_not_reset_stalled_timeout() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepStarted {
-                    context: base.next_step("risk_check".into()),
+                    context: base.next_step("risk_check"),
                 },
                 1_000
             )
@@ -1821,7 +1821,7 @@ fn duplicate_started_and_completed_do_not_reset_stalled_timeout() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepCompleted {
-                    context: base.next_step("positions_check".into()),
+                    context: base.next_step("positions_check"),
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: false,
@@ -1836,7 +1836,7 @@ fn duplicate_started_and_completed_do_not_reset_stalled_timeout() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepStarted {
-                    context: base.next_step("risk_check".into()),
+                    context: base.next_step("risk_check"),
                 },
                 1_090
             )
@@ -1846,7 +1846,7 @@ fn duplicate_started_and_completed_do_not_reset_stalled_timeout() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepCompleted {
-                    context: base.next_step("positions_check".into()),
+                    context: base.next_step("positions_check"),
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: false,
@@ -1936,7 +1936,7 @@ fn accepted_step_timeout_preserves_earlier_step_failed_before_quarantine() {
     let base = ctx_at("risk_check", 103, 1_000, 1_000);
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepAccepted {
-            context: base.next_step("a_fail".into()),
+            context: base.next_step("a_fail"),
             participant_id: "p-a".into(),
             execution_id: StepExecutionId::new("exec-a"),
             deadline_at_millis: 1_050,
@@ -1951,7 +1951,7 @@ fn accepted_step_timeout_preserves_earlier_step_failed_before_quarantine() {
     );
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepAccepted {
-            context: base.next_step("b_quarantine".into()),
+            context: base.next_step("b_quarantine"),
             participant_id: "p-b".into(),
             execution_id: StepExecutionId::new("exec-b"),
             deadline_at_millis: 1_060,
@@ -1984,7 +1984,7 @@ fn generic_timeout_releasing_held_failure_uses_now_millis_and_timeout_reason() {
     let base = ctx_at("risk_check", 104, 1_000, 1_000);
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepStarted {
-            context: base.next_step("positions_check".into()),
+            context: base.next_step("positions_check"),
         },
         1_001,
     );
@@ -2028,7 +2028,7 @@ fn irreversible_effect_succeeds_normally_on_happy_path_and_after_completed() {
     );
     let done = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base.next_step("create_order".into()),
+            context: base.next_step("create_order"),
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
@@ -2185,7 +2185,7 @@ fn late_irreversible_effect_during_rollback_and_after_failed_quarantines() {
     assert!(singleton_request("b")(&req_b));
     let late_post_undo = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base_post_undo.next_step("a".into()),
+            context: base_post_undo.next_step("a"),
             output: vec![],
             saga_input: vec![],
             compensation_available: true,
@@ -2223,7 +2223,7 @@ fn same_run_quarantine_upgrades_failed_and_completed_and_prevents_eviction_or_ov
     // Same-run SagaQuarantined upgrades Completed -> Quarantined and unlatches.
     let upgrade = resolver.ingest_at(
         &SagaChoreographyEvent::SagaQuarantined {
-            context: base_completed.next_step("participant".into()),
+            context: base_completed.next_step("participant"),
             reason: "late ambiguity".into(),
             step: "create_order".into(),
             participant_id: "order-manager".into(),
@@ -2261,7 +2261,7 @@ fn same_run_quarantine_upgrades_failed_and_completed_and_prevents_eviction_or_ov
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaQuarantined {
-                    context: base_failed.next_step("participant".into()),
+                    context: base_failed.next_step("participant"),
                     reason: "late fence".into(),
                     step: "create_order".into(),
                     participant_id: "order-manager".into(),
@@ -2302,7 +2302,7 @@ fn late_unseen_non_compensable_step_accepted_after_failed_quarantines() {
 
     let late = resolver.ingest_at(
         &SagaChoreographyEvent::StepAccepted {
-            context: base.next_step("positions_check".into()),
+            context: base.next_step("positions_check"),
             participant_id: "positions".into(),
             execution_id: StepExecutionId::new("late-non-comp"),
             deadline_at_millis: 5_000,
@@ -2334,7 +2334,7 @@ fn unwinnable_dag_fails_immediately_on_unauthorized_step_failed_preserving_detai
 
     let out = resolver.ingest_at(
         &SagaChoreographyEvent::StepFailed {
-            context: base.next_step("risk_check".into()),
+            context: base.next_step("risk_check"),
             participant_id: "account-balance".into(),
             error_code: Some("MARGIN".into()),
             error: "insufficient funds".into(),
@@ -2391,7 +2391,7 @@ fn contradictory_step_completed_after_step_failed_quarantines_instead_of_complet
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepCompleted {
-                    context: base.next_step("create_order".into()),
+                    context: base.next_step("create_order"),
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: false,
@@ -2437,7 +2437,7 @@ fn spoofed_non_resolver_ordinary_terminals_are_ignored() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaCompleted {
-                    context: base.next_step("rogue_participant".into()),
+                    context: base.next_step("rogue_participant"),
                 },
                 1_001,
             )
@@ -2447,7 +2447,7 @@ fn spoofed_non_resolver_ordinary_terminals_are_ignored() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaFailed {
-                    context: base.next_step("rogue_participant".into()),
+                    context: base.next_step("rogue_participant"),
                     reason: "spoofed".into(),
                     failure: None,
                 },
@@ -2547,7 +2547,7 @@ fn primary_failure_upgrade_from_false_to_true_adds_step_to_compensable_steps() {
     // Keep failure held behind an unstarted started sibling.
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::StepStarted {
-            context: base.next_step("positions_check".into()),
+            context: base.next_step("positions_check"),
         },
         1_001,
     );
@@ -2591,7 +2591,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaStarted {
-                    context: base.next_step("dup".into()),
+                    context: base.next_step("dup"),
                     payload: vec![],
                 },
                 1_080,
@@ -2612,7 +2612,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
 
     // First StepAccepted at 1_010 advances progress.
     let accept_v2 = SagaChoreographyEvent::StepAccepted {
-        context: base.next_step("risk_check".into()),
+        context: base.next_step("risk_check"),
         participant_id: "account-balance".into(),
         execution_id: StepExecutionId::new("exec-280"),
         deadline_at_millis: 5_000,
@@ -2629,7 +2629,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
 
     // Duplicate StepAccepted and out-of-order lower deadline do not advance progress or regress deadline.
     let accept_older = SagaChoreographyEvent::StepAccepted {
-        context: base.next_step("risk_check".into()),
+        context: base.next_step("risk_check"),
         participant_id: "account-balance".into(),
         execution_id: StepExecutionId::new("exec-280"),
         deadline_at_millis: 2_000,
@@ -2650,7 +2650,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
 
     // Strictly increased deadline DOES advance progress (and earlier event timestamp does not pull back last_progress_at_millis).
     let accept_v3 = SagaChoreographyEvent::StepAccepted {
-        context: base.next_step("risk_check".into()),
+        context: base.next_step("risk_check"),
         participant_id: "account-balance".into(),
         execution_id: StepExecutionId::new("exec-280"),
         deadline_at_millis: 6_000,
@@ -2674,7 +2674,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::CompensationAccepted {
-                    context: base.next_step("risk_check".into()),
+                    context: base.next_step("risk_check"),
                     participant_id: "account-balance".into(),
                     execution_id: StepExecutionId::new("undo-rogue"),
                     deadline_at_millis: 9_000,
@@ -2709,7 +2709,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         resolver_rb
             .ingest_at(
                 &SagaChoreographyEvent::CompensationStarted {
-                    context: base_rb.next_step("a".into()),
+                    context: base_rb.next_step("a"),
                 },
                 1_020,
             )
@@ -2723,7 +2723,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         resolver_rb
             .ingest_at(
                 &SagaChoreographyEvent::CompensationStarted {
-                    context: base_rb.next_step("a".into()),
+                    context: base_rb.next_step("a"),
                 },
                 1_090,
             )
@@ -2738,7 +2738,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         resolver_rb
             .ingest_at(
                 &SagaChoreographyEvent::CompensationAccepted {
-                    context: base_rb.next_step("other".into()),
+                    context: base_rb.next_step("other"),
                     participant_id: "other".into(),
                     execution_id: StepExecutionId::new("undo-other"),
                     deadline_at_millis: 9_000,
@@ -2780,7 +2780,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::StepCompleted {
-                    context: base.next_step("risk_check".into()),
+                    context: base.next_step("risk_check"),
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: false,
@@ -2792,7 +2792,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
     );
     let after_contradictory = resolver.ingest_at(
         &SagaChoreographyEvent::StepFailed {
-            context: base.next_step("risk_check".into()),
+            context: base.next_step("risk_check"),
             participant_id: "account-balance".into(),
             error_code: Some("late_err".into()),
             error: "stale failure".into(),
@@ -2817,7 +2817,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
             resolver
                 .ingest_at(
                     &SagaChoreographyEvent::StepCompleted {
-                        context: base.next_step(step.into()),
+                        context: base.next_step(step),
                         output: vec![],
                         saga_input: vec![],
                         compensation_available: false,
@@ -2830,7 +2830,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
     }
     let final_out = resolver.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base.next_step("create_order".into()),
+            context: base.next_step("create_order"),
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
@@ -2852,7 +2852,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
     let _ = resolver_fx.ingest_at(&completed_effect(&base_fx, "risk_check"), 2_001);
     let quarantined = resolver_fx.ingest_at(
         &SagaChoreographyEvent::StepFailed {
-            context: base_fx.next_step("risk_check".into()),
+            context: base_fx.next_step("risk_check"),
             participant_id: "account-balance".into(),
             error_code: Some("late_err".into()),
             error: "contradictory failure after effect".into(),
@@ -2878,7 +2878,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
     let base_req = ctx_at("risk_check", 993, 3_000, 3_000);
     let _ = resolver_req.ingest_at(
         &SagaChoreographyEvent::StepCompleted {
-            context: base_req.next_step("risk_check".into()),
+            context: base_req.next_step("risk_check"),
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
@@ -2888,7 +2888,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
     );
     let quarantined_req = resolver_req.ingest_at(
         &SagaChoreographyEvent::StepFailed {
-            context: base_req.next_step("risk_check".into()),
+            context: base_req.next_step("risk_check"),
             participant_id: "account-balance".into(),
             error_code: Some("late_err".into()),
             error: "contradictory compensable failure".into(),

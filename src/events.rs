@@ -2,7 +2,32 @@
 
 use super::{AcceptedStepTimeoutOutcome, SagaContext, StepExecutionId};
 
-pub type SagaReplyToResult = Result<SagaReplyTo, String>;
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SagaReplyError {
+    #[error("terminal waiter expired after ttl")]
+    Expired,
+    #[error("saga bus shut down before terminal outcome")]
+    BusShutdown,
+    #[error("saga start rejected: {reason}")]
+    StartRejected { reason: Box<str> },
+    #[error("{0}")]
+    Closed(Box<str>),
+}
+
+impl SagaReplyError {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Expired => "terminal waiter expired after ttl",
+            Self::BusShutdown => "saga bus shut down before terminal outcome",
+            Self::StartRejected { reason } => reason.as_ref(),
+            Self::Closed(message) => message.as_ref(),
+        }
+    }
+}
+
+pub type SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>;
 pub type SagaReplyToHandle = icanact_core::local_sync::ReplyTo<SagaReplyToResult>;
 
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -218,6 +243,7 @@ impl SagaChoreographyEvent {
         }
     }
 
+    #[must_use]
     pub fn step_failed_default(
         context: SagaContext,
         error: Box<str>,
@@ -233,6 +259,7 @@ impl SagaChoreographyEvent {
         )
     }
 
+    #[must_use]
     pub fn step_failed_for_participant(
         context: SagaContext,
         participant_id: Box<str>,
@@ -535,6 +562,90 @@ pub enum ParticipantEvent {
     },
 }
 
+/// Run-scoping classification for a [`ParticipantEvent`].
+#[allow(dead_code)] // Consumed by subsequent remediation waves
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventRunScope<'a> {
+    RunBoundary {
+        saga_type: &'a str,
+        started_at_millis: u64,
+    },
+    TerminalBoundary {
+        saga_type: &'a str,
+        started_at_millis: u64,
+        outcome: ParticipantTerminalKind,
+    },
+    Explicit {
+        context: &'a SagaContext,
+    },
+    Implicit,
+}
+
+impl ParticipantEvent {
+    #[allow(dead_code)] // Consumed by subsequent remediation waves
+    pub(crate) fn run_scope(&self) -> EventRunScope<'_> {
+        match self {
+            Self::ParticipantRunRecorded {
+                saga_type,
+                saga_started_at_millis,
+                ..
+            } => EventRunScope::RunBoundary {
+                saga_type: saga_type.as_ref(),
+                started_at_millis: *saga_started_at_millis,
+            },
+            Self::ParticipantTerminalRecorded {
+                saga_type,
+                saga_started_at_millis,
+                outcome,
+                ..
+            } => EventRunScope::TerminalBoundary {
+                saga_type: saga_type.as_ref(),
+                started_at_millis: *saga_started_at_millis,
+                outcome: *outcome,
+            },
+            Self::AcceptedDeadlineRenewed { context, .. }
+            | Self::CompensationRequestRecorded { context, .. }
+            | Self::AcceptedStepRecorded { context, .. }
+            | Self::AcceptedCompensationRecorded { context, .. }
+            | Self::ParticipantReconciliationEvidence { context, .. }
+            | Self::ParticipantDependencyCompletedRecorded { context, .. }
+            | Self::ParticipantEffectReconciliationEvidence { context, .. } => {
+                EventRunScope::Explicit { context }
+            }
+            Self::ParticipantForwardOutcomeRecorded { outcome } => EventRunScope::Explicit {
+                context: &outcome.context,
+            },
+            Self::StepTriggered { .. }
+            | Self::StepExecutionStarted { .. }
+            | Self::StepExecutionCompleted { .. }
+            | Self::StepExecutionFailed { .. }
+            | Self::CompensationStarted { .. }
+            | Self::CompensationCompleted { .. }
+            | Self::CompensationFailed { .. }
+            | Self::Quarantined { .. } => EventRunScope::Implicit,
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by subsequent remediation waves
+    pub(crate) fn explicit_run_identity(&self) -> Option<(&str, u64)> {
+        match self.run_scope() {
+            EventRunScope::RunBoundary {
+                saga_type,
+                started_at_millis,
+            }
+            | EventRunScope::TerminalBoundary {
+                saga_type,
+                started_at_millis,
+                ..
+            } => Some((saga_type, started_at_millis)),
+            EventRunScope::Explicit { context } => {
+                Some((context.saga_type(), context.saga_started_at_millis()))
+            }
+            EventRunScope::Implicit => None,
+        }
+    }
+}
+
 /// Terminal classification stored in a participant terminal tombstone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ParticipantTerminalKind {
@@ -542,4 +653,221 @@ pub enum ParticipantTerminalKind {
     Failed,
     /// Needs explicit operator resolution; blocks reuse of the saga id.
     Quarantined,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AcceptedStepTimeoutOutcome, SagaId, StepExecutionId};
+
+    fn sample_context() -> SagaContext {
+        SagaContext::from_parts(
+            SagaId::new(42),
+            "order_flow",
+            "reserve",
+            42,
+            1,
+            2,
+            0,
+            0,
+            [0; 32],
+            1234,
+            1234,
+        )
+    }
+
+    #[test]
+    fn participant_event_run_scope_classifies_all_variants() {
+        let ctx = sample_context();
+        let exec_id = StepExecutionId::new("exec-1");
+
+        let run_boundary = ParticipantEvent::ParticipantRunRecorded {
+            saga_type: "order_flow".into(),
+            saga_started_at_millis: 1234,
+            recorded_at_millis: 1234,
+        };
+        assert_eq!(
+            run_boundary.run_scope(),
+            EventRunScope::RunBoundary {
+                saga_type: "order_flow",
+                started_at_millis: 1234,
+            }
+        );
+        assert_eq!(
+            run_boundary.explicit_run_identity(),
+            Some(("order_flow", 1234))
+        );
+
+        let terminal_boundary = ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: "order_flow".into(),
+            saga_started_at_millis: 1234,
+            outcome: ParticipantTerminalKind::Quarantined,
+            reason: "bad".into(),
+            recorded_at_millis: 1235,
+        };
+        assert_eq!(
+            terminal_boundary.run_scope(),
+            EventRunScope::TerminalBoundary {
+                saga_type: "order_flow",
+                started_at_millis: 1234,
+                outcome: ParticipantTerminalKind::Quarantined,
+            }
+        );
+        assert_eq!(
+            terminal_boundary.explicit_run_identity(),
+            Some(("order_flow", 1234))
+        );
+
+        let explicit_events = vec![
+            ParticipantEvent::AcceptedDeadlineRenewed {
+                context: ctx.clone(),
+                execution_id: exec_id.clone(),
+                is_compensation: false,
+                deadline_at_millis: 2000,
+                renewed_at_millis: 1500,
+            },
+            ParticipantEvent::CompensationRequestRecorded {
+                context: ctx.clone(),
+                failed_step: "charge".into(),
+                reason: "declined".into(),
+                failure: SagaFailureDetails {
+                    step_name: "charge".into(),
+                    participant_id: "billing".into(),
+                    error_code: None,
+                    error_message: "declined".into(),
+                    at_millis: 1500,
+                },
+                steps_to_compensate: vec!["reserve".into()],
+                requested_at_millis: 1500,
+            },
+            ParticipantEvent::AcceptedStepRecorded {
+                context: ctx.clone(),
+                participant_id: "reserve".into(),
+                execution_id: exec_id.clone(),
+                idle_timeout_millis: 100,
+                hard_timeout_millis: 200,
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                saga_input: Vec::new(),
+                compensation_data: Vec::new(),
+                accepted_at_millis: 1500,
+                deadline_at_millis: 1600,
+                hard_deadline_at_millis: 1700,
+            },
+            ParticipantEvent::AcceptedCompensationRecorded {
+                context: ctx.clone(),
+                participant_id: "reserve".into(),
+                execution_id: exec_id,
+                saga_input: Vec::new(),
+                compensation_data: Vec::new(),
+                idle_timeout_millis: 100,
+                hard_timeout_millis: 200,
+                accepted_at_millis: 1500,
+                deadline_at_millis: 1600,
+                hard_deadline_at_millis: 1700,
+            },
+            ParticipantEvent::ParticipantReconciliationEvidence {
+                context: ctx.clone(),
+                output: Vec::new(),
+                compensation_data: Vec::new(),
+                reason: "reconcile".into(),
+                recorded_at_millis: 1500,
+            },
+            ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                outcome: ParticipantForwardOutcome {
+                    context: ctx.clone(),
+                    output: Vec::new(),
+                    saga_input: Vec::new(),
+                    compensation_data: Vec::new(),
+                    effect: None,
+                    receipt: None,
+                    recorded_at_millis: 1500,
+                },
+            },
+            ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                context: ctx.clone(),
+                recorded_at_millis: 1500,
+            },
+            ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                context: ctx.clone(),
+                output: Vec::new(),
+                compensation_data: Vec::new(),
+                effect: Some("charge".into()),
+                receipt: Some("r1".into()),
+                reason: "reconcile".into(),
+                recorded_at_millis: 1500,
+            },
+        ];
+        for event in &explicit_events {
+            assert_eq!(event.run_scope(), EventRunScope::Explicit { context: &ctx });
+            assert_eq!(event.explicit_run_identity(), Some(("order_flow", 1234)));
+        }
+
+        let implicit_events = vec![
+            ParticipantEvent::StepTriggered {
+                triggering_event: "saga_started".into(),
+                triggered_at_millis: 1,
+            },
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 2,
+            },
+            ParticipantEvent::StepExecutionCompleted {
+                output: Vec::new(),
+                compensation_data: Vec::new(),
+                completed_at_millis: 3,
+            },
+            ParticipantEvent::StepExecutionFailed {
+                error: "err".into(),
+                requires_compensation: false,
+                failed_at_millis: 4,
+            },
+            ParticipantEvent::CompensationStarted {
+                attempt: 1,
+                started_at_millis: 5,
+            },
+            ParticipantEvent::CompensationCompleted {
+                completed_at_millis: 6,
+            },
+            ParticipantEvent::CompensationFailed {
+                error: "err".into(),
+                is_ambiguous: false,
+                failed_at_millis: 7,
+            },
+            ParticipantEvent::Quarantined {
+                reason: "boom".into(),
+                quarantined_at_millis: 8,
+            },
+        ];
+        for event in &implicit_events {
+            assert_eq!(event.run_scope(), EventRunScope::Implicit);
+            assert_eq!(event.explicit_run_identity(), None);
+        }
+    }
+
+    #[test]
+    fn saga_reply_error_display_and_as_str() {
+        let expired = SagaReplyError::Expired;
+        assert_eq!(expired.as_str(), "terminal waiter expired after ttl");
+        assert_eq!(expired.to_string(), "terminal waiter expired after ttl");
+
+        let shutdown = SagaReplyError::BusShutdown;
+        assert_eq!(
+            shutdown.as_str(),
+            "saga bus shut down before terminal outcome"
+        );
+        assert_eq!(
+            shutdown.to_string(),
+            "saga bus shut down before terminal outcome"
+        );
+
+        let rejected = SagaReplyError::StartRejected {
+            reason: "capacity full".into(),
+        };
+        assert_eq!(rejected.as_str(), "capacity full");
+        assert_eq!(rejected.to_string(), "saga start rejected: capacity full");
+
+        let closed = SagaReplyError::Closed("terminal waiter registry full".into());
+        assert_eq!(closed.as_str(), "terminal waiter registry full");
+        assert_eq!(closed.to_string(), "terminal waiter registry full");
+    }
 }
