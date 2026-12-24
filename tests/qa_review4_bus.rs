@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "lmdb")]
 use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
 use icanact_saga_choreography::*;
 

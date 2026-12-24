@@ -1333,8 +1333,7 @@ mod tests {
         let bus = SagaChoreographyBus::new();
         bus.register_workflow_contract_provider::<BindingWorkflowContract>()
             .expect("workflow contract registration should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<BindingWorkflowContract>("binding-resolver")
+        bus.attach_terminal_resolver_for_contract::<BindingWorkflowContract>("binding-resolver")
             .expect("terminal resolver should attach");
         let (actor_ref, handle) = local_sync::spawn(BindingActor::default());
         let subs = bus
@@ -1386,8 +1385,7 @@ mod tests {
         let bus = SagaChoreographyBus::new();
         bus.register_workflow_contract_provider::<BindingWorkflowContract>()
             .expect("workflow contract registration should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<BindingWorkflowContract>("binding-resolver")
+        bus.attach_terminal_resolver_for_contract::<BindingWorkflowContract>("binding-resolver")
             .expect("terminal resolver should attach");
         let actor_ref = icanact_core::SyncActorRef::<BindingActor>::new_unset();
         let subs = bus
@@ -1443,8 +1441,7 @@ mod tests {
             let bus = SagaChoreographyBus::new();
             bus.register_workflow_contract_provider::<BindingWorkflowContract>()
                 .unwrap();
-            let _resolver = bus
-                .attach_terminal_resolver_for_contract::<BindingWorkflowContract>("receipts")
+            bus.attach_terminal_resolver_for_contract::<BindingWorkflowContract>("receipts")
                 .unwrap();
             let actor = BindingActor::default();
             let received = actor.0.clone();

@@ -16,11 +16,11 @@ use icanact_saga_choreography::storage::{
     JournalEntry, JournalError, ParticipantEvent, StoreAdmission,
 };
 #[cfg(feature = "lmdb")]
-use icanact_saga_choreography::{AcceptedStepPolicy, AcceptedStepTimeoutOutcome};
+use icanact_saga_choreography::{AcceptedStepPolicy, AcceptedStepTimeoutOutcome, SagaStateExt};
 use icanact_saga_choreography::{
     CompensationError, DependencySpec, HasSagaParticipantSupport, InMemoryParticipantStore,
     ParticipantStore, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
-    SagaParticipant, SagaParticipantSupport, SagaStateExt, StepError, StepExecutionId, StepOutput,
+    SagaParticipant, SagaParticipantSupport, StepError, StepExecutionId, StepOutput,
 };
 
 const ORDER_LIFECYCLE: &str = "order_lifecycle";

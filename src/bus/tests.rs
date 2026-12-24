@@ -439,12 +439,11 @@ mod tests {
     #[test]
     fn attached_resolver_emits_single_terminal_completion() {
         let bus = SagaChoreographyBus::new();
-        let _resolver_sub = bus
-            .attach_terminal_resolver(
-                TerminalPolicy::order_lifecycle_default(),
-                "terminal-resolver",
-            )
-            .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver(
+            TerminalPolicy::order_lifecycle_default(),
+            "terminal-resolver",
+        )
+        .expect("terminal resolver should attach");
 
         let delivered = Arc::new(AtomicUsize::new(0));
         let _capture_sub = bus
@@ -482,13 +481,12 @@ mod tests {
     #[test]
     fn durable_journal_failure_resolves_pending_reply_as_quarantined() {
         let bus = SagaChoreographyBus::new();
-        let _resolver = bus
-            .attach_durable_terminal_resolver(
-                TerminalPolicy::order_lifecycle_default(),
-                "terminal-resolver",
-                Arc::new(RejectingTerminalResolverJournal::default()),
-            )
-            .expect("durable resolver should attach");
+        bus.attach_durable_terminal_resolver(
+            TerminalPolicy::order_lifecycle_default(),
+            "terminal-resolver",
+            Arc::new(RejectingTerminalResolverJournal::default()),
+        )
+        .expect("durable resolver should attach");
         bus.activate_terminal_resolver_recovery("order_lifecycle")
             .unwrap();
         let ctx = context("create_order", 811);
@@ -530,13 +528,12 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
-            let _resolver = bus
-                .attach_durable_terminal_resolver(
-                    policy.clone(),
-                    "terminal-resolver",
-                    Arc::clone(&journal),
-                )
-                .expect("durable resolver should attach");
+            bus.attach_durable_terminal_resolver(
+                policy.clone(),
+                "terminal-resolver",
+                Arc::clone(&journal),
+            )
+            .expect("durable resolver should attach");
             bus.activate_terminal_resolver_recovery("durable_multi_step")
                 .expect("new starts require explicit recovery activation");
             bus.publish_strict(SagaChoreographyEvent::SagaStarted {
@@ -571,8 +568,7 @@ mod tests {
         }
 
         let bus = SagaChoreographyBus::new();
-        let _resolver = bus
-            .attach_durable_terminal_resolver(policy, "terminal-resolver", Arc::clone(&journal))
+        bus.attach_durable_terminal_resolver(policy, "terminal-resolver", Arc::clone(&journal))
             .expect("durable resolver should restore");
         let compensation_scope = Arc::new(std::sync::Mutex::new(None));
         let _capture = bus
@@ -653,13 +649,12 @@ mod tests {
             .expect("terminal step should be journaled without its resolver output");
 
         let bus = SagaChoreographyBus::new();
-        let _resolver = bus
-            .attach_durable_terminal_resolver(
-                TerminalPolicy::order_lifecycle_default(),
-                "terminal-resolver",
-                journal,
-            )
-            .expect("durable resolver should restore pending output");
+        bus.attach_durable_terminal_resolver(
+            TerminalPolicy::order_lifecycle_default(),
+            "terminal-resolver",
+            journal,
+        )
+        .expect("durable resolver should restore pending output");
         let delivered = Arc::new(AtomicUsize::new(0));
         let _participant_binding = bus
             .subscribe_checked_fn("order_lifecycle", {
@@ -757,19 +752,16 @@ mod tests {
     #[test]
     fn attaching_terminal_resolver_twice_is_idempotent_for_saga_type() {
         let bus = SagaChoreographyBus::new();
-        let first = bus
-            .attach_terminal_resolver(
-                TerminalPolicy::order_lifecycle_default(),
-                "terminal-resolver",
-            )
-            .expect("terminal resolver should attach");
-        let second = bus
-            .attach_terminal_resolver(
-                TerminalPolicy::order_lifecycle_default(),
-                "terminal-resolver",
-            )
-            .expect("terminal resolver should return existing attachment");
-        assert_eq!(first, second);
+        bus.attach_terminal_resolver(
+            TerminalPolicy::order_lifecycle_default(),
+            "terminal-resolver",
+        )
+        .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver(
+            TerminalPolicy::order_lifecycle_default(),
+            "terminal-resolver",
+        )
+        .expect("terminal resolver should return existing attachment");
 
         let delivered = Arc::new(AtomicUsize::new(0));
         let _capture_sub = bus
@@ -1168,8 +1160,7 @@ mod tests {
             .expect("workflow contract registration should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| true)
             .expect("bound workflow step registration should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
+        bus.attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
             .expect("terminal resolver should attach");
         let _participant_sub = bus
             .subscribe_checked_fn("order_lifecycle", |_event| true)
@@ -1195,8 +1186,7 @@ mod tests {
             .expect("workflow contract registration should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| true)
             .expect("bound workflow step registration should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
+        bus.attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
             .expect("terminal resolver should attach");
         let _participant_sub = bus
             .subscribe_checked_fn("order_lifecycle", |_event| true)
@@ -1243,8 +1233,7 @@ mod tests {
             .expect("workflow contract registration should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| true)
             .expect("bound workflow step registration should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
+        bus.attach_terminal_resolver_for_contract::<OrderLifecycleContract>("test-resolver")
             .expect("terminal resolver should attach");
         let ctx = context("risk_check", 9004);
         let started = SagaChoreographyEvent::SagaStarted {
@@ -1272,11 +1261,10 @@ mod tests {
             .expect("workflow contract registration should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "risk_check", |_| true)
             .expect("risk_check binding should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
-                "test-resolver",
-            )
-            .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
+            "test-resolver",
+        )
+        .expect("terminal resolver should attach");
         let ctx = context("risk_check", 9005);
         let started = SagaChoreographyEvent::SagaStarted {
             context: ctx.clone(),
@@ -1309,11 +1297,10 @@ mod tests {
             .expect("risk_check binding should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| false)
             .expect("create_order binding should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
-                "test-resolver",
-            )
-            .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
+            "test-resolver",
+        )
+        .expect("terminal resolver should attach");
 
         // One subscriber can already execute an effect during partial start fanout.
         let effects = Arc::new(AtomicUsize::new(0));
@@ -1370,8 +1357,7 @@ mod tests {
             .expect("risk_check binding should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "manual_review", |_| false)
             .expect("manual_review binding should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<AnyOfOrderLifecycleContract>("test-resolver")
+        bus.attach_terminal_resolver_for_contract::<AnyOfOrderLifecycleContract>("test-resolver")
             .expect("terminal resolver should attach");
         let _risk_sub = bus
             .subscribe_checked_fn("order_lifecycle", |_event| true)
@@ -1403,11 +1389,10 @@ mod tests {
         let order_sub = bus
             .subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| true)
             .expect("create_order binding should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
-                "test-resolver",
-            )
-            .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
+            "test-resolver",
+        )
+        .expect("terminal resolver should attach");
         let _risk_sub = bus
             .subscribe_checked_fn("order_lifecycle", |_event| true)
             .unwrap();
@@ -1516,11 +1501,10 @@ mod tests {
             .expect("risk_check binding should succeed");
         bus.subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| false)
             .expect("create_order binding should succeed");
-        let _resolver = bus
-            .attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
-                "test-resolver",
-            )
-            .expect("terminal resolver should attach");
+        bus.attach_terminal_resolver_for_contract::<MultiStepOrderLifecycleContract>(
+            "test-resolver",
+        )
+        .expect("terminal resolver should attach");
 
         let err = bus
             .publish_strict(SagaChoreographyEvent::StepCompleted {
@@ -1707,8 +1691,7 @@ mod tests {
             stalled_timeout: Duration::from_millis(120),
             workflow_steps: std::borrow::Cow::Borrowed(MultiStepOrderLifecycleContract::steps()),
         };
-        let _resolver_sub = bus
-            .attach_terminal_resolver(policy, "terminal-resolver")
+        bus.attach_terminal_resolver(policy, "terminal-resolver")
             .expect("terminal resolver should attach");
         let _risk_sub = bus
             .subscribe_checked_fn("order_lifecycle", |_event| true)
@@ -5043,8 +5026,7 @@ mod wave3_tests {
         assert!(bus.detach_terminal_resolver(W3Chain::saga_type()));
 
         // Mismatched non-empty workflow_steps rejected.
-        let wrong_policy =
-            W3Chain::terminal_policy().with_owned_workflow_steps(vec![W3_STEPS[0].clone()]);
+        let wrong_policy = W3Chain::terminal_policy().with_owned_workflow_steps(vec![W3_STEPS[0]]);
         assert!(matches!(
             bus.attach_terminal_resolver(wrong_policy, "w3"),
             Err(SagaBusSetupError::ConflictingPolicy { .. })
