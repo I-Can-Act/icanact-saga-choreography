@@ -1,11 +1,13 @@
 //! Shared ownership of heed's process-global, path-keyed environment cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
-use crate::journal::{MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary};
+use crate::journal::{
+    MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary, plan_run_maintenance,
+};
 use heed::types::{Bytes, Str};
 use heed::{Database, Env, EnvOpenOptions};
 
@@ -133,14 +135,28 @@ pub(crate) struct SchemaTables {
 type MaintenanceTask = Arc<dyn Fn(&Env) + Send + Sync + 'static>;
 
 struct RegisteredJob {
-    alive: Weak<()>,
+    namespace: String,
+    interval: Duration,
+    owners: Vec<Weak<()>>,
     task: MaintenanceTask,
 }
 
 struct MaintenanceState {
     stop: bool,
-    interval: Duration,
     jobs: Vec<RegisteredJob>,
+}
+
+impl MaintenanceState {
+    fn retain_live(&mut self) {
+        self.jobs.retain_mut(|job| {
+            job.owners.retain(|w| w.strong_count() > 0);
+            !job.owners.is_empty()
+        });
+    }
+
+    fn min_interval(&self) -> Option<Duration> {
+        self.jobs.iter().map(|job| job.interval).min()
+    }
 }
 
 struct MaintenanceCoordinator {
@@ -148,36 +164,141 @@ struct MaintenanceCoordinator {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl std::fmt::Debug for MaintenanceCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaintenanceCoordinator")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Drops the owner token before waking the maintenance thread so dead jobs
+/// are pruned immediately and the thread recomputes its sleep interval.
+pub(crate) struct MaintenanceHandle {
+    alive: Option<Arc<()>>,
+    shared: Arc<(Mutex<MaintenanceState>, Condvar)>,
+}
+
+impl Drop for MaintenanceHandle {
+    fn drop(&mut self) {
+        let _ = self.alive.take();
+        self.shared.1.notify_all();
+    }
+}
+
+const MAX_POISON_SKIP_SET: usize = 1024;
+const POISON_RETRY_IDLE_TICKS: u32 = 16;
+
+struct PoisonRunTracker {
+    skipped: HashSet<String>,
+    order: VecDeque<String>,
+    idle_ticks: u32,
+}
+
+impl PoisonRunTracker {
+    fn new() -> Self {
+        Self {
+            skipped: HashSet::new(),
+            order: VecDeque::new(),
+            idle_ticks: 0,
+        }
+    }
+
+    fn contains(&self, run: &str) -> bool {
+        self.skipped.contains(run)
+    }
+
+    /// Records a failing run in a bounded FIFO skip set. Returns `true` if this
+    /// is the first time the run was added (so callers can log at `warn` once
+    /// and downgrade repeat retry failures to `debug`).
+    fn record_failure(&mut self, run: String) -> bool {
+        if self.skipped.contains(&run) {
+            return false;
+        }
+        if self.order.len() >= MAX_POISON_SKIP_SET
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.skipped.remove(&evicted);
+        }
+        self.skipped.insert(run.clone());
+        self.order.push_back(run);
+        true
+    }
+
+    fn remove(&mut self, run: &str) {
+        if self.skipped.remove(run) {
+            self.order.retain(|existing| existing != run);
+        }
+    }
+
+    fn next_retry_if_due(&mut self) -> Option<String> {
+        if self.order.is_empty() {
+            self.idle_ticks = 0;
+            return None;
+        }
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
+        if self.idle_ticks < POISON_RETRY_IDLE_TICKS {
+            return None;
+        }
+        self.idle_ticks = 0;
+        let run = self.order.pop_front()?;
+        self.order.push_back(run.clone());
+        Some(run)
+    }
+
+    fn reset_idle_ticks(&mut self) {
+        self.idle_ticks = 0;
+    }
+}
+
 fn maintenance_loop(weak_env: Weak<Env>, shared: Arc<(Mutex<MaintenanceState>, Condvar)>) {
     let (lock, cvar) = &*shared;
     loop {
-        let stopped = {
-            let state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-            if state.stop {
-                return;
+        let tasks: Vec<MaintenanceTask> = {
+            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if state.stop {
+                    return;
+                }
+                state.retain_live();
+                let Some(interval) = state.min_interval() else {
+                    // Zero-CPU idle sleep when no live maintenance jobs remain.
+                    state = cvar
+                        .wait(state)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    continue;
+                };
+                let (next_state, wait_result) = cvar
+                    .wait_timeout(state, interval)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state = next_state;
+                if state.stop {
+                    return;
+                }
+                if wait_result.timed_out() {
+                    break;
+                }
             }
-            let interval = state.interval;
-            let (state, _) = cvar
-                .wait_timeout(state, interval)
-                .unwrap_or_else(|poison| poison.into_inner());
-            state.stop
+            state.retain_live();
+            state.jobs.iter().map(|job| Arc::clone(&job.task)).collect()
         };
-        if stopped {
-            return;
-        }
         let Some(env) = weak_env.upgrade() else {
             return;
         };
-        let tasks: Vec<MaintenanceTask> = {
-            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-            if state.stop {
-                return;
-            }
-            state.jobs.retain(|job| job.alive.strong_count() > 0);
-            state.jobs.iter().map(|job| Arc::clone(&job.task)).collect()
-        };
         for task in tasks {
-            task(&env);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                task(&env);
+            })) {
+                let reason = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic payload");
+                tracing::error!(
+                    target: "core::saga",
+                    event = "lmdb_maintenance_task_panicked",
+                    reason,
+                );
+            }
         }
         drop(env);
     }
@@ -189,8 +310,8 @@ struct ActiveEnv {
     map_size: usize,
     max_readers: Option<u32>,
     count: usize,
-    tables: Option<SchemaTables>,
-    maintenance: Option<MaintenanceCoordinator>,
+    tables: Arc<Mutex<Option<SchemaTables>>>,
+    maintenance: Arc<Mutex<Option<MaintenanceCoordinator>>>,
 }
 
 enum EnvSlot {
@@ -227,6 +348,8 @@ pub(crate) struct LmdbEnvOwner {
     key: PathBuf,
     env: Option<Arc<Env>>,
     tables: Option<SchemaTables>,
+    tables_cell: Arc<Mutex<Option<SchemaTables>>>,
+    maintenance_cell: Arc<Mutex<Option<MaintenanceCoordinator>>>,
 }
 
 impl std::fmt::Debug for SchemaTables {
@@ -374,16 +497,20 @@ impl LmdbEnvOwner {
                             active.max_readers
                         ));
                     }
-                    if init_schema && active.tables.is_none() {
-                        active.tables = Some(initialize_schema_tables(&active.env)?);
-                    }
                     active.count += 1;
-                    return Ok(Self {
+                    let mut owner = Self {
                         id,
                         key: active.canonical_path.clone(),
                         env: Some(Arc::clone(&active.env)),
-                        tables: active.tables,
-                    });
+                        tables: None,
+                        tables_cell: Arc::clone(&active.tables),
+                        maintenance_cell: Arc::clone(&active.maintenance),
+                    };
+                    drop(owners);
+                    if init_schema {
+                        owner.ensure_schema_tables()?;
+                    }
+                    return Ok(owner);
                 }
                 None => {
                     owners.insert(id.clone(), EnvSlot::Opening);
@@ -420,6 +547,8 @@ impl LmdbEnvOwner {
             None
         };
         let env_arc = Arc::new(env);
+        let tables_cell = Arc::new(Mutex::new(tables));
+        let maintenance_cell = Arc::new(Mutex::new(None));
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
         guard.armed = false;
         owners.insert(
@@ -430,8 +559,8 @@ impl LmdbEnvOwner {
                 map_size,
                 max_readers,
                 count: 1,
-                tables,
-                maintenance: None,
+                tables: Arc::clone(&tables_cell),
+                maintenance: Arc::clone(&maintenance_cell),
             })),
         );
         OWNERS_CVAR.notify_all();
@@ -440,6 +569,8 @@ impl LmdbEnvOwner {
             key,
             env: Some(env_arc),
             tables,
+            tables_cell,
+            maintenance_cell,
         })
     }
 
@@ -462,68 +593,92 @@ impl LmdbEnvOwner {
         if let Some(tables) = self.tables {
             return Ok(tables);
         }
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(EnvSlot::Active(active)) = owners.get_mut(&self.id) else {
-            return Err("LMDB environment owner is no longer active".to_string());
-        };
-        if active.tables.is_none() {
-            active.tables = Some(initialize_schema_tables(&active.env)?);
+        let mut guard = self
+            .tables_cell
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.is_none() {
+            *guard = Some(initialize_schema_tables(self.env())?);
         }
-        let tables = active.tables.unwrap();
+        let tables = guard.expect("schema tables initialized above");
         self.tables = Some(tables);
         Ok(tables)
     }
 
     pub(crate) fn register_maintenance(
         &self,
+        namespace: String,
         config: &LmdbMaintenanceConfig,
         task: MaintenanceTask,
-    ) -> Result<Arc<()>, String> {
+    ) -> Result<MaintenanceHandle, String> {
         let token = Arc::new(());
         let alive = Arc::downgrade(&token);
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(EnvSlot::Active(active)) = owners.get_mut(&self.id) else {
-            return Err("LMDB environment owner is no longer active".to_string());
-        };
-        if let Some(maint) = &mut active.maintenance {
+        let mut maint_guard = self
+            .maintenance_cell
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let shared = if let Some(maint) = &mut *maint_guard {
             let mut state = maint
                 .shared
                 .0
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            state.jobs.retain(|job| job.alive.strong_count() > 0);
-            state.interval = state.interval.min(config.compact_interval);
-            state.jobs.push(RegisteredJob { alive, task });
+            state.retain_live();
+            if let Some(existing) = state.jobs.iter_mut().find(|job| job.namespace == namespace) {
+                existing.interval = existing.interval.min(config.compact_interval);
+                existing.owners.push(alive);
+                existing.task = task;
+            } else {
+                state.jobs.push(RegisteredJob {
+                    namespace,
+                    interval: config.compact_interval,
+                    owners: vec![alive],
+                    task,
+                });
+            }
             drop(state);
             maint.shared.1.notify_all();
+            Arc::clone(&maint.shared)
         } else {
+            let env_arc = self
+                .env
+                .as_ref()
+                .ok_or_else(|| "LMDB environment owner is no longer active".to_string())?;
             let shared = Arc::new((
                 Mutex::new(MaintenanceState {
                     stop: false,
-                    interval: config.compact_interval,
-                    jobs: vec![RegisteredJob { alive, task }],
+                    jobs: vec![RegisteredJob {
+                        namespace,
+                        interval: config.compact_interval,
+                        owners: vec![alive],
+                        task,
+                    }],
                 }),
                 Condvar::new(),
             ));
-            let weak_env = Arc::downgrade(&active.env);
+            let weak_env = Arc::downgrade(env_arc);
             let shared_for_thread = Arc::clone(&shared);
             let thread = std::thread::Builder::new()
                 .name("saga-lmdb-maint".into())
                 .spawn(move || maintenance_loop(weak_env, shared_for_thread))
                 .map_err(|e| format!("failed to spawn LMDB maintenance thread: {e}"))?;
-            active.maintenance = Some(MaintenanceCoordinator {
-                shared,
+            *maint_guard = Some(MaintenanceCoordinator {
+                shared: Arc::clone(&shared),
                 thread: Some(thread),
             });
-        }
-        Ok(token)
+            shared
+        };
+        Ok(MaintenanceHandle {
+            alive: Some(token),
+            shared,
+        })
     }
 }
 
 impl Drop for LmdbEnvOwner {
     fn drop(&mut self) {
         let env = self.env.take();
-        let (is_last, maintenance) = {
+        let (is_last, maintenance_cell) = {
             let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
             match owners.get_mut(&self.id) {
                 Some(EnvSlot::Active(active)) if active.count > 1 => {
@@ -531,14 +686,14 @@ impl Drop for LmdbEnvOwner {
                     (false, None)
                 }
                 Some(EnvSlot::Active(_)) => {
-                    let Some(EnvSlot::Active(mut active)) =
+                    let Some(EnvSlot::Active(active)) =
                         owners.insert(self.id.clone(), EnvSlot::Closing)
                     else {
                         unreachable!();
                     };
-                    let maintenance = active.maintenance.take();
+                    let maintenance_cell = Arc::clone(&active.maintenance);
                     drop(active);
-                    (true, maintenance)
+                    (true, Some(maintenance_cell))
                 }
                 _ => (false, None),
             }
@@ -547,6 +702,11 @@ impl Drop for LmdbEnvOwner {
             drop(env);
             return;
         }
+        let maintenance = maintenance_cell.and_then(|cell| {
+            cell.lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+        });
         if let Some(mut maint) = maintenance {
             {
                 let mut state = maint
@@ -698,8 +858,9 @@ fn open_existing_schema_tables(env: &Env, txn: &heed::RoTxn<'_>) -> Result<Schem
 
 /// Shared v4 schema. Read-only validation avoids taking a write transaction
 /// on already-initialized environments; creation/validation is one write txn.
-/// Called under `OWNERS` lock on initial open so all 8 DBI handles are published
-/// into `MDB_env` before any transaction runs on another thread.
+/// Guarded per `ActiveEnv` outside the global `OWNERS` lock so all 8 DBI
+/// handles are published into `MDB_env` before any transaction runs on another
+/// thread without blocking opens for unrelated paths.
 fn initialize_schema_tables(env: &Env) -> Result<SchemaTables, String> {
     {
         let rtxn = env.read_txn().map_err(|e| e.to_string())?;
@@ -943,13 +1104,24 @@ pub(crate) fn has_empty_saga_type(namespace: &str, key: &str) -> Result<bool, St
     saga_type_matches(namespace, key, "")
 }
 
+pub(crate) fn run_key_matches_parts(
+    namespace: &str,
+    key: &str,
+    saga_id: u64,
+    saga_type: &str,
+    saga_started_at_millis: u64,
+) -> Result<bool, String> {
+    let (id, encoded, start) = validate_and_split_run(namespace, key)?;
+    Ok(id == saga_id && start == saga_started_at_millis && hex_matches_str(encoded, saga_type))
+}
+
+#[cfg(test)]
 pub(crate) fn run_key_matches(
     namespace: &str,
     key: &str,
     expected: &RunKey,
 ) -> Result<bool, String> {
-    let (id, encoded, start) = validate_and_split_run(namespace, key)?;
-    Ok(id == expected.0 && start == expected.2 && hex_matches_str(encoded, expected.1.as_ref()))
+    run_key_matches_parts(namespace, key, expected.0, expected.1.as_ref(), expected.2)
 }
 
 pub(crate) fn parse_row_key(key: &str) -> Result<(&str, u64), String> {
@@ -983,16 +1155,61 @@ pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
         start,
     ))
 }
-pub(crate) fn validate_rkyv<T>(bytes: &[u8]) -> Result<(), String>
+#[repr(C, align(16))]
+struct AlignedStackBuf([u8; 128]);
+
+fn with_aligned_bytes<R>(
+    bytes: &[u8],
+    scratch: Option<&mut rkyv::util::AlignedVec<16>>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    if (bytes.as_ptr() as usize).is_multiple_of(16) {
+        return f(bytes);
+    }
+    if bytes.len() <= 128 {
+        let mut buf = AlignedStackBuf([0u8; 128]);
+        buf.0[..bytes.len()].copy_from_slice(bytes);
+        return f(&buf.0[..bytes.len()]);
+    }
+    if let Some(aligned) = scratch {
+        aligned.clear();
+        aligned.extend_from_slice(bytes);
+        return f(aligned);
+    }
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    f(&aligned)
+}
+
+pub(crate) fn with_archived_rkyv<T, R>(
+    bytes: &[u8],
+    scratch: Option<&mut rkyv::util::AlignedVec<16>>,
+    f: impl FnOnce(&T::Archived) -> Result<R, String>,
+) -> Result<R, String>
 where
     T: rkyv::Archive,
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
 {
-    let mut aligned = rkyv::util::AlignedVec::<16>::new();
-    aligned.extend_from_slice(bytes);
-    rkyv::access::<T::Archived, rkyv::rancor::Error>(&aligned)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    const { assert!(core::mem::align_of::<T::Archived>() <= 16) };
+    with_aligned_bytes(bytes, scratch, |aligned| {
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(aligned)
+            .map_err(|e| e.to_string())?;
+        f(archived)
+    })
+}
+
+pub(crate) fn decode_rkyv_with_scratch<T>(
+    bytes: &[u8],
+    scratch: Option<&mut rkyv::util::AlignedVec<16>>,
+) -> Result<T, String>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+{
+    with_archived_rkyv::<T, T>(bytes, scratch, |archived| {
+        rkyv::deserialize::<T, rkyv::rancor::Error>(archived).map_err(|e| e.to_string())
+    })
 }
 
 pub(crate) fn decode_rkyv<T>(bytes: &[u8]) -> Result<T, String>
@@ -1001,9 +1218,7 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
         + rkyv::Deserialize<T, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
 {
-    let mut aligned = rkyv::util::AlignedVec::<16>::new();
-    aligned.extend_from_slice(bytes);
-    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())
+    decode_rkyv_with_scratch(bytes, None)
 }
 pub(crate) fn decode_summary(bytes: &[u8]) -> Result<RunSummary, String> {
     decode_rkyv(bytes)
@@ -1025,8 +1240,9 @@ pub(crate) struct IndexedStore {
     pub meta: Database<Str, Str>,
     pub namespace: String,
     pub counter: String,
+    pub counter_guard: String,
     // Dropped before `_owner` so the maintenance thread prunes this job before env close.
-    _maintenance_token: Option<Arc<()>>,
+    _maintenance_token: Option<MaintenanceHandle>,
     _owner: LmdbEnvOwner,
 }
 impl std::fmt::Debug for IndexedStore {
@@ -1064,6 +1280,7 @@ impl IndexedStore {
         let tables = owner.ensure_schema_tables()?;
         let env = owner.env();
         let counter = format!("{kind}:{namespace}next_sequence");
+        let counter_guard = format!("{counter}:last_allocated");
         let (rows, runs, unresolved) = match kind {
             "participant" => (
                 tables.participant_events,
@@ -1138,7 +1355,7 @@ impl IndexedStore {
                     }
                     meta.put(&mut txn, &counter, "1")
                         .map_err(|e| e.to_string())?;
-                    meta.put(&mut txn, &format!("{counter}:last_allocated"), "0")
+                    meta.put(&mut txn, &counter_guard, "0")
                         .map_err(|e| e.to_string())?;
                 }
                 let high_water = match meta
@@ -1178,6 +1395,7 @@ impl IndexedStore {
             meta,
             namespace,
             counter,
+            counter_guard,
             _maintenance_token: None,
             _owner: owner,
         })
@@ -1185,20 +1403,25 @@ impl IndexedStore {
     pub fn register_maintenance(
         &mut self,
         config: &LmdbMaintenanceConfig,
-        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>
+        keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>
         + Send
         + Sync
         + 'static,
-        include_dedupe: bool,
     ) -> Result<(), String> {
         let rows = self.rows;
         let runs = self.runs;
         let unresolved = self.unresolved;
-        let dedupe = include_dedupe.then_some(self.dedupe);
         let namespace = self.namespace.clone();
+        let job_key = self
+            .counter
+            .strip_suffix("next_sequence")
+            .unwrap_or(&self.namespace)
+            .to_owned();
         let runs_per_batch = config.runs_per_batch;
+        let tracker = Mutex::new(PoisonRunTracker::new());
         let task: MaintenanceTask = Arc::new(move |env: &Env| {
-            let _ = maintain_with_tables(
+            let mut poison = tracker.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(err) = maintain_with_tables(
                 env,
                 rows,
                 runs,
@@ -1207,10 +1430,18 @@ impl IndexedStore {
                 None,
                 runs_per_batch,
                 &keep,
-                dedupe,
-            );
+                None,
+                Some(&mut poison),
+            ) {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "lmdb_background_maintenance_failed",
+                    namespace = %namespace,
+                    reason = %err,
+                );
+            }
         });
-        let token = self._owner.register_maintenance(config, task)?;
+        let token = self._owner.register_maintenance(job_key, config, task)?;
         self._maintenance_token = Some(token);
         Ok(())
     }
@@ -1244,10 +1475,9 @@ impl IndexedStore {
         let next = start
             .checked_add(count as u64)
             .ok_or("sequence space exhausted")?;
-        let guard_key = format!("{}:last_allocated", self.counter);
         let last = self
             .meta
-            .get(txn, &guard_key)
+            .get(txn, &self.counter_guard)
             .map_err(|e| e.to_string())?
             .ok_or("sequence guard is missing")?
             .parse::<u64>()
@@ -1257,7 +1487,7 @@ impl IndexedStore {
         }
         if count > 0 {
             self.meta
-                .put(txn, &guard_key, &(next - 1).to_string())
+                .put(txn, &self.counter_guard, &(next - 1).to_string())
                 .map_err(|e| e.to_string())?;
         }
         self.meta
@@ -1360,26 +1590,11 @@ impl IndexedStore {
         }
         self.rows.put(txn, &key, bytes).map_err(|e| e.to_string())
     }
-    pub fn put_row(
-        &self,
-        txn: &mut heed::RwTxn<'_>,
-        run: &str,
-        sequence: u64,
-        bytes: &[u8],
-        phase: u8,
-        at: u64,
-    ) -> Result<(), String> {
-        self.put_row_bytes(txn, run, sequence, bytes)?;
-        let previous = self.existing_summary(txn, run)?;
-        let mut summary = previous.clone().unwrap_or_default();
-        summary.observe(phase, sequence, at);
-        self.put_summary_with_previous(txn, run, previous.as_ref(), &summary, true)
-    }
     pub fn maintain(
         &self,
         cutoff: Option<u64>,
         limit: usize,
-        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>,
+        keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>,
         dedupe: Option<Database<Str, Bytes>>,
     ) -> Result<usize, String> {
         maintain_with_tables(
@@ -1392,6 +1607,7 @@ impl IndexedStore {
             limit,
             keep,
             dedupe,
+            None,
         )
     }
 }
@@ -1478,6 +1694,11 @@ fn put_summary_indexes(
     Ok(())
 }
 
+enum RunFailure {
+    Poison(String),
+    Fatal(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maintain_with_tables(
     env: &Env,
@@ -1487,14 +1708,16 @@ fn maintain_with_tables(
     namespace: &str,
     cutoff: Option<u64>,
     limit: usize,
-    keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>,
+    keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>,
     dedupe: Option<Database<Str, Bytes>>,
+    mut background: Option<&mut PoisonRunTracker>,
 ) -> Result<usize, String> {
     if limit == 0 {
         return Ok(0);
     }
     let mut txn = env.write_txn().map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
+    let max_candidates = limit.min(256);
     let prefix = format!(
         "~{}:{namespace}",
         if cutoff.is_some() { "age" } else { "detail" },
@@ -1505,7 +1728,6 @@ fn maintain_with_tables(
     for row in runs
         .prefix_iter(&txn, &prefix)
         .map_err(|e| e.to_string())?
-        .take(limit.min(256))
     {
         let (idx_key, bytes) = row.map_err(|e| e.to_string())?;
         if let Some(c) = cutoff
@@ -1517,117 +1739,187 @@ fn maintain_with_tables(
         if !run.starts_with(namespace) {
             return Err("foreign maintenance index".into());
         }
+        if background
+            .as_deref()
+            .is_some_and(|tracker| tracker.contains(run))
+        {
+            continue;
+        }
         candidates.push(run.to_owned());
+        if candidates.len() >= max_candidates {
+            break;
+        }
+    }
+    let mut retrying_poison = false;
+    if candidates.is_empty()
+        && let Some(tracker) = background.as_deref_mut()
+        && let Some(retry) = tracker.next_retry_if_due()
+    {
+        candidates.push(retry);
+        retrying_poison = true;
+    } else if !candidates.is_empty()
+        && let Some(tracker) = background.as_deref_mut()
+    {
+        tracker.reset_idle_ticks();
     }
     let mut changed = 0;
     let mut budget = 256;
+    let mut scratch = rkyv::util::AlignedVec::<16>::new();
+    let is_prune = cutoff.is_some();
     for run in candidates {
         if budget == 0 {
             break;
         }
-        let original = runs
-            .get(&txn, &run)
-            .map_err(|e| e.to_string())?
-            .map(decode_summary)
-            .transpose()?
-            .unwrap_or_default();
-        if !original.ordinary()
-            || unresolved
+        let plan_result: Result<(RunSummary, RunSummary, String, _), RunFailure> = (|| {
+            let original = runs
                 .get(&txn, &run)
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
-            return Err("maintenance index references protected run".into());
-        }
-        if cutoff.is_some_and(|c| original.fence_at >= c) {
-            break;
-        }
-        let mut summary = original.clone();
-        let fence_key = format!(
-            "{run}{:020}",
-            summary.fence.ok_or("ordinary run missing fence")?
-        );
-        if rows
-            .get(&txn, &fence_key)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            return Err("ordinary run terminal fence is missing".into());
-        }
-        // Hold back the first explicit header row (`ParticipantRunRecorded`)
-        // during multi-batch detail compaction until the final batch so later
-        // execution rows are never orphaned without their run header.
-        let mut held_header = None;
-        let mut deletes = Vec::new();
-        let mut remaining = false;
-        for row in rows.prefix_iter(&txn, &run).map_err(|e| e.to_string())? {
-            let (key, bytes) = row.map_err(|e| e.to_string())?;
-            if key == fence_key {
-                continue;
+                .map_err(|e| RunFailure::Fatal(e.to_string()))?
+                .map(|bytes| decode_summary(bytes).map_err(RunFailure::Poison))
+                .transpose()?
+                .unwrap_or_default();
+            if !original.ordinary()
+                || unresolved
+                    .get(&txn, &run)
+                    .map_err(|e| RunFailure::Fatal(e.to_string()))?
+                    .is_some()
+            {
+                return Err(RunFailure::Poison(
+                    "maintenance index references protected run".into(),
+                ));
             }
-            if cutoff.is_none() {
-                match keep(key, bytes, &summary)? {
-                    RowDisposition::Keep => continue,
-                    RowDisposition::HoldUntilFinal if held_header.is_none() => {
-                        held_header = Some(key.to_owned());
-                        continue;
+            if cutoff.is_some_and(|c| original.fence_at >= c) {
+                return Err(RunFailure::Poison(
+                    "maintenance age index fence_at disagrees with run summary".into(),
+                ));
+            }
+            let summary = original.clone();
+            let fence_key = format!(
+                "{run}{:020}",
+                summary
+                    .fence
+                    .ok_or_else(|| RunFailure::Poison("ordinary run missing fence".into()))?
+            );
+            if rows
+                .get(&txn, &fence_key)
+                .map_err(|e| RunFailure::Fatal(e.to_string()))?
+                .is_none()
+            {
+                return Err(RunFailure::Poison(
+                    "ordinary run terminal fence is missing".into(),
+                ));
+            }
+            let row_iter = rows
+                .prefix_iter(&txn, &run)
+                .map_err(|e| RunFailure::Fatal(e.to_string()))?
+                .map(|item| {
+                    let (key, bytes) = item.map_err(|e| RunFailure::Fatal(e.to_string()))?;
+                    Ok((key, bytes))
+                });
+            let plan = plan_run_maintenance(
+                budget,
+                is_prune,
+                row_iter,
+                |&key, &bytes| {
+                    if key == fence_key {
+                        return Ok(None);
                     }
-                    RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
+                    if is_prune {
+                        Ok(Some(RowDisposition::Delete))
+                    } else {
+                        keep(key, bytes, &summary, &mut scratch)
+                            .map(Some)
+                            .map_err(RunFailure::Poison)
+                    }
+                },
+                |marker_budget| {
+                    let mut markers = Vec::new();
+                    let mut markers_remain = false;
+                    if let Some(db) = dedupe {
+                        for row in db
+                            .prefix_iter(&txn, &run)
+                            .map_err(|e| RunFailure::Fatal(e.to_string()))?
+                        {
+                            let (key, _) =
+                                row.map_err(|e| RunFailure::Fatal(e.to_string()))?;
+                            if markers.len() == marker_budget {
+                                markers_remain = true;
+                                break;
+                            }
+                            markers.push(key.to_owned());
+                        }
+                    }
+                    Ok((markers, markers_remain))
+                },
+            )?;
+            let owned_deletes: Vec<String> =
+                plan.deletes.into_iter().map(str::to_owned).collect();
+            let owned_plan = crate::journal::RunMaintenancePlan {
+                deletes: owned_deletes,
+                markers: plan.markers,
+                remaining: plan.remaining,
+                remove_fence: plan.remove_fence,
+                budget_used: plan.budget_used,
+            };
+            Ok((original, summary, fence_key, owned_plan))
+        })();
+
+        let (original, mut summary, fence_key, plan) = match plan_result {
+            Ok(planned) => planned,
+            Err(RunFailure::Fatal(err)) => return Err(err),
+            Err(RunFailure::Poison(err)) => {
+                if let Some(tracker) = background.as_deref_mut() {
+                    let first_seen = tracker.record_failure(run.clone());
+                    if first_seen {
+                        tracing::warn!(
+                            target: "core::saga",
+                            event = "lmdb_background_maintenance_skipped_poison_run",
+                            namespace = %namespace,
+                            run = %run,
+                            reason = %err,
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "core::saga",
+                            event = "lmdb_background_maintenance_retry_failed",
+                            namespace = %namespace,
+                            run = %run,
+                            reason = %err,
+                        );
+                    }
+                    continue;
                 }
+                return Err(err);
             }
-            if deletes.len() == budget {
-                remaining = true;
-                break;
-            }
-            deletes.push(key.to_owned());
+        };
+
+        if retrying_poison
+            && !plan.remaining
+            && let Some(tracker) = background.as_deref_mut()
+        {
+            tracker.remove(&run);
         }
-        if !remaining && let Some(header) = held_header {
-            if deletes.len() < budget {
-                deletes.push(header);
-            } else {
-                remaining = true;
-            }
-        }
-        for key in &deletes {
+
+        for key in &plan.deletes {
             rows.delete(&mut txn, key).map_err(|e| e.to_string())?;
         }
-        budget -= deletes.len();
-        let mut marker_progress = false;
-        if cutoff.is_some() && !remaining && budget > 0 {
-            // Delete run-scoped markers in the same bounded transaction.
-            // If marker count exhausts the budget, retain the fence until
-            // a later call has removed the remaining markers.
-            let mut markers = Vec::new();
-            let mut markers_remain = false;
+        for key in &plan.markers {
             if let Some(db) = dedupe {
-                for row in db.prefix_iter(&txn, &run).map_err(|e| e.to_string())? {
-                    let (key, _) = row.map_err(|e| e.to_string())?;
-                    if markers.len() == budget {
-                        markers_remain = true;
-                        break;
-                    }
-                    markers.push(key.to_owned());
-                }
-                for key in &markers {
-                    db.delete(&mut txn, key).map_err(|e| e.to_string())?;
-                }
+                db.delete(&mut txn, key).map_err(|e| e.to_string())?;
             }
-            budget -= markers.len();
-            if !markers_remain && budget > 0 {
-                rows.delete(&mut txn, &fence_key)
-                    .map_err(|e| e.to_string())?;
-                remove_indexes(&mut txn, runs, namespace, &run, &original)?;
-                runs.delete(&mut txn, &run).map_err(|e| e.to_string())?;
-                unresolved
-                    .delete(&mut txn, &run)
-                    .map_err(|e| e.to_string())?;
-                budget -= 1;
-                changed += 1;
-                continue;
-            }
-            marker_progress = !markers.is_empty();
         }
-        let summary_changed = !remaining && !summary.compacted;
+        budget -= plan.budget_used;
+        if plan.remove_fence {
+            rows.delete(&mut txn, &fence_key)
+                .map_err(|e| e.to_string())?;
+            remove_indexes(&mut txn, runs, namespace, &run, &original)?;
+            runs.delete(&mut txn, &run).map_err(|e| e.to_string())?;
+            unresolved
+                .delete(&mut txn, &run)
+                .map_err(|e| e.to_string())?;
+            changed += 1;
+            continue;
+        }
+        let summary_changed = !plan.remaining && !summary.compacted;
         if summary_changed {
             summary.compacted = true;
             let encoded =
@@ -1644,7 +1936,7 @@ fn maintain_with_tables(
                 &summary,
             )?;
         }
-        if !deletes.is_empty() || summary_changed || marker_progress {
+        if !plan.deletes.is_empty() || summary_changed || !plan.markers.is_empty() {
             changed += 1;
         }
     }
@@ -2100,5 +2392,248 @@ mod wave1c_tests {
         assert_eq!(store.read(c.saga_id).unwrap().len(), 1);
         drop(store);
         assert!(heed::env_closing_event(dir.path().canonicalize().unwrap()).is_none());
+    }
+
+    #[test]
+    fn foreground_prune_fails_closed_when_age_index_disagrees_with_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexedStore::open(
+            LmdbEnvOwner::acquire(dir.path()).unwrap(),
+            "participant",
+            "61:".into(),
+        )
+        .unwrap();
+        let key = run_key(&store.namespace, &(1, "wf".into(), 10)).unwrap();
+        let summary = RunSummary {
+            phase: 1,
+            fence: Some(1),
+            fence_at: 500,
+            compacted: true,
+        };
+        let mut txn = store.env.write_txn().unwrap();
+        store.put_row_bytes(&mut txn, &key, 1, b"fence").unwrap();
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&summary).unwrap();
+        store.runs.put(&mut txn, &key, &encoded).unwrap();
+        // Deliberately insert a bogus age index key with fence_at=5 while summary says 500.
+        store
+            .runs
+            .put(&mut txn, &age_key(&store.namespace, &key, 5).unwrap(), key.as_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+        let err = store
+            .maintain(Some(100), 16, |_, _, _, _| Ok(RowDisposition::Delete), None)
+            .unwrap_err();
+        assert!(err.contains("fence_at"), "expected fence_at mismatch error, got: {err}");
+    }
+
+    #[test]
+    fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
+        use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
+        use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = LmdbOpenOptions::default()
+            .with_map_size_bytes(16 * 1024 * 1024)
+            .with_maintenance(LmdbMaintenanceConfig {
+                compact_interval: Duration::from_millis(15),
+                runs_per_batch: 1,
+            });
+        let store = LmdbParticipantStore::open_with_options(dir.path(), "worker", opts).unwrap();
+        let bad = DeterministicContextBuilder::default()
+            .with_saga_id(1)
+            .build();
+        let good = DeterministicContextBuilder::default()
+            .with_saga_id(2)
+            .build();
+        for c in [&bad, &good] {
+            store.admit_and_record_intent(c, "d1", "trigger").unwrap();
+        }
+        // Corrupt a non-terminal row of the lower-ID run (saga_id = 1).
+        let owner = LmdbEnvOwner::acquire(dir.path()).unwrap();
+        let bad_key = {
+            let mut txn = owner.env().write_txn().unwrap();
+            let rows = owner
+                .env()
+                .open_database::<Str, Bytes>(&txn, Some("participant_events"))
+                .unwrap()
+                .unwrap();
+            let key = rows
+                .iter(&txn)
+                .unwrap()
+                .map(|r| r.unwrap().0.to_owned())
+                .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
+                .unwrap();
+            rows.put(&mut txn, &key, b"corrupt-poison-pill").unwrap();
+            txn.commit().unwrap();
+            key
+        };
+        for c in [&bad, &good] {
+            store
+                .append_for_run(
+                    c,
+                    ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: c.saga_type.clone(),
+                        saga_started_at_millis: c.saga_started_at_millis,
+                        outcome: ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 10,
+                    },
+                )
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while store.read(good.saga_id).unwrap().len() > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            store.read(good.saga_id).unwrap().len(),
+            1,
+            "healthy run behind poison pill must still be compacted"
+        );
+        let rtxn = owner.env().read_txn().unwrap();
+        let rows = owner
+            .env()
+            .open_database::<Str, Bytes>(&rtxn, Some("participant_events"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows.get(&rtxn, &bad_key).unwrap(),
+            Some(b"corrupt-poison-pill".as_slice()),
+            "poison-pill row must stay untouched"
+        );
+    }
+
+    #[test]
+    fn background_maintenance_catches_panics_dedups_namespaces_and_idles_when_empty() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+        let cfg_fast = LmdbMaintenanceConfig {
+            compact_interval: Duration::from_millis(15),
+            runs_per_batch: 4,
+        };
+        let cfg_slow = LmdbMaintenanceConfig {
+            compact_interval: Duration::from_secs(60),
+            runs_per_batch: 4,
+        };
+
+        // 1. Panicking task does not kill the shared thread; healthy task keeps running.
+        let panics = Arc::new(AtomicUsize::new(0));
+        let panics_c = Arc::clone(&panics);
+        let panic_handle = owner
+            .register_maintenance(
+                "ns:panic".into(),
+                &cfg_fast,
+                Arc::new(move |_| {
+                    panics_c.fetch_add(1, Ordering::SeqCst);
+                    panic!("boom");
+                }),
+            )
+            .unwrap();
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let healthy_c = Arc::clone(&healthy);
+        let healthy_handle = owner
+            .register_maintenance(
+                "ns:healthy".into(),
+                &cfg_fast,
+                Arc::new(move |_| {
+                    healthy_c.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (panics.load(Ordering::SeqCst) < 2 || healthy.load(Ordering::SeqCst) < 2)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panics.load(Ordering::SeqCst) >= 2);
+        assert!(healthy.load(Ordering::SeqCst) >= 2);
+
+        // 2. Re-registering the same namespace deduplicates instead of duplicating jobs,
+        // keeps min(interval), and keeps the job alive while either handle is live.
+        let replacement = Arc::new(AtomicUsize::new(0));
+        let replacement_c = Arc::clone(&replacement);
+        let dup_handle = owner
+            .register_maintenance(
+                "ns:healthy".into(),
+                &cfg_slow,
+                Arc::new(move |_| {
+                    replacement_c.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        let job_count = {
+            let maint_guard = owner.maintenance_cell.lock().unwrap();
+            let state = maint_guard.as_ref().unwrap().shared.0.lock().unwrap();
+            assert_eq!(state.jobs.len(), 2);
+            let h = state
+                .jobs
+                .iter()
+                .find(|j| j.namespace == "ns:healthy")
+                .unwrap();
+            assert_eq!(h.interval, cfg_fast.compact_interval);
+            assert_eq!(h.owners.len(), 2);
+            state.jobs.len()
+        };
+        assert_eq!(job_count, 2);
+        drop(dup_handle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while replacement.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            replacement.load(Ordering::SeqCst) >= 1,
+            "job must stay alive while the original namespace handle is still live"
+        );
+
+        // 3. Dropping all jobs leaves jobs empty so the thread sleeps on cvar with zero wakeups.
+        drop(panic_handle);
+        drop(healthy_handle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let empty = {
+                let maint_guard = owner.maintenance_cell.lock().unwrap();
+                let state = maint_guard.as_ref().unwrap().shared.0.lock().unwrap();
+                state.jobs.is_empty() && state.min_interval().is_none()
+            };
+            if empty || std::time::Instant::now() >= deadline {
+                assert!(empty);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn aligned_rkyv_helpers_handle_aligned_stack_and_heap_scratch() {
+        let small = RunSummary {
+            phase: 2,
+            fence: Some(42),
+            fence_at: 999,
+            compacted: false,
+        };
+        let small_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&small).unwrap();
+        assert!((small_bytes.as_ptr() as usize).is_multiple_of(16));
+        assert_eq!(decode_summary(&small_bytes).unwrap().fence, Some(42));
+        // Unaligned <= 128 byte stack path.
+        let mut unaligned_small = Vec::with_capacity(small_bytes.len() + 1);
+        unaligned_small.push(0xAA);
+        unaligned_small.extend_from_slice(&small_bytes);
+        let decoded: RunSummary = decode_rkyv(&unaligned_small[1..]).unwrap();
+        assert_eq!(decoded.fence, Some(42));
+        assert_eq!(decoded.fence_at, 999);
+
+        // Unaligned > 128 byte reusable scratch path.
+        let big = vec![7u8; 512];
+        let big_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&big).unwrap();
+        let mut unaligned_big = Vec::with_capacity(big_bytes.len() + 1);
+        unaligned_big.push(0xBB);
+        unaligned_big.extend_from_slice(&big_bytes);
+        let mut scratch = rkyv::util::AlignedVec::<16>::new();
+        let decoded_big: Vec<u8> =
+            decode_rkyv_with_scratch(&unaligned_big[1..], Some(&mut scratch)).unwrap();
+        assert_eq!(decoded_big, big);
+        assert!(scratch.capacity() >= big_bytes.len());
     }
 }
