@@ -58,9 +58,18 @@ pub trait SagaWorkflowContract {
     fn steps() -> &'static [SagaWorkflowStepContract];
     fn terminal_policy() -> TerminalPolicy;
 
+    fn effective_terminal_policy() -> TerminalPolicy {
+        let policy = Self::terminal_policy();
+        if policy.workflow_steps().is_empty() {
+            policy.with_workflow_steps(Self::steps())
+        } else {
+            policy
+        }
+    }
+
     #[must_use = "contract validation errors must be checked"]
     fn validate() -> Result<(), SagaContractError> {
-        let policy = Self::terminal_policy();
+        let policy = Self::effective_terminal_policy();
         validate_workflow_contract(
             Self::saga_type(),
             Self::first_step(),
@@ -295,47 +304,66 @@ pub(crate) fn required_path_steps_from_success_criteria(
     required_path
 }
 
-pub(crate) fn workflow_satisfiable(
+pub(crate) fn workflow_satisfiable_with(
     steps: &[SagaWorkflowStepContract],
     criteria: &SuccessCriteria,
-    live: &HashSet<Box<str>>,
+    is_live: impl Fn(&str) -> bool,
 ) -> bool {
-    fn reachable<'a>(
-        name: &'a str,
-        by_step: &HashMap<&str, &SagaWorkflowStepContract>,
-        live: &HashSet<Box<str>>,
-        memo: &mut HashMap<&'a str, bool>,
+    const STACK_MEMO_CAP: usize = 64;
+
+    fn reachable(
+        idx: usize,
+        steps: &[SagaWorkflowStepContract],
+        is_live: &impl Fn(&str) -> bool,
+        memo: &mut [Option<bool>],
     ) -> bool {
-        if let Some(result) = memo.get(name) {
-            return *result;
+        if let Some(result) = memo[idx] {
+            return result;
         }
-        memo.insert(name, false);
-        let result = live.contains(name)
-            && by_step.get(name).is_some_and(|step| match step.depends_on {
+        memo[idx] = Some(false);
+        let step = &steps[idx];
+        let dep_reachable = |dep: &str, memo: &mut [Option<bool>]| {
+            steps
+                .iter()
+                .position(|candidate| candidate.step_name == dep)
+                .is_some_and(|dep_idx| reachable(dep_idx, steps, is_live, memo))
+        };
+        let result = is_live(step.step_name)
+            && match step.depends_on {
                 DependencySpec::OnSagaStart => true,
-                DependencySpec::After(dep) => reachable(dep, by_step, live, memo),
+                DependencySpec::After(dep) => dep_reachable(dep, memo),
                 DependencySpec::AllOf(deps) => {
-                    !deps.is_empty() && deps.iter().all(|dep| reachable(dep, by_step, live, memo))
+                    !deps.is_empty() && deps.iter().all(|dep| dep_reachable(dep, memo))
                 }
-                DependencySpec::AnyOf(deps) => {
-                    deps.iter().any(|dep| reachable(dep, by_step, live, memo))
-                }
-            });
-        memo.insert(name, result);
+                DependencySpec::AnyOf(deps) => deps.iter().any(|dep| dep_reachable(dep, memo)),
+            };
+        memo[idx] = Some(result);
         result
     }
-    let by_step = steps.iter().map(|step| (step.step_name, step)).collect();
-    let mut memo = HashMap::new();
+
+    let mut stack_memo = [None; STACK_MEMO_CAP];
+    let mut heap_memo;
+    let memo: &mut [Option<bool>] = if steps.len() <= STACK_MEMO_CAP {
+        &mut stack_memo[..steps.len()]
+    } else {
+        heap_memo = vec![None; steps.len()];
+        &mut heap_memo[..]
+    };
+
+    let mut name_reachable = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step.step_name == name)
+            .is_some_and(|idx| reachable(idx, steps, &is_live, memo))
+    };
+
     match criteria {
         SuccessCriteria::AllOf(required) => {
-            !required.is_empty()
-                && required
-                    .iter()
-                    .all(|name| reachable(name, &by_step, live, &mut memo))
+            !required.is_empty() && required.iter().all(|name| name_reachable(name.as_ref()))
         }
-        SuccessCriteria::AnyOf(required) => required
-            .iter()
-            .any(|name| reachable(name, &by_step, live, &mut memo)),
+        SuccessCriteria::AnyOf(required) => {
+            required.iter().any(|name| name_reachable(name.as_ref()))
+        }
         SuccessCriteria::Quorum {
             group_steps,
             required_count,
@@ -343,11 +371,19 @@ pub(crate) fn workflow_satisfiable(
             *required_count > 0
                 && group_steps
                     .iter()
-                    .filter(|name| reachable(name, &by_step, live, &mut memo))
+                    .filter(|name| name_reachable(name.as_ref()))
                     .count()
                     >= *required_count
         }
     }
+}
+
+pub(crate) fn workflow_satisfiable(
+    steps: &[SagaWorkflowStepContract],
+    criteria: &SuccessCriteria,
+    live: &HashSet<Box<str>>,
+) -> bool {
+    workflow_satisfiable_with(steps, criteria, |name| live.contains(name))
 }
 
 fn collect_required_path_step(
@@ -1193,6 +1229,65 @@ mod tests {
         assert!(matches!(
             QuorumContract::terminal_policy().success_criteria(),
             SuccessCriteria::Quorum { group_steps, required_count: 2 } if group_steps.len() == 3
+        ));
+    }
+
+    #[test]
+    fn effective_terminal_policy_populates_empty_workflow_steps() {
+        use super::SagaWorkflowContract;
+
+        struct EmptyStepsPolicyContract;
+        impl SagaWorkflowContract for EmptyStepsPolicyContract {
+            fn saga_type() -> &'static str {
+                "empty_steps_wf"
+            }
+
+            fn first_step() -> &'static str {
+                "a"
+            }
+
+            fn steps() -> &'static [SagaWorkflowStepContract] {
+                &[SagaWorkflowStepContract {
+                    step_name: "a",
+                    participant_id: "pa",
+                    depends_on: DependencySpec::OnSagaStart,
+                }]
+            }
+
+            fn terminal_policy() -> crate::TerminalPolicy {
+                policy_all_of("empty_steps_wf", &["a"])
+            }
+        }
+
+        assert!(EmptyStepsPolicyContract::terminal_policy().workflow_steps().is_empty());
+        let effective = EmptyStepsPolicyContract::effective_terminal_policy();
+        assert_eq!(effective.workflow_steps(), EmptyStepsPolicyContract::steps());
+        assert!(EmptyStepsPolicyContract::validate().is_ok());
+    }
+
+    #[test]
+    fn workflow_satisfiable_with_handles_more_than_64_steps_heap_memo() {
+        let mut names: Vec<&'static str> = Vec::with_capacity(70);
+        for i in 0..70 {
+            names.push(Box::leak(format!("s{i}").into_boxed_str()));
+        }
+        let steps: Vec<SagaWorkflowStepContract> = (0..70)
+            .map(|i| SagaWorkflowStepContract {
+                step_name: names[i],
+                participant_id: "p",
+                depends_on: if i == 0 {
+                    DependencySpec::OnSagaStart
+                } else {
+                    DependencySpec::After(names[i - 1])
+                },
+            })
+            .collect();
+        let criteria = SuccessCriteria::AllOf(HashSet::from([names[69].into()]));
+        assert!(super::workflow_satisfiable_with(&steps, &criteria, |_| true));
+        assert!(!super::workflow_satisfiable_with(
+            &steps,
+            &criteria,
+            |name| name != names[35]
         ));
     }
 }

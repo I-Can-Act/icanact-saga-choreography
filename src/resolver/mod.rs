@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use crate::{
@@ -296,6 +296,9 @@ enum ResolutionPhase {
     Forward {
         /// An authorized (or DAG-fatal) failure waiting for in-flight forward work to settle.
         held_failure: Option<HeldFailure>,
+        /// First unauthorized failure that demanded compensation, preserved in case
+        /// an AnyOf/Quorum sibling later satisfies `success_criteria` before rollback.
+        pending_failed_compensation: Option<SagaFailureDetails>,
     },
     RollingBack {
         /// First failure of record; later failures never replace it.
@@ -329,6 +332,10 @@ struct SagaResolutionState {
     accepted_participants: HashMap<Box<str>, Box<str>>,
     accepted_steps: HashMap<Box<str>, AcceptedStepResolverState>,
     accepted_compensations: HashMap<Box<str>, AcceptedCompensationResolverState>,
+    /// All `(step_name, execution_id)` pairs observed for accepted forward work.
+    seen_accepted_executions: HashMap<Box<str>, Vec<StepExecutionId>>,
+    /// All `(step_name, execution_id)` pairs observed for accepted compensations.
+    seen_accepted_comp_executions: HashMap<Box<str>, Vec<StepExecutionId>>,
     /// Run identity: `saga_started_at_millis` of the run this state belongs to.
     run_started_at_millis: u64,
     /// Anchor of the hard overall budget; moves forward when a failure or
@@ -340,6 +347,10 @@ struct SagaResolutionState {
     /// `Some(live_expected)` for active runs restored from journal replay until
     /// recovery activation settles speculative unstarted expectations; `None` once live.
     restored_live_expected: Option<HashSet<Box<str>>>,
+    /// Earliest armed timeout deadline currently indexed in `TerminalResolver::deadline_index`.
+    indexed_deadline: Option<u64>,
+    /// Generation tag of this run's live entry in `TerminalResolver::terminal_latched_order` (`0` if unlatched).
+    latch_gen: u64,
 }
 
 /// A failure that decides the saga once in-flight forward work has settled.
@@ -406,12 +417,19 @@ impl SagaResolutionState {
             accepted_participants: HashMap::new(),
             accepted_steps: HashMap::new(),
             accepted_compensations: HashMap::new(),
+            seen_accepted_executions: HashMap::new(),
+            seen_accepted_comp_executions: HashMap::new(),
             run_started_at_millis: seed_context.saga_started_at_millis,
             overall_anchor_millis: now_millis,
             last_progress_at_millis: now_millis,
             last_context: seed_context.clone(),
-            phase: ResolutionPhase::Forward { held_failure: None },
+            phase: ResolutionPhase::Forward {
+                held_failure: None,
+                pending_failed_compensation: None,
+            },
             restored_live_expected: None,
+            indexed_deadline: None,
+            latch_gen: 0,
         }
     }
 
@@ -436,9 +454,58 @@ impl SagaResolutionState {
 
     fn primary_failure(&self) -> Option<&SagaFailureDetails> {
         match &self.phase {
-            ResolutionPhase::Forward { held_failure } => held_failure.as_ref().map(|h| &h.failure),
+            ResolutionPhase::Forward { held_failure, .. } => {
+                held_failure.as_ref().map(|h| &h.failure)
+            }
             ResolutionPhase::RollingBack { failure, .. } => Some(failure),
             ResolutionPhase::Terminal { .. } => None,
+        }
+    }
+
+    fn has_seen_execution(&self, step: &str, execution_id: &StepExecutionId) -> bool {
+        self.seen_accepted_executions
+            .get(step)
+            .is_some_and(|ids| ids.contains(execution_id))
+    }
+
+    fn record_seen_execution(&mut self, step: &str, execution_id: &StepExecutionId) {
+        if let Some(entry) = self.seen_accepted_executions.get_mut(step) {
+            if !entry.contains(execution_id) {
+                entry.push(execution_id.clone());
+            }
+            return;
+        }
+        self.seen_accepted_executions
+            .insert(Box::from(step), vec![execution_id.clone()]);
+    }
+
+    fn record_seen_comp_execution(&mut self, step: &str, execution_id: &StepExecutionId) {
+        if let Some(entry) = self.seen_accepted_comp_executions.get_mut(step) {
+            if !entry.contains(execution_id) {
+                entry.push(execution_id.clone());
+            }
+            return;
+        }
+        self.seen_accepted_comp_executions
+            .insert(Box::from(step), vec![execution_id.clone()]);
+    }
+
+    fn release_step_tracking(&mut self, keep_post_failure_evidence: bool) {
+        self.started_steps = HashSet::new();
+        self.failed_steps = HashSet::new();
+        self.started_compensation_steps = HashSet::new();
+        self.expected_steps = HashSet::new();
+        self.accepted_steps = HashMap::new();
+        self.accepted_compensations = HashMap::new();
+        self.seen_accepted_comp_executions = HashMap::new();
+        self.restored_live_expected = None;
+        if !keep_post_failure_evidence {
+            self.completed_steps = HashSet::new();
+            self.compensable_steps = Vec::new();
+            self.irreversible_effect_steps = HashSet::new();
+            self.completed_compensation_steps = HashSet::new();
+            self.accepted_participants = HashMap::new();
+            self.seen_accepted_executions = HashMap::new();
         }
     }
 
@@ -449,7 +516,55 @@ impl SagaResolutionState {
             ResolutionPhase::Forward { .. } => false,
         };
         self.phase = ResolutionPhase::Terminal { kind, had_rollback };
-        self.restored_live_expected = None;
+        let keep_post_failure_evidence = kind == ParticipantTerminalKind::Failed
+            || (kind == ParticipantTerminalKind::Completed && had_rollback);
+        self.release_step_tracking(keep_post_failure_evidence);
+    }
+}
+
+/// Returns `true` when `event` arriving after an ordinary terminal (`Completed`
+/// or `Failed`) carries a newly observed effect, execution, uncompensated
+/// failure obligation, or compensation failure that must escalate the run to
+/// `Quarantined`.
+pub(crate) fn post_failure_event_escalates(
+    terminal_kind: ParticipantTerminalKind,
+    had_rollback: bool,
+    event: &SagaChoreographyEvent,
+    is_compensable_step_seen: impl Fn(&str) -> bool,
+    is_irreversible_step_seen: impl Fn(&str) -> bool,
+    is_execution_seen: impl Fn(&str, &StepExecutionId) -> bool,
+    is_compensation_settled: impl Fn(&str) -> bool,
+) -> bool {
+    if terminal_kind == ParticipantTerminalKind::Quarantined {
+        return false;
+    }
+    match event {
+        SagaChoreographyEvent::CompensationFailed { .. } => true,
+        SagaChoreographyEvent::StepFailed {
+            context,
+            requires_compensation: true,
+            ..
+        } => !is_compensation_settled(context.step_name.as_ref()),
+        _ if had_rollback || terminal_kind == ParticipantTerminalKind::Failed => match event {
+            SagaChoreographyEvent::StepCompleted {
+                context,
+                compensation_available: true,
+                ..
+            } => !is_compensable_step_seen(context.step_name.as_ref()),
+            SagaChoreographyEvent::StepCompleted {
+                context,
+                compensation_available: false,
+                has_declared_effect: true,
+                ..
+            } => !is_irreversible_step_seen(context.step_name.as_ref()),
+            SagaChoreographyEvent::StepAccepted {
+                context,
+                execution_id,
+                ..
+            } => !is_execution_seen(context.step_name.as_ref(), execution_id),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -458,14 +573,21 @@ pub struct TerminalResolver {
     policy: TerminalPolicy,
     states: HashMap<SagaId, SagaResolutionState>,
     active_ids: HashSet<SagaId>,
-    terminal_latched_order: VecDeque<SagaId>,
+    deadline_index: BTreeSet<(u64, SagaId)>,
+    terminal_latched_order: VecDeque<(SagaId, u64)>,
     terminal_latched_set: HashSet<SagaId>,
+    next_latch_gen: u64,
     terminal_latch_retention: usize,
 }
 
 impl TerminalResolver {
     pub fn new(policy: TerminalPolicy) -> Self {
         Self::with_latch_retention(policy, read_terminal_latch_retention_env())
+    }
+
+    pub fn try_new(policy: TerminalPolicy) -> Result<Self, TerminalPolicyError> {
+        policy.validate()?;
+        Ok(Self::new(policy))
     }
 
     /// Creates a resolver with an explicit bounded cache size for non-quarantined
@@ -476,9 +598,49 @@ impl TerminalResolver {
             policy,
             states: HashMap::new(),
             active_ids: HashSet::new(),
+            deadline_index: BTreeSet::new(),
             terminal_latched_order: VecDeque::new(),
             terminal_latched_set: HashSet::new(),
+            next_latch_gen: 0,
             terminal_latch_retention: latch_retention.max(1),
+        }
+    }
+
+    /// Explicitly removes a quarantined saga run after out-of-band operator
+    /// reconciliation. Active and ordinary-terminal runs are left untouched.
+    pub fn evict_reconciled_quarantine(&mut self, saga_id: SagaId) -> bool {
+        let is_quarantined = self.states.get(&saga_id).is_some_and(|state| {
+            state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
+        });
+        if !is_quarantined {
+            return false;
+        }
+        self.remove_deadline_entry(saga_id);
+        self.active_ids.remove(&saga_id);
+        self.unlatch_terminal(saga_id);
+        self.states.remove(&saga_id).is_some()
+    }
+
+    /// Clamps future-skewed timeout anchors on active runs down to `now_millis`
+    /// so NTP backward jumps or ahead-of-wall-clock peer timestamps cannot
+    /// disable timeouts indefinitely.
+    pub(crate) fn clamp_anchors_to_now(&mut self, now_millis: u64) {
+        let ids: Vec<SagaId> = self.active_ids.iter().copied().collect();
+        for saga_id in ids {
+            let mut changed = false;
+            if let Some(state) = self.states.get_mut(&saga_id) {
+                if state.overall_anchor_millis > now_millis {
+                    state.overall_anchor_millis = now_millis;
+                    changed = true;
+                }
+                if state.last_progress_at_millis > now_millis {
+                    state.last_progress_at_millis = now_millis;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.sync_deadline_index(saga_id);
+            }
         }
     }
 
@@ -574,6 +736,7 @@ impl TerminalResolver {
                     .get_or_insert_with(HashSet::new);
             }
         }
+        self.clamp_anchors_to_now(SagaContext::now_millis());
         unpublished.into_iter().flatten().collect()
     }
 
@@ -607,7 +770,6 @@ impl TerminalResolver {
         let now_millis = SagaContext::now_millis();
         let mut out = Vec::new();
         for saga_id in saga_ids {
-            let mut newly_terminal = false;
             if let Some(state) = self.states.get_mut(&saga_id)
                 && let Some(live_expected) = state.restored_live_expected.take()
             {
@@ -621,16 +783,14 @@ impl TerminalResolver {
                 if matches!(
                     state.phase,
                     ResolutionPhase::Forward {
-                        held_failure: Some(_)
+                        held_failure: Some(_),
+                        ..
                     }
                 ) {
                     release_settled_failure(state, now_millis, &mut out);
-                    newly_terminal = state.is_terminal();
                 }
             }
-            if newly_terminal {
-                self.latch_terminal(saga_id);
-            }
+            self.finalize_state_index(saga_id);
         }
         out
     }
@@ -665,12 +825,29 @@ impl TerminalResolver {
                     ..
                 } = event
             {
-                // Uncertainty in any retained run fences the whole saga id. It
-                // cannot be treated as a stale ordinary acknowledgement while
-                // a successor is active (or during legacy reconciliation).
-                if existing.terminal_kind() == Some(ParticipantTerminalKind::Quarantined) {
+                let existing_terminal = existing.terminal_kind();
+                if existing_terminal == Some(ParticipantTerminalKind::Quarantined) {
                     return Vec::new();
                 }
+                if run_started_at > existing.run_started_at_millis && existing_terminal.is_some() {
+                    // Existing older run already resolved cleanly; record the
+                    // quarantine against the new run without corrupting the old run id.
+                    self.remove_deadline_entry(saga_id);
+                    self.active_ids.remove(&saga_id);
+                    self.unlatch_terminal(saga_id);
+                    let mut state = SagaResolutionState::new(event.context(), now_millis);
+                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                    self.states.insert(saga_id, state);
+                    self.latch_terminal(saga_id);
+                    return vec![SagaChoreographyEvent::SagaQuarantined {
+                        context: terminal_context(event.context()),
+                        reason: reason.clone(),
+                        step: step.clone(),
+                        participant_id: participant_id.clone(),
+                    }];
+                }
+                // Older uncertainty always fences the existing run (even if
+                // already completed/failed); newer uncertainty fences an active run.
                 let context = terminal_context(&existing.last_context);
                 let state = self.states.get_mut(&saga_id).expect("existing saga state");
                 state.enter_terminal(ParticipantTerminalKind::Quarantined);
@@ -724,6 +901,7 @@ impl TerminalResolver {
                     }
                     return Vec::new();
                 }
+                self.remove_deadline_entry(saga_id);
                 self.states.remove(&saga_id);
                 self.active_ids.remove(&saga_id);
                 self.unlatch_terminal(saga_id);
@@ -760,108 +938,132 @@ impl TerminalResolver {
             if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
                 if kind != ParticipantTerminalKind::Quarantined {
                     state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                    self.active_ids.remove(&saga_id);
-                    self.unlatch_terminal(saga_id);
+                    self.latch_terminal(saga_id);
                 }
                 return Vec::new();
             }
-            // An accepted or irreversible effect can materialise after undo or
-            // ordinary failure. Terminal absorption must not hide this obligation.
-            if (had_rollback || kind == ParticipantTerminalKind::Failed)
-                && kind != ParticipantTerminalKind::Quarantined
-            {
-                match event {
+            let escalates = post_failure_event_escalates(
+                kind,
+                had_rollback,
+                event,
+                |step| {
+                    state.completed_steps.contains(step)
+                        && (state.compensable_steps.iter().any(|s| s.as_ref() == step)
+                            || state.completed_compensation_steps.contains(step))
+                },
+                |step| state.irreversible_effect_steps.contains(step),
+                |step, execution_id| state.has_seen_execution(step, execution_id),
+                |step| state.completed_compensation_steps.contains(step),
+            );
+            if escalates {
+                let (step, participant_id, reason) = match event {
                     SagaChoreographyEvent::StepCompleted {
                         context,
                         compensation_available: true,
                         ..
-                    } if !state.completed_steps.contains(&context.step_name)
-                        || (!state.compensable_steps.contains(&context.step_name)
-                            && !state
-                                .completed_compensation_steps
-                                .contains(&context.step_name)) =>
-                    {
+                    } => {
                         let step = context.step_name.clone();
                         let participant_id = participant_for(state, &step);
-                        state.completed_steps.insert(step.clone());
-                        state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                        self.active_ids.remove(&saga_id);
-                        self.unlatch_terminal(saga_id);
-                        return vec![SagaChoreographyEvent::SagaQuarantined {
-                            context: terminal_context(context),
-                            reason: "a compensable effect materialised after rollback resolved"
-                                .into(),
+                        (
                             step,
                             participant_id,
-                        }];
+                            Box::from("a compensable effect materialised after rollback resolved"),
+                        )
                     }
                     SagaChoreographyEvent::StepCompleted {
                         context,
                         compensation_available: false,
                         has_declared_effect: true,
                         ..
-                    } if !state.completed_steps.contains(&context.step_name) => {
+                    } => {
                         let step = context.step_name.clone();
                         let participant_id = participant_for(state, &step);
-                        state.completed_steps.insert(step.clone());
-                        state.irreversible_effect_steps.insert(step.clone());
-                        state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                        self.active_ids.remove(&saga_id);
-                        self.unlatch_terminal(saga_id);
-                        return vec![SagaChoreographyEvent::SagaQuarantined {
-                            context: terminal_context(context),
-                            reason: format!(
+                        (
+                            step.clone(),
+                            participant_id,
+                            format!(
                                 "step={step} completed with an irreversible declared effect after failure/rollback resolved"
                             )
                             .into(),
-                            step,
-                            participant_id,
-                        }];
+                        )
                     }
                     SagaChoreographyEvent::StepAccepted {
                         context,
                         participant_id,
-                        execution_id,
                         compensation_available,
                         ..
-                    } if !state.completed_steps.contains(&context.step_name)
-                        && !state.failed_steps.contains(&context.step_name)
-                        && !state
-                            .completed_compensation_steps
-                            .contains(&context.step_name)
-                        && !state.compensable_steps.contains(&context.step_name)
-                        && state
-                            .accepted_steps
-                            .get(&context.step_name)
-                            .is_none_or(|accepted| accepted.execution_id != *execution_id) =>
-                    {
-                        let step = context.step_name.clone();
-                        let participant_id = participant_id.clone();
-                        state
-                            .accepted_participants
-                            .insert(step.clone(), participant_id.clone());
-                        state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                        self.active_ids.remove(&saga_id);
-                        self.unlatch_terminal(saga_id);
+                    } => {
                         let reason = if *compensation_available {
                             "an accepted compensable effect arrived after rollback resolved"
                         } else {
                             "an accepted step arrived after rollback resolved"
                         };
-                        return vec![SagaChoreographyEvent::SagaQuarantined {
-                            context: terminal_context(context),
-                            reason: reason.into(),
-                            step,
-                            participant_id,
-                        }];
+                        (
+                            context.step_name.clone(),
+                            participant_id.clone(),
+                            Box::from(reason),
+                        )
                     }
-                    _ => {}
-                }
+                    SagaChoreographyEvent::StepFailed {
+                        context,
+                        participant_id,
+                        error,
+                        ..
+                    } => (
+                        context.step_name.clone(),
+                        participant_id.clone(),
+                        format!(
+                            "uncompensated step failure arrived after terminal {kind:?}: {error}"
+                        )
+                        .into(),
+                    ),
+                    SagaChoreographyEvent::CompensationFailed {
+                        context,
+                        participant_id,
+                        error,
+                        ..
+                    } => (
+                        context.step_name.clone(),
+                        participant_id.clone(),
+                        format!("compensation failed after terminal {kind:?}: {error}").into(),
+                    ),
+                    _ => unreachable!(
+                        "post_failure_event_escalates returned true for unexpected event"
+                    ),
+                };
+                state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                self.latch_terminal(saga_id);
+                return vec![SagaChoreographyEvent::SagaQuarantined {
+                    context: terminal_context(event.context()),
+                    reason,
+                    step,
+                    participant_id,
+                }];
             }
             warn_if_contradictory_terminal(Some(state), event);
             return Vec::new();
         }
 
+        let out = self.ingest_active_event(
+            saga_id,
+            event,
+            now_millis,
+            evaluate_timeouts,
+            delivered_steps,
+        );
+        self.finalize_state_index(saga_id);
+        out
+    }
+
+    fn ingest_active_event(
+        &mut self,
+        saga_id: SagaId,
+        event: &SagaChoreographyEvent,
+        now_millis: u64,
+        evaluate_timeouts: bool,
+        delivered_steps: &HashSet<Box<str>>,
+    ) -> Vec<SagaChoreographyEvent> {
+        let state = self.states.get_mut(&saga_id).expect("active saga state");
         let mut out = Vec::new();
         let mut made_progress = false;
 
@@ -898,18 +1100,59 @@ impl TerminalResolver {
                 compensation_available,
             } => {
                 let step_name = context.step_name.clone();
-                state
-                    .accepted_participants
-                    .entry(step_name.clone())
-                    .or_insert_with(|| participant_id.clone());
-                if state.rollback_owns(&step_name)
-                    || (state.is_rolling_back()
-                        && state.completed_compensation_steps.contains(&step_name))
-                    || state.completed_steps.contains(&step_name)
+                if state.rollback_owns(&step_name) {
+                    return out;
+                }
+                if state.is_rolling_back()
+                    && (state.completed_compensation_steps.contains(&step_name)
+                        || state.completed_steps.contains(&step_name)
+                        || state.failed_steps.contains(&step_name))
+                {
+                    if state.has_seen_execution(&step_name, execution_id) {
+                        return out;
+                    }
+                    state
+                        .accepted_participants
+                        .entry(step_name.clone())
+                        .or_insert_with(|| participant_id.clone());
+                    out.push(SagaChoreographyEvent::SagaQuarantined {
+                        context: terminal_context(context),
+                        reason: format!(
+                            "new accepted execution_id arrived during rollback for settled step={step_name}: execution_id={execution_id}"
+                        )
+                        .into(),
+                        step: step_name,
+                        participant_id: participant_id.clone(),
+                    });
+                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                    return out;
+                }
+                if state.completed_steps.contains(&step_name)
                     || state.failed_steps.contains(&step_name)
                 {
                     return out;
                 }
+                if let Some(prev) = state.accepted_steps.get(&step_name)
+                    && prev.execution_id != *execution_id
+                {
+                    let existing_exec = prev.execution_id.clone();
+                    out.push(SagaChoreographyEvent::SagaQuarantined {
+                        context: terminal_context(context),
+                        reason: format!(
+                            "conflicting concurrent accepted execution_id for step={step_name}: existing={existing_exec} incoming={execution_id}"
+                        )
+                        .into(),
+                        step: step_name,
+                        participant_id: participant_id.clone(),
+                    });
+                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                    return out;
+                }
+                state
+                    .accepted_participants
+                    .entry(step_name.clone())
+                    .or_insert_with(|| participant_id.clone());
+                state.record_seen_execution(&step_name, execution_id);
                 state.started_steps.insert(step_name.clone());
                 if *compensation_available
                     && !state
@@ -928,22 +1171,28 @@ impl TerminalResolver {
                     }
                 }
                 match state.accepted_steps.get_mut(&step_name) {
-                    Some(prev) if prev.execution_id == *execution_id => {
-                        let strictly_extended = *deadline_at_millis > prev.deadline_at_millis;
-                        if *deadline_at_millis >= prev.deadline_at_millis {
+                    Some(prev) => {
+                        let rearmed = !prev.timeouts_enabled && *timeouts_enabled;
+                        let capped_deadline =
+                            (*deadline_at_millis).min(prev.hard_deadline_at_millis);
+                        let strictly_extended = capped_deadline > prev.deadline_at_millis;
+                        if capped_deadline >= prev.deadline_at_millis {
                             prev.participant_id = participant_id.clone();
-                            prev.timeouts_enabled = *timeouts_enabled;
-                            prev.timeout_outcome = timeout_outcome.clone();
+                            if !matches!(
+                                prev.timeout_outcome,
+                                AcceptedStepTimeoutOutcome::QuarantineSaga
+                            ) {
+                                prev.timeout_outcome = timeout_outcome.clone();
+                            }
                         }
-                        prev.deadline_at_millis = prev.deadline_at_millis.max(*deadline_at_millis);
-                        prev.hard_deadline_at_millis =
-                            prev.hard_deadline_at_millis.max(*hard_deadline_at_millis);
-                        if !strictly_extended {
+                        prev.timeouts_enabled |= *timeouts_enabled;
+                        prev.deadline_at_millis = prev.deadline_at_millis.max(capped_deadline);
+                        if !strictly_extended && !rearmed {
                             return out;
                         }
                         made_progress = true;
                     }
-                    _ => {
+                    None => {
                         state.accepted_steps.insert(
                             step_name,
                             AcceptedStepResolverState {
@@ -1025,44 +1274,16 @@ impl TerminalResolver {
                             state.enter_terminal(ParticipantTerminalKind::Quarantined);
                         }
                         ResolutionPhase::RollingBack { .. } => {
-                            if !*compensation_available && *has_declared_effect {
-                                if first_completion {
-                                    state
-                                        .compensable_steps
-                                        .retain(|candidate| candidate != &step_name);
-                                    state.irreversible_effect_steps.insert(step_name.clone());
-                                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                                        context: terminal_context(context),
-                                        reason: format!(
-                                            "step={step_name} completed with an irreversible declared effect after reporting failure during rollback"
-                                        )
-                                        .into(),
-                                        step: step_name.clone(),
-                                        participant_id: participant_for(state, &step_name),
-                                    });
-                                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                                } else {
-                                    return out;
-                                }
-                            } else if state.completed_compensation_steps.contains(&step_name) {
-                                if first_completion {
-                                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                                        context: terminal_context(context),
-                                        reason: format!(
-                                            "step={step_name} completed with a compensable effect after its compensation already finished"
-                                        )
-                                        .into(),
-                                        step: step_name.clone(),
-                                        participant_id: participant_for(state, &step_name),
-                                    });
-                                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                                } else {
-                                    return out;
-                                }
-                            } else if !state.compensable_steps.contains(&step_name) {
-                                state.compensable_steps.push(step_name.clone());
-                                adopt_late_effect(state, &step_name, context, &mut out);
-                            } else if !first_completion {
+                            if !handle_step_completed_during_rollback(
+                                state,
+                                &step_name,
+                                context,
+                                *compensation_available,
+                                *has_declared_effect,
+                                first_completion,
+                                true,
+                                &mut out,
+                            ) {
                                 return out;
                             }
                         }
@@ -1071,7 +1292,15 @@ impl TerminalResolver {
                 } else {
                     let first_completion = !state.completed_steps.contains(&step_name);
                     if !first_completion {
-                        return out;
+                        let newly_compensable = *compensation_available
+                            && !state.compensable_steps.contains(&step_name)
+                            && !state.completed_compensation_steps.contains(&step_name);
+                        let newly_irreversible = !*compensation_available
+                            && *has_declared_effect
+                            && !state.irreversible_effect_steps.contains(&step_name);
+                        if !newly_compensable && !newly_irreversible {
+                            return out;
+                        }
                     }
                     made_progress = true;
                     state.accepted_steps.remove(step_name.as_ref());
@@ -1080,50 +1309,28 @@ impl TerminalResolver {
 
                     match &state.phase {
                         ResolutionPhase::RollingBack { .. } => {
-                            // Rollback is absorbing for forward success.
-                            if !*compensation_available {
-                                state
-                                    .compensable_steps
-                                    .retain(|candidate| candidate != &step_name);
-                                if *has_declared_effect {
-                                    state.irreversible_effect_steps.insert(step_name.clone());
-                                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                                        context: terminal_context(context),
-                                        reason: format!(
-                                            "step={step_name} completed with an irreversible declared effect during rollback"
-                                        )
-                                        .into(),
-                                        step: step_name.clone(),
-                                        participant_id: participant_for(state, &step_name),
-                                    });
-                                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                                }
-                            } else if state.completed_compensation_steps.contains(&step_name) {
-                                // The effect materialised after its undo already ran.
-                                out.push(SagaChoreographyEvent::SagaQuarantined {
-                                    context: terminal_context(context),
-                                    reason: format!(
-                                        "step={step_name} completed with a compensable effect after its compensation already finished"
-                                    )
-                                    .into(),
-                                    step: step_name.clone(),
-                                    participant_id: participant_for(state, &step_name),
-                                });
-                                state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                            } else if !state.compensable_steps.contains(&step_name) {
-                                state.compensable_steps.push(step_name.clone());
-                                adopt_late_effect(state, &step_name, context, &mut out);
+                            if !handle_step_completed_during_rollback(
+                                state,
+                                &step_name,
+                                context,
+                                *compensation_available,
+                                *has_declared_effect,
+                                first_completion,
+                                false,
+                                &mut out,
+                            ) {
+                                return out;
                             }
                         }
-                        ResolutionPhase::Forward { held_failure } => {
-                            if *compensation_available
-                                && !state
-                                    .compensable_steps
-                                    .iter()
-                                    .any(|step| step == &step_name)
-                            {
-                                state.compensable_steps.push(step_name);
-                            } else if !*compensation_available {
+                        ResolutionPhase::Forward { held_failure, .. } => {
+                            let held_is_none = held_failure.is_none();
+                            if *compensation_available {
+                                if !state.compensable_steps.contains(&step_name)
+                                    && !state.completed_compensation_steps.contains(&step_name)
+                                {
+                                    state.compensable_steps.push(step_name);
+                                }
+                            } else {
                                 state
                                     .compensable_steps
                                     .retain(|candidate| candidate != &step_name);
@@ -1132,16 +1339,43 @@ impl TerminalResolver {
                                 }
                             }
                             // A failure of record absorbs later forward success.
-                            if held_failure.is_none()
+                            if held_is_none
                                 && self
                                     .policy
                                     .success_criteria
                                     .is_satisfied(&state.completed_steps)
                             {
-                                out.push(SagaChoreographyEvent::SagaCompleted {
-                                    context: terminal_context(context),
-                                });
-                                state.enter_terminal(ParticipantTerminalKind::Completed);
+                                if let Some(failed_step) =
+                                    uncompensated_failed_step(state).map(Box::from)
+                                {
+                                    let failure = match &mut state.phase {
+                                        ResolutionPhase::Forward {
+                                            pending_failed_compensation,
+                                            ..
+                                        } => pending_failed_compensation
+                                            .take()
+                                            .filter(|f| f.step_name == failed_step),
+                                        _ => None,
+                                    }
+                                    .unwrap_or_else(|| SagaFailureDetails {
+                                        step_name: failed_step.clone(),
+                                        participant_id: participant_for(state, &failed_step),
+                                        error_code: None,
+                                        error_message: format!(
+                                            "uncompensated failed step={failed_step} prevented saga completion"
+                                        )
+                                        .into(),
+                                        at_millis: context.event_timestamp_millis,
+                                    });
+                                    let reason = failure.error_message.clone();
+                                    begin_rollback(state, failure, reason, None, now_millis);
+                                    advance_rollback(state, context, None, None, &mut out);
+                                } else {
+                                    out.push(SagaChoreographyEvent::SagaCompleted {
+                                        context: terminal_context(context),
+                                    });
+                                    state.enter_terminal(ParticipantTerminalKind::Completed);
+                                }
                             }
                         }
                         ResolutionPhase::Terminal { .. } => return out,
@@ -1207,21 +1441,39 @@ impl TerminalResolver {
                 {
                     return out;
                 }
+                if let Some(prev) = state.accepted_compensations.get(&context.step_name)
+                    && prev.execution_id != *execution_id
+                {
+                    let existing_exec = prev.execution_id.clone();
+                    let step = context.step_name.clone();
+                    out.push(SagaChoreographyEvent::SagaQuarantined {
+                        context: terminal_context(context),
+                        reason: format!(
+                            "conflicting concurrent accepted execution_id for compensation step={step}: existing={existing_exec} incoming={execution_id}"
+                        )
+                        .into(),
+                        step,
+                        participant_id: participant_id.clone(),
+                    });
+                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                    return out;
+                }
+                state.record_seen_comp_execution(&context.step_name, execution_id);
                 match state.accepted_compensations.get_mut(&context.step_name) {
-                    Some(prev) if prev.execution_id == *execution_id => {
-                        let strictly_extended = *deadline_at_millis > prev.deadline_at_millis;
-                        if *deadline_at_millis >= prev.deadline_at_millis {
+                    Some(prev) => {
+                        let capped_deadline =
+                            (*deadline_at_millis).min(prev.hard_deadline_at_millis);
+                        let strictly_extended = capped_deadline > prev.deadline_at_millis;
+                        if capped_deadline >= prev.deadline_at_millis {
                             prev.participant_id = participant_id.clone();
                         }
-                        prev.deadline_at_millis = prev.deadline_at_millis.max(*deadline_at_millis);
-                        prev.hard_deadline_at_millis =
-                            prev.hard_deadline_at_millis.max(*hard_deadline_at_millis);
+                        prev.deadline_at_millis = prev.deadline_at_millis.max(capped_deadline);
                         if !strictly_extended {
                             return out;
                         }
                         made_progress = true;
                     }
-                    _ => {
+                    None => {
                         state.accepted_compensations.insert(
                             context.step_name.clone(),
                             AcceptedCompensationResolverState {
@@ -1236,6 +1488,13 @@ impl TerminalResolver {
                 }
             }
             SagaChoreographyEvent::CompensationCompleted { context } => {
+                let is_active_owner = matches!(
+                    &state.phase,
+                    ResolutionPhase::RollingBack { plan, .. } if plan.owns(&context.step_name)
+                );
+                if !is_active_owner {
+                    return out;
+                }
                 state
                     .accepted_compensations
                     .remove(context.step_name.as_ref());
@@ -1279,31 +1538,15 @@ impl TerminalResolver {
             } => {
                 let mut changed = false;
                 if !state.is_rolling_back() {
-                    // Adopt an externally issued request; resolver-known effects
-                    // that it does not list stay queued behind it.
+                    // Adopt an externally issued request via begin_rollback so
+                    // queued steps drop forward accepted timeouts and rollback
+                    // receives its own budget (without pulling anchors backward).
                     let primary_failure = state
                         .primary_failure()
                         .cloned()
                         .unwrap_or_else(|| failure.clone());
-                    let queue: VecDeque<Box<str>> = state
-                        .compensable_steps
-                        .iter()
-                        .rev()
-                        .filter(|step| {
-                            !steps_to_compensate.contains(*step)
-                                && !state.completed_compensation_steps.contains(*step)
-                        })
-                        .cloned()
-                        .collect();
-                    state.phase = ResolutionPhase::RollingBack {
-                        failure: primary_failure,
-                        plan: RollbackPlan {
-                            queue,
-                            requested: Vec::new(),
-                            reason: reason.clone(),
-                            timeout_reason: None,
-                        },
-                    };
+                    let anchor = state.overall_anchor_millis.max(now_millis);
+                    begin_rollback(state, primary_failure, reason.clone(), None, anchor);
                     changed = true;
                 }
                 for step in steps_to_compensate {
@@ -1362,40 +1605,82 @@ impl TerminalResolver {
             }
         }
 
-        if state.is_terminal() {
-            self.latch_terminal(saga_id);
-        }
-
         out
     }
 
     fn poll_timeouts_at(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent> {
-        if self.active_ids.is_empty() {
+        if self.deadline_index.is_empty() || now_millis == 0 {
             return Vec::new();
         }
-        let mut active_ids: Vec<SagaId> = self.active_ids.iter().copied().collect();
-        active_ids.sort_unstable();
+        let mut due: Vec<(u64, SagaId)> = self
+            .deadline_index
+            .range(..(now_millis, SagaId::new(0)))
+            .copied()
+            .collect();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        due.sort_unstable_by_key(|&(_, saga_id)| saga_id);
 
         let mut out = Vec::new();
-        let mut newly_latched = Vec::new();
-        for saga_id in active_ids {
+        for (indexed_at, saga_id) in due {
+            self.deadline_index.remove(&(indexed_at, saga_id));
             let Some(state) = self.states.get_mut(&saga_id) else {
                 self.active_ids.remove(&saga_id);
                 continue;
             };
+            state.indexed_deadline = None;
             if state.is_terminal() {
-                self.active_ids.remove(&saga_id);
+                self.latch_terminal(saga_id);
                 continue;
             }
             out.extend(timeout_events(&self.policy, state, now_millis));
-            if state.is_terminal() {
-                newly_latched.push(saga_id);
-            }
-        }
-        for saga_id in newly_latched {
-            self.latch_terminal(saga_id);
+            self.finalize_state_index(saga_id);
         }
         out
+    }
+
+    fn finalize_state_index(&mut self, saga_id: SagaId) {
+        if self
+            .states
+            .get(&saga_id)
+            .is_some_and(SagaResolutionState::is_terminal)
+        {
+            self.latch_terminal(saga_id);
+        } else {
+            self.sync_deadline_index(saga_id);
+        }
+    }
+
+    fn remove_deadline_entry(&mut self, saga_id: SagaId) {
+        if let Some(state) = self.states.get_mut(&saga_id)
+            && let Some(old) = state.indexed_deadline.take()
+        {
+            self.deadline_index.remove(&(old, saga_id));
+        }
+    }
+
+    fn sync_deadline_index(&mut self, saga_id: SagaId) {
+        let Some(state) = self.states.get_mut(&saga_id) else {
+            self.active_ids.remove(&saga_id);
+            return;
+        };
+        if state.is_terminal() {
+            if let Some(old) = state.indexed_deadline.take() {
+                self.deadline_index.remove(&(old, saga_id));
+            }
+            return;
+        }
+        let next = earliest_armed_deadline(&self.policy, state);
+        if state.indexed_deadline != next {
+            if let Some(old) = state.indexed_deadline.take() {
+                self.deadline_index.remove(&(old, saga_id));
+            }
+            if let Some(ts) = next {
+                self.deadline_index.insert((ts, saga_id));
+                state.indexed_deadline = Some(ts);
+            }
+        }
     }
 
     /// Records a terminal saga in the bounded cache.
@@ -1406,6 +1691,7 @@ impl TerminalResolver {
     /// live fences until reconciled.
     fn latch_terminal(&mut self, saga_id: SagaId) {
         self.active_ids.remove(&saga_id);
+        self.remove_deadline_entry(saga_id);
         if self.states.get(&saga_id).is_some_and(|state| {
             state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
         }) {
@@ -1416,27 +1702,156 @@ impl TerminalResolver {
             return;
         }
 
-        self.terminal_latched_order.push_back(saga_id);
-        while self.terminal_latched_order.len() > self.terminal_latch_retention {
-            let Some(evicted) = self.terminal_latched_order.pop_front() else {
+        self.next_latch_gen = self.next_latch_gen.wrapping_add(1).max(1);
+        let latch_gen = self.next_latch_gen;
+        if let Some(state) = self.states.get_mut(&saga_id) {
+            state.latch_gen = latch_gen;
+        }
+        self.terminal_latched_order.push_back((saga_id, latch_gen));
+        while self.terminal_latched_set.len() > self.terminal_latch_retention {
+            let Some((evicted, evicted_gen)) = self.terminal_latched_order.pop_front() else {
                 break;
             };
-            self.terminal_latched_set.remove(&evicted);
-            if self.states.get(&evicted).is_some_and(|state| {
-                state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
-            }) {
+            let is_live = self.terminal_latched_set.contains(&evicted)
+                && self.states.get(&evicted).is_some_and(|state| {
+                    state.latch_gen == evicted_gen
+                        && state.terminal_kind() != Some(ParticipantTerminalKind::Quarantined)
+                });
+            if !is_live {
                 continue;
             }
+            self.terminal_latched_set.remove(&evicted);
             self.active_ids.remove(&evicted);
+            self.remove_deadline_entry(evicted);
             self.states.remove(&evicted);
+        }
+        if self.terminal_latched_order.len() > self.terminal_latch_retention.saturating_mul(4)
+            && self.terminal_latched_order.len() > self.terminal_latched_set.len().saturating_mul(2)
+        {
+            let states = &self.states;
+            let latched = &self.terminal_latched_set;
+            self.terminal_latched_order.retain(|&(id, latch_gen)| {
+                latched.contains(&id)
+                    && states
+                        .get(&id)
+                        .is_some_and(|state| state.latch_gen == latch_gen)
+            });
         }
     }
 
     fn unlatch_terminal(&mut self, saga_id: SagaId) {
-        if self.terminal_latched_set.remove(&saga_id) {
-            self.terminal_latched_order.retain(|id| *id != saga_id);
+        if self.terminal_latched_set.remove(&saga_id)
+            && let Some(state) = self.states.get_mut(&saga_id)
+        {
+            state.latch_gen = 0;
         }
     }
+}
+
+fn earliest_armed_deadline(policy: &TerminalPolicy, state: &SagaResolutionState) -> Option<u64> {
+    if state.is_terminal() {
+        return None;
+    }
+    let mut earliest = state
+        .overall_anchor_millis
+        .saturating_add(duration_millis_sat(policy.overall_timeout));
+    if state.accepted_compensations.is_empty() {
+        earliest = earliest.min(
+            state
+                .last_progress_at_millis
+                .saturating_add(duration_millis_sat(policy.stalled_timeout)),
+        );
+    }
+    for comp in state.accepted_compensations.values() {
+        earliest = earliest.min(comp.deadline_at_millis.min(comp.hard_deadline_at_millis));
+    }
+    for step in state.accepted_steps.values() {
+        if step.timeouts_enabled {
+            earliest = earliest.min(step.deadline_at_millis.min(step.hard_deadline_at_millis));
+        }
+    }
+    Some(earliest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_step_completed_during_rollback(
+    state: &mut SagaResolutionState,
+    step_name: &str,
+    context: &SagaContext,
+    compensation_available: bool,
+    has_declared_effect: bool,
+    first_completion: bool,
+    after_failure: bool,
+    out: &mut Vec<SagaChoreographyEvent>,
+) -> bool {
+    if !compensation_available && has_declared_effect {
+        if !first_completion && state.irreversible_effect_steps.contains(step_name) {
+            return false;
+        }
+        state
+            .compensable_steps
+            .retain(|candidate| candidate.as_ref() != step_name);
+        state.irreversible_effect_steps.insert(Box::from(step_name));
+        let suffix = if after_failure {
+            "after reporting failure during rollback"
+        } else {
+            "during rollback"
+        };
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(context),
+            reason: format!("step={step_name} completed with an irreversible declared effect {suffix}")
+                .into(),
+            step: Box::from(step_name),
+            participant_id: participant_for(state, step_name),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return true;
+    }
+    if !compensation_available {
+        if !first_completion {
+            return false;
+        }
+        state
+            .compensable_steps
+            .retain(|candidate| candidate.as_ref() != step_name);
+        return true;
+    }
+    if state.completed_compensation_steps.contains(step_name) {
+        if !first_completion {
+            return false;
+        }
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(context),
+            reason: format!(
+                "step={step_name} completed with a compensable effect after its compensation already finished"
+            )
+            .into(),
+            step: Box::from(step_name),
+            participant_id: participant_for(state, step_name),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return true;
+    }
+    if !state
+        .compensable_steps
+        .iter()
+        .any(|candidate| candidate.as_ref() == step_name)
+    {
+        state.compensable_steps.push(Box::from(step_name));
+        adopt_late_effect(state, step_name, context, out);
+        return true;
+    }
+    first_completion
+}
+
+fn uncompensated_failed_step(state: &SagaResolutionState) -> Option<&str> {
+    state
+        .compensable_steps
+        .iter()
+        .find(|step| {
+            state.failed_steps.contains(*step) && !state.completed_compensation_steps.contains(*step)
+        })
+        .map(AsRef::as_ref)
 }
 
 struct StepFailureInput<'a> {
@@ -1503,6 +1918,7 @@ fn apply_step_failure(
     let upgrades_pending_failure = match &mut state.phase {
         ResolutionPhase::Forward {
             held_failure: Some(held),
+            ..
         } if held.failure.step_name == *step_name
             && !held.requires_compensation
             && input.requires_compensation =>
@@ -1523,6 +1939,20 @@ fn apply_step_failure(
     {
         state.compensable_steps.push(step_name.clone());
         newly_compensable = true;
+        if let ResolutionPhase::Forward {
+            pending_failed_compensation,
+            ..
+        } = &mut state.phase
+            && pending_failed_compensation.is_none()
+        {
+            *pending_failed_compensation = Some(SagaFailureDetails {
+                step_name: step_name.clone(),
+                participant_id: input.participant_id.clone(),
+                error_code: input.error_code.clone(),
+                error_message: input.error.clone(),
+                at_millis: input.context.event_timestamp_millis,
+            });
+        }
         if state.is_rolling_back() {
             adopt_late_effect(state, step_name, input.context, out);
         }
@@ -1551,18 +1981,10 @@ fn is_workflow_unwinnable(
     if policy.workflow_steps.is_empty() {
         return false;
     }
-    let live: HashSet<Box<str>> = policy
-        .workflow_steps
-        .iter()
-        .filter(|step| {
-            !failed_steps.contains(step.step_name) || completed_steps.contains(step.step_name)
-        })
-        .map(|step| Box::from(step.step_name))
-        .collect();
-    !crate::workflow_contract::workflow_satisfiable(
+    !crate::workflow_contract::workflow_satisfiable_with(
         &policy.workflow_steps,
         &policy.success_criteria,
-        &live,
+        |step_name| !failed_steps.contains(step_name) || completed_steps.contains(step_name),
     )
 }
 
@@ -1685,7 +2107,7 @@ fn begin_rollback(
     for step in &queue {
         state.accepted_steps.remove(step.as_ref());
     }
-    state.overall_anchor_millis = now_millis;
+    state.overall_anchor_millis = state.overall_anchor_millis.max(now_millis);
     state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
     state.phase = ResolutionPhase::RollingBack {
         failure,
@@ -2016,7 +2438,7 @@ fn accepted_step_timeout_events(
                         error_code: Some(timeout_kind.into()),
                         error: reason,
                         requires_compensation,
-                        check_unwinnable_dag: false,
+                        check_unwinnable_dag: true,
                     },
                     &mut timeout_events,
                 );
@@ -2076,7 +2498,7 @@ fn hold_step_failure(
     error: Box<str>,
     requires_compensation: bool,
 ) {
-    let ResolutionPhase::Forward { held_failure } = &mut state.phase else {
+    let ResolutionPhase::Forward { held_failure, .. } = &mut state.phase else {
         return;
     };
     if held_failure.is_some() {
@@ -2133,13 +2555,26 @@ fn expect_ready_steps(
 /// started or accepted without a result. Accepted work that can already be undone
 /// is excluded: rollback resolves it without waiting for the remote result.
 fn has_unsettled_work(state: &SagaResolutionState) -> bool {
+    let resolved_failure = state
+        .primary_failure()
+        .map(|failure| failure.step_name.as_ref());
     state.expected_steps.iter().any(|step| {
         !state.started_steps.contains(step)
             && !state.completed_steps.contains(step)
             && !state.failed_steps.contains(step)
-    }) || uncertain_steps(state).iter().any(|step| {
-        !(state.accepted_steps.contains_key(step) && state.compensable_steps.contains(step))
-    })
+    }) || state
+        .started_steps
+        .iter()
+        .chain(state.accepted_steps.keys())
+        .any(|step| {
+            !state.completed_steps.contains(step)
+                && !state.failed_steps.contains(step)
+                && !state.completed_compensation_steps.contains(step)
+                && Some(step.as_ref()) != resolved_failure
+                && step.as_ref() != TERMINAL_RESOLVER_STEP
+                && !(state.accepted_steps.contains_key(step)
+                    && state.compensable_steps.contains(step))
+        })
 }
 
 /// Lets a held failure decide the saga once no forward work is in flight, so a
@@ -2153,7 +2588,8 @@ fn release_settled_failure(
     if matches!(
         state.phase,
         ResolutionPhase::Forward {
-            held_failure: Some(_)
+            held_failure: Some(_),
+            ..
         }
     ) && !has_unsettled_work(state)
     {
@@ -2168,7 +2604,7 @@ fn release_held_failure(
     quarantine_prefix: Option<&str>,
     out: &mut Vec<SagaChoreographyEvent>,
 ) {
-    let ResolutionPhase::Forward { held_failure } = &mut state.phase else {
+    let ResolutionPhase::Forward { held_failure, .. } = &mut state.phase else {
         return;
     };
     let Some(HeldFailure {
@@ -2596,12 +3032,13 @@ fn resolve_generic_timeout(
     if matches!(
         state.phase,
         ResolutionPhase::Forward {
-            held_failure: Some(_)
+            held_failure: Some(_),
+            ..
         }
     ) {
         // In-flight work never settled. Undo the known effects now; whatever is
         // still irreversible or unresolved afterwards quarantines. Undo gets its own budgets.
-        state.overall_anchor_millis = now_millis;
+        state.overall_anchor_millis = state.overall_anchor_millis.max(now_millis);
         state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
         let mut out = Vec::new();
         release_held_failure(
