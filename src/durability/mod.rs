@@ -41,6 +41,80 @@ pub use recovery::{
     recover_participants_startup,
 };
 
+pub(super) struct ParsedAcceptedStepTimeout<'a> {
+    pub(super) kind: &'a str,
+    pub(super) saga_id: Option<SagaId>,
+    pub(super) step: Option<&'a str>,
+    pub(super) execution_id: &'a str,
+}
+
+/// Strictly parses accepted step timeout reasons emitted by `TerminalResolver`,
+/// `poll_accepted_step_timeouts`, and startup recovery.
+pub(super) fn parse_accepted_step_timeout_reason(
+    reason: &str,
+) -> Option<ParsedAcceptedStepTimeout<'_>> {
+    let after_prefix = reason.strip_prefix("accepted step ")?;
+    let (kind, after_kind) = if let Some(rest) = after_prefix.strip_prefix("idle timeout") {
+        ("idle", rest)
+    } else {
+        let rest = after_prefix.strip_prefix("hard timeout")?;
+        ("hard", rest)
+    };
+    let kv_str = if let Some(rest) = after_kind.strip_prefix(" saga_id=") {
+        // Format: "accepted step {idle|hard} timeout saga_id={id} [step={step}] execution_id={exec_id}"
+        let mut iter = rest.split_whitespace();
+        let id_raw = iter.next()?;
+        let saga_id = id_raw.parse::<u64>().ok().map(SagaId::new)?;
+        let mut step = None;
+        let mut execution_id = None;
+        for token in iter {
+            if let Some(v) = token.strip_prefix("step=") {
+                if step.is_some() || v.is_empty() {
+                    return None;
+                }
+                step = Some(v);
+            } else {
+                let v = token.strip_prefix("execution_id=")?;
+                if execution_id.is_some() || v.is_empty() {
+                    return None;
+                }
+                execution_id = Some(v);
+            }
+        }
+        return execution_id.map(|exec| ParsedAcceptedStepTimeout {
+            kind,
+            saga_id: Some(saga_id),
+            step,
+            execution_id: exec,
+        });
+    } else if let Some(rest) = after_kind.strip_prefix(" after restart: ") {
+        rest
+    } else {
+        after_kind.strip_prefix(": ")?
+    };
+
+    let mut step = None;
+    let mut execution_id = None;
+    for token in kv_str.split_whitespace() {
+        if let Some(v) = token.strip_prefix("step=") {
+            if !v.is_empty() {
+                step = Some(v);
+            }
+        } else if let Some(v) = token.strip_prefix("execution_id=") {
+            if execution_id.is_some() || v.is_empty() {
+                return None;
+            }
+            execution_id = Some(v);
+        }
+    }
+    execution_id.map(|exec| ParsedAcceptedStepTimeout {
+        kind,
+        saga_id: None,
+        step,
+        execution_id: exec,
+    })
+}
+
 pub(super) fn duration_to_millis_saturating(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
