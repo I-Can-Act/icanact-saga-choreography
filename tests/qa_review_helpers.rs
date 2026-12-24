@@ -253,19 +253,19 @@ impl World {
 }
 
 fn ctx(step: &str, trace: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(7),
-        saga_type: "order".into(),
-        step_name: step.into(),
-        correlation_id: 7,
-        causation_id: 7,
-        trace_id: trace,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: 100,
-        event_timestamp_millis: 100,
-    }
+    SagaContext::from_parts(
+        SagaId::new(7),
+        "order",
+        step,
+        7,
+        7,
+        trace,
+        0,
+        0,
+        PeerId::default(),
+        100,
+        100,
+    )
 }
 
 fn start() -> SagaChoreographyEvent {
@@ -289,6 +289,7 @@ fn step_completed(step: &str, trace: u64) -> SagaChoreographyEvent {
         output: vec![5],
         saga_input: vec![9],
         compensation_available: false,
+        has_declared_effect: false,
     }
 }
 

@@ -49,9 +49,9 @@ contract!(
     FailureAuthority::OnlySteps(set(&["b", "x"])),
     SuccessCriteria::AnyOf(set(&["x"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::After("a")),
-        ("x", WorkflowDependencySpec::After("a"))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::After("a")),
+        ("x", DependencySpec::After("a"))
     ]
 );
 
@@ -61,8 +61,8 @@ contract!(
     FailureAuthority::AnyParticipant,
     SuccessCriteria::AllOf(set(&["b"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::After("a"))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::After("a"))
     ]
 );
 
@@ -72,19 +72,19 @@ mod lmdb {
     use std::time::Instant;
 
     fn context_for(saga_type: &str, id: u64, step: &str, started_at: u64) -> SagaContext {
-        SagaContext {
-            saga_id: SagaId(id),
-            saga_type: saga_type.into(),
-            step_name: step.into(),
-            correlation_id: id,
-            causation_id: 0,
-            trace_id: id,
-            step_index: 0,
-            attempt: 0,
-            initiator_peer_id: [0; 32],
-            saga_started_at_millis: started_at,
-            event_timestamp_millis: started_at,
-        }
+        SagaContext::from_parts(
+            SagaId(id),
+            saga_type,
+            step,
+            id,
+            0,
+            id,
+            0,
+            0,
+            [0; 32],
+            started_at,
+            started_at,
+        )
     }
 
     fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -100,6 +100,7 @@ mod lmdb {
             output: vec![1],
             saga_input: vec![9],
             compensation_available: compensable,
+            has_declared_effect: false,
         }
     }
 
@@ -149,12 +150,13 @@ mod lmdb {
         }
         let seen: Seen = Arc::default();
         let sink = Arc::clone(&seen);
-        bus.subscribe_saga_type_fn(C::saga_type(), move |event| {
+        bus.subscribe_checked_fn(C::saga_type(), move |event| {
             sink.lock().unwrap().push(event.clone());
             true
-        });
+        })
+        .unwrap();
         for _ in 0..3 {
-            bus.subscribe_saga_type_fn(C::saga_type(), |_| true);
+            bus.subscribe_checked_fn(C::saga_type(), |_| true).unwrap();
         }
         (bus, seen)
     }
@@ -281,7 +283,7 @@ mod lmdb {
                 .map(|entry| entry.event)
                 .find(|event| {
                     matches!(event, SagaChoreographyEvent::StepCompleted { .. })
-                        && event.context().step_name.as_ref() == "x"
+                        && event.context().step_name() == "x"
                 })
                 .expect("compaction keeps the absorbed sibling's fingerprint")
         };
@@ -330,7 +332,7 @@ mod lmdb {
         assert!(wait_until(Duration::from_secs(2), || {
             seen.lock().unwrap().iter().any(|event| {
                 is_quarantined(event)
-                    && event.context().saga_started_at_millis == successor.saga_started_at_millis
+                    && event.context().saga_started_at_millis() == successor.saga_started_at_millis()
             })
         }));
         assert_eq!(count(&seen, is_completed), 0);
@@ -373,13 +375,13 @@ mod lmdb {
             seen.lock()
                 .unwrap()
                 .iter()
-                .any(|event| is_completed(event) && event.context().saga_id == barrier.saga_id)
+                .any(|event| is_completed(event) && event.context().saga_id() == barrier.saga_id())
         }));
         let invented: Vec<_> = seen
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| event.context().saga_id == old.saga_id)
+            .filter(|event| event.context().saga_id() == old.saga_id())
             .cloned()
             .collect();
         assert!(
@@ -518,10 +520,11 @@ fn release_waiter_waits_for_bus_owned_subscriber_resource_destruction() {
         finish: Mutex::new(unblock),
     });
     let owned = Arc::clone(&resource);
-    bus.subscribe_saga_type_fn("qa_r4_rollback", move |_| {
+    bus.subscribe_checked_fn("qa_r4_rollback", move |_| {
         let _keep_alive = &owned;
         true
-    });
+    })
+    .unwrap();
     drop(resource);
     let waiter = bus.release_waiter();
     let (actor, handle) = local_sync::spawn(DropActor);

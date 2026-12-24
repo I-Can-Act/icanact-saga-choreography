@@ -16,9 +16,10 @@ use icanact_saga_choreography::{
     SagaParticipantSupportExt, SagaStateEntry, SagaStateExt, SagaTerminalOutcome,
     SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput, TerminalResolverJournal,
     apply_async_workflow_participant_saga_ingress, apply_sync_participant_saga_ingress_with_hooks,
-    apply_sync_workflow_participant_saga_ingress, collect_startup_recovery_events_for_participants,
-    collect_startup_recovery_events_for_saga_type, define_saga_workflow_contract,
-    poll_accepted_workflow_step_timeouts, spawn_and_bind_async_workflow_channel_strict,
+    apply_sync_workflow_participant_saga_ingress, define_saga_workflow_contract,
+    poll_accepted_step_timeouts, recover_and_publish_participant_startup,
+    recover_participants_startup, spawn_and_bind_async_workflow_channel_strict,
+    TERMINAL_RESOLVER_STEP,
 };
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
@@ -153,7 +154,7 @@ fn pb02_rollback_compensates_cleanly_when_downstream_forward_step_is_dead() {
                 return false;
             }
             if let SagaChoreographyEvent::StepCompleted { context, .. } = ev
-                && context.step_name.as_ref() == "step_a"
+                && context.step_name() == "step_a"
             {
                 // step_b emits StepFailed(requires_compensation=true) and dies immediately.
                 step_b_alive_sub.store(false, Ordering::SeqCst);
@@ -305,17 +306,36 @@ fn pb03_multi_workflow_actor_isolates_concurrent_same_saga_id_runs() {
         alpha_runs: 0,
         beta_runs: 0,
     };
+    actor.attach_saga_bus(SagaChoreographyBus::new());
 
     let shared_id = SagaId::new(42);
     // Start beta_wf with a LOWER run token after alpha_wf is already active with a HIGHER token!
-    let alpha_ctx = SagaContext {
-        saga_started_at_millis: 2_000,
-        ..SagaContext::new_root(shared_id, "alpha_wf", "shared_step")
-    };
-    let beta_ctx = SagaContext {
-        saga_started_at_millis: 1_000,
-        ..SagaContext::new_root(shared_id, "beta_wf", "shared_step")
-    };
+    let alpha_ctx = SagaContext::from_parts(
+        shared_id,
+        "alpha_wf",
+        "shared_step",
+        shared_id.get(),
+        1,
+        1,
+        0,
+        0,
+        [0; 32],
+        2_000,
+        SagaContext::now_millis(),
+    );
+    let beta_ctx = SagaContext::from_parts(
+        shared_id,
+        "beta_wf",
+        "shared_step",
+        shared_id.get(),
+        2,
+        2,
+        0,
+        0,
+        [0; 32],
+        1_000,
+        SagaContext::now_millis(),
+    );
 
     apply_sync_workflow_participant_saga_ingress(
         &mut actor,
@@ -705,28 +725,42 @@ fn pb05_quarantined_participant_blocks_inflight_completed_and_replays_unpublishe
     );
 
     let future_now = SagaContext::now_millis() + 1_000;
-    let timed_out = poll_accepted_workflow_step_timeouts(&mut actor, future_now);
+    let timed_out = poll_accepted_step_timeouts(&mut actor, future_now);
     assert!(matches!(
         timed_out.as_slice(),
         [SagaChoreographyEvent::SagaQuarantined { .. }]
     ));
 
     // Probe 7a: Simulate crash BEFORE publishing `timed_out` — startup recovery must replay it once!
+    let recovery_bus = SagaChoreographyBus::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_sink = Arc::clone(&seen);
+    let _sub = recovery_bus
+        .subscribe_checked_fn("probe_wf", move |ev| {
+            seen_sink.lock().unwrap().push(ev.clone());
+            true
+        })
+        .unwrap();
+    let mut recovery_support = SagaParticipantSupport::new(Arc::clone(&store));
+    recovery_support.attach_bus(recovery_bus);
     let recovered_first =
-        collect_startup_recovery_events_for_saga_type(&store, "probe_step", "probe_wf").unwrap();
+        recover_and_publish_participant_startup(&mut recovery_support, &[("probe_step", "probe_wf")])
+            .unwrap();
+    assert_eq!(recovered_first, 1);
     assert!(matches!(
-        recovered_first.as_slice(),
+        seen.lock().unwrap().as_slice(),
         [SagaChoreographyEvent::SagaQuarantined { .. }]
     ));
     let recovered_second =
-        collect_startup_recovery_events_for_saga_type(&store, "probe_step", "probe_wf").unwrap();
-    assert!(recovered_second.is_empty());
+        recover_and_publish_participant_startup(&mut recovery_support, &[("probe_step", "probe_wf")])
+            .unwrap();
+    assert_eq!(recovered_second, 0);
 
     // Probe 7b: An in-flight SagaCompleted must NEVER fire on_saga_completed on the quarantined actor!
     apply_sync_participant_saga_ingress_with_hooks(
         &mut actor,
         SagaChoreographyEvent::SagaCompleted {
-            context: root.next_step("saga_terminal_resolver".into()),
+            context: root.next_step(TERMINAL_RESOLVER_STEP.into()),
         },
         |_, _| {},
         |_| {},
@@ -746,7 +780,7 @@ fn pb05_crash_after_expired_no_undo_accepted_step_replays_step_failed_idempotent
             vec![
                 ParticipantEvent::ParticipantRunRecorded {
                     saga_type: "probe_wf".into(),
-                    saga_started_at_millis: root.saga_started_at_millis,
+                    saga_started_at_millis: root.saga_started_at_millis(),
                     recorded_at_millis: past,
                 },
                 ParticipantEvent::AcceptedStepRecorded {
@@ -771,8 +805,7 @@ fn pb05_crash_after_expired_no_undo_accepted_step_replays_step_failed_idempotent
     // Boot #1 collects StepFailed(false), persisting StepExecutionFailed(false), then crashes before bus publish!
     let mut boot1 = SagaParticipantSupport::new(Arc::clone(&store));
     let events_boot1 =
-        collect_startup_recovery_events_for_participants(&mut boot1, &[("probe_step", "probe_wf")])
-            .unwrap();
+        recover_participants_startup(&mut boot1, &[("probe_step", "probe_wf")]).unwrap();
     assert!(matches!(
         events_boot1.as_slice(),
         [SagaChoreographyEvent::StepFailed {
@@ -780,14 +813,13 @@ fn pb05_crash_after_expired_no_undo_accepted_step_replays_step_failed_idempotent
             ..
         }]
     ));
-    assert!(!boot1.has_accepted_workflow_step(root.saga_id));
-    let rows_after_boot1 = store.read(root.saga_id).unwrap().len();
+    assert!(!boot1.has_accepted_workflow_step_for_type("probe_wf", root.saga_id()));
+    let rows_after_boot1 = store.read(root.saga_id()).unwrap().len();
 
     // Boot #2 must idempotently re-emit StepFailed(false) without appending duplicate rows!
     let mut boot2 = SagaParticipantSupport::new(Arc::clone(&store));
     let events_boot2 =
-        collect_startup_recovery_events_for_participants(&mut boot2, &[("probe_step", "probe_wf")])
-            .unwrap();
+        recover_participants_startup(&mut boot2, &[("probe_step", "probe_wf")]).unwrap();
     assert!(matches!(
         events_boot2.as_slice(),
         [SagaChoreographyEvent::StepFailed {
@@ -795,7 +827,7 @@ fn pb05_crash_after_expired_no_undo_accepted_step_replays_step_failed_idempotent
             ..
         }]
     ));
-    assert_eq!(store.read(root.saga_id).unwrap().len(), rows_after_boot1);
+    assert_eq!(store.read(root.saga_id()).unwrap().len(), rows_after_boot1);
 }
 
 #[test]
@@ -874,7 +906,7 @@ fn pb05_managed_ingress_panic_durably_quarantines_and_reunwinds() {
         "panic must re-unwind after durable quarantine"
     );
     assert!(matches!(
-        actor.saga.saga_state_for_type("probe_wf", root.saga_id),
+        actor.saga.saga_state_for_type("probe_wf", root.saga_id()),
         Some(SagaStateEntry::Quarantined(_))
     ));
     let evidence = actor.participant_run_evidence_strict(&root).unwrap();
@@ -1196,20 +1228,20 @@ fn fix07_post_tombstone_orphan_implicit_start_fails_closed_as_legacy() {
             &ctx,
             vec![
                 ParticipantEvent::ParticipantRunRecorded {
-                    saga_type: ctx.saga_type.clone(),
-                    saga_started_at_millis: ctx.saga_started_at_millis,
-                    recorded_at_millis: ctx.saga_started_at_millis,
+                    saga_type: ctx.saga_type().into(),
+                    saga_started_at_millis: ctx.saga_started_at_millis(),
+                    recorded_at_millis: ctx.saga_started_at_millis(),
                 },
                 ParticipantEvent::ParticipantTerminalRecorded {
-                    saga_type: ctx.saga_type.clone(),
-                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    saga_type: ctx.saga_type().into(),
+                    saga_started_at_millis: ctx.saga_started_at_millis(),
                     outcome: ParticipantTerminalKind::Completed,
                     reason: "done".into(),
-                    recorded_at_millis: ctx.saga_started_at_millis + 1,
+                    recorded_at_millis: ctx.saga_started_at_millis() + 1,
                 },
                 ParticipantEvent::StepExecutionStarted {
                     attempt: 1,
-                    started_at_millis: ctx.saga_started_at_millis + 2,
+                    started_at_millis: ctx.saga_started_at_millis() + 2,
                 },
             ],
         )
@@ -1223,7 +1255,7 @@ fn fix07_post_tombstone_orphan_implicit_start_fails_closed_as_legacy() {
                 .append_batch_for_run(
                     &ctx,
                     store
-                        .read(ctx.saga_id)
+                        .read(ctx.saga_id())
                         .unwrap()
                         .into_iter()
                         .map(|e| e.event)
@@ -1236,7 +1268,7 @@ fn fix07_post_tombstone_orphan_implicit_start_fails_closed_as_legacy() {
         quarantined_hook_calls: 0,
         mode: ProbeMode::CompletedWithEffect,
     };
-    let next_ctx = SagaContext::new_root(ctx.saga_id, "probe_wf", "probe_step");
+    let next_ctx = SagaContext::new_root(ctx.saga_id(), "probe_wf", "probe_step");
     assert_eq!(
         actor.inspect_participant_event_strict(&next_ctx).unwrap(),
         icanact_saga_choreography::ParticipantAdmission::LegacyHistory
@@ -1296,7 +1328,7 @@ impl SagaParticipant for AcceptUndoActor {
 fn fix08_accepted_compensation_mutations_return_already_terminal_after_durable_terminal() {
     use icanact_saga_choreography::{
         AcceptedCompensationCompletion, AcceptedCompensationFailure,
-        complete_accepted_participant_compensation, fail_accepted_workflow_compensation,
+        complete_accepted_participant_compensation, fail_accepted_compensation,
     };
 
     let store = InMemoryParticipantStore::new();
@@ -1337,8 +1369,8 @@ fn fix08_accepted_compensation_mutations_return_already_terminal_after_durable_t
         .append_for_run(
             &root,
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: root.saga_type.clone(),
-                saga_started_at_millis: root.saga_started_at_millis,
+                saga_type: root.saga_type().into(),
+                saga_started_at_millis: root.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Failed,
                 reason: "already finalized".into(),
                 recorded_at_millis: SagaContext::now_millis(),
@@ -1349,7 +1381,8 @@ fn fix08_accepted_compensation_mutations_return_already_terminal_after_durable_t
     let exec_id = StepExecutionId::new("undo-exec-1");
     let complete_err = complete_accepted_participant_compensation(
         &mut actor,
-        root.saga_id,
+        "probe_wf",
+        root.saga_id(),
         exec_id.clone(),
         AcceptedCompensationCompletion {
             completed_at_millis: SagaContext::now_millis(),
@@ -1361,9 +1394,10 @@ fn fix08_accepted_compensation_mutations_return_already_terminal_after_durable_t
         AcceptedStepError::AlreadyTerminal { .. }
     ));
 
-    let fail_err = fail_accepted_workflow_compensation(
+    let fail_err = fail_accepted_compensation(
         &mut actor,
-        root.saga_id,
+        "probe_wf",
+        root.saga_id(),
         exec_id,
         AcceptedCompensationFailure {
             failed_at_millis: SagaContext::now_millis(),
@@ -1389,7 +1423,7 @@ fn fix09_hydrate_recovered_run_retains_expired_quarantine_policy_step_after_comp
             vec![
                 ParticipantEvent::ParticipantRunRecorded {
                     saga_type: "probe_wf".into(),
-                    saga_started_at_millis: root.saga_started_at_millis,
+                    saga_started_at_millis: root.saga_started_at_millis(),
                     recorded_at_millis: past,
                 },
                 ParticipantEvent::AcceptedStepRecorded {
@@ -1415,13 +1449,10 @@ fn fix09_hydrate_recovered_run_retains_expired_quarantine_policy_step_after_comp
         .unwrap();
 
     let mut support = SagaParticipantSupport::new(Arc::clone(&store));
-    let _recovered = collect_startup_recovery_events_for_participants(
-        &mut support,
-        &[("probe_step", "probe_wf")],
-    )
-    .unwrap();
+    let _recovered = recover_participants_startup(&mut support, &[("probe_step", "probe_wf")])
+        .unwrap();
     assert!(
-        support.has_accepted_workflow_step(root.saga_id),
+        support.has_accepted_workflow_step_for_type("probe_wf", root.saga_id()),
         "expired QuarantineSaga accepted step with StepExecutionFailed(requires_compensation=true) must be retained for compensation"
     );
 }
@@ -1540,11 +1571,11 @@ impl PostRequestFlipStore {
         };
         let extra = match kind {
             PostRequestInjection::UndoCompleted => ParticipantEvent::CompensationCompleted {
-                completed_at_millis: ctx.saga_started_at_millis + 50,
+                completed_at_millis: ctx.saga_started_at_millis() + 50,
             },
             PostRequestInjection::Quarantined => ParticipantEvent::Quarantined {
                 reason: "concurrent quarantine".into(),
-                quarantined_at_millis: ctx.saga_started_at_millis + 50,
+                quarantined_at_millis: ctx.saga_started_at_millis() + 50,
             },
             PostRequestInjection::NeedsReconciliation => {
                 ParticipantEvent::ParticipantReconciliationEvidence {
@@ -1552,7 +1583,7 @@ impl PostRequestFlipStore {
                     output: b"out".to_vec(),
                     compensation_data: b"undo".to_vec(),
                     reason: "late forward proof".into(),
-                    recorded_at_millis: ctx.saga_started_at_millis + 50,
+                    recorded_at_millis: ctx.saga_started_at_millis() + 50,
                 }
             }
         };
@@ -1763,7 +1794,7 @@ fn fix11_start_compensation_rechecks_durable_state_before_volatile_cache() {
 
 use icanact_saga_choreography::{
     DependencySpec, FailureAuthority, ParticipantTerminalKind, SagaWorkflowContract,
-    SagaWorkflowStepContract, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy,
+    SagaWorkflowStepContract, SuccessCriteria, TerminalPolicy,
     TerminalResolver, bind_sync_participant_channel, validate_workflow_contract,
 };
 
@@ -1887,7 +1918,7 @@ fn fix12_resolver_retains_compensation_for_secondary_step_failed_and_accepted_ti
             context,
             requires_compensation: true,
             ..
-        } if context.step_name.as_ref() == "branch_c"
+        } if context.step_name() == "branch_c"
     )));
 
     // branch_a (authorized) fails first; held waiting for branch_b.
@@ -1957,6 +1988,7 @@ fn fix13_duplicate_step_completed_false_preserves_recorded_compensable_step() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: true,
+        has_declared_effect: false,
     });
     // Duplicate/stale StepCompleted(compensation_available: false) must NOT erase step_a!
     let _ = resolver.ingest(&SagaChoreographyEvent::StepCompleted {
@@ -1964,6 +1996,7 @@ fn fix13_duplicate_step_completed_false_preserves_recorded_compensable_step() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     });
     let out = resolver.ingest(&SagaChoreographyEvent::StepFailed {
         context: root.next_step("step_b".into()),
@@ -1998,6 +2031,7 @@ fn fix14_late_compensable_completion_after_no_undo_saga_failed_quarantines() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     });
     let fail_out = resolver.ingest(&SagaChoreographyEvent::StepFailed {
         context: root.next_step("step_b".into()),
@@ -2018,6 +2052,7 @@ fn fix14_late_compensable_completion_after_no_undo_saga_failed_quarantines() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: true,
+        has_declared_effect: false,
     });
     assert!(
         late_out
@@ -2118,10 +2153,11 @@ fn fix16_bind_sync_participant_channel_deduplicates_repeated_saga_types() {
         .subscribe_workflow_step_fn("dup_wf", "step_a", |_| true)
         .unwrap();
     let exec_count = Arc::new(AtomicUsize::new(0));
-    let actor = DupSagaTypeActor {
+    let mut actor = DupSagaTypeActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         exec_count: Arc::clone(&exec_count),
     };
+    actor.attach_saga_bus(bus.clone());
     let (actor_ref, handle) = local_sync::spawn(actor);
     let subs = bind_sync_participant_channel::<DupSagaTypeActor, ()>(
         &bus,
@@ -2176,7 +2212,7 @@ fn fix17_validate_workflow_contract_rejects_terminal_resolver_step_name() {
     let err = validate_workflow_contract("bad_contract", TERMINAL_RESOLVER_STEP, &STEPS, &policy)
         .unwrap_err();
     assert!(
-        err.contains("reserved for terminal resolver"),
+        err.to_string().contains("reserved for terminal resolver"),
         "unexpected error: {err}"
     );
 }
@@ -2242,6 +2278,7 @@ fn wave2_define_contract_any_of_completes_on_first_branch_on_bus() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     })
     .unwrap();
 
@@ -2280,6 +2317,7 @@ fn wave2_define_contract_quorum_completes_after_two_of_three_branches_on_bus() {
         output: b"a".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     })
     .unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -2293,6 +2331,7 @@ fn wave2_define_contract_quorum_completes_after_two_of_three_branches_on_bus() {
         output: b"b".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     })
     .unwrap();
 
@@ -2357,6 +2396,7 @@ fn wave2_terminal_policy_with_owned_workflow_steps_attaches_without_leak() {
         output: b"ok".to_vec(),
         saga_input: vec![],
         compensation_available: false,
+        has_declared_effect: false,
     })
     .unwrap();
 

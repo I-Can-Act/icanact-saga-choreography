@@ -23,19 +23,19 @@ fn policy(stalled_ms: u64) -> TerminalPolicy {
 }
 
 fn context(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: "qa".into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: SagaContext::now_millis(),
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        "qa",
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        SagaContext::now_millis(),
+    )
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -57,6 +57,7 @@ fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreograp
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
+        has_declared_effect: false,
     }
 }
 
@@ -329,7 +330,7 @@ fn compacted_terminal_only_history_escalates_like_full_history() {
     let started_at = SagaContext::now_millis();
     let ctx = context(11, "a", started_at);
     let terminal = SagaChoreographyEvent::SagaFailed {
-        context: ctx.next_step("saga_terminal_resolver".into()),
+        context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
         reason: "boom".into(),
         failure: None,
     };

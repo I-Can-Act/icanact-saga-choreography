@@ -43,19 +43,19 @@ define_saga_workflow_contract! {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: TYPE.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        TYPE,
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        started_at,
+    )
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -71,6 +71,7 @@ fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChore
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
+        has_declared_effect: false,
     }
 }
 
@@ -111,13 +112,14 @@ fn prepared_bus() -> (SagaChoreographyBus, Seen) {
     bus.subscribe_workflow_step_fn(TYPE, "b", |_| true).unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn(TYPE, move |event| {
+    bus.subscribe_checked_fn(TYPE, move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     // Additional untagged observers supply diagnostics, not role coverage.
     for _ in 0..2 {
-        bus.subscribe_saga_type_fn(TYPE, |_| true);
+        bus.subscribe_checked_fn(TYPE, |_| true).unwrap();
     }
     (bus, seen)
 }
@@ -207,8 +209,7 @@ fn journal_count(journal: &ProbeJournal, pred: impl Fn(&SagaChoreographyEvent) -
 enum ProbeMsg {
     Register {
         bus: SagaChoreographyBus,
-        context: Option<SagaContext>,
-        saga_id: SagaId,
+        context: SagaContext,
         reply: SagaReplyToHandle,
         registered: mpsc::Sender<()>,
     },
@@ -216,25 +217,16 @@ enum ProbeMsg {
 
 type WaiterOutcome = Result<SagaReplyToResult, String>;
 
-/// Registers a terminal waiter (legacy saga-id API when `context` is `None`,
-/// run-scoped otherwise) and returns a channel carrying its eventual resolution.
-fn waiter(
-    bus: &SagaChoreographyBus,
-    saga_id: SagaId,
-    context: Option<&SagaContext>,
-) -> mpsc::Receiver<WaiterOutcome> {
+/// Registers a run-scoped terminal waiter and returns a channel carrying its eventual resolution.
+fn waiter(bus: &SagaChoreographyBus, context: &SagaContext) -> mpsc::Receiver<WaiterOutcome> {
     let (probe, _handle) = local_sync::mpsc::spawn(8, |msg: ProbeMsg| match msg {
         ProbeMsg::Register {
             bus,
             context,
-            saga_id,
             reply,
             registered,
         } => {
-            let _ = match context {
-                Some(context) => bus.register_terminal_reply_for_run(&context, reply),
-                None => bus.register_terminal_reply(saga_id, reply),
-            };
+            let _ = bus.register_terminal_reply_for_run(&context, reply);
             registered.send(()).unwrap();
         }
     });
@@ -242,8 +234,7 @@ fn waiter(
     let pending = probe
         .ask_delegated(|reply| ProbeMsg::Register {
             bus: bus.clone(),
-            context: context.cloned(),
-            saga_id,
+            context: context.clone(),
             reply,
             registered,
         })
@@ -395,15 +386,16 @@ fn start_published_from_a_subscriber_during_fanout_does_not_deadlock() {
     let (bus, seen) = durable_bus(journal);
     let inner_bus = bus.clone();
     let base = SagaContext::now_millis();
-    bus.subscribe_saga_type_fn(TYPE, move |event| {
+    bus.subscribe_checked_fn(TYPE, move |event| {
         if let SagaChoreographyEvent::SagaStarted { context, .. } = event
-            && context.saga_id == SagaId(3_001)
+            && context.saga_id() == SagaId(3_001)
         {
             // Reentrant admission while the outer fanout is in progress.
             let _ = inner_bus.publish_strict(started(&context_at(3_002, "a", base)));
         }
         true
-    });
+    })
+    .unwrap();
     let (tx, rx) = mpsc::channel();
     let outer = bus.clone();
     std::thread::spawn(move || {
@@ -426,7 +418,7 @@ fn refused_start_does_not_resolve_or_poison_the_active_owners_waiter() {
     let (bus, _seen) = durable_bus(journal);
     let base = SagaContext::now_millis();
     let owner = context_at(1_005, "a", base);
-    let rx = waiter(&bus, owner.saga_id, None);
+    let rx = waiter(&bus, &owner);
     bus.publish_strict(started(&owner)).unwrap();
 
     let refused = context_at(1_005, "a", base + 5_000);
@@ -550,14 +542,14 @@ fn old_terminal_does_not_resolve_later_run_waiter_or_outcome() {
 
     let second = context_at(5_001, "a", base + 10_000);
     // Valid later reuse: strictly later run of an ordinarily resolved id.
-    let rx = waiter(&bus, second.saga_id, Some(&second));
+    let rx = waiter(&bus, &second);
     bus.publish_strict(started(&second)).unwrap();
     assert!(
         bus.take_terminal_outcome_for_run(&second).is_none(),
         "first run's terminal must not leak into the second run"
     );
     // A late replay of the old run's terminal must not resolve the new waiter.
-    let _ = bus.publish(SagaChoreographyEvent::SagaFailed {
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
         context: first.next_step("resolver".into()),
         reason: "stale".into(),
         failure: None,
@@ -583,11 +575,11 @@ fn refused_start_rejects_only_its_own_run_waiter() {
     let (bus, _seen) = durable_bus(journal);
     let base = SagaContext::now_millis();
     let owner = context_at(5_002, "a", base);
-    let owner_rx = waiter(&bus, owner.saga_id, Some(&owner));
+    let owner_rx = waiter(&bus, &owner);
     bus.publish_strict(started(&owner)).unwrap();
 
     let foreign = context_at(5_002, "a", base + 1);
-    let foreign_rx = waiter(&bus, foreign.saga_id, Some(&foreign));
+    let foreign_rx = waiter(&bus, &foreign);
     assert!(bus.publish_strict(started(&foreign)).is_err());
     let rejected = foreign_rx
         .recv_timeout(Duration::from_secs(1))
@@ -688,7 +680,7 @@ fn a_known_completed_effect_replay_does_not_quarantine_healthy_terminal_history(
 fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
     for explicit_quarantine in [true, false] {
         let (journal, old) = terminal_history(6_002 + u64::from(explicit_quarantine), 1_000_000);
-        let successor = context_at(old.saga_id.get(), "a", 2_000_000);
+        let successor = context_at(old.saga_id().get(), "a", 2_000_000);
         journal.inner.append(started(&successor)).unwrap();
         let (bus, seen) = durable_bus(journal);
         let event = if explicit_quarantine {
@@ -707,8 +699,8 @@ fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
                 e
             ) && e
                 .context()
-                .saga_started_at_millis
-                == successor.saga_started_at_millis)
+                .saga_started_at_millis()
+                == successor.saga_started_at_millis())
                 > 0),
             "old-run uncertainty must fence the active successor, explicit={explicit_quarantine}"
         );
@@ -719,8 +711,8 @@ fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
             count(&seen, |e| matches!(
                 e,
                 SagaChoreographyEvent::SagaCompleted { .. }
-            ) && e.context().saga_started_at_millis
-                == successor.saga_started_at_millis),
+            ) && e.context().saga_started_at_millis()
+                == successor.saga_started_at_millis()),
             0
         );
     }
@@ -735,10 +727,11 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
         .unwrap();
     let other_seen: Seen = Arc::default();
     let other_sink = Arc::clone(&other_seen);
-    bus.subscribe_saga_type_fn(OTHER_TYPE, move |event| {
+    bus.subscribe_checked_fn(OTHER_TYPE, move |event| {
         other_sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     bus.attach_durable_terminal_resolver_for_contract::<OtherContract, _>(
         "other-resolver",
         Arc::new(ProbeJournal::default()),
@@ -747,10 +740,21 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
     bus.activate_terminal_resolver_recovery_for_contract::<OtherContract>()
         .unwrap();
     let owner = context_at(6_004, "a", SagaContext::now_millis());
-    let rx = waiter(&bus, owner.saga_id, None);
+    let rx = waiter(&bus, &owner);
     bus.publish_strict(started(&owner)).unwrap();
-    let mut foreign = owner.clone();
-    foreign.saga_type = OTHER_TYPE.into();
+    let foreign = SagaContext::from_parts(
+        owner.saga_id(),
+        OTHER_TYPE,
+        owner.step_name(),
+        owner.correlation_id(),
+        owner.causation_id(),
+        owner.trace_id(),
+        owner.step_index(),
+        owner.attempt(),
+        owner.initiator_peer_id(),
+        owner.saga_started_at_millis(),
+        owner.event_timestamp_millis(),
+    );
     bus.publish_strict(started(&foreign)).unwrap();
     bus.publish_strict(step_completed(&foreign, "a", false))
         .unwrap();
@@ -780,15 +784,15 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
 fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
     let (journal, old) = terminal_history(6_005, 1_000_000);
     let (bus, _) = durable_bus(journal);
-    bus.publish(SagaChoreographyEvent::SagaFailed {
-        context: old.clone(),
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
+        context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
         reason: "old failure".into(),
         failure: None,
     });
-    let successor = context_at(old.saga_id.get(), "a", 2_000_000);
+    let successor = context_at(old.saga_id().get(), "a", 2_000_000);
     bus.publish_strict(started(&successor)).unwrap();
     assert!(
-        bus.take_terminal_outcome(successor.saga_id).is_none(),
+        bus.take_terminal_outcome_for_run(&successor).is_none(),
         "the current active run has no outcome yet"
     );
     assert!(
@@ -804,8 +808,8 @@ fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
 fn cached_terminal_outcomes_preserve_first_ordinary_result_and_quarantine_dominance() {
     let bus = SagaChoreographyBus::new();
     let c = context_at(6_006, "a", 1_000_000);
-    bus.publish(SagaChoreographyEvent::SagaCompleted { context: c.clone() });
-    bus.publish(SagaChoreographyEvent::SagaFailed {
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted { context: c.clone() });
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
         context: c.clone(),
         reason: "contradictory replay".into(),
         failure: None,
@@ -814,13 +818,13 @@ fn cached_terminal_outcomes_preserve_first_ordinary_result_and_quarantine_domina
         bus.take_terminal_outcome_for_run(&c),
         Some(SagaTerminalOutcome::Completed { .. })
     ));
-    bus.publish(SagaChoreographyEvent::SagaQuarantined {
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaQuarantined {
         context: c.clone(),
         reason: "late uncertainty".into(),
         step: "a".into(),
         participant_id: "a".into(),
     });
-    bus.publish(SagaChoreographyEvent::SagaFailed {
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
         context: c.clone(),
         reason: "stale ordinary failure".into(),
         failure: None,
@@ -880,7 +884,7 @@ fn invalid_start_settles_both_preregistered_waiters_without_diagnostic_delivery(
             }
         }
         // No diagnostic subscriber is capable of delivering a reply.
-        bus.subscribe_saga_type_fn(TYPE, |_| false);
+        bus.subscribe_checked_fn(TYPE, |_| false).unwrap();
         let ctx = context_at(
             9_100,
             if invalid == "wrong first step" {
@@ -890,26 +894,18 @@ fn invalid_start_settles_both_preregistered_waiters_without_diagnostic_delivery(
             },
             SagaContext::now_millis(),
         );
-        let run = waiter(&bus, ctx.saga_id, Some(&ctx));
-        let legacy = waiter(&bus, ctx.saga_id, None);
+        let run = waiter(&bus, &ctx);
         assert!(bus.publish_strict(started(&ctx)).is_err(), "{invalid}");
-        for receiver in [&run, &legacy] {
-            assert!(
-                receiver
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap()
-                    .unwrap()
-                    .is_err(),
-                "{invalid}"
-            );
-        }
+        assert!(
+            run.recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+                .is_err(),
+            "{invalid}"
+        );
         assert!(
             !bus.cancel_terminal_reply_for_run(&ctx),
             "settled run waiter removed"
-        );
-        assert!(
-            !bus.cancel_terminal_reply(ctx.saga_id),
-            "settled id waiter removed"
         );
     }
 }
@@ -918,34 +914,17 @@ fn invalid_start_settles_both_preregistered_waiters_without_diagnostic_delivery(
 fn waiter_ttl_expires_and_cancel_releases_both_registration_kinds() {
     let bus = SagaChoreographyBus::with_waiter_ttl(Duration::from_millis(100));
     let ctx = context_at(9_101, "a", SagaContext::now_millis());
-    let run = waiter(&bus, ctx.saga_id, Some(&ctx));
-    let legacy = waiter(&bus, ctx.saga_id, None);
+    let run = waiter(&bus, &ctx);
     // Expiry drops the delegated handle; it does not fabricate a saga failure.
     assert!(run.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
-    assert!(
-        legacy
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_err()
-    );
     assert!(!bus.cancel_terminal_reply_for_run(&ctx));
-    assert!(!bus.cancel_terminal_reply(ctx.saga_id));
     assert!(bus.take_terminal_outcome_for_run(&ctx).is_none());
 
-    // Expired registrations leave neither duplicate handles nor legacy floors.
-    let run = waiter(&bus, ctx.saga_id, Some(&ctx));
-    let legacy = waiter(&bus, ctx.saga_id, None);
+    // Expired registrations leave neither duplicate handles nor stale outcomes.
+    let run = waiter(&bus, &ctx);
     assert!(bus.cancel_terminal_reply_for_run(&ctx));
-    assert!(bus.cancel_terminal_reply(ctx.saga_id));
     assert!(run.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
-    assert!(
-        legacy
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
-            .is_err()
-    );
     assert!(!bus.cancel_terminal_reply_for_run(&ctx));
-    assert!(!bus.cancel_terminal_reply(ctx.saga_id));
 }
 
 #[test]
@@ -990,11 +969,11 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
     })
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::SagaCompleted {
-        context: completed.clone(),
+        context: completed.next_step(TERMINAL_RESOLVER_STEP.into()),
     })
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::SagaFailed {
-        context: failed.clone(),
+        context: failed.next_step(TERMINAL_RESOLVER_STEP.into()),
         reason: "ordinary".into(),
         failure: None,
     })
@@ -1014,18 +993,21 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
     );
     for ctx in [active, quarantined] {
         assert!(bus.publish_strict(started(ctx)).is_err());
-        let mut successor = ctx.clone();
-        successor.saga_started_at_millis += 1;
+        let successor = context_at(
+            ctx.saga_id().get(),
+            ctx.step_name(),
+            ctx.saga_started_at_millis() + 1,
+        );
         assert!(bus.publish_strict(started(&successor)).is_err());
     }
     assert_eq!(
         count(&seen, |event| is_start(event)
-            && event.context().saga_id == completed.saga_id),
+            && event.context().saga_id() == completed.saga_id()),
         2
     );
     assert_eq!(
         count(&seen, |event| is_start(event)
-            && event.context().saga_id == failed.saga_id),
+            && event.context().saga_id() == failed.saga_id()),
         1
     );
 }
@@ -1048,10 +1030,10 @@ fn record_closed_store(store: &impl ParticipantStore, ctx: &SagaContext) {
     );
     store
         .append(
-            ctx.saga_id,
+            ctx.saga_id(),
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: ctx.saga_type.clone(),
-                saga_started_at_millis: ctx.saga_started_at_millis,
+                saga_type: ctx.saga_type().into(),
+                saga_started_at_millis: ctx.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Completed,
                 reason: "done".into(),
                 recorded_at_millis: SagaContext::now_millis(),
@@ -1114,13 +1096,13 @@ fn closed_memory_history_seeds_run_allocator() {
             "participant-evicted" => {
                 let store = InMemoryParticipantStore::with_capacity(0, 2);
                 record_closed_store(&store, &ctx);
-                assert!(store.read(ctx.saga_id).unwrap().is_empty());
+                assert!(store.read(ctx.saga_id()).unwrap().is_empty());
                 assert_fresh_store_run(store, old);
             }
             "participant-deleted" => {
                 let store = InMemoryParticipantStore::new();
                 record_closed_store(&store, &ctx);
-                store.prune(ctx.saga_id).unwrap();
+                store.prune(ctx.saga_id()).unwrap();
                 assert_fresh_store_run(store, old);
             }
             "memory-pruned" => {
@@ -1136,7 +1118,7 @@ fn closed_memory_history_seeds_run_allocator() {
                 record_closed_store(&store, &ctx);
                 store.compact_terminal_detail(256).unwrap();
                 store.prune_resolved_before(u64::MAX, 256).unwrap();
-                assert!(store.read(ctx.saga_id).unwrap().is_empty());
+                assert!(store.read(ctx.saga_id()).unwrap().is_empty());
                 assert_fresh_store_run(store, old);
             }
             _ => unreachable!(),

@@ -18,22 +18,22 @@ fn actor() -> Actor {
     Actor(SagaParticipantSupport::new(InMemoryParticipantStore::new()))
 }
 fn ctx(start: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(805),
-        saga_type: "review-state".into(),
-        step_name: "charge".into(),
-        correlation_id: 805,
-        causation_id: 805,
-        trace_id: 805,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: start,
-        event_timestamp_millis: start,
-    }
+    SagaContext::from_parts(
+        SagaId::new(805),
+        "review-state",
+        "charge",
+        805,
+        805,
+        805,
+        0,
+        0,
+        PeerId::default(),
+        start,
+        start,
+    )
 }
 fn append(actor: &Actor, context: &SagaContext, event: ParticipantEvent) {
-    actor.record_event_strict(context.saga_id, event).unwrap();
+    actor.record_event_for_run_strict(context, event).unwrap();
 }
 fn started(actor: &Actor, context: &SagaContext) {
     actor.admit_participant_event_strict(context).unwrap();
@@ -170,8 +170,7 @@ fn late_result_can_escalate_a_previously_ordinary_failure() {
 }
 
 fn proof(context: &SagaContext, compensable: bool) -> ParticipantForwardOutcome {
-    let mut context = context.clone();
-    context.trace_id = 917;
+    let context = context.clone().with_trace_id(917);
     ParticipantForwardOutcome {
         context,
         output: vec![7],
@@ -218,9 +217,11 @@ fn confirmed_pure_result_is_distinct_from_an_unconfirmed_result() {
             output,
             saga_input,
             compensation_available,
+            ..
         } => {
             assert_eq!(
-                context.trace_id, 917,
+                context.trace_id(),
+                917,
                 "recovery must reuse the original publication context"
             );
             assert_eq!(output, vec![7]);
@@ -264,8 +265,8 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
     let old = ctx(100);
     actor.admit_participant_event_strict(&old).unwrap();
     actor
-        .record_event_strict(
-            old.saga_id,
+        .record_event_for_run_strict(
+            &old,
             ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
                 started_at_millis: 101,
@@ -273,8 +274,8 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
         )
         .unwrap();
     actor
-        .record_event_strict(
-            old.saga_id,
+        .record_event_for_run_strict(
+            &old,
             ParticipantEvent::StepExecutionCompleted {
                 output: vec![7],
                 compensation_data: vec![42],
@@ -288,7 +289,7 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
     actor
         .retain_terminal_saga_strict(&old, ParticipantTerminalKind::Completed, "done")
         .unwrap();
-    let mut new = ctx(200);
+    let new = ctx(200);
     actor.admit_participant_event_strict(&new).unwrap();
     let restarted = SharedActor(SagaParticipantSupport::new(store));
     let recovered = restarted.participant_run_evidence_strict(&old).unwrap();
@@ -301,10 +302,22 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
             .forward_outcome
             .is_none()
     );
-    new.saga_type = "other-type".into();
+    let other_type = SagaContext::from_parts(
+        new.saga_id(),
+        "other-type",
+        new.step_name(),
+        new.correlation_id(),
+        new.causation_id(),
+        new.trace_id(),
+        new.step_index(),
+        new.attempt(),
+        new.initiator_peer_id(),
+        new.saga_started_at_millis(),
+        new.event_timestamp_millis(),
+    );
     assert!(
         restarted
-            .participant_run_evidence_strict(&new)
+            .participant_run_evidence_strict(&other_type)
             .unwrap()
             .forward_outcome
             .is_none()
@@ -322,7 +335,7 @@ fn forward_proof_appends_archive_tag_15_and_roundtrips_all_fields() {
     let back = rkyv::from_bytes::<ParticipantEvent, rkyv::rancor::Error>(&bytes).unwrap();
     match back {
         ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-            assert_eq!(outcome.context.trace_id, 917);
+            assert_eq!(outcome.context.trace_id(), 917);
             assert_eq!(outcome.output, vec![7]);
             assert_eq!(outcome.saga_input, vec![8, 9]);
             assert_eq!(outcome.compensation_data, vec![42]);
@@ -350,8 +363,8 @@ fn proof_write_and_evidence_read_fail_closed() {
     let c = ctx(100);
     actor.admit_participant_event_strict(&c).unwrap();
     actor
-        .record_event_strict(
-            c.saga_id,
+        .record_event_for_run_strict(
+            &c,
             ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
                 started_at_millis: 101,
