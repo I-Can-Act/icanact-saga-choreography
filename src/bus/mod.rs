@@ -2166,7 +2166,7 @@ impl SagaChoreographyBus {
         journal: Option<Arc<dyn TerminalResolverJournal>>,
         limits: AdmissionLimits,
     ) -> Result<(), SagaBusSetupError> {
-        policy.validate()?;
+        policy.validate_core()?;
         let saga_type_topic = policy.saga_type.clone();
         {
             let state = self.read_state();
@@ -2191,6 +2191,7 @@ impl SagaChoreographyBus {
                     });
                 }
             }
+            policy.validate()?;
             if let Some(runtime) = state.runtimes.get(saga_type_topic.as_ref()) {
                 if runtime.responder == responder
                     && same_policy(&runtime.policy, &policy)
