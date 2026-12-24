@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use icanact_core::local_async::{self, AsyncActor};
 use icanact_core::local_sync::{self, SyncActor};
+use icanact_saga_choreography::contracts::define_saga_workflow_contract;
+use icanact_saga_choreography::durability::SagaIngress;
+use icanact_saga_choreography::testkit::{DeterministicContextBuilder, SagaTestWorld};
 use icanact_saga_choreography::{
-    AsyncSagaParticipant, CompensationError, DependencySpec, DeterministicContextBuilder,
-    FailureAuthority, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
-    InMemoryParticipantStore, ParticipantStore, SagaChoreographyEvent, SagaId, SagaParticipant,
-    SagaParticipantChannel, SagaParticipantSupport, SagaStateExt, SagaTerminalOutcome,
-    SagaTestWorld, SagaWorkflowContract, SagaWorkflowParticipant, StepError, StepOutput,
-    SuccessCriteria, TerminalPolicy, define_saga_workflow_contract,
+    AsyncSagaParticipant, CompensationError, DependencySpec, FailureAuthority,
+    HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
+    ParticipantStore, SagaChoreographyEvent, SagaId, SagaParticipant, SagaParticipantChannel,
+    SagaParticipantSupport, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
+    SagaWorkflowParticipant, StepError, StepOutput, SuccessCriteria, TerminalPolicy,
 };
 
 #[derive(Clone, Debug)]
@@ -62,7 +64,7 @@ impl SyncParticipant {
             .map(|saga_id| {
                 self.saga
                     .store()
-                    .read(saga_id)
+                    .read_for_saga_type("order_lifecycle", saga_id)
                     .expect("participant journal should be readable")
                     .len()
             })
@@ -168,12 +170,7 @@ impl SyncActor for SyncParticipant {
     fn handle_channel(&mut self, _channel_id: local_sync::ChannelId, msg: Self::Channel) {
         match msg {
             SagaParticipantChannel::Saga(event) => {
-                icanact_saga_choreography::durability::apply_sync_participant_saga_ingress(
-                    self,
-                    event,
-                    |_actor, _incoming| {},
-                    |_invalid| {},
-                );
+                SagaIngress::sync_participant(self, event).apply();
             }
             SagaParticipantChannel::Business(()) => {}
         }
@@ -292,13 +289,7 @@ impl AsyncActor for AsyncParticipant {
     ) {
         match msg {
             SagaParticipantChannel::Saga(event) => {
-                icanact_saga_choreography::durability::apply_async_participant_saga_ingress(
-                    self,
-                    event,
-                    |_actor, _incoming| {},
-                    |_invalid| {},
-                )
-                .await;
+                SagaIngress::async_participant(self, event).apply().await;
             }
             SagaParticipantChannel::Business(()) => {}
         }
@@ -337,18 +328,18 @@ define_saga_workflow_contract! {
     struct OrderLifecycleSyncTestContract {
         saga_type: "order_lifecycle",
         first_step: start,
-        failure_authority: any (),
-        required_steps: [step_b],
+        failure_authority: any,
+        success_criteria: all_of [step_b],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
             start => {
                 participant: "saga-start",
-                depends_on: on_start ()
+                depends_on: on_start
             },
             step_a => {
                 participant: "step-a",
-                depends_on: on_start ()
+                depends_on: on_start
             },
             step_b => {
                 participant: "step-b",
@@ -362,18 +353,18 @@ define_saga_workflow_contract! {
     struct OrderLifecycleAsyncTestContract {
         saga_type: "order_lifecycle",
         first_step: start,
-        failure_authority: any (),
-        required_steps: [async_step],
+        failure_authority: any,
+        success_criteria: all_of [async_step],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
             start => {
                 participant: "saga-start",
-                depends_on: on_start ()
+                depends_on: on_start
             },
             async_step => {
                 participant: "async-step",
-                depends_on: on_start ()
+                depends_on: on_start
             }
         }
     }
@@ -383,18 +374,18 @@ define_saga_workflow_contract! {
     struct WorkflowBetaTestContract {
         saga_type: "workflow_beta",
         first_step: start,
-        failure_authority: any (),
-        required_steps: [beta_step],
+        failure_authority: any,
+        success_criteria: all_of [beta_step],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
             start => {
                 participant: "saga-start",
-                depends_on: on_start ()
+                depends_on: on_start
             },
             beta_step => {
                 participant: "beta-step",
-                depends_on: on_start ()
+                depends_on: on_start
             }
         }
     }
@@ -551,12 +542,7 @@ impl SyncActor for WorkflowActor {
     fn handle_channel(&mut self, _channel_id: local_sync::ChannelId, msg: Self::Channel) {
         match msg {
             SagaParticipantChannel::Saga(event) => {
-                icanact_saga_choreography::durability::apply_sync_workflow_participant_saga_ingress(
-                    self,
-                    event,
-                    |_actor, _incoming| {},
-                    |_invalid| {},
-                );
+                SagaIngress::sync_workflow(self, event).apply();
             }
             SagaParticipantChannel::Business(()) => {}
         }
@@ -766,7 +752,7 @@ fn sync_world_runs_real_saga_workflow_and_exposes_actor_state() {
     SagaTestWorld::init_test_logging();
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
-    let _resolver = world
+    world
         .attach_terminal_resolver(test_terminal_policy(), "testkit")
         .expect("terminal resolver should attach");
 
@@ -839,7 +825,7 @@ fn sync_world_runs_real_saga_workflow_and_exposes_actor_state() {
 fn sync_world_runs_real_workflow_participant_path() {
     let world = SagaTestWorld::new();
     register_workflow_beta_contract(&world);
-    let _resolver = world
+    world
         .attach_terminal_resolver(workflow_terminal_policy(), "testkit")
         .expect("terminal resolver should attach");
 
@@ -911,7 +897,7 @@ fn sync_workflow_spawn_rejects_duplicate_saga_type_registration() {
 fn sync_world_spawn_args_runs_real_saga_workflow() {
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
-    let _resolver = world
+    world
         .attach_terminal_resolver(test_terminal_policy(), "testkit")
         .expect("terminal resolver should attach");
 
@@ -947,7 +933,7 @@ fn sync_world_spawn_args_runs_real_saga_workflow() {
 fn sync_world_drives_compensation_flow_without_changing_actor_contracts() {
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
-    let _resolver = world
+    world
         .attach_terminal_resolver(test_terminal_policy(), "testkit")
         .expect("terminal resolver should attach");
 
@@ -992,7 +978,7 @@ fn sync_world_drives_compensation_flow_without_changing_actor_contracts() {
 async fn async_world_runs_real_async_participant_path() {
     let world = SagaTestWorld::new();
     register_async_order_lifecycle_contract(&world);
-    let _resolver = world
+    world
         .bus()
         .attach_terminal_resolver_for_contract::<OrderLifecycleAsyncTestContract>("testkit")
         .expect("terminal resolver should attach");
@@ -1045,7 +1031,7 @@ async fn async_world_runs_real_async_participant_path() {
 async fn async_world_spawn_args_runs_real_async_participant_path() {
     let world = SagaTestWorld::new();
     register_async_order_lifecycle_contract(&world);
-    let _resolver = world
+    world
         .bus()
         .attach_terminal_resolver_for_contract::<OrderLifecycleAsyncTestContract>("testkit")
         .expect("terminal resolver should attach");

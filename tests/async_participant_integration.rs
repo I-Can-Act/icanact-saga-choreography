@@ -1,12 +1,13 @@
 use std::time::Duration;
 
-use icanact_saga_choreography::durability::apply_async_participant_saga_ingress_with_hooks;
+use icanact_saga_choreography::durability::{AcceptedStepCompletion, SagaIngress};
+use icanact_saga_choreography::state::SagaStateEntry;
+use icanact_saga_choreography::storage::{JournalEntry, ParticipantEvent};
 use icanact_saga_choreography::{
-    AcceptedStepCompletion, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, AsyncSagaParticipant,
-    CompensationError, CompensationOutput, DependencySpec, HasSagaParticipantSupport,
-    InMemoryParticipantStore, ParticipantEvent, ParticipantStore, PeerId, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry, StepError, StepExecutionId,
-    StepOutput, complete_accepted_step,
+    AcceptedStepPolicy, AcceptedStepTimeoutOutcome, AsyncSagaParticipant, CompensationError,
+    CompensationOutput, DependencySpec, HasSagaParticipantSupport, InMemoryParticipantStore,
+    ParticipantStore, PeerId, SagaChoreographyEvent, SagaContext, SagaId, SagaParticipantSupport,
+    SagaStateExt, StepError, StepExecutionId, StepOutput,
 };
 
 struct AsyncTestParticipant {
@@ -109,14 +110,11 @@ async fn async_ingress_executes_on_saga_start_and_emits_step_completed() {
     let mut participant = AsyncTestParticipant::default();
     let mut emitted = Vec::new();
 
-    apply_async_participant_saga_ingress_with_hooks(
-        &mut participant,
-        started_event(),
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, event| emitted.push(event.clone()),
-    )
-    .await;
+    SagaIngress::async_participant(&mut participant, started_event())
+        .detached()
+        .on_emitted(|_actor, event| emitted.push(event.clone()))
+        .apply()
+        .await;
 
     assert_eq!(participant.executed_inputs, vec![vec![7, 8, 9]]);
     assert_eq!(emitted.len(), 2);
@@ -144,35 +142,34 @@ async fn async_ingress_waits_for_all_dependencies_before_execution() {
     };
     let ctx = test_context(1);
 
-    apply_async_participant_saga_ingress_with_hooks(
+    SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::step_completed(
-            ctx.next_step("a".into()),
+            ctx.next_step("a"),
             b"partial".to_vec(),
             b"origin".to_vec(),
             false,
         ),
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, _event| {},
     )
+    .detached()
+    .apply()
     .await;
 
     assert!(participant.executed_inputs.is_empty());
 
     let mut emitted = Vec::new();
-    apply_async_participant_saga_ingress_with_hooks(
+    SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::step_completed(
-            ctx.next_step("b".into()),
+            ctx.next_step("b"),
             b"final".to_vec(),
             b"origin".to_vec(),
             false,
         ),
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, event| emitted.push(event.clone()),
     )
+    .detached()
+    .on_emitted(|_actor, event| emitted.push(event.clone()))
+    .apply()
     .await;
 
     assert_eq!(participant.executed_inputs, vec![b"origin".to_vec()]);
@@ -193,17 +190,13 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
     };
     let context = test_context(1);
 
-    apply_async_participant_saga_ingress_with_hooks(
-        &mut participant,
-        started_event(),
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, _event| {},
-    )
-    .await;
+    SagaIngress::async_participant(&mut participant, started_event())
+        .detached()
+        .apply()
+        .await;
 
     let mut emitted = Vec::new();
-    apply_async_participant_saga_ingress_with_hooks(
+    SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::CompensationRequested {
             context,
@@ -218,10 +211,10 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
             },
             steps_to_compensate: vec!["async_step".into()],
         },
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, event| emitted.push(event.clone()),
     )
+    .detached()
+    .on_emitted(|_actor, event| emitted.push(event.clone()))
+    .apply()
     .await;
 
     assert_eq!(participant.compensation_calls, 1);
@@ -242,11 +235,11 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
     let entries = participant
         .saga
         .store()
-        .read(SagaId::new(1))
+        .read_for_saga_type("order_lifecycle", SagaId::new(1))
         .expect("journal read should succeed");
     assert!(matches!(
         entries.last(),
-        Some(icanact_saga_choreography::JournalEntry {
+        Some(JournalEntry {
             event: ParticipantEvent::CompensationFailed {
                 error,
                 is_ambiguous: false,
@@ -275,46 +268,40 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
         ..AsyncTestParticipant::default()
     };
 
-    apply_async_participant_saga_ingress_with_hooks(
+    SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::SagaStarted {
             context: test_context(2),
             payload: b"order".to_vec(),
         },
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, _event| {},
     )
+    .detached()
+    .apply()
     .await;
     assert_eq!(participant.saga.accepted_workflow_step_count(), 1);
 
-    apply_async_participant_saga_ingress_with_hooks(
+    SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::StepFailed {
-            context: test_context(2).next_step("async_step".into()),
+            context: test_context(2).next_step("async_step"),
             participant_id: "async-participant".into(),
             error_code: Some("idle".into()),
             error: "accepted step idle timeout execution_id=async-timeout-2".into(),
             requires_compensation: false,
         },
-        |_actor, _incoming| {},
-        |_invalid| {},
-        |_actor, _event| {},
     )
+    .detached()
+    .apply()
     .await;
 
     assert_eq!(participant.saga.accepted_workflow_step_count(), 0);
-    let late = complete_accepted_step(
-        &mut participant,
-        "order_lifecycle",
-        SagaId::new(2),
-        execution_id,
-        AcceptedStepCompletion {
+    let late = participant
+        .accepted_step("order_lifecycle", SagaId::new(2), execution_id)
+        .complete(AcceptedStepCompletion {
             completed_at_millis: SagaContext::now_millis(),
             output: b"late".to_vec(),
             compensation_data: Vec::new(),
-        },
-    );
+        });
     assert!(matches!(
         late,
         Ok(SagaChoreographyEvent::SagaQuarantined { .. })

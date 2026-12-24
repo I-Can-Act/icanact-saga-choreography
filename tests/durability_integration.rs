@@ -2,22 +2,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use icanact_saga_choreography::durability::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
-    PANIC_QUARANTINE_PUBLISH_KEY, RecoveryDecision, apply_sync_participant_saga_ingress,
-    apply_sync_participant_saga_ingress_with_hooks, classify_recovery, is_panic_quarantine_reason,
-    panic_message_from_payload, panic_quarantine_reason, panic_quarantine_reason_from_entries,
-    publish_active_saga_panic_quarantine, recover_and_publish_participant_startup,
-    recover_participant_startup_for_saga_type, run_participant_phase_with_panic_quarantine,
+    PANIC_QUARANTINE_PUBLISH_KEY, RecoveryDecision, SagaIngress, classify_recovery,
+    is_panic_quarantine_reason, panic_message_from_payload, panic_quarantine_reason,
+    panic_quarantine_reason_from_entries, publish_active_saga_panic_quarantine,
+    recover_and_publish_participant_startup, recover_participant_startup_for_saga_type,
+    run_phase_quarantined,
 };
 #[cfg(feature = "lmdb")]
-use icanact_saga_choreography::{
-    AcceptedStepCompletion, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, accept_workflow_step,
-    complete_accepted_step,
+use icanact_saga_choreography::durability::AcceptedStepCompletion;
+use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
+use icanact_saga_choreography::state::SagaStateEntry;
+use icanact_saga_choreography::storage::{
+    JournalEntry, JournalError, ParticipantEvent, StoreAdmission,
 };
+#[cfg(feature = "lmdb")]
+use icanact_saga_choreography::{AcceptedStepPolicy, AcceptedStepTimeoutOutcome};
 use icanact_saga_choreography::{
     CompensationError, DependencySpec, HasSagaParticipantSupport, InMemoryParticipantStore,
-    JournalEntry, ParticipantEvent, ParticipantStore, SagaChoreographyBus, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateEntry, StepError,
-    StepExecutionId, StepOutput, TERMINAL_RESOLVER_STEP,
+    ParticipantStore, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
+    SagaParticipant, SagaParticipantSupport, SagaStateExt, StepError, StepExecutionId, StepOutput,
 };
 
 const ORDER_LIFECYCLE: &str = "order_lifecycle";
@@ -155,34 +158,32 @@ fn lmdb_open_recovers_accepted_step_metadata_for_restart_completion() {
         open_lmdb_participant_support_for_saga_type(temp.path(), TEST_STEP, ORDER_LIFECYCLE)
             .expect("support should open before restart");
     let mut actor = LmdbAcceptedStepActor { saga: support };
-    accept_workflow_step(
-        &mut actor,
-        ctx.clone(),
-        "order-manager".into(),
-        execution_id.clone(),
-        policy,
-        b"order-input".to_vec(),
-        Vec::new(),
-    )
-    .expect("step should be accepted before restart");
+    let now = actor.now_millis();
+    actor
+        .accept_step(
+            ctx.clone(),
+            "order-manager".into(),
+            execution_id.clone(),
+            policy,
+            b"order-input".to_vec(),
+            Vec::new(),
+            now,
+        )
+        .expect("step should be accepted before restart");
     drop(actor);
 
     let support =
         open_lmdb_participant_support_for_saga_type(temp.path(), TEST_STEP, ORDER_LIFECYCLE)
             .expect("support should reopen after restart");
     let mut reopened = LmdbAcceptedStepActor { saga: support };
-    let completed = complete_accepted_step(
-        &mut reopened,
-        ORDER_LIFECYCLE,
-        ctx.saga_id(),
-        execution_id,
-        AcceptedStepCompletion {
+    let completed = reopened
+        .accepted_step(ORDER_LIFECYCLE, ctx.saga_id(), execution_id)
+        .complete(AcceptedStepCompletion {
             completed_at_millis: 1_700_000_000_900,
             output: b"completed-after-lmdb-restart".to_vec(),
             compensation_data: Vec::new(),
-        },
-    )
-    .expect("recovered accepted step should complete after lmdb restart");
+        })
+        .expect("recovered accepted step should complete after lmdb restart");
 
     assert!(matches!(
         completed,
@@ -219,26 +220,29 @@ fn lmdb_open_recovers_accepted_steps_for_each_declared_saga_type() {
     )
     .expect("multi-workflow support should open before restart");
     let mut actor = LmdbAcceptedStepActor { saga: support };
-    accept_workflow_step(
-        &mut actor,
-        open_context.clone(),
-        "order-manager".into(),
-        StepExecutionId::new("open-190"),
-        policy.clone(),
-        b"open-input".to_vec(),
-        Vec::new(),
-    )
-    .expect("open workflow step should be accepted");
-    accept_workflow_step(
-        &mut actor,
-        close_context.clone(),
-        "order-manager".into(),
-        StepExecutionId::new("close-191"),
-        policy,
-        b"close-input".to_vec(),
-        Vec::new(),
-    )
-    .expect("close workflow step should be accepted");
+    let now = actor.now_millis();
+    actor
+        .accept_step(
+            open_context.clone(),
+            "order-manager".into(),
+            StepExecutionId::new("open-190"),
+            policy.clone(),
+            b"open-input".to_vec(),
+            Vec::new(),
+            now,
+        )
+        .expect("open workflow step should be accepted");
+    actor
+        .accept_step(
+            close_context.clone(),
+            "order-manager".into(),
+            StepExecutionId::new("close-191"),
+            policy,
+            b"close-input".to_vec(),
+            Vec::new(),
+            now,
+        )
+        .expect("close workflow step should be accepted");
     drop(actor);
 
     let support = open_lmdb_participant_support_for_saga_types(
@@ -264,10 +268,24 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         &[OPEN_POSITION, CLOSE_POSITION],
     )
     .expect("multi-workflow support should open");
+    let unidentified_ctx = context(192, OPEN_POSITION, TEST_STEP);
+    let typed_ctx = SagaContext::from_parts(
+        SagaId::new(193),
+        OPEN_POSITION,
+        TEST_STEP,
+        193,
+        193,
+        193,
+        0,
+        0,
+        [0; 32],
+        9_001,
+        9_001,
+    );
     support
         .store()
-        .append(
-            SagaId::new(192),
+        .append_for_run(
+            &unidentified_ctx,
             ParticipantEvent::Quarantined {
                 reason: panic_quarantine_reason(
                     ActiveSagaExecutionPhase::StepExecution,
@@ -279,8 +297,8 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         .expect("untyped legacy event should persist");
     support
         .store()
-        .append(
-            SagaId::new(193),
+        .append_for_run(
+            &typed_ctx,
             ParticipantEvent::ParticipantRunRecorded {
                 saga_type: OPEN_POSITION.into(),
                 saga_started_at_millis: 9_001,
@@ -290,8 +308,8 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         .expect("typed run identity should persist");
     support
         .store()
-        .append(
-            SagaId::new(193),
+        .append_for_run(
+            &typed_ctx,
             ParticipantEvent::Quarantined {
                 reason: panic_quarantine_reason(
                     ActiveSagaExecutionPhase::StepExecution,
@@ -315,7 +333,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
     let store =
         icanact_saga_choreography::LmdbParticipantStore::open(temp.path(), TEST_STEP).unwrap();
     store
-        .prune(SagaId::new(192))
+        .prune_for_saga_type(OPEN_POSITION, SagaId::new(192))
         .expect("explicit operator reconciliation removes unidentified history");
     drop(store);
     let support = open_lmdb_participant_support_for_saga_types(
@@ -344,8 +362,8 @@ fn lmdb_open_does_not_rehydrate_expired_accepted_step() {
             .expect("support should open before restart");
     support
         .store()
-        .append(
-            ctx.saga_id(),
+        .append_for_run(
+            &ctx,
             ParticipantEvent::AcceptedStepRecorded {
                 context: ctx.clone(),
                 participant_id: "order-manager".into(),
@@ -386,13 +404,9 @@ fn lmdb_open_does_not_rehydrate_expired_accepted_step() {
         compensation_data: Vec::new(),
     };
     assert!(matches!(
-        complete_accepted_step(
-            &mut reopened,
-            ORDER_LIFECYCLE,
-            ctx.saga_id(),
-            execution_id,
-            completion
-        ),
+        reopened
+            .accepted_step(ORDER_LIFECYCLE, ctx.saga_id(), execution_id)
+            .complete(completion),
         Ok(SagaChoreographyEvent::SagaQuarantined { .. })
     ));
 }
@@ -408,8 +422,8 @@ fn lmdb_open_rehydrates_expired_compensable_step_with_forward_tombstone() {
             .expect("support should open before restart");
     support
         .store()
-        .append(
-            ctx.saga_id(),
+        .append_for_run(
+            &ctx,
             ParticipantEvent::AcceptedStepRecorded {
                 context: ctx.clone(),
                 participant_id: "order-manager".into(),
@@ -457,17 +471,13 @@ fn lmdb_open_rehydrates_expired_compensable_step_with_forward_tombstone() {
 
     let mut reopened = LmdbAcceptedStepActor { saga: support };
     assert!(matches!(
-        complete_accepted_step(
-            &mut reopened,
-            ORDER_LIFECYCLE,
-            ctx.saga_id(),
-            execution_id,
-            AcceptedStepCompletion {
+        reopened
+            .accepted_step(ORDER_LIFECYCLE, ctx.saga_id(), execution_id)
+            .complete(AcceptedStepCompletion {
                 completed_at_millis: SagaContext::now_millis(),
                 output: b"stale-success".to_vec(),
                 compensation_data: b"cancel-order-92".to_vec(),
-            },
-        ),
+            }),
         Ok(SagaChoreographyEvent::SagaQuarantined { .. })
     ));
 }
@@ -498,19 +508,18 @@ fn ingress_applies_side_effects_and_publishes_valid_emitted_events() {
         payload: b"payload".to_vec(),
     };
 
-    apply_sync_participant_saga_ingress_with_hooks(
-        &mut participant,
-        start,
-        |_actor, _incoming| {
+    SagaIngress::sync_participant(&mut participant, start)
+        .detached()
+        .on_terminal(|_actor, _incoming| {
             terminal_side_effect_calls += 1;
-        },
-        |_invalid| {
+        })
+        .on_invalid(|_invalid| {
             invalid_transition_calls += 1;
-        },
-        |_actor, _emitted| {
+        })
+        .on_emitted(|_actor, _emitted| {
             emitted_transition_calls += 1;
-        },
-    );
+        })
+        .apply();
 
     assert_eq!(terminal_side_effect_calls, 0);
     assert_eq!(invalid_transition_calls, 0);
@@ -549,17 +558,15 @@ fn ingress_suppresses_invalid_emitted_transition_when_state_is_missing() {
         payload: b"payload".to_vec(),
     };
 
-    apply_sync_participant_saga_ingress_with_hooks(
-        &mut participant,
-        start,
-        |_actor, _incoming| {},
-        |_invalid| {
+    SagaIngress::sync_participant(&mut participant, start)
+        .detached()
+        .on_invalid(|_invalid| {
             invalid_transition_calls += 1;
-        },
-        |_actor, _emitted| {
+        })
+        .on_emitted(|_actor, _emitted| {
             emitted_transition_calls += 1;
-        },
-    );
+        })
+        .apply();
 
     assert_eq!(invalid_transition_calls, 1);
     assert_eq!(emitted_transition_calls, 1);
@@ -592,10 +599,11 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
     let saga_context = context(12, ORDER_LIFECYCLE, TEST_STEP);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_participant_phase_with_panic_quarantine(
+        run_phase_quarantined(
             &mut participant,
             &saga_context,
             ActiveSagaExecutionPhase::StepExecution,
+            (TEST_STEP, TEST_STEP),
             |_actor| -> () {
                 panic!("panic-from-test");
             },
@@ -612,7 +620,7 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
     let entries = participant
         .saga
         .store()
-        .read(saga_context.saga_id())
+        .read_for_saga_type(ORDER_LIFECYCLE, saga_context.saga_id())
         .expect("journal read should succeed");
     let panic_reason = panic_quarantine_reason_from_entries(&entries)
         .expect("panic quarantine reason should be recorded");
@@ -622,7 +630,7 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
         participant
             .saga
             .store()
-            .check_and_mark(saga_context.saga_id(), PANIC_QUARANTINE_PUBLISH_KEY,)
+            .check_and_mark_for_run(&saga_context, PANIC_QUARANTINE_PUBLISH_KEY)
             .map(|fresh| !fresh)
             .expect("dedupe contains should succeed")
     );
@@ -633,11 +641,24 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
     let journal = InMemoryParticipantStore::new();
 
     let saga_id = SagaId::new(13);
+    let ctx_13 = SagaContext::from_parts(
+        saga_id,
+        "mature_pool_refresh",
+        "risk_gate",
+        13,
+        13,
+        13,
+        0,
+        0,
+        [0; 32],
+        4_242,
+        4_242,
+    );
     let reason = panic_quarantine_reason(ActiveSagaExecutionPhase::CompensationExecution, "boom");
     // A panic can only follow an admitted run, whose identity the recovery must reuse.
     journal
-        .append(
-            saga_id,
+        .append_for_run(
+            &ctx_13,
             ParticipantEvent::ParticipantRunRecorded {
                 saga_type: "mature_pool_refresh".into(),
                 saga_started_at_millis: 4_242,
@@ -646,8 +667,8 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         )
         .expect("run record should append");
     journal
-        .append(
-            saga_id,
+        .append_for_run(
+            &ctx_13,
             ParticipantEvent::Quarantined {
                 reason,
                 quarantined_at_millis: SagaContext::now_millis(),
@@ -729,12 +750,13 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         RecoveryDecision::QuarantineStale
     );
 
+    let expired_ctx = context(15, ORDER_LIFECYCLE, TEST_STEP);
     let expired_journal = InMemoryParticipantStore::new();
     expired_journal
-        .append(
-            SagaId::new(15),
+        .append_for_run(
+            &expired_ctx,
             ParticipantEvent::AcceptedStepRecorded {
-                context: context(15, ORDER_LIFECYCLE, TEST_STEP),
+                context: expired_ctx.clone(),
                 participant_id: TEST_STEP.into(),
                 execution_id: StepExecutionId::new("external-15"),
                 saga_input: Vec::new(),
@@ -768,12 +790,13 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         }] if error.contains("accepted step hard timeout after restart")
     ));
 
+    let failed_ctx = context(16, ORDER_LIFECYCLE, TEST_STEP);
     let failed_journal = InMemoryParticipantStore::new();
     failed_journal
-        .append(
-            SagaId::new(16),
+        .append_for_run(
+            &failed_ctx,
             ParticipantEvent::AcceptedStepRecorded {
-                context: context(16, ORDER_LIFECYCLE, TEST_STEP),
+                context: failed_ctx.clone(),
                 participant_id: TEST_STEP.into(),
                 execution_id: StepExecutionId::new("external-16"),
                 saga_input: b"input".to_vec(),
@@ -789,8 +812,8 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         )
         .expect("accepted step should be durable");
     failed_journal
-        .append(
-            SagaId::new(16),
+        .append_for_run(
+            &failed_ctx,
             ParticipantEvent::StepExecutionFailed {
                 error: "authoritative order rejection".into(),
                 requires_compensation: true,
@@ -863,88 +886,81 @@ impl ToggleFailJournal {
 }
 
 impl ParticipantStore for ToggleFailJournal {
-    fn check_and_mark(
+    fn check_and_mark_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         key: &str,
-    ) -> Result<bool, icanact_saga_choreography::JournalError> {
-        self.inner.check_and_mark(id, key)
+    ) -> Result<bool, JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
     }
-    fn remove_processed(
+    fn remove_processed_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         key: &str,
-    ) -> Result<(), icanact_saga_choreography::JournalError> {
-        self.inner.remove_processed(id, key)
+    ) -> Result<(), JournalError> {
+        self.inner.remove_processed_for_run(context, key)
     }
-    fn append_batch(
+    fn append_batch_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
+    ) -> Result<Vec<u64>, JournalError> {
         if self.fail_appends.load(Ordering::SeqCst) {
             self.failed_appends.fetch_add(1, Ordering::SeqCst);
-            return Err(icanact_saga_choreography::JournalError::Storage(
+            return Err(JournalError::Storage(
                 "append failed in ToggleFailJournal".into(),
             ));
         }
-        self.inner.append_batch(id, events)
+        self.inner.append_batch_for_run(context, events)
     }
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
         key: &str,
         trigger: &str,
-    ) -> Result<icanact_saga_choreography::StoreAdmission, icanact_saga_choreography::JournalError>
-    {
+    ) -> Result<StoreAdmission, JournalError> {
         if self.fail_appends.load(Ordering::SeqCst) {
             self.failed_appends.fetch_add(1, Ordering::SeqCst);
-            return Err(icanact_saga_choreography::JournalError::Storage(
+            return Err(JournalError::Storage(
                 "append failed in ToggleFailJournal".into(),
             ));
         }
         self.inner.admit_and_record_intent(context, key, trigger)
     }
-    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
         self.inner.unresolved_saga_ids()
     }
-    fn compact_terminal_detail(
-        &self,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn compact_terminal_detail(&self, limit: usize) -> Result<usize, JournalError> {
         self.inner.compact_terminal_detail(limit)
     }
-    fn prune_resolved_before(
-        &self,
-        cutoff: u64,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn prune_resolved_before(&self, cutoff: u64, limit: usize) -> Result<usize, JournalError> {
         self.inner.prune_resolved_before(cutoff, limit)
     }
-    fn append(
+    fn append_for_run(
         &self,
-        saga_id: SagaId,
+        context: &SagaContext,
         event: ParticipantEvent,
-    ) -> Result<u64, icanact_saga_choreography::JournalError> {
+    ) -> Result<u64, JournalError> {
         if self.fail_appends.load(Ordering::SeqCst) {
             self.failed_appends.fetch_add(1, Ordering::SeqCst);
-            return Err(icanact_saga_choreography::JournalError::Storage(
+            return Err(JournalError::Storage(
                 "append failed in ToggleFailJournal".into(),
             ));
         }
-        self.inner.append(saga_id, event)
+        self.inner.append_for_run(context, event)
     }
-    fn read(
+    fn read_for_saga_type(
         &self,
+        saga_type: &str,
         saga_id: SagaId,
-    ) -> Result<Vec<JournalEntry>, icanact_saga_choreography::JournalError> {
-        self.inner.read(saga_id)
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        self.inner.read_for_saga_type(saga_type, saga_id)
     }
-    fn list_sagas(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         self.inner.list_sagas()
     }
-    fn prune(&self, saga_id: SagaId) -> Result<(), icanact_saga_choreography::JournalError> {
-        self.inner.prune(saga_id)
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
+        self.inner.prune_for_saga_type(saga_type, saga_id)
     }
 }
 
@@ -966,74 +982,63 @@ impl StaticJournal {
 }
 
 impl ParticipantStore for StaticJournal {
-    fn check_and_mark(
+    fn check_and_mark_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         key: &str,
-    ) -> Result<bool, icanact_saga_choreography::JournalError> {
-        self.inner.check_and_mark(id, key)
+    ) -> Result<bool, JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
     }
-    fn remove_processed(
+    fn remove_processed_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         key: &str,
-    ) -> Result<(), icanact_saga_choreography::JournalError> {
-        self.inner.remove_processed(id, key)
+    ) -> Result<(), JournalError> {
+        self.inner.remove_processed_for_run(context, key)
     }
-    fn append_batch(
+    fn append_batch_for_run(
         &self,
-        id: SagaId,
+        context: &SagaContext,
         events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
-        let _ = (id, events);
-        Err(icanact_saga_choreography::JournalError::Storage(
-            "static store is read-only".into(),
-        ))
+    ) -> Result<Vec<u64>, JournalError> {
+        let _ = (context, events);
+        Err(JournalError::Storage("static store is read-only".into()))
     }
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
         key: &str,
         trigger: &str,
-    ) -> Result<icanact_saga_choreography::StoreAdmission, icanact_saga_choreography::JournalError>
-    {
+    ) -> Result<StoreAdmission, JournalError> {
         let _ = (context, key, trigger);
-        Err(icanact_saga_choreography::JournalError::Storage(
-            "static store is read-only".into(),
-        ))
+        Err(JournalError::Storage("static store is read-only".into()))
     }
-    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
         self.list_sagas()
     }
-    fn compact_terminal_detail(
-        &self,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn compact_terminal_detail(&self, limit: usize) -> Result<usize, JournalError> {
         self.inner.compact_terminal_detail(limit)
     }
-    fn prune_resolved_before(
-        &self,
-        cutoff: u64,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn prune_resolved_before(&self, cutoff: u64, limit: usize) -> Result<usize, JournalError> {
         self.inner.prune_resolved_before(cutoff, limit)
     }
 
-    fn append(
+    fn append_for_run(
         &self,
-        _saga_id: SagaId,
+        _context: &SagaContext,
         _event: ParticipantEvent,
-    ) -> Result<u64, icanact_saga_choreography::JournalError> {
+    ) -> Result<u64, JournalError> {
         self.failed_appends.fetch_add(1, Ordering::SeqCst);
-        Err(icanact_saga_choreography::JournalError::Storage(
+        Err(JournalError::Storage(
             "append not supported in StaticJournal".into(),
         ))
     }
 
-    fn read(
+    fn read_for_saga_type(
         &self,
+        _saga_type: &str,
         saga_id: SagaId,
-    ) -> Result<Vec<JournalEntry>, icanact_saga_choreography::JournalError> {
+    ) -> Result<Vec<JournalEntry>, JournalError> {
         Ok(self
             .rows
             .iter()
@@ -1042,11 +1047,11 @@ impl ParticipantStore for StaticJournal {
             .unwrap_or_default())
     }
 
-    fn list_sagas(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         Ok(self.rows.iter().map(|(id, _)| *id).collect())
     }
 
-    fn prune(&self, _saga_id: SagaId) -> Result<(), icanact_saga_choreography::JournalError> {
+    fn prune_for_saga_type(&self, _saga_type: &str, _saga_id: SagaId) -> Result<(), JournalError> {
         Ok(())
     }
 }
@@ -1128,15 +1133,14 @@ fn helper_and_wrapper_apis_cover_default_branches() {
 
     let mut participant = TestParticipant::new(TEST_STEP, ExecuteMode::Normal);
     participant.saga.attach_bus(SagaChoreographyBus::new());
-    apply_sync_participant_saga_ingress(
+    SagaIngress::sync_participant(
         &mut participant,
         SagaChoreographyEvent::SagaStarted {
             context: context(77, ORDER_LIFECYCLE, "start"),
             payload: b"payload".to_vec(),
         },
-        |_actor, _incoming| {},
-        |_invalid| {},
-    );
+    )
+    .apply();
     assert!(matches!(
         participant
             .saga
@@ -1145,10 +1149,11 @@ fn helper_and_wrapper_apis_cover_default_branches() {
     ));
 
     let normal_context = context(78, ORDER_LIFECYCLE, TEST_STEP);
-    let returned_value = run_participant_phase_with_panic_quarantine(
+    let returned_value = run_phase_quarantined(
         &mut participant,
         &normal_context,
         ActiveSagaExecutionPhase::CompensationExecution,
+        (TEST_STEP, TEST_STEP),
         |_actor| -> u64 { 42 },
     );
     assert_eq!(returned_value, 42);
@@ -1246,7 +1251,7 @@ fn panic_quarantine_without_bus_does_not_mark_dedupe_key() {
     assert!(
         !support_without_bus
             .store()
-            .check_and_mark(no_bus_context.saga_id(), PANIC_QUARANTINE_PUBLISH_KEY)
+            .check_and_mark_for_run(&no_bus_context, PANIC_QUARANTINE_PUBLISH_KEY)
             .map(|fresh| !fresh)
             .expect("dedupe contains should succeed"),
         "without bus delivery we should not mark panic quarantine dedupe key"
@@ -1295,18 +1300,22 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
         active_saga_execution: None,
     };
     let ctx = context(501, ORDER_LIFECYCLE, "start");
-    apply_sync_participant_saga_ingress(
+    SagaIngress::sync_participant(
         &mut participant,
         SagaChoreographyEvent::SagaStarted {
             context: ctx.clone(),
             payload: b"original".to_vec(),
         },
-        |_, _| panic!("nonterminal must not invoke terminal side effects"),
-        |_| {},
-    );
-    let rows = participant.saga.store().read(ctx.saga_id()).unwrap();
+    )
+    .on_terminal(|_, _| panic!("nonterminal must not invoke terminal side effects"))
+    .apply();
+    let rows = participant
+        .saga
+        .store()
+        .read_for_saga_type(ORDER_LIFECYCLE, ctx.saga_id())
+        .unwrap();
     store.fail_appends.store(true, Ordering::SeqCst);
-    let resolver_ctx = ctx.next_step(TERMINAL_RESOLVER_STEP.into());
+    let resolver_ctx = ctx.next_step(TERMINAL_RESOLVER_STEP);
     for terminal in [
         SagaChoreographyEvent::SagaCompleted {
             context: resolver_ctx.clone(),
@@ -1323,7 +1332,9 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
             .failed_appends
             .load(Ordering::SeqCst);
         let mut calls = 0;
-        apply_sync_participant_saga_ingress(&mut participant, terminal, |_, _| calls += 1, |_| {});
+        SagaIngress::sync_participant(&mut participant, terminal)
+            .on_terminal(|_, _| calls += 1)
+            .apply();
         assert_eq!(
             calls, 0,
             "failed terminal retention never authorizes business cleanup"
@@ -1349,7 +1360,12 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
                 .is_terminal_latched_for_type(ctx.saga_type(), ctx.saga_id())
         );
         assert_eq!(
-            participant.saga.store().read(ctx.saga_id()).unwrap().len(),
+            participant
+                .saga
+                .store()
+                .read_for_saga_type(ORDER_LIFECYCLE, ctx.saga_id())
+                .unwrap()
+                .len(),
             rows.len()
         );
     }
