@@ -997,6 +997,18 @@ pub trait ParticipantStore: Send + Sync + 'static {
     ) -> Result<Vec<u64>, JournalError> {
         self.append_batch(context.saga_id, events)
     }
+    /// Atomically appends `events` for `context` iff the exact run's latest sequence
+    /// equals `expected_last_seq`. Returns `Ok(Some(sequences))` on commit, or
+    /// `Ok(None)` when the run changed concurrently or the store uses the default
+    /// fallback so callers can re-read and validate durable evidence before retrying.
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        _context: &SagaContext,
+        _expected_last_seq: Option<u64>,
+        _events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        Ok(None)
+    }
     fn read_for_saga_type(
         &self,
         _saga_type: &str,
@@ -1013,6 +1025,13 @@ pub trait ParticipantStore: Send + Sync + 'static {
         key: &str,
     ) -> Result<bool, JournalError> {
         self.check_and_mark(context.saga_id, key)
+    }
+    fn is_processed_for_run(
+        &self,
+        _context: &SagaContext,
+        _key: &str,
+    ) -> Result<bool, JournalError> {
+        Ok(false)
     }
     fn mark_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<(), JournalError> {
         self.check_and_mark_for_run(context, key).map(|_| ())
@@ -1087,6 +1106,14 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
     ) -> Result<Vec<u64>, JournalError> {
         (**self).append_batch_for_run(context, events)
     }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        (**self).append_batch_for_run_if_unchanged(context, expected_last_seq, events)
+    }
     fn read_for_saga_type(
         &self,
         saga_type: &str,
@@ -1103,6 +1130,9 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
         key: &str,
     ) -> Result<bool, JournalError> {
         (**self).check_and_mark_for_run(context, key)
+    }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        (**self).is_processed_for_run(context, key)
     }
     fn mark_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<(), JournalError> {
         (**self).mark_processed_for_run(context, key)
@@ -1441,30 +1471,18 @@ pub(crate) fn context_key(c: &SagaContext) -> RunKey {
     )
 }
 fn event_key(saga_id: SagaId, event: &ParticipantEvent) -> Option<RunKey> {
-    match event {
-        ParticipantEvent::ParticipantRunRecorded {
+    match event.run_scope() {
+        crate::events::EventRunScope::RunBoundary {
             saga_type,
-            saga_started_at_millis,
-            ..
+            started_at_millis,
         }
-        | ParticipantEvent::ParticipantTerminalRecorded {
+        | crate::events::EventRunScope::TerminalBoundary {
             saga_type,
-            saga_started_at_millis,
+            started_at_millis,
             ..
-        } => Some((saga_id.get(), saga_type.clone(), *saga_started_at_millis)),
-        ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-        | ParticipantEvent::AcceptedStepRecorded { context, .. }
-        | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-        | ParticipantEvent::CompensationRequestRecorded { context, .. }
-        | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-            Some(context_key(context))
-        }
-        ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-            Some(context_key(&outcome.context))
-        }
-        _ => None,
+        } => Some((saga_id.get(), saga_type.into(), started_at_millis)),
+        crate::events::EventRunScope::Explicit { context } => Some(context_key(context)),
+        crate::events::EventRunScope::Implicit => None,
     }
 }
 fn validate_event_for_batch(
@@ -1814,6 +1832,23 @@ impl ParticipantStore for InMemoryParticipantStore {
             .ok_or_else(|| storage("marker requires durable run evidence"))?;
         Ok(run.dedupe.insert(marker.into()))
     }
+    fn is_processed_for_run(
+        &self,
+        context: &SagaContext,
+        marker: &str,
+    ) -> Result<bool, JournalError> {
+        if context.saga_type.is_empty() {
+            return Err(storage("empty saga type"));
+        }
+        if marker.len() > MAX_DEDUPE_KEY_BYTES {
+            return Ok(false);
+        }
+        let state = self.state()?;
+        Ok(state
+            .runs
+            .get(&context_key(context))
+            .is_some_and(|run| run.dedupe.contains(marker)))
+    }
     fn remove_processed(&self, saga_id: SagaId, marker: &str) -> Result<(), JournalError> {
         if marker.len() > MAX_DEDUPE_KEY_BYTES {
             return Ok(());
@@ -1873,6 +1908,29 @@ impl ParticipantStore for InMemoryParticipantStore {
             Some(context_key(context)),
             events,
         )
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        if context.saga_type.is_empty() {
+            return Err(storage("empty saga type"));
+        }
+        let key = context_key(context);
+        let mut state = self.state()?;
+        let actual_last_seq = state
+            .runs
+            .get(&key)
+            .and_then(|run| run.rows.keys().next_back().copied());
+        if actual_last_seq != expected_last_seq {
+            return Ok(None);
+        }
+        if events.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        Self::batch(&mut state, context.saga_id, Some(key), events).map(Some)
     }
     fn admit_and_record_intent(
         &self,
@@ -2397,6 +2455,22 @@ pub mod lmdb {
             txn.commit().map_err(storage)?;
             Ok(true)
         }
+        fn is_processed_for_run(
+            &self,
+            context: &SagaContext,
+            marker: &str,
+        ) -> Result<bool, JournalError> {
+            if context.saga_type.is_empty() {
+                return Err(storage("empty saga type"));
+            }
+            if marker.len() > MAX_DEDUPE_KEY_BYTES {
+                return Ok(false);
+            }
+            let run = run_key(&self.db.namespace, &context_key(context)).map_err(storage)?;
+            let key = dedupe_key(&run, marker).map_err(storage)?;
+            let rtxn = self.db.env.read_txn().map_err(storage)?;
+            Ok(self.dedupe.get(&rtxn, &key).map_err(storage)?.is_some())
+        }
         fn check_and_mark_for_run(
             &self,
             context: &SagaContext,
@@ -2499,6 +2573,37 @@ pub mod lmdb {
             txn.commit().map_err(storage)?;
             self.mark_legacy_committed(saw_legacy);
             Ok(sequences)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            context: &SagaContext,
+            expected_last_seq: Option<u64>,
+            events: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, JournalError> {
+            if context.saga_type.is_empty() {
+                return Err(storage("empty saga type"));
+            }
+            let expected = context_key(context);
+            let ev_keys = validate_batch_events(context.saga_id, Some(&expected), &events)?;
+            let encoded_run = run_key(&self.db.namespace, &expected).map_err(storage)?;
+            let mut txn = self.db.env.write_txn().map_err(storage)?;
+            let mut actual_last_seq = None;
+            for row in self.db.rows.prefix_iter(&txn, &encoded_run).map_err(storage)? {
+                let (key, _) = row.map_err(storage)?;
+                let (_, seq) = parse_row_key(key).map_err(storage)?;
+                actual_last_seq = Some(seq);
+            }
+            if actual_last_seq != expected_last_seq {
+                return Ok(None);
+            }
+            if events.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let (sequences, saw_legacy) =
+                self.batch(&mut txn, context.saga_id, Some((expected, None)), events, ev_keys)?;
+            txn.commit().map_err(storage)?;
+            self.mark_legacy_committed(saw_legacy);
+            Ok(Some(sequences))
         }
         fn admit_and_record_intent(
             &self,

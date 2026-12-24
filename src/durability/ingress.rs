@@ -2,20 +2,21 @@
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::recovery::{panic_message_from_payload, panic_quarantine_reason};
 use super::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
-    PANIC_QUARANTINE_PUBLISH_KEY, is_valid_emitted_transition,
+    is_valid_emitted_transition,
 };
-use crate::helpers::{
-    CatchUnwindFuture, Who, build_quarantine_batch_from_entries, quarantine_run_local_no_bus,
-};
+use crate::helpers::{CatchUnwindFuture, Who, quarantine_run_local_no_bus};
+use crate::support::QuarantinePersistOptions;
 use crate::{
     AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
     HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
     ParticipantAdmission, ParticipantStore, SagaChoreographyEvent, SagaContext, SagaParticipant,
-    SagaParticipantSupport, SagaStateEntry, SagaStateExt, SagaWorkflowParticipant,
+    SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant,
 };
 
 struct IngressHooks<FT, FI, FE> {
@@ -298,22 +299,35 @@ fn handle_workflow_resolution_failure<A>(
 ) where
     A: HasSagaParticipantSupport,
 {
-    let framework_failure = SagaChoreographyEvent::SagaFailed {
-        context: event.context().next_step(crate::TERMINAL_RESOLVER_STEP),
+    if event.is_terminal() {
+        return;
+    }
+    let step = event.context().step_name.clone();
+    let quarantine = SagaChoreographyEvent::SagaQuarantined {
+        context: event.context().clone(),
         reason: format!("workflow_participant_resolution_failed: {err}").into(),
-        failure: None,
+        step: step.clone(),
+        participant_id: step,
     };
-    on_invalid_transition(&framework_failure);
+    on_invalid_transition(&quarantine);
     if let Some(bus) = actor.saga_support().bus.as_ref() {
-        if let Err(publish_err) = bus.publish_strict(framework_failure) {
-            tracing::error!(
-                target: "core::saga",
-                event = "workflow_resolution_failure_publish_failed",
-                error = ?publish_err
-            );
+        let q_ctx = quarantine.context().clone();
+        match bus.publish_strict(quarantine) {
+            Ok(stats) => {
+                actor
+                    .saga_support()
+                    .mark_quarantine_published_if_delivered(&q_ctx, stats.delivered);
+            }
+            Err(publish_err) => {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "workflow_resolution_failure_publish_failed",
+                    error = ?publish_err
+                );
+            }
         }
     } else if require_attached_bus {
-        warn_bus_not_attached(&framework_failure);
+        warn_bus_not_attached(&quarantine);
     }
 }
 
@@ -475,8 +489,19 @@ fn publish_emitted<A>(
         on_emitted_transition(actor, &next_event);
 
         if let Some(bus) = &saga_bus {
-            if let Err(err) = bus.publish_strict(next_event) {
-                tracing::error!(target: "core::saga", event = failure_event, error = ?err);
+            let is_quarantine = matches!(next_event, SagaChoreographyEvent::SagaQuarantined { .. });
+            let ctx = next_event.context().clone();
+            match bus.publish_strict(next_event) {
+                Ok(stats) => {
+                    if is_quarantine {
+                        actor
+                            .saga_support()
+                            .mark_quarantine_published_if_delivered(&ctx, stats.delivered);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(target: "core::saga", event = failure_event, error = ?err);
+                }
             }
         } else if require_attached_bus {
             warn_bus_not_attached(&next_event);
@@ -503,17 +528,20 @@ where
         on_invalid_transition(&start);
         return Err("step start is not a valid transition; effect not run".into());
     }
-    on_emitted_transition(actor, &start);
     let Some(bus) = actor.saga_support().bus.clone() else {
         if require_attached_bus {
             warn_bus_not_attached(&start);
             return Err("saga bus is not attached; effect not run".into());
         }
+        on_emitted_transition(actor, &start);
         return Ok(());
     };
-    bus.publish_strict(start)
-        .map(|_| ())
-        .map_err(|error| format!("step start publication failed; effect not run: {error:?}").into())
+    bus.publish_strict(start.clone())
+        .map_err(|error| -> Box<str> {
+            format!("step start publication failed; effect not run: {error:?}").into()
+        })?;
+    on_emitted_transition(actor, &start);
+    Ok(())
 }
 
 pub async fn apply_async_participant_saga_ingress<P, FApplyTerminal, FOnInvalid>(
@@ -752,6 +780,22 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
     );
 }
 
+struct ActiveSlotCancelGuard(Option<Arc<AtomicBool>>);
+
+impl ActiveSlotCancelGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ActiveSlotCancelGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn run_phase_with_panic_quarantine<A, R, F, M>(
     actor: &mut A,
     context: &SagaContext,
@@ -764,10 +808,8 @@ where
     F: FnOnce(&mut A) -> R,
     M: FnOnce(&A) -> (String, Box<str>),
 {
-    *actor.active_saga_execution_slot() = Some(ActiveSagaExecution {
-        context: context.clone(),
-        phase,
-    });
+    actor.saga_support_mut().reconcile_cancelled_async();
+    *actor.active_saga_execution_slot() = Some(ActiveSagaExecution::new(context.clone(), phase));
 
     let result = catch_unwind(AssertUnwindSafe(|| run(actor)));
 
@@ -803,16 +845,25 @@ where
     Fut: Future<Output = R> + Unpin,
     M: FnOnce(&A) -> (String, Box<str>),
 {
-    *actor.active_saga_execution_slot() = Some(ActiveSagaExecution {
-        context: context.clone(),
+    let mut async_guard = actor
+        .saga_support_mut()
+        .arm_async_in_flight(&context.saga_type, context.saga_id);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut slot_guard = ActiveSlotCancelGuard(Some(Arc::clone(&cancelled)));
+    *actor.active_saga_execution_slot() = Some(ActiveSagaExecution::with_cancellation(
+        context.clone(),
         phase,
-    });
+        cancelled,
+    ));
 
     let result = match catch_unwind(AssertUnwindSafe(|| run(actor))) {
         Ok(fut) => CatchUnwindFuture(fut).await,
         Err(panic_payload) => Err(panic_payload),
     };
 
+    slot_guard.disarm();
+    async_guard.disarm();
+    actor.saga_support_mut().clear_async_in_flight();
     *actor.active_saga_execution_slot() = None;
 
     match result {
@@ -964,51 +1015,19 @@ where
     let reason = panic_quarantine_reason(phase, message.as_ref());
     let now = SagaContext::now_millis();
 
-    let existing_started = saga
-        .run_state(&context.saga_type, context.saga_id)
-        .and_then(|run| run.run_started_at_millis);
-    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
-        && let Some(run) = saga.run_state_mut(&context.saga_type, context.saga_id)
-        && let Some(entry) = run.state.take()
-    {
-        run.state = Some(SagaStateEntry::Quarantined(
-            entry.into_quarantined(reason.clone(), now),
-        ));
-    }
-    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
-        saga.ensure_run_state(&context.saga_type, context.saga_id)
-            .run_started_at_millis = Some(context.saga_started_at_millis);
-        saga.latch_terminal_scope(&context.saga_type, context.saga_id, true);
-    }
-
-    let entries = match saga
-        .store
-        .read_for_saga_type(&context.saga_type, context.saga_id)
-    {
-        Ok(entries) => Some(entries),
-        Err(err) => {
-            tracing::error!(
-                target: "core::saga",
-                event = "panic_quarantine_journal_read_failed",
-                saga_id = context.saga_id.get(),
-                error = %err
-            );
-            None
-        }
-    };
-
-    let batch =
-        build_quarantine_batch_from_entries(entries.as_deref(), context, &reason, now, true);
-    if !batch.is_empty()
-        && let Err(err) = saga.store.append_batch_for_run(context, batch)
-    {
-        tracing::error!(
-            target: "core::saga",
-            event = "panic_quarantine_journal_append_failed",
-            saga_id = context.saga_id.get(),
-            error = %err
-        );
-    }
+    let _ = saga.quarantine_support_run(
+        context,
+        &reason,
+        now,
+        QuarantinePersistOptions {
+            loaded_entries: None,
+            loaded_analysis: None,
+            include_terminal_tombstone: true,
+            resolved_execution_id: None,
+            strict_persistence: false,
+            log_event_prefix: "panic_quarantine_journal",
+        },
+    );
 
     let emitted = SagaChoreographyEvent::SagaQuarantined {
         context: context.clone(),
@@ -1019,20 +1038,7 @@ where
 
     if let Some(bus) = &saga.bus {
         match bus.publish_strict(emitted.clone()) {
-            Ok(stats) => {
-                if stats.delivered > 0
-                    && let Err(err) = saga
-                        .store
-                        .mark_processed_for_run(context, PANIC_QUARANTINE_PUBLISH_KEY)
-                {
-                    tracing::error!(
-                        target: "core::saga",
-                        event = "panic_quarantine_dedupe_mark_failed",
-                        saga_id = context.saga_id.get(),
-                        error = %err
-                    );
-                }
-            }
+            Ok(stats) => saga.mark_quarantine_published_if_delivered(context, stats.delivered),
             Err(err) => {
                 tracing::error!(
                     target: "core::saga",

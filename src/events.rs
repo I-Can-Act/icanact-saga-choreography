@@ -563,7 +563,6 @@ pub enum ParticipantEvent {
 }
 
 /// Run-scoping classification for a [`ParticipantEvent`].
-#[allow(dead_code)] // Consumed by subsequent remediation waves
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventRunScope<'a> {
     RunBoundary {
@@ -582,7 +581,6 @@ pub(crate) enum EventRunScope<'a> {
 }
 
 impl ParticipantEvent {
-    #[allow(dead_code)] // Consumed by subsequent remediation waves
     pub(crate) fn run_scope(&self) -> EventRunScope<'_> {
         match self {
             Self::ParticipantRunRecorded {
@@ -626,7 +624,6 @@ impl ParticipantEvent {
         }
     }
 
-    #[allow(dead_code)] // Consumed by subsequent remediation waves
     pub(crate) fn explicit_run_identity(&self) -> Option<(&str, u64)> {
         match self.run_scope() {
             EventRunScope::RunBoundary {

@@ -132,6 +132,17 @@ pub enum AcceptedStepError {
         execution_id: StepExecutionId,
         error: Box<str>,
     },
+    #[error(
+        "step execution {execution_id} for saga {saga_id} committed durably, but publishing `{}` failed: {source}",
+        event.event_type()
+    )]
+    PublishFailed {
+        saga_id: super::SagaId,
+        execution_id: StepExecutionId,
+        event: Box<crate::SagaChoreographyEvent>,
+        #[source]
+        source: crate::SagaSupportPublishError,
+    },
 }
 
 /// Output from step execution

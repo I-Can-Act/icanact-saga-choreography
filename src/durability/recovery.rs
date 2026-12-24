@@ -62,35 +62,8 @@ pub(super) struct CurrentRun<'a> {
     pub(super) identity: Option<(&'a str, u64)>,
     /// Durable terminal tombstone of the latest run, if any.
     pub(super) terminal: Option<ParticipantTerminalKind>,
-}
-
-fn entry_explicit_identity(event: &ParticipantEvent) -> Option<(&str, u64)> {
-    match event {
-        ParticipantEvent::ParticipantRunRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        }
-        | ParticipantEvent::ParticipantTerminalRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        } => Some((saga_type.as_ref(), *saga_started_at_millis)),
-        ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => Some((
-            outcome.context.saga_type.as_ref(),
-            outcome.context.saga_started_at_millis,
-        )),
-        ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-        | ParticipantEvent::CompensationRequestRecorded { context, .. }
-        | ParticipantEvent::AcceptedStepRecorded { context, .. }
-        | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-        | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-            Some((context.saga_type.as_ref(), context.saga_started_at_millis))
-        }
-        _ => None,
-    }
+    /// Reason recorded on the durable terminal tombstone of the latest run, if any.
+    pub(super) terminal_reason: Option<&'a str>,
 }
 
 fn is_segment_anchor_event(event: &ParticipantEvent) -> bool {
@@ -113,7 +86,7 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
     let mut identity: Option<(&str, u64)> = None;
     let mut has_older_run = false;
     for entry in entries {
-        if let Some((etype, estarted)) = entry_explicit_identity(&entry.event) {
+        if let Some((etype, estarted)) = entry.event.explicit_run_identity() {
             if let Some((_, best_started)) = identity
                 && estarted != best_started
             {
@@ -124,24 +97,27 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
             }
         }
     }
-    let terminal = identity.and_then(|(run_type, run_started)| {
+    let terminal_info = identity.and_then(|(run_type, run_started)| {
         entries.iter().rev().find_map(|entry| match &entry.event {
             ParticipantEvent::ParticipantTerminalRecorded {
                 saga_type,
                 saga_started_at_millis,
                 outcome,
+                reason,
                 ..
             } if saga_type.as_ref() == run_type && *saga_started_at_millis == run_started => {
-                Some(*outcome)
+                Some((*outcome, reason.as_ref()))
             }
             _ => None,
         })
     });
+    let terminal = terminal_info.map(|(outcome, _)| outcome);
+    let terminal_reason = terminal_info.map(|(_, reason)| reason);
     let run_entries = if let Some((win_type, win_started)) = identity {
         let mut active_segment: Option<(&str, u64)> = None;
         let mut filtered = Vec::new();
         for entry in entries {
-            let explicit = entry_explicit_identity(&entry.event);
+            let explicit = entry.event.explicit_run_identity();
             if is_segment_anchor_event(&entry.event)
                 && let Some(seg) = explicit
             {
@@ -164,7 +140,31 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
         entries: run_entries,
         identity,
         terminal,
+        terminal_reason,
     }
+}
+
+fn older_quarantined_run_for_type<'a>(
+    all_entries: &'a [JournalEntry],
+    saga_type: &str,
+    current_identity: Option<(&str, u64)>,
+) -> Option<(u64, &'a str)> {
+    let analysis = crate::state_ext::analyze_entries(all_entries, None);
+    analysis.runs.iter().find_map(|run| {
+        if run.saga_type != saga_type {
+            return None;
+        }
+        if let Some((cur_type, cur_started)) = current_identity
+            && run.saga_type == cur_type
+            && run.started_at == cur_started
+        {
+            return None;
+        }
+        match run.effective_terminal() {
+            Some((ParticipantTerminalKind::Quarantined, reason)) => Some((run.started_at, reason)),
+            _ => None,
+        }
+    })
 }
 
 fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
@@ -220,6 +220,11 @@ pub(super) struct RunSnapshot<'a> {
 }
 
 impl<'a> RunSnapshot<'a> {
+    fn record_context(&mut self, context: &'a SagaContext, participant_id: Option<&'a str>) {
+        let prev_pid = self.last_context.and_then(|(_, pid)| pid);
+        self.last_context = Some((context, participant_id.or(prev_pid)));
+    }
+
     pub(super) fn scan(
         entries: impl IntoIterator<Item = &'a JournalEntry>,
         identity: Option<(&'a str, u64)>,
@@ -277,7 +282,7 @@ impl<'a> RunSnapshot<'a> {
                     deadline_at_millis,
                     ..
                 } => {
-                    snap.last_context = Some((context, None));
+                    snap.record_context(context, None);
                     if *is_compensation {
                         if let Some(pending) = comp_pending.as_mut()
                             && same_run_context(&pending.context, context)
@@ -320,7 +325,7 @@ impl<'a> RunSnapshot<'a> {
                     deadline_at_millis,
                     hard_deadline_at_millis,
                 } => {
-                    snap.last_context = Some((context, Some(participant_id.as_ref())));
+                    snap.record_context(context, Some(participant_id.as_ref()));
                     let accepted = AcceptedWorkflowStep {
                         context: context.clone(),
                         participant_id: participant_id.clone(),
@@ -378,7 +383,7 @@ impl<'a> RunSnapshot<'a> {
                     }
                 }
                 ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                    snap.last_context = Some((&outcome.context, None));
+                    snap.record_context(&outcome.context, None);
                     snap.intent_open = false;
                     snap.result_unconfirmed = false;
                     snap.confirmed = Some(outcome);
@@ -433,7 +438,7 @@ impl<'a> RunSnapshot<'a> {
                     steps_to_compensate,
                     requested_at_millis,
                 } => {
-                    snap.last_context = Some((context, None));
+                    snap.record_context(context, None);
                     snap.undo_requested = true;
                     comp_pending = None;
                     snap.accepted_comp = AcceptedCompensationScan::None;
@@ -488,7 +493,7 @@ impl<'a> RunSnapshot<'a> {
                     deadline_at_millis,
                     hard_deadline_at_millis,
                 } => {
-                    snap.last_context = Some((context, Some(participant_id.as_ref())));
+                    snap.record_context(context, Some(participant_id.as_ref()));
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
@@ -609,7 +614,7 @@ impl<'a> RunSnapshot<'a> {
                     reason,
                     ..
                 } => {
-                    snap.last_context = Some((context, None));
+                    snap.record_context(context, None);
                     snap.has_reconciliation = true;
                     snap.latest_reconciliation = Some((context, reason.as_ref()));
                     snap.unstarted_comp_request = None;
@@ -632,7 +637,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_ack_invalidated = true;
                 }
                 ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-                    snap.last_context = Some((context, None));
+                    snap.record_context(context, None);
                 }
                 ParticipantEvent::ParticipantRunRecorded { .. }
                 | ParticipantEvent::StepTriggered { .. } => {}
@@ -704,6 +709,21 @@ pub(super) fn scan_accepted_compensation_from_entries(
 /// True only for durable, exact-run evidence that the forward step was
 /// definitively rejected with no effect and nothing since could make an undo or a
 /// reconciliation necessary. Missing evidence is never rejection.
+pub(crate) fn no_effect_rejection_proven_borrowed(
+    evidence: &crate::state_ext::BorrowedRunEvidence<'_>,
+) -> bool {
+    evidence.forward_definitively_rejected
+        && !evidence.forward_intent_open
+        && !evidence.accepted_forward_pending
+        && !evidence.forward_result_recorded
+        && evidence.forward_outcome.is_none()
+        && !evidence.undo_intent_open
+        && !evidence.undo_completed
+        && !evidence.needs_reconciliation
+        && !evidence.quarantined
+}
+
+#[allow(dead_code)]
 pub(crate) fn no_effect_rejection_proven(evidence: &crate::ParticipantRunEvidence) -> bool {
     evidence.forward_definitively_rejected
         && !evidence.forward_intent_open
@@ -723,13 +743,21 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
     }
     let run = current_run(entries);
     let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, None);
-    if snap.panic_quarantine_reason.is_some() {
-        return RecoveryDecision::ReplayPanicQuarantine;
-    }
-    if run.terminal.is_some()
+    let older_quarantined = run
+        .identity
+        .and_then(|(saga_type, _)| older_quarantined_run_for_type(entries, saga_type, run.identity));
+    if snap.panic_quarantine_reason.is_some()
+        || run.terminal == Some(ParticipantTerminalKind::Quarantined)
         || snap.has_quarantined
         || snap.has_reconciliation
-        || snap.last_event_terminal_no_action
+        || older_quarantined.is_some()
+    {
+        return RecoveryDecision::ReplayPanicQuarantine;
+    }
+    if matches!(
+        run.terminal,
+        Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
+    ) || snap.last_event_terminal_no_action
     {
         return RecoveryDecision::TerminalNoAction;
     }
@@ -793,6 +821,30 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     {
         hydrate_run_fence(support, saga_type, saga_id, run_started, run.terminal);
     }
+    let older_quarantined = older_quarantined_run_for_type(all_entries, saga_type, run.identity);
+    let clear_accepted_and_quarantine =
+        |support: &mut SagaParticipantSupport<S>, reason: &str| {
+            let _ = support.clear_accepted_step(saga_type, saga_id);
+            let _ = support.clear_accepted_compensation(saga_type, saga_id);
+            if let Some(run_state) = support.run_state_mut(saga_type, saga_id) {
+                run_state.in_flight_effect = None;
+                if let Some(entry) = run_state.state.take() {
+                    run_state.state = Some(SagaStateEntry::Quarantined(
+                        entry.into_quarantined(reason.into(), now_millis),
+                    ));
+                }
+            }
+            support.latch_terminal_scope(saga_type, saga_id, true);
+        };
+    if let Some((_, old_reason)) = older_quarantined {
+        clear_accepted_and_quarantine(support, old_reason);
+        return Ok(());
+    }
+    if run.terminal == Some(ParticipantTerminalKind::Quarantined) {
+        let _ = support.clear_accepted_step(saga_type, saga_id);
+        let _ = support.clear_accepted_compensation(saga_type, saga_id);
+        return Ok(());
+    }
     if run.terminal.is_some() {
         return Ok(());
     }
@@ -819,6 +871,12 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         }
     }
     if snap.has_reconciliation || snap.has_quarantined {
+        let reason = snap
+            .panic_quarantine_reason
+            .or(snap.latest_quarantine_reason)
+            .or(snap.latest_reconciliation.map(|(_, r)| r))
+            .unwrap_or("participant run requires reconciliation");
+        clear_accepted_and_quarantine(support, reason);
         return Ok(());
     }
     if let Some(request) = &snap.unstarted_comp_request
@@ -853,6 +911,7 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             || accepted.deadline_at_millis < now_millis
             || accepted.hard_deadline_at_millis < now_millis
         {
+            let _ = support.clear_accepted_compensation(saga_type, saga_id);
             return Ok(());
         }
         let state = executing_state_from_context(
@@ -861,9 +920,9 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             accepted.accepted_at_millis,
         )
         .start_compensation(accepted.accepted_at_millis);
-        let run_state = support.ensure_run_state(saga_type, saga_id);
-        run_state.state = Some(SagaStateEntry::Compensating(state));
-        run_state.accepted_compensation = Some(accepted.clone());
+        support.ensure_run_state(saga_type, saga_id).state =
+            Some(SagaStateEntry::Compensating(state));
+        support.set_accepted_compensation(saga_type, saga_id, accepted.clone());
         return Ok(());
     }
     if let Some(accepted) = &snap.accepted_step {
@@ -883,6 +942,7 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             || accepted.context.step_name.as_ref() != step_name
             || (expired && !retain_expired_for_compensation)
         {
+            let _ = support.clear_accepted_step(saga_type, saga_id);
             return Ok(());
         }
         let execution_id = accepted.execution_id.clone();
@@ -895,10 +955,10 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         );
         let run_state = support.ensure_run_state(saga_type, saga_id);
         run_state.state = Some(SagaStateEntry::Executing(state));
-        run_state.accepted_step = Some(accepted.clone());
         if forward_execution_resolved {
             run_state.resolved_steps.insert(execution_id);
         }
+        support.set_accepted_step(saga_type, saga_id, accepted.clone());
         return Ok(());
     }
     if let Some(outcome) = snap.confirmed_clean()
@@ -931,25 +991,10 @@ fn compensation_request_targets_step(request: &SagaChoreographyEvent, step_name:
 }
 
 fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
-    entries.iter().rev().find_map(|entry| match &entry.event {
-        ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-            Some(outcome.context.saga_type.as_ref())
-        }
-        ParticipantEvent::ParticipantRunRecorded { saga_type, .. }
-        | ParticipantEvent::ParticipantTerminalRecorded { saga_type, .. } => {
-            Some(saga_type.as_ref())
-        }
-        ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-        | ParticipantEvent::CompensationRequestRecorded { context, .. }
-        | ParticipantEvent::AcceptedStepRecorded { context, .. }
-        | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-        | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-            Some(context.saga_type.as_ref())
-        }
-        _ => None,
-    })
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.event.explicit_run_identity().map(|(saga_type, _)| saga_type))
 }
 
 fn infer_timeout_code(reason: &str) -> Option<Box<str>> {
@@ -1019,6 +1064,14 @@ pub fn recover_participants_startup<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     registrations: &[(&str, &str)],
 ) -> Result<Vec<SagaChoreographyEvent>, RecoveryCollectionError> {
+    let mut seen_types = HashSet::with_capacity(registrations.len());
+    for &(_, saga_type) in registrations {
+        if !seen_types.insert(saga_type) {
+            return Err(RecoveryCollectionError::DuplicateRegistration {
+                saga_type: saga_type.into(),
+            });
+        }
+    }
     support.reconcile_cancelled_async();
     let ids = support
         .store
@@ -1097,22 +1150,38 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
         match bus.publish_strict(event) {
             Ok(stats) => {
                 if is_quarantine && stats.delivered == 0 {
-                    let _ = support
+                    support
                         .store
-                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY);
+                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                        .map_err(|source| RecoveryCollectionError::MarkDedupe {
+                            saga_id: ctx.saga_id,
+                            source,
+                        })?;
                 } else {
                     published = published.saturating_add(1);
                 }
             }
             Err(error) => {
-                if is_quarantine {
-                    let _ = support
+                if is_quarantine
+                    && let Err(source) = support
                         .store
-                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY);
+                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "recovery_quarantine_publish_failed_before_dedupe_rollback",
+                        saga_id = ctx.saga_id.get(),
+                        publish_error = ?error,
+                        dedupe_error = %source
+                    );
+                    return Err(RecoveryCollectionError::MarkDedupe {
+                        saga_id: ctx.saga_id,
+                        source,
+                    });
                 }
                 return Err(RecoveryCollectionError::PublishRecovery {
                     saga_id: ctx.saga_id,
-                    error: format!("{error:?}").into(),
+                    source: error,
                 });
             }
         }
@@ -1132,6 +1201,42 @@ fn missing_comp_request_quarantine(
     }
 }
 
+fn should_replay_quarantine<S: ParticipantStore>(
+    journal: &S,
+    context: &SagaContext,
+) -> Result<bool, RecoveryCollectionError> {
+    journal
+        .is_processed_for_run(context, PANIC_QUARANTINE_PUBLISH_KEY)
+        .map(|processed| !processed)
+        .map_err(|source| RecoveryCollectionError::ReadSaga {
+            saga_id: context.saga_id,
+            source,
+        })
+}
+
+fn persist_recovery_quarantine<S: ParticipantStore>(
+    journal: &S,
+    context: &SagaContext,
+    reason: &str,
+    at_millis: u64,
+) -> Result<JournalEntry, RecoveryCollectionError> {
+    let event = ParticipantEvent::Quarantined {
+        reason: reason.into(),
+        quarantined_at_millis: at_millis,
+    };
+    let seq = journal
+        .append_for_run(context, event.clone())
+        .map_err(|source| RecoveryCollectionError::PersistRecovery {
+            saga_id: context.saga_id,
+            source,
+        })?;
+    Ok(JournalEntry {
+        sequence: seq,
+        recorded_at_millis: at_millis,
+        event,
+    })
+}
+
 fn collect_recovered_run<S: ParticipantStore>(
     journal: &S,
     saga_id: SagaId,
@@ -1147,27 +1252,57 @@ fn collect_recovered_run<S: ParticipantStore>(
         Some(_) => {}
     }
     let run = current_run(all_entries);
-    if run.terminal.is_some() {
+    let older_quarantined = older_quarantined_run_for_type(all_entries, saga_type, run.identity);
+    if matches!(
+        run.terminal,
+        Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
+    ) && older_quarantined.is_none()
+    {
         return Ok((out, None));
     }
     let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
+    if run.terminal == Some(ParticipantTerminalKind::Quarantined) || older_quarantined.is_some() {
+        let Some((_, started_at)) = run.identity else {
+            return Err(unidentified_run_error(saga_id, "quarantine"));
+        };
+        let (run_ctx, participant_id) =
+            recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
+        if should_replay_quarantine(journal, &run_ctx)? {
+            let reason = snap
+                .panic_quarantine_reason
+                .or(snap.latest_quarantine_reason)
+                .or(snap.latest_reconciliation.map(|(_, r)| r))
+                .or(run.terminal_reason)
+                .or(older_quarantined.map(|(_, r)| r))
+                .unwrap_or("participant run is quarantined");
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: run_ctx,
+                reason: reason.into(),
+                step: step_name.into(),
+                participant_id,
+            });
+        }
+        return Ok((out, None));
+    }
     if let Some((context, reason)) = snap.latest_reconciliation
         && context.saga_type.as_ref() == saga_type
     {
         let mut ctx = context.clone();
         ctx.step_name = step_name.into();
         ctx.event_timestamp_millis = now;
-        let participant_id: Box<str> = snap
-            .last_context
-            .and_then(|(_, pid)| pid)
-            .unwrap_or(step_name)
-            .into();
-        out.push(SagaChoreographyEvent::SagaQuarantined {
-            context: ctx,
-            reason: reason.into(),
-            step: step_name.into(),
-            participant_id,
-        });
+        if should_replay_quarantine(journal, &ctx)? {
+            let participant_id: Box<str> = snap
+                .last_context
+                .and_then(|(_, pid)| pid)
+                .unwrap_or(step_name)
+                .into();
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: ctx,
+                reason: reason.into(),
+                step: step_name.into(),
+                participant_id,
+            });
+        }
         return Ok((out, None));
     }
     match snap.accepted_comp {
@@ -1232,11 +1367,24 @@ fn collect_recovered_run<S: ParticipantStore>(
                 &accepted,
                 accepted.context.clone(),
             ));
-            if let Some(timeout_event) = startup_accepted_compensation_timeout_event(accepted, now)
+            let mut wrote_entry = None;
+            if let Some(timeout_event) =
+                startup_accepted_compensation_timeout_event(accepted.clone(), now)
             {
+                if let SagaChoreographyEvent::SagaQuarantined {
+                    context, reason, ..
+                } = &timeout_event
+                {
+                    wrote_entry = Some(persist_recovery_quarantine(
+                        journal,
+                        &accepted.context,
+                        reason,
+                        context.event_timestamp_millis,
+                    )?);
+                }
                 out.push(timeout_event);
             }
-            return Ok((out, None));
+            return Ok((out, wrote_entry));
         }
         _ => {}
     }
@@ -1318,29 +1466,41 @@ fn collect_recovered_run<S: ParticipantStore>(
                 return Ok((out, None));
             }
             let mut wrote_entry = None;
-            if let SagaChoreographyEvent::StepFailed {
-                context,
-                error,
-                requires_compensation: false,
-                ..
-            } = &timeout_event
-            {
-                let failed_event = ParticipantEvent::StepExecutionFailed {
-                    error: error.clone(),
+            match &timeout_event {
+                SagaChoreographyEvent::StepFailed {
+                    context,
+                    error,
                     requires_compensation: false,
-                    failed_at_millis: context.event_timestamp_millis,
-                };
-                let seq = journal
-                    .append_for_run(&accepted.context, failed_event.clone())
-                    .map_err(|source| RecoveryCollectionError::PersistRecovery {
-                        saga_id,
-                        source,
-                    })?;
-                wrote_entry = Some(JournalEntry {
-                    sequence: seq,
-                    recorded_at_millis: context.event_timestamp_millis,
-                    event: failed_event,
-                });
+                    ..
+                } => {
+                    let failed_event = ParticipantEvent::StepExecutionFailed {
+                        error: error.clone(),
+                        requires_compensation: false,
+                        failed_at_millis: context.event_timestamp_millis,
+                    };
+                    let seq = journal
+                        .append_for_run(&accepted.context, failed_event.clone())
+                        .map_err(|source| RecoveryCollectionError::PersistRecovery {
+                            saga_id,
+                            source,
+                        })?;
+                    wrote_entry = Some(JournalEntry {
+                        sequence: seq,
+                        recorded_at_millis: context.event_timestamp_millis,
+                        event: failed_event,
+                    });
+                }
+                SagaChoreographyEvent::SagaQuarantined {
+                    context, reason, ..
+                } => {
+                    wrote_entry = Some(persist_recovery_quarantine(
+                        journal,
+                        &accepted.context,
+                        reason,
+                        context.event_timestamp_millis,
+                    )?);
+                }
+                _ => {}
             }
             out.push(timeout_event);
             return Ok((out, wrote_entry));
@@ -1380,12 +1540,14 @@ fn collect_recovered_run<S: ParticipantStore>(
         };
         let (run_ctx, participant_id) =
             recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
-        out.push(SagaChoreographyEvent::SagaQuarantined {
-            context: run_ctx,
-            reason: reason.into(),
-            step: step_name.into(),
-            participant_id,
-        });
+        if should_replay_quarantine(journal, &run_ctx)? {
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: run_ctx,
+                reason: reason.into(),
+                step: step_name.into(),
+                participant_id,
+            });
+        }
         return Ok((out, None));
     }
     if let Some(reason) = snap.latest_quarantine_reason {
@@ -1394,12 +1556,14 @@ fn collect_recovered_run<S: ParticipantStore>(
         };
         let (run_ctx, participant_id) =
             recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
-        out.push(SagaChoreographyEvent::SagaQuarantined {
-            context: run_ctx,
-            reason: reason.into(),
-            step: step_name.into(),
-            participant_id,
-        });
+        if should_replay_quarantine(journal, &run_ctx)? {
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: run_ctx,
+                reason: reason.into(),
+                step: step_name.into(),
+                participant_id,
+            });
+        }
         return Ok((out, None));
     }
     if let Some(uncertainty) = snap.uncertainty() {

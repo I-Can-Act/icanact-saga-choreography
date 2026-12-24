@@ -48,7 +48,7 @@ pub use ingress::{
     run_workflow_participant_phase_with_panic_quarantine,
 };
 
-pub(crate) use recovery::no_effect_rejection_proven;
+pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
     classify_recovery, is_panic_quarantine_reason, panic_message_from_payload,
     panic_quarantine_reason, panic_quarantine_reason_from_entries,
@@ -114,31 +114,40 @@ pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryCollectionError {
     #[error("failed to list sagas for recovery: {0}")]
-    ListSagas(JournalError),
+    ListSagas(#[source] JournalError),
     #[error("failed to read saga {saga_id} for recovery: {source}")]
     ReadSaga {
         saga_id: SagaId,
+        #[source]
         source: JournalError,
     },
     #[error("failed to mark recovery dedupe key for saga {saga_id}: {source}")]
     MarkDedupe {
         saga_id: SagaId,
+        #[source]
         source: JournalError,
     },
     #[error("missing durable compensation state for saga {saga_id}")]
     MissingCompensationState { saga_id: SagaId },
+    #[error("duplicate recovery registration for saga_type `{saga_type}`")]
+    DuplicateRegistration { saga_type: Box<str> },
     /// A recovery decision could not be made durable, so it was not published.
     #[error("failed to persist recovery decision for saga {saga_id}: {source}")]
     PersistRecovery {
         saga_id: SagaId,
+        #[source]
         source: JournalError,
     },
     /// Publishing recovered events requires an attached bus.
     #[error("saga bus is not attached for startup recovery publication")]
     BusNotAttached,
     /// Publishing a recovered event failed strictly.
-    #[error("failed to publish recovered event for saga {saga_id}: {error}")]
-    PublishRecovery { saga_id: SagaId, error: Box<str> },
+    #[error("failed to publish recovered event for saga {saga_id}: {source}")]
+    PublishRecovery {
+        saga_id: SagaId,
+        #[source]
+        source: crate::SagaBusPublishError,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +169,37 @@ impl ActiveSagaExecutionPhase {
 pub struct ActiveSagaExecution {
     pub context: SagaContext,
     pub phase: ActiveSagaExecutionPhase,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ActiveSagaExecution {
+    #[must_use]
+    pub fn new(context: SagaContext, phase: ActiveSagaExecutionPhase) -> Self {
+        Self {
+            context,
+            phase,
+            cancelled: None,
+        }
+    }
+
+    pub(crate) fn with_cancellation(
+        context: SagaContext,
+        phase: ActiveSagaExecutionPhase,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            context,
+            phase,
+            cancelled: Some(cancelled),
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 pub trait HasActiveSagaExecution {

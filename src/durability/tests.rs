@@ -519,6 +519,33 @@ impl ParticipantStore for FaultStore {
     fn remove_processed(&self, id: crate::SagaId, key: &str) -> Result<(), crate::JournalError> {
         self.inner.remove_processed(id, key)
     }
+    fn is_processed_for_run(
+        &self,
+        context: &crate::SagaContext,
+        key: &str,
+    ) -> Result<bool, crate::JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &crate::SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<crate::ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::JournalError::Storage(
+                "injected atomic batch failure".into(),
+            ));
+        }
+        let res = self
+            .inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)?;
+        if res.is_some() {
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(res)
+    }
 }
 
 fn accepted_actor() -> (
@@ -2108,6 +2135,7 @@ fn pre_admission_quarantine_run_does_not_poison_completed_run_one_or_trip_legacy
         &who,
         &r2,
         None,
+        None,
         "pre-admission failure".into(),
         r2.saga_started_at_millis,
         &mut |_| {},
@@ -2468,7 +2496,7 @@ mod property_tests {
 }
 
 #[test]
-fn late_accepted_step_quarantine_of_failed_older_run_preserves_active_successor() {
+fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
     use crate::SagaStateExt;
 
     let mut actor = WorkflowTestActor::default();
@@ -2572,7 +2600,7 @@ fn late_accepted_step_quarantine_of_failed_older_run_preserves_active_successor(
             if context.saga_started_at_millis == 100
     ));
 
-    // Volatile state for active successor R2 must remain untouched.
+    // Active successor R2 must be fenced (no split-brain) while keeping R2's run token (200).
     assert_eq!(
         actor
             .saga
@@ -2581,23 +2609,22 @@ fn late_accepted_step_quarantine_of_failed_older_run_preserves_active_successor(
         Some(200)
     );
     assert!(
-        !actor
+        actor
             .saga
             .is_terminal_latched_for_type("alpha_workflow", saga_id)
     );
-    assert_eq!(
+    assert!(
         actor
             .saga
             .accepted_step_for_type("alpha_workflow", saga_id)
-            .map(|accepted| accepted.execution_id.clone()),
-        Some(exec2.clone())
+            .is_none()
     );
     assert!(matches!(
         actor.saga.saga_state_for_type("alpha_workflow", saga_id),
-        Some(crate::SagaStateEntry::Executing(_))
+        Some(crate::SagaStateEntry::Quarantined(_))
     ));
 
-    // Startup recovery must select R2 (t=200, non-terminal) with zero bleed from R1.
+    // Startup recovery must replay quarantine for R2 and keep R2 fenced.
     let mut restarted = SagaParticipantSupport::new(std::mem::take(&mut actor.saga.store));
     let recovered =
         super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
@@ -2605,8 +2632,8 @@ fn late_accepted_step_quarantine_of_failed_older_run_preserves_active_successor(
     assert!(
         recovered
             .iter()
-            .all(|ev| !matches!(ev, crate::SagaChoreographyEvent::SagaQuarantined { .. })),
-        "unexpected quarantine replay on startup: {recovered:?}"
+            .any(|ev| matches!(ev, crate::SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected quarantine replay on startup for fenced successor: {recovered:?}"
     );
     assert_eq!(
         restarted
@@ -2614,13 +2641,534 @@ fn late_accepted_step_quarantine_of_failed_older_run_preserves_active_successor(
             .and_then(|run| run.run_started_at_millis),
         Some(200)
     );
-    assert!(!restarted.is_terminal_latched_for_type("alpha_workflow", saga_id));
-    assert_eq!(
-        restarted
-            .accepted_step_for_type("alpha_workflow", saga_id)
-            .map(|accepted| accepted.execution_id.clone()),
-        Some(exec2)
+    assert!(restarted.is_terminal_latched_for_type("alpha_workflow", saga_id));
+    assert!(restarted.accepted_step_for_type("alpha_workflow", saga_id).is_none());
+}
+
+#[test]
+fn pb01_workflow_resolution_failure_emits_quarantine_and_ignores_terminal() {
+    let mut actor = WorkflowTestActor::default();
+    let bus = crate::SagaChoreographyBus::new();
+    actor.saga.attach_bus(bus);
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("dup_wf")
+        .with_step_name("step_a")
+        .build();
+    let mut invalid = Vec::new();
+    super::apply_sync_workflow_participant_saga_ingress_with_hooks(
+        &mut DuplicateProbeActor {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        },
+        crate::SagaChoreographyEvent::SagaStarted {
+            context: ctx.clone(),
+            payload: vec![1],
+        },
+        |_, _| {},
+        |ev| invalid.push(ev.clone()),
+        |_, _| {},
     );
+    assert!(matches!(
+        invalid.as_slice(),
+        [crate::SagaChoreographyEvent::SagaQuarantined { step, participant_id, .. }]
+            if step.as_ref() == "step_a" && participant_id.as_ref() == "step_a"
+    ));
+
+    invalid.clear();
+    super::apply_sync_workflow_participant_saga_ingress_with_hooks(
+        &mut DuplicateProbeActor {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        },
+        crate::SagaChoreographyEvent::SagaCompleted { context: ctx },
+        |_, _| {},
+        |ev| invalid.push(ev.clone()),
+        |_, _| {},
+    );
+    assert!(invalid.is_empty());
+}
+
+struct DuplicateProbeActor {
+    saga: SagaParticipantSupport<InMemoryParticipantStore>,
+}
+struct DupWfA;
+struct DupWfB;
+static DUP_WF_A: DupWfA = DupWfA;
+static DUP_WF_B: DupWfB = DupWfB;
+static DUP_WFS: [&'static dyn SagaWorkflowParticipant<DuplicateProbeActor>; 2] =
+    [&DUP_WF_A, &DUP_WF_B];
+impl HasSagaParticipantSupport for DuplicateProbeActor {
+    type Store = InMemoryParticipantStore;
+    fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+        &self.saga
+    }
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+        &mut self.saga
+    }
+}
+impl HasSagaWorkflowParticipants for DuplicateProbeActor {
+    fn saga_workflows() -> &'static [&'static dyn SagaWorkflowParticipant<Self>] {
+        &DUP_WFS
+    }
+}
+impl SagaWorkflowParticipant<DuplicateProbeActor> for DupWfA {
+    fn step_name(&self) -> &'static str {
+        "a"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["dup_wf"]
+    }
+    fn execute_step(
+        &self,
+        _: &mut DuplicateProbeActor,
+        _: &crate::SagaContext,
+        _: &[u8],
+    ) -> Result<StepOutput, crate::StepError> {
+        unreachable!()
+    }
+    fn compensate_step(
+        &self,
+        _: &mut DuplicateProbeActor,
+        _: &crate::SagaContext,
+        _: &[u8],
+    ) -> Result<crate::CompensationOutput, crate::CompensationError> {
+        unreachable!()
+    }
+}
+impl SagaWorkflowParticipant<DuplicateProbeActor> for DupWfB {
+    fn step_name(&self) -> &'static str {
+        "b"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["dup_wf"]
+    }
+    fn execute_step(
+        &self,
+        _: &mut DuplicateProbeActor,
+        _: &crate::SagaContext,
+        _: &[u8],
+    ) -> Result<StepOutput, crate::StepError> {
+        unreachable!()
+    }
+    fn compensate_step(
+        &self,
+        _: &mut DuplicateProbeActor,
+        _: &crate::SagaContext,
+        _: &[u8],
+    ) -> Result<crate::CompensationOutput, crate::CompensationError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_registration() {
+    use crate::SagaStateExt;
+    let mut actor = WorkflowTestActor::default();
+    let bus = crate::SagaChoreographyBus::new();
+    let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recv_clone = std::sync::Arc::clone(&received);
+    let _sub = bus
+        .subscribe_checked_fn("alpha_workflow", move |ev| {
+            if matches!(ev, crate::SagaChoreographyEvent::SagaQuarantined { .. }) {
+                recv_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        })
+        .unwrap();
+    actor.saga.attach_bus(bus.clone());
+
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(601)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .build();
+    let exec = crate::StepExecutionId::new("exec_pid");
+    let _ = super::accept_workflow_step(
+        &mut actor,
+        ctx.clone(),
+        "billing_worker".into(),
+        exec.clone(),
+        crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_secs(60),
+            hard_timeout: std::time::Duration::from_secs(120),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+        },
+        vec![1],
+        vec![2],
+    )
+    .unwrap();
+    // Follow with a non-participant-id row and a tombstoned Quarantine.
+    actor
+        .record_batch_for_run_strict(
+            &ctx,
+            vec![
+                crate::ParticipantEvent::AcceptedDeadlineRenewed {
+                    context: ctx.clone(),
+                    execution_id: exec,
+                    is_compensation: false,
+                    deadline_at_millis: actor.now_millis() + 1000,
+                    renewed_at_millis: actor.now_millis(),
+                },
+                crate::ParticipantEvent::Quarantined {
+                    reason: "boom".into(),
+                    quarantined_at_millis: actor.now_millis(),
+                },
+                crate::ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: crate::ParticipantTerminalKind::Quarantined,
+                    reason: "boom".into(),
+                    recorded_at_millis: actor.now_millis(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Duplicate registration rejected.
+    let mut dup_support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+    assert!(matches!(
+        super::recover_participants_startup(
+            &mut dup_support,
+            &[("s1", "alpha_workflow"), ("s2", "alpha_workflow")]
+        ),
+        Err(super::RecoveryCollectionError::DuplicateRegistration { .. })
+    ));
+
+    // Tombstoned quarantine replays and preserves participant_id.
+    let mut restarted = SagaParticipantSupport::new(std::mem::take(&mut actor.saga.store));
+    restarted.attach_bus(bus);
+    let recovered =
+        super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
+            .unwrap();
+    assert!(matches!(
+        recovered.as_slice(),
+        [crate::SagaChoreographyEvent::SagaQuarantined { participant_id, .. }]
+            if participant_id.as_ref() == "billing_worker"
+    ));
+    let published = super::recover_and_publish_participant_startup(
+        &mut restarted,
+        &[("alpha_step", "alpha_workflow")],
+    )
+    .unwrap();
+    assert_eq!(published, 1);
+    assert_eq!(received.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // Once published, PANIC_QUARANTINE_PUBLISH_KEY suppresses duplicate replay.
+    let replay_after_publish =
+        super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
+            .unwrap();
+    assert!(
+        replay_after_publish.is_empty(),
+        "expected empty replay after publish, got: {replay_after_publish:?}, marked={:?}",
+        restarted
+            .store
+            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+    );
+}
+
+#[test]
+fn pb08_1_dropped_async_phase_marks_active_slot_cancelled() {
+    use std::future::Future;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: vtable functions are no-ops and ignore the null pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(777)
+        .with_saga_type("alpha_workflow")
+        .build();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    {
+        let mut fut = Box::pin(super::run_async_participant_phase_with_panic_quarantine(
+            &mut actor,
+            &ctx,
+            super::ActiveSagaExecutionPhase::StepExecution,
+            |_| Box::pin(std::future::pending::<()>()),
+        ));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(
+        actor
+            .active_saga_execution_slot()
+            .as_ref()
+            .is_some_and(super::ActiveSagaExecution::is_cancelled)
+    );
+}
+
+#[test]
+fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
+    use crate::SagaStateExt;
+    // Detached bus check runs BEFORE durable mutation.
+    let mut detached = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(810)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .build();
+    let exec = crate::StepExecutionId::new("exec_detached");
+    let _ = super::accept_workflow_step(
+        &mut detached,
+        ctx.clone(),
+        "worker".into(),
+        exec.clone(),
+        crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_secs(60),
+            hard_timeout: std::time::Duration::from_secs(120),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: false,
+            },
+        },
+        vec![1],
+        vec![],
+    )
+    .unwrap();
+    let completed_at = detached.now_millis();
+    let err = super::complete_accepted_step_and_publish(
+        &mut detached,
+        "alpha_workflow",
+        ctx.saga_id,
+        exec.clone(),
+        crate::AcceptedStepCompletion {
+            completed_at_millis: completed_at,
+            output: vec![9],
+            compensation_data: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, crate::AcceptedStepError::Durability { .. }));
+    assert!(
+        detached
+            .saga
+            .has_accepted_workflow_step_for_type("alpha_workflow", ctx.saga_id)
+    );
+
+    // Publish failure after commit returns AcceptedStepError::PublishFailed with committed event.
+    struct Pb10Contract;
+    impl crate::SagaWorkflowContract for Pb10Contract {
+        fn saga_type() -> &'static str {
+            "alpha_workflow"
+        }
+        fn first_step() -> &'static str {
+            "alpha_step"
+        }
+        fn steps() -> &'static [crate::SagaWorkflowStepContract] {
+            &[crate::SagaWorkflowStepContract {
+                step_name: "alpha_step",
+                participant_id: "worker",
+                depends_on: crate::DependencySpec::OnSagaStart,
+            }]
+        }
+        fn terminal_policy() -> crate::TerminalPolicy {
+            crate::TerminalPolicy::new(
+                "alpha_workflow".into(),
+                "pb10".into(),
+                crate::FailureAuthority::AnyParticipant,
+                crate::SuccessCriteria::AllOf(
+                    std::iter::once("alpha_step".into()).collect(),
+                ),
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(60),
+                Self::steps(),
+            )
+        }
+    }
+    let bus = crate::SagaChoreographyBus::new();
+    bus.register_workflow_contract_provider::<Pb10Contract>()
+        .unwrap();
+    let _sub = bus
+        .subscribe_workflow_step_fn("alpha_workflow", "alpha_step", |_| false)
+        .unwrap();
+    detached.saga.attach_bus(bus);
+    let completed_at = detached.now_millis();
+    let err = super::complete_accepted_step_and_publish(
+        &mut detached,
+        "alpha_workflow",
+        ctx.saga_id,
+        exec.clone(),
+        crate::AcceptedStepCompletion {
+            completed_at_millis: completed_at,
+            output: vec![9],
+            compensation_data: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::AcceptedStepError::PublishFailed { ref event, .. }
+            if matches!(**event, crate::SagaChoreographyEvent::StepCompleted { .. })
+    ));
+
+    // mark_matching_accepted_step_failed must NOT wipe accepted_step or clobber state when
+    // forward outcome is already recorded durably.
+    let mut actor2 = WorkflowTestActor::default();
+    let ctx2 = DeterministicContextBuilder::default()
+        .with_saga_id(811)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .build();
+    let exec2 = crate::StepExecutionId::new("exec_guard");
+    let _ = super::accept_workflow_step(
+        &mut actor2,
+        ctx2.clone(),
+        "worker".into(),
+        exec2.clone(),
+        crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_secs(60),
+            hard_timeout: std::time::Duration::from_secs(120),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: false,
+            },
+        },
+        vec![1],
+        vec![],
+    )
+    .unwrap();
+    actor2
+        .record_forward_outcome_strict(&crate::ParticipantForwardOutcome {
+            context: ctx2.clone(),
+            output: vec![7],
+            saga_input: vec![1],
+            compensation_data: vec![],
+            effect: None,
+            receipt: None,
+            recorded_at_millis: actor2.now_millis(),
+        })
+        .unwrap();
+    super::mark_matching_accepted_step_failed(
+        &mut actor2,
+        &crate::SagaChoreographyEvent::StepFailed {
+            context: ctx2.clone(),
+            participant_id: "worker".into(),
+            error_code: Some("idle".into()),
+            error: "accepted step idle timeout".into(),
+            requires_compensation: false,
+        },
+    );
+    assert!(
+        actor2
+            .saga
+            .has_accepted_workflow_step_for_type("alpha_workflow", ctx2.saga_id),
+        "must not wipe accepted_step when forward outcome was already recorded"
+    );
+    assert!(matches!(
+        actor2.saga.saga_state_for_type("alpha_workflow", ctx2.saga_id),
+        Some(crate::SagaStateEntry::Executing(_))
+    ));
+
+    // Late completion after definitive forward rejection retains bytes & quarantines.
+    let mut actor3 = WorkflowTestActor::default();
+    let ctx3 = DeterministicContextBuilder::default()
+        .with_saga_id(812)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .build();
+    let exec3 = crate::StepExecutionId::new("exec_rej");
+    let _ = super::accept_workflow_step(
+        &mut actor3,
+        ctx3.clone(),
+        "worker".into(),
+        exec3.clone(),
+        crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_secs(60),
+            hard_timeout: std::time::Duration::from_secs(120),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: false,
+            },
+        },
+        vec![1],
+        vec![],
+    )
+    .unwrap();
+    actor3
+        .record_event_for_run_strict(
+            &ctx3,
+            crate::ParticipantEvent::StepExecutionFailed {
+                error: "rejected".into(),
+                requires_compensation: false,
+                failed_at_millis: actor3.now_millis(),
+            },
+        )
+        .unwrap();
+    let completed_at3 = actor3.now_millis();
+    let late = super::complete_accepted_step(
+        &mut actor3,
+        "alpha_workflow",
+        ctx3.saga_id,
+        exec3,
+        crate::AcceptedStepCompletion {
+            completed_at_millis: completed_at3,
+            output: vec![42],
+            compensation_data: vec![99],
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        late,
+        crate::SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+    let entries3 = actor3
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx3.saga_id)
+        .unwrap();
+    assert!(entries3.iter().any(|e| matches!(
+        &e.event,
+        crate::ParticipantEvent::ParticipantReconciliationEvidence {
+            output,
+            compensation_data,
+            ..
+        } if output == &[42] && compensation_data == &[99]
+    )));
+}
+
+#[test]
+fn pb03_recovery_persists_quarantine_for_expired_quarantine_saga_step_and_comp() {
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(820)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .build();
+    let _ = super::accept_workflow_step(
+        &mut actor,
+        ctx.clone(),
+        "worker".into(),
+        crate::StepExecutionId::new("exp_q"),
+        crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_millis(1),
+            hard_timeout: std::time::Duration::from_millis(1),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+        },
+        vec![1],
+        vec![2],
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut support = SagaParticipantSupport::new(actor.saga.store);
+    let recovered =
+        super::recover_participants_startup(&mut support, &[("alpha_step", "alpha_workflow")])
+            .unwrap();
+    assert!(matches!(
+        recovered.as_slice(),
+        [crate::SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+    let entries = support
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, crate::ParticipantEvent::Quarantined { .. }))
+    );
+    assert!(!support.has_accepted_workflow_step_for_type("alpha_workflow", ctx.saga_id));
+    assert!(support.is_terminal_latched_for_type("alpha_workflow", ctx.saga_id));
+    let _ = actor.alpha_calls;
 }
 
 #[test]
