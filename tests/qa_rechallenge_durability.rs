@@ -13,9 +13,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks,
-    collect_startup_recovery_events_for_saga_type, complete_accepted_workflow_step,
-    recover_accepted_workflow_steps_for_saga_type,
+    apply_sync_workflow_participant_saga_ingress_with_hooks, complete_accepted_step,
+    recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::{
     AcceptedStepCompletion, AcceptedStepFailure, AcceptedStepPolicy, AcceptedStepTimeoutOutcome,
@@ -24,7 +23,7 @@ use icanact_saga_choreography::{
     HasSagaWorkflowParticipants, InMemoryParticipantStore, JournalEntry, ParticipantEvent,
     ParticipantStore, ParticipantTerminalKind, PeerId, SagaChoreographyBus, SagaChoreographyEvent,
     SagaContext, SagaId, SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant, StepError,
-    StepExecutionId, StepOutput, fail_accepted_workflow_step,
+    StepExecutionId, StepOutput, fail_accepted_step,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -232,7 +231,7 @@ impl SagaWorkflowParticipant<Actor> for Effect {
         request: &EffectDispatchRequest<'_>,
     ) -> Result<EffectDispatchOutcome, EffectDispatchError> {
         actor.dispatched += 1;
-        actor.rows_at_dispatch = actor.saga.store().read(request.context.saga_id).ok();
+        actor.rows_at_dispatch = actor.saga.store().read(request.context.saga_id()).ok();
         Ok(EffectDispatchOutcome::Durable {
             receipt: "outbox-1".into(),
         })
@@ -353,19 +352,19 @@ fn stores() -> Journal {
 }
 
 fn ctx_for(saga: u64, saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(saga),
-        saga_type: saga_type.into(),
-        step_name: step.into(),
-        correlation_id: saga,
-        causation_id: saga,
-        trace_id: saga,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(saga),
+        saga_type,
+        step,
+        saga,
+        saga,
+        saga,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
@@ -380,14 +379,8 @@ fn started(c: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn dependency_done(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    let mut c = c.clone();
-    c.step_name = step.into();
-    SagaChoreographyEvent::StepCompleted {
-        context: c,
-        output: b"in".to_vec(),
-        saga_input: b"input".to_vec(),
-        compensation_available: false,
-    }
+    let c = c.clone().with_step_name(step);
+    SagaChoreographyEvent::step_completed(c, b"in".to_vec(), b"input".to_vec(), false)
 }
 
 fn saga_failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
@@ -443,7 +436,8 @@ fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Delivery {
 }
 
 fn recover(journal: &Journal, step: &'static str, ty: &'static str) -> Vec<SagaChoreographyEvent> {
-    collect_startup_recovery_events_for_saga_type(journal, step, ty)
+    let mut support = SagaParticipantSupport::new(journal.clone());
+    recover_participant_startup_for_saga_type(&mut support, step, ty)
         .expect("startup recovery should collect")
 }
 
@@ -471,10 +465,12 @@ fn recording_bus(saga_type: &str, refuse_started: bool) -> (SagaChoreographyBus,
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
     // The subscription lives as long as the process-wide bus clone does.
-    let _ = bus.subscribe_saga_type_fn(saga_type, move |event| {
-        sink.lock().unwrap().push(event.clone());
-        !(refuse_started && matches!(event, SagaChoreographyEvent::StepStarted { .. }))
-    });
+    let _ = bus
+        .subscribe_checked_fn(saga_type, move |event| {
+            sink.lock().unwrap().push(event.clone());
+            !(refuse_started && matches!(event, SagaChoreographyEvent::StepStarted { .. }))
+        })
+        .unwrap();
     (bus, seen)
 }
 
@@ -496,7 +492,7 @@ fn managed_start_is_visible_on_the_bus_while_business_work_runs() {
     let at_work = actor.seen_at_work.as_ref().expect("business work ran");
     assert!(
         at_work.iter().any(|e| matches!(e,
-            SagaChoreographyEvent::StepStarted { context } if context.step_name.as_ref() == "slow")),
+            SagaChoreographyEvent::StepStarted { context } if context.step_name() == "slow")),
         "StepStarted must be on the bus before the effect runs: {at_work:?}"
     );
     // Published exactly once overall, hooks preserved, and ordered before completion.
@@ -715,9 +711,10 @@ fn authoritative_accepted_completion_is_a_single_proof_append() {
     let journal = stores();
     let c = ctx("wf_accf", "accf", 100);
     let mut actor = accepted_actor(&journal, &c);
-    let event = complete_accepted_workflow_step(
+    let event = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        c.saga_type(),
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     )
@@ -752,9 +749,10 @@ fn accepted_completion_append_failure_keeps_typed_bytes_and_quarantines() {
         JournalOp::Append,
         FaultTrigger::EventKind("ParticipantForwardOutcomeRecorded"),
     );
-    let result = complete_accepted_workflow_step(
+    let result = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        c.saga_type(),
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     );
@@ -816,9 +814,10 @@ fn assert_rejected_accepted_step_fails_ordinarily<
     let mut actor = Actor::new(&journal);
     actor.saga.attach_bus(bus.clone());
     deliver(&mut actor, started(&c));
-    let rejection = fail_accepted_workflow_step(
+    let rejection = fail_accepted_step(
         &mut actor,
-        c.saga_id,
+        c.saga_type(),
+        c.saga_id(),
         StepExecutionId::new(execution),
         AcceptedStepFailure {
             failed_at_millis: SagaContext::now_millis(),
@@ -927,8 +926,9 @@ fn real_accepted_watchdog_resolves_potential_undo_metadata_before_terminal_failu
 }
 
 fn resolver_timeout(c: &SagaContext) -> SagaChoreographyEvent {
-    let mut timeout = c.next_step("accf".into());
-    timeout.event_timestamp_millis = c.saga_started_at_millis + 10;
+    let timeout = c
+        .next_step("accf".into())
+        .with_event_timestamp_millis(c.saga_started_at_millis() + 10);
     SagaChoreographyEvent::StepFailed {
         context: timeout,
         participant_id: "accf".into(),
@@ -1007,7 +1007,11 @@ fn old_run_timeout_cannot_resolve_the_successor_run() {
             .accepted_forward_pending,
         "the successor's accepted work must stay pending"
     );
-    assert!(actor.saga.has_accepted_workflow_step(successor.saga_id));
+    assert!(
+        actor
+            .saga
+            .has_accepted_workflow_step_for_type(successor.saga_type(), successor.saga_id())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,17 +1039,13 @@ fn startup_resends_the_proven_undo_acknowledgement_without_a_new_request_or_undo
     let SagaChoreographyEvent::CompensationCompleted { context } = &events[0] else {
         panic!("expected a resent acknowledgement: {events:?}");
     };
-    assert_eq!(context.saga_id, c.saga_id);
-    assert_eq!(context.saga_type.as_ref(), "wf_plain");
-    assert_eq!(context.saga_started_at_millis, 100);
-    assert_eq!(context.step_name.as_ref(), "plain");
-    assert_eq!(
-        context.step_name.as_ref(),
-        original_ack.context().step_name.as_ref()
-    );
+    assert_eq!(context.saga_id(), c.saga_id());
+    assert_eq!(context.saga_type(), "wf_plain");
+    assert_eq!(context.saga_started_at_millis(), 100);
+    assert_eq!(context.step_name(), "plain");
+    assert_eq!(context.step_name(), original_ack.context().step_name());
     let mut restarted = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut restarted.saga, "plain", "wf_plain")
-        .unwrap();
+    recover_participant_startup_for_saga_type(&mut restarted.saga, "plain", "wf_plain").unwrap();
     assert_eq!(restarted.comp_calls, 0, "no physical undo at startup");
     assert_eq!(count_rows(&journal, "CompensationStarted"), 1);
     assert_eq!(count_rows(&journal, "CompensationRequestRecorded"), 1);
@@ -1102,7 +1102,7 @@ fn allof_dependency_observed_before_a_restart_still_completes_the_join() {
 
     // Restart between the two dependencies.
     let mut restarted = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut restarted.saga, "join", "wf_all").unwrap();
+    recover_participant_startup_for_saga_type(&mut restarted.saga, "join", "wf_all").unwrap();
     let out = deliver(&mut restarted, dependency_done(&c, "b"));
     assert_eq!(
         restarted.calls, 1,
@@ -1151,7 +1151,7 @@ fn allof_observation_write_failure_is_visible_and_never_executes() {
     let mut actor = Actor::new(&journal);
     deliver(&mut actor, started(&c));
     journal.fail_once(
-        JournalOp::Append,
+        JournalOp::AppendBatch,
         FaultTrigger::EventKind("ParticipantDependencyCompletedRecorded"),
     );
     let out = deliver(&mut actor, dependency_done(&c, "a"));

@@ -61,19 +61,19 @@ impl SagaParticipant for Accepter {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: "qa".into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        "qa",
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        started_at,
+    )
 }
 
 fn context(id: u64, step: &str) -> SagaContext {
@@ -88,12 +88,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step.into()),
-        output: vec![1],
-        saga_input: vec![9],
-        compensation_available: true,
-    }
+    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], true)
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -118,12 +113,13 @@ fn prepared_bus() -> (SagaChoreographyBus, Seen) {
     bus.subscribe_workflow_step_fn("qa", "b", |_| true).unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn("qa", move |event| {
+    bus.subscribe_checked_fn("qa", move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     for _ in 0..2 {
-        bus.subscribe_saga_type_fn("qa", |_| true);
+        bus.subscribe_checked_fn("qa", |_| true).unwrap();
     }
     (bus, seen)
 }
@@ -179,12 +175,13 @@ fn recovered_deadline_is_held_until_activation_then_delivered_once() {
             .unwrap();
     }
     let (tx, rx) = mpsc::channel();
-    bus.subscribe_saga_type_fn("qa", move |event| {
+    bus.subscribe_checked_fn("qa", move |event| {
         if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
             tx.send(event.clone()).unwrap();
         }
         true
-    });
+    })
+    .unwrap();
     bus.attach_durable_terminal_resolver_for_contract::<BusContract, _>("qa", Arc::clone(&journal))
         .unwrap();
 
@@ -405,10 +402,11 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
     bus.subscribe_workflow_step_fn("qa", "b", |_| true).unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn("qa", move |event| {
+    bus.subscribe_checked_fn("qa", move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     bus.attach_durable_terminal_resolver_for_contract::<BusContract, _>("qa", Arc::clone(&journal))
         .unwrap();
     bus.activate_terminal_resolver_recovery_for_contract::<BusContract>()
@@ -501,7 +499,7 @@ fn actor_forward_failure_after_effect_quarantines_instead_of_failing() {
         p.seen.lock().unwrap()
     );
     no_plain_failure(&p.seen);
-    let outcome = p.bus.take_terminal_outcome(ctx.saga_id);
+    let outcome = p.bus.take_terminal_outcome_for_run(&ctx);
     assert!(
         matches!(outcome, Some(SagaTerminalOutcome::Quarantined { .. })),
         "{outcome:?}"
@@ -531,7 +529,7 @@ fn partially_delivered_compensation_retains_reconciliation_evidence() {
                 participant_id: "a".into(),
                 error_code: None,
                 error_message: "forward failed".into(),
-                at_millis: ctx.saga_started_at_millis,
+                at_millis: ctx.saga_started_at_millis(),
             },
             steps_to_compensate: vec!["a".into()],
         })
@@ -631,13 +629,12 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
             ..
         } = &mut accepted
         {
-            context.event_timestamp_millis = past + 1;
+            *context = context.clone().with_event_timestamp_millis(past + 1);
             *deadline_at_millis = past + 10;
             *hard_deadline_at_millis = past + 20;
         }
         journal.append(accepted).unwrap();
-        let mut later = ctx.clone();
-        later.event_timestamp_millis = past + 100;
+        let later = ctx.clone().with_event_timestamp_millis(past + 100);
         journal
             .append(SagaChoreographyEvent::StepStarted {
                 context: later.next_step("b".into()),
@@ -659,7 +656,7 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
     std::thread::sleep(Duration::from_millis(200));
     for id in [9_301, 9_302] {
         assert_eq!(
-            count(&seen, |event| event.context().saga_id == SagaId::new(id)
+            count(&seen, |event| event.context().saga_id() == SagaId::new(id)
                 && matches!(
                     event,
                     SagaChoreographyEvent::SagaCompleted { .. }
@@ -667,7 +664,7 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
             1
         );
         assert_eq!(
-            count(&seen, |event| event.context().saga_id == SagaId::new(id)
+            count(&seen, |event| event.context().saga_id() == SagaId::new(id)
                 && matches!(
                     event,
                     SagaChoreographyEvent::StepFailed { .. }
@@ -681,7 +678,7 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
         count(
             &seen,
             |event| matches!(event, SagaChoreographyEvent::SagaFailed { context, reason, .. }
-        if context.saga_id == control.saga_id && reason.contains("overall_timeout"))
+        if context.saga_id() == control.saga_id() && reason.contains("overall_timeout"))
         ),
         1
     );

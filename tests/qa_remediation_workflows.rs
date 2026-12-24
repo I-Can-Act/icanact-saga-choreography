@@ -9,7 +9,7 @@ use std::cell::RefCell;
 
 use icanact_saga_choreography::durability::{
     apply_sync_workflow_participant_saga_ingress_with_hooks,
-    collect_startup_recovery_events_for_saga_type,
+    recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::{
     CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
@@ -188,19 +188,19 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(41),
-        saga_type: saga_type.into(),
-        step_name: step.into(),
-        correlation_id: 41,
-        causation_id: 41,
-        trace_id: 41,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(41),
+        saga_type,
+        step,
+        41,
+        41,
+        41,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn started(context: &SagaContext) -> SagaChoreographyEvent {
@@ -366,8 +366,7 @@ fn locally_emitted_quarantine_is_durable_without_bus_loopback() {
         Some(ParticipantTerminalKind::Quarantined)
     );
     journal.disarm();
-    let mut retry = c;
-    retry.trace_id = 999;
+    let retry = c.with_trace_id(999);
     deliver(&mut actor, started(&retry));
     assert_eq!(
         actor.pay_calls, 0,
@@ -381,9 +380,7 @@ fn changed_delivery_trace_cannot_reexecute_a_durable_workflow_step() {
     let mut actor = Actor::new(&journal);
     let c = ctx("wf_pay", "pay", 100);
     deliver(&mut actor, started(&c));
-    let mut retry = c;
-    retry.trace_id = 999;
-    retry.attempt = 1;
+    let retry = c.with_trace_id(999).with_attempt(1);
     let out = deliver(&mut actor, started(&retry));
     assert_eq!(
         actor.pay_calls, 1,
@@ -483,7 +480,7 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
         },
     );
 
-    let entries = journal.read(run.saga_id).unwrap();
+    let entries = journal.read(run.saga_id()).unwrap();
     assert!(
         entries.iter().any(|e| matches!(
             &e.event,
@@ -501,8 +498,9 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
     )));
 
     // Restart does not auto-resolve it and the id cannot be reused by a new run.
+    let mut check_support = SagaParticipantSupport::new(journal.clone());
     assert!(
-        collect_startup_recovery_events_for_saga_type(&journal, "pay", "wf_pay")
+        recover_participant_startup_for_saga_type(&mut check_support, "pay", "wf_pay")
             .unwrap()
             .is_empty()
     );
@@ -513,7 +511,7 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
         reuse.valid.is_empty() && reuse.invalid.is_empty(),
         "refusal must not manufacture uncertainty in the incoming run: {reuse:?}"
     );
-    let after = journal.read(run.saga_id).unwrap();
+    let after = journal.read(run.saga_id()).unwrap();
     assert!(after.len() >= entries.len(), "evidence must never shrink");
     assert!(
         after.iter().any(|entry| matches!(

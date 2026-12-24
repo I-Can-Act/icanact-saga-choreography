@@ -52,8 +52,8 @@ contract!(
     "qa_rc_any",
     SuccessCriteria::AnyOf(set(&["a", "b"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::OnSagaStart)
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::OnSagaStart)
     ]
 );
 contract!(
@@ -64,9 +64,9 @@ contract!(
         required_count: 2
     },
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::OnSagaStart),
-        ("c", WorkflowDependencySpec::OnSagaStart)
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::OnSagaStart),
+        ("c", DependencySpec::OnSagaStart)
     ]
 );
 contract!(
@@ -74,9 +74,9 @@ contract!(
     "qa_rc_trailing",
     SuccessCriteria::AllOf(set(&["b"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::After("a")),
-        ("c", WorkflowDependencySpec::After("b"))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::After("a")),
+        ("c", DependencySpec::After("b"))
     ]
 );
 contract!(
@@ -84,8 +84,8 @@ contract!(
     "qa_rc_owner_one",
     SuccessCriteria::AllOf(set(&["b"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::After("a"))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::After("a"))
     ]
 );
 contract!(
@@ -93,25 +93,25 @@ contract!(
     "qa_rc_owner_two",
     SuccessCriteria::AllOf(set(&["b"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::After("a"))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::After("a"))
     ]
 );
 
 fn context_for(saga_type: &str, id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: saga_type.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        saga_type,
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        started_at,
+    )
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -122,12 +122,12 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step.into()),
-        output: vec![1],
-        saga_input: vec![9],
-        compensation_available: compensable,
-    }
+    SagaChoreographyEvent::step_completed(
+        ctx.next_step(step.into()),
+        vec![1],
+        vec![9],
+        compensable,
+    )
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -166,13 +166,14 @@ fn bus_for<C: SagaWorkflowContract>(
     }
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn(C::saga_type(), move |event| {
+    bus.subscribe_checked_fn(C::saga_type(), move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     // Additional untagged observers supply diagnostics, not role coverage.
     for _ in 0..3 {
-        bus.subscribe_saga_type_fn(C::saga_type(), |_| true);
+        bus.subscribe_checked_fn(C::saga_type(), |_| true).unwrap();
     }
     attach(&bus);
     (bus, seen)
@@ -220,7 +221,7 @@ fn anyof_sibling_after_success_does_not_manufacture_quarantine() {
         // The other member also started on SagaStarted and finishes later.
         let mut sibling = step_completed(&ctx, "b", true);
         if let SagaChoreographyEvent::StepCompleted { context, .. } = &mut sibling {
-            context.trace_id = 99;
+            *context = context.clone().with_trace_id(99);
         }
         bus.publish_strict(sibling).unwrap();
         settle();
@@ -302,39 +303,39 @@ fn exact_confirmed_completion_after_reopen_of_successful_history_stays_successfu
     bus.publish_strict(step_completed(&ctx, "a", true)).unwrap();
     let mut sibling = step_completed(&ctx, "b", true);
     if let SagaChoreographyEvent::StepCompleted { context, .. } = &mut sibling {
-        context.trace_id = 99;
+        *context = context.clone().with_trace_id(99);
     }
     bus.publish_strict(sibling).unwrap();
     settle();
     assert_eq!(count(&seen, is_quarantined), 0);
 }
 
-// ----------------------------------------------- P2-c legacy waiter binding
+// ----------------------------------------------- P2-c run-scoped waiter isolation
 
 type WaiterOutcome = Result<SagaReplyToResult, String>;
 
 enum ProbeMsg {
     Register {
         bus: SagaChoreographyBus,
-        saga_id: SagaId,
+        context: SagaContext,
         reply: SagaReplyToHandle,
     },
 }
 
-fn legacy_waiter(bus: &SagaChoreographyBus, saga_id: SagaId) -> mpsc::Receiver<WaiterOutcome> {
+fn run_waiter(bus: &SagaChoreographyBus, context: &SagaContext) -> mpsc::Receiver<WaiterOutcome> {
     let (probe, handle) = local_sync::mpsc::spawn(8, |msg: ProbeMsg| match msg {
         ProbeMsg::Register {
             bus,
-            saga_id,
+            context,
             reply,
         } => {
-            let _ = bus.register_terminal_reply(saga_id, reply);
+            let _ = bus.register_terminal_reply_for_run(&context, reply);
         }
     });
     let pending = probe
         .ask_delegated(|reply| ProbeMsg::Register {
             bus: bus.clone(),
-            saga_id,
+            context: context.clone(),
             reply,
         })
         .expect("waiter registered");
@@ -348,18 +349,18 @@ fn legacy_waiter(bus: &SagaChoreographyBus, saga_id: SagaId) -> mpsc::Receiver<W
 }
 
 #[test]
-fn legacy_waiter_registered_after_admission_binds_to_the_unique_active_run() {
+fn run_waiter_registered_after_admission_resolves_its_exact_run() {
     let (bus, _seen) = ephemeral::<OwnerOneContract>();
     let ctx = context_for("qa_rc_owner_one", 7_101, "a", SagaContext::now_millis());
     bus.publish_strict(started(&ctx)).unwrap();
     // Registered after the start was admitted (and so after its start time).
     std::thread::sleep(Duration::from_millis(20));
-    let rx = legacy_waiter(&bus, ctx.saga_id);
+    let rx = run_waiter(&bus, &ctx);
     bus.publish_strict(step_completed(&ctx, "a", true)).unwrap();
     bus.publish_strict(step_completed(&ctx, "b", true)).unwrap();
     let reply = rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("late-registered id waiter resolves with the active run's terminal")
+        .expect("late-registered run waiter resolves with its run's terminal")
         .expect("ask completed")
         .expect("terminal reply");
     assert!(matches!(
@@ -369,7 +370,7 @@ fn legacy_waiter_registered_after_admission_binds_to_the_unique_active_run() {
 }
 
 #[test]
-fn legacy_waiter_does_not_choose_between_multiple_active_runs_or_stale_history() {
+fn run_waiters_isolate_concurrent_active_runs_sharing_a_saga_id() {
     let bus = SagaChoreographyBus::new();
     bus.register_workflow_contract_provider::<OwnerOneContract>()
         .unwrap();
@@ -380,7 +381,7 @@ fn legacy_waiter_does_not_choose_between_multiple_active_runs_or_stale_history()
             bus.subscribe_workflow_step_fn(ty, step, |_| true).unwrap();
         }
         for _ in 0..3 {
-            bus.subscribe_saga_type_fn(ty, |_| true);
+            bus.subscribe_checked_fn(ty, |_| true).unwrap();
         }
     }
     bus.attach_terminal_resolver_for_contract::<OwnerOneContract>("qa")
@@ -393,17 +394,36 @@ fn legacy_waiter_does_not_choose_between_multiple_active_runs_or_stale_history()
     bus.publish_strict(started(&one)).unwrap();
     bus.publish_strict(started(&two)).unwrap();
     std::thread::sleep(Duration::from_millis(20));
-    let rx = legacy_waiter(&bus, one.saga_id);
+    let rx_one = run_waiter(&bus, &one);
+    let rx_two = run_waiter(&bus, &two);
     bus.publish_strict(step_completed(&one, "a", true)).unwrap();
     bus.publish_strict(step_completed(&one, "b", true)).unwrap();
     assert!(
-        rx.recv_timeout(Duration::from_millis(500)).is_err(),
-        "ownership of the bare id is ambiguous across saga types"
+        rx_one
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .is_ok(),
+        "run one waiter resolves with run one's terminal"
+    );
+    assert!(
+        rx_two.recv_timeout(Duration::from_millis(500)).is_err(),
+        "run two waiter must not resolve from run one sharing the same SagaId"
+    );
+    bus.publish_strict(step_completed(&two, "a", true)).unwrap();
+    bus.publish_strict(step_completed(&two, "b", true)).unwrap();
+    assert!(
+        rx_two
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .is_ok(),
+        "run two waiter resolves with run two's terminal"
     );
 }
 
 #[test]
-fn legacy_waiter_ignores_stale_terminal_history() {
+fn run_waiter_ignores_stale_terminal_history() {
     let (bus, _seen) = ephemeral::<OwnerOneContract>();
     let base = SagaContext::now_millis();
     let old = context_for("qa_rc_owner_one", 7_103, "a", base);
@@ -415,14 +435,14 @@ fn legacy_waiter_ignores_stale_terminal_history() {
         Some(SagaTerminalOutcome::Completed { .. })
     )));
     std::thread::sleep(Duration::from_millis(20));
-    let rx = legacy_waiter(&bus, old.saga_id);
+    let later = context_for("qa_rc_owner_one", 7_103, "a", base + 60_000);
+    let rx = run_waiter(&bus, &later);
     // A replay of the old terminal is stale history, not the waiter's run.
-    let _ = bus.publish(SagaChoreographyEvent::SagaCompleted {
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
         context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
     });
     assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
-    // A genuinely later run does resolve it.
-    let later = context_for("qa_rc_owner_one", 7_103, "a", base + 60_000);
+    // The waiter's own run does resolve it.
     bus.publish_strict(started(&later)).unwrap();
     bus.publish_strict(step_completed(&later, "a", true))
         .unwrap();
@@ -481,7 +501,7 @@ mod lmdb {
         bus.publish_strict(step_completed(&ctx, "a", true)).unwrap();
         let mut sibling = step_completed(&ctx, "b", true);
         if let SagaChoreographyEvent::StepCompleted { context, .. } = &mut sibling {
-            context.trace_id = 99;
+            *context = context.clone().with_trace_id(99);
         }
         bus.publish_strict(sibling).unwrap();
         settle();
@@ -537,9 +557,9 @@ contract!(
     "qa_rc_boolean",
     SuccessCriteria::AllOf(set(&["finish"])),
     [
-        ("a", WorkflowDependencySpec::OnSagaStart),
-        ("b", WorkflowDependencySpec::OnSagaStart),
-        ("finish", WorkflowDependencySpec::AnyOf(&["a", "b"]))
+        ("a", DependencySpec::OnSagaStart),
+        ("b", DependencySpec::OnSagaStart),
+        ("finish", DependencySpec::AnyOf(&["a", "b"]))
     ]
 );
 
@@ -556,7 +576,8 @@ fn anyof_dependency_completes_with_one_live_branch_and_a_dead_observer() {
                 .unwrap();
         }
         // Untagged observer failures are diagnostics, never workflow obligations.
-        bus.subscribe_saga_type_fn(BooleanBranchContract::saga_type(), |_| false);
+        bus.subscribe_checked_fn(BooleanBranchContract::saga_type(), |_| false)
+            .unwrap();
         let ctx = context_for(
             BooleanBranchContract::saga_type(),
             9_001,
@@ -585,7 +606,8 @@ fn anyof_dependency_without_a_live_branch_cannot_be_masked_by_observers() {
     bus.subscribe_workflow_step_fn(BooleanBranchContract::saga_type(), "finish", |_| true)
         .unwrap();
     for _ in 0..8 {
-        bus.subscribe_saga_type_fn(BooleanBranchContract::saga_type(), |_| true);
+        bus.subscribe_checked_fn(BooleanBranchContract::saga_type(), |_| true)
+            .unwrap();
     }
     let ctx = context_for(
         BooleanBranchContract::saga_type(),

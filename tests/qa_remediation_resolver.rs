@@ -37,19 +37,19 @@ fn any_of(steps: &[&str]) -> SuccessCriteria {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: "qa".into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: SagaContext::now_millis(),
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        "qa",
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        SagaContext::now_millis(),
+    )
 }
 
 fn context(id: u64, step: &str) -> SagaContext {
@@ -64,12 +64,12 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step.into()),
-        output: vec![1],
-        saga_input: vec![9],
-        compensation_available: compensable,
-    }
+    SagaChoreographyEvent::step_completed(
+        ctx.next_step(step.into()),
+        vec![1],
+        vec![9],
+        compensable,
+    )
 }
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {

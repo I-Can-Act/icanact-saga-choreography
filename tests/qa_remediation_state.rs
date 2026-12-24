@@ -47,19 +47,19 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(9),
-        saga_type: saga_type.into(),
-        step_name: "step".into(),
-        correlation_id: 9,
-        causation_id: 9,
-        trace_id: 9,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(9),
+        saga_type,
+        "step",
+        9,
+        9,
+        9,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn terminal_run_stays_fenced_after_reconstruction_and_cache_eviction() {
     ));
 
     // Evidence is retained, not pruned.
-    let entries = journal.read(run.saga_id).unwrap();
+    let entries = journal.read(run.saga_id()).unwrap();
     assert!(entries.iter().any(|e| matches!(
         e.event,
         ParticipantEvent::ParticipantTerminalRecorded {
@@ -219,7 +219,7 @@ fn a_new_run_cannot_replace_an_unresolved_run() {
             .unwrap()
             .is_admitted()
     );
-    assert_eq!(journal.read(active.saga_id).unwrap().len(), 1);
+    assert_eq!(journal.read(active.saga_id()).unwrap().len(), 1);
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn admission_and_terminal_retention_fail_closed_on_journal_errors() {
     );
     assert!(actor.admit_participant_event_strict(&run).is_err());
     assert!(
-        journal.read(run.saga_id).unwrap().is_empty(),
+        journal.read(run.saga_id()).unwrap().is_empty(),
         "failed run write leaves no record"
     );
 
@@ -276,7 +276,7 @@ fn admission_and_terminal_retention_fail_closed_on_journal_errors() {
             .is_err()
     );
     assert!(
-        !actor.is_terminal_saga_latched(run.saga_id),
+        !actor.is_terminal_saga_latched_for_type(run.saga_type(), run.saga_id()),
         "no in-memory terminal latch without a durable tombstone"
     );
     assert!(
@@ -421,7 +421,7 @@ fn legacy_execution_history_without_identity_requires_reconciliation() {
     let run = ctx("order", 100);
     journal
         .append(
-            run.saga_id,
+            run.saga_id(),
             ParticipantEvent::StepTriggered {
                 triggering_event: "saga_started".into(),
                 triggered_at_millis: 1,
@@ -436,7 +436,7 @@ fn legacy_execution_history_without_identity_requires_reconciliation() {
             .is_admitted(),
         "unidentified legacy execution evidence must not permit another effect"
     );
-    assert_eq!(journal.read(run.saga_id).unwrap().len(), 1);
+    assert_eq!(journal.read(run.saga_id()).unwrap().len(), 1);
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn terminal_tombstone_is_terminal_for_startup_recovery() {
     actor
         .retain_terminal_saga_strict(&run, ParticipantTerminalKind::Completed, "done")
         .unwrap();
-    let entries = journal.read(run.saga_id).unwrap();
+    let entries = journal.read(run.saga_id()).unwrap();
     let decision = classify_recovery(&entries, u64::MAX / 2);
     assert!(matches!(decision, RecoveryDecision::TerminalNoAction));
 }
