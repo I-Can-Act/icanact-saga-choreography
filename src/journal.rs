@@ -1763,7 +1763,10 @@ pub mod lmdb {
             if self.has_legacy_untyped.load(Ordering::Acquire) {
                 return Ok(true);
             }
-            if self.db.meta.get(txn, &self.legacy_flag).map_err(storage)? == Some("1") {
+            if matches!(
+                self.db.meta.get(txn, &self.legacy_flag).map_err(storage)?,
+                Some(v) if v != "0"
+            ) {
                 self.has_legacy_untyped.store(true, Ordering::Release);
                 return Ok(true);
             }

@@ -140,13 +140,13 @@ sequenceDiagram
 
 - Journal records participant-local events in append order (`ParticipantEvent`).
 - Dedupe store prevents duplicate processing for the same saga event.
-- For incoming events the framework builds an event key of
-  `trace_id:saga_started_at_millis:event_type:step_name`, with `failed_step` appended
-  for compensation requests, and stores it in run-scoped `ParticipantStore` dedupe keys
-  (`run\u{1f}<saga_started_at_millis>\u{1f}<saga_type>\u{1f}<event key>`), so a later run
-  of the same saga ID never collides with an earlier run's markers. In LMDB v4, short
-  markers are stored hex-encoded within LMDB's 511-byte key limit, while longer markers
-  (up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) use a disjoint `"h:"` + SHA-256 base64url suffix.
+- Dedupe markers are plain logical keys (such as `"forward"` and panic-quarantine replay
+  markers, up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) stored inside run-scoped
+  `ParticipantStore` namespaces (`{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
+  in LMDB v4, `(saga_id, saga_type, saga_started_at_millis)` in memory), so a later run of
+  the same saga ID never collides with an earlier run's markers. In LMDB v4, short markers
+  are stored hex-encoded within LMDB's 511-byte key limit, while longer markers use a
+  disjoint `"h:"` + SHA-256 base64url suffix.
 - Shared LMDB schema **4** uses `{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
   participant keys and supports multiple per-workflow
   `LmdbTerminalResolverJournal::open_for_saga_type` handles (`rt:{hex(saga_type)}:`) in

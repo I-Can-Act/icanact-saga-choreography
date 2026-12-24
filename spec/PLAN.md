@@ -188,10 +188,12 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   renumbered (current appended range includes run identity, terminal tombstones,
   reconciliation evidence, forward-outcome proof, and dependency observations).
   Readers must be upgraded before writers emit newer records.
-- Dedupe markers are run-scoped (`(saga_started_at_millis, saga_type)` prefixed to
-  the event key) and retained as replay fences. In LMDB v4, short markers stay
-  hex-encoded within LMDB's 511-byte key limit, while longer markers (up to
-  `MAX_DEDUPE_KEY_BYTES` = 4 KiB) use a disjoint `"h:"` + SHA-256 base64url suffix.
+- Dedupe markers are plain logical keys (such as `"forward"` and panic-quarantine replay
+  markers, up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) stored inside run-scoped
+  `ParticipantStore` namespaces (`{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
+  in LMDB v4, `(saga_id, saga_type, saga_started_at_millis)` in memory) and retained as
+  replay fences. In LMDB v4, short markers stay hex-encoded within LMDB's 511-byte key
+  limit, while longer markers use a disjoint `"h:"` + SHA-256 base64url suffix.
   `prune_saga_strict` is a destructive administrative primitive, never routine cleanup.
 - The resolver journal (`TerminalResolverJournal`) retains saga-wide history;
   participant and resolver LMDB stores share schema 4 (with OS page-size map validation,

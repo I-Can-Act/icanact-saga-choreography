@@ -37,16 +37,19 @@ impl Default for LmdbOpenOptions {
 }
 
 impl LmdbOpenOptions {
+    #[must_use]
     pub fn with_map_size_bytes(mut self, map_size_bytes: usize) -> Self {
         self.map_size_bytes = map_size_bytes;
         self
     }
 
+    #[must_use]
     pub fn with_max_readers(mut self, max_readers: u32) -> Self {
         self.max_readers = Some(max_readers);
         self
     }
 
+    #[must_use]
     pub fn with_maintenance(mut self, maintenance: LmdbMaintenanceConfig) -> Self {
         self.maintenance = Some(maintenance);
         self
@@ -1034,7 +1037,30 @@ impl std::fmt::Debug for IndexedStore {
     }
 }
 impl IndexedStore {
-    pub fn open(mut owner: LmdbEnvOwner, kind: &str, namespace: String) -> Result<Self, String> {
+    pub fn open(owner: LmdbEnvOwner, kind: &str, namespace: String) -> Result<Self, String> {
+        Self::open_inner(
+            owner,
+            kind,
+            namespace,
+            None::<fn(&heed::RwTxn<'_>, &SchemaTables) -> Result<(), String>>,
+        )
+    }
+
+    pub fn open_with_check(
+        owner: LmdbEnvOwner,
+        kind: &str,
+        namespace: String,
+        check: impl FnOnce(&heed::RwTxn<'_>, &SchemaTables) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::open_inner(owner, kind, namespace, Some(check))
+    }
+
+    fn open_inner(
+        mut owner: LmdbEnvOwner,
+        kind: &str,
+        namespace: String,
+        check: Option<impl FnOnce(&heed::RwTxn<'_>, &SchemaTables) -> Result<(), String>>,
+    ) -> Result<Self, String> {
         let tables = owner.ensure_schema_tables()?;
         let env = owner.env();
         let counter = format!("{kind}:{namespace}next_sequence");
@@ -1053,7 +1079,9 @@ impl IndexedStore {
         };
         let meta = tables.meta;
         let dedupe = tables.participant_dedupe;
-        let fast = {
+        let fast = if check.is_some() {
+            None
+        } else {
             let rtxn = env.read_txn().map_err(|e| e.to_string())?;
             let ready = if meta
                 .get(&rtxn, &counter)
@@ -1075,6 +1103,9 @@ impl IndexedStore {
             Some(high_water) => high_water,
             None => {
                 let mut txn = env.write_txn().map_err(|e| e.to_string())?;
+                if let Some(check) = check {
+                    check(&txn, &tables)?;
+                }
                 if meta
                     .get(&txn, &counter)
                     .map_err(|e| e.to_string())?
