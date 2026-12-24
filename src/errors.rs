@@ -218,6 +218,9 @@ pub enum AcceptedStepError {
         execution_id: StepExecutionId,
         /// Underlying durability error message.
         error: Box<str>,
+        /// Underlying participant journal error when caused by a storage failure.
+        #[source]
+        source: Option<crate::storage::JournalError>,
     },
     /// State committed durably, but publishing the corresponding choreography event failed.
     #[error(

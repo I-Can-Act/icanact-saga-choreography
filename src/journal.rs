@@ -45,7 +45,7 @@ pub struct JournalEntry {
 
 /// Errors that can occur during journal operations.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum JournalError {
     /// A storage-layer error occurred.
     ///

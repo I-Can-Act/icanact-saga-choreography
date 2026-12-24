@@ -31,6 +31,32 @@ fn accepted_durability_error(
         saga_id,
         execution_id,
         error,
+        source: None,
+    }
+}
+
+fn accepted_journal_error(
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+    source: crate::JournalError,
+) -> AcceptedStepError {
+    AcceptedStepError::Durability {
+        saga_id,
+        execution_id,
+        error: source.to_string().into_boxed_str(),
+        source: Some(source),
+    }
+}
+
+fn accepted_store_error(
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+    source: impl Into<SagaStateStoreError>,
+) -> AcceptedStepError {
+    match source.into() {
+        SagaStateStoreError::Journal(journal) => {
+            accepted_journal_error(saga_id, execution_id, journal)
+        }
     }
 }
 
@@ -447,13 +473,7 @@ fn read_and_check_accepted_run<A: SagaStateExt>(
     let entries = actor
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
-        .map_err(|source| {
-            accepted_durability_error(
-                context.saga_id,
-                execution_id.clone(),
-                format!("{source:?}").into(),
-            )
-        })?;
+        .map_err(|source| accepted_journal_error(context.saga_id, execution_id.clone(), source))?;
     let analysis = analyze_entries(&entries, Some(context));
     check(&analysis)?;
     Ok(entries)
@@ -658,11 +678,7 @@ where
     );
     if let Err(source) = record_accepted_step_batch(actor, &accepted_step, true, !has_run_record) {
         quarantine_accepted_metadata_failure(actor, &accepted_step, &source);
-        return Err(accepted_durability_error(
-            saga_id,
-            execution_id,
-            format!("{source:?}").into(),
-        ));
+        return Err(accepted_store_error(saga_id, execution_id, source));
     }
 
     let support = actor.saga_support_mut();
@@ -686,11 +702,11 @@ where
     let durability =
         |error: String| accepted_durability_error(saga_id, execution_id.clone(), error.into());
     crate::state_ext::check_high_water_healthy(actor)
-        .map_err(|source| durability(format!("{source:?}")))?;
+        .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
     let entries = actor
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
-        .map_err(|source| durability(format!("{source:?}")))?;
+        .map_err(|source| accepted_journal_error(saga_id, execution_id.clone(), source))?;
     let analysis = analyze_entries(&entries, Some(context));
     match analysis.inspect_admission(context) {
         ParticipantAdmission::Admitted => {}
@@ -759,11 +775,7 @@ where
     );
     if let Err(source) = record_accepted_step_batch(actor, &accepted_step, false, false) {
         quarantine_accepted_metadata_failure(actor, &accepted_step, &source);
-        return Err(accepted_durability_error(
-            saga_id,
-            execution_id,
-            format!("{source:?}").into(),
-        ));
+        return Err(accepted_store_error(saga_id, execution_id, source));
     }
     let event = step_accepted_event(&accepted_step, accepted_step.context.clone(), true);
     actor
@@ -805,9 +817,7 @@ where
     let entries = actor
         .saga_store()
         .read_for_saga_type(saga_type, saga_id)
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
+        .map_err(|source| accepted_journal_error(saga_id, execution_id.clone(), source))?;
     let analysis = analyze_entries(&entries, Some(&accepted.context));
     if let Some((kind, _)) = analysis.terminal_of(&accepted.context) {
         let err = AcceptedStepError::AlreadyTerminal {
@@ -886,11 +896,7 @@ where
             Some(&entries),
             Some(&analysis),
         );
-        return Err(accepted_durability_error(
-            saga_id,
-            execution_id,
-            format!("{source:?}").into(),
-        ));
+        return Err(accepted_store_error(saga_id, execution_id, source));
     }
     let support = actor.saga_support_mut();
     let _ = support.clear_accepted_step(saga_type, saga_id);
@@ -955,9 +961,8 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         &'a SagaContext,
     )>,
 ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
-    let durability = |source: SagaStateStoreError| {
-        accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-    };
+    let durability =
+        |source: SagaStateStoreError| accepted_store_error(saga_id, execution_id.clone(), source);
     let fetched_entries;
     let entries: &[JournalEntry] = if let Some((loaded, _, _)) = preloaded {
         loaded
@@ -1062,9 +1067,7 @@ fn record_accepted_step_failure<A: SagaStateExt>(
                 failed_at_millis,
             },
         )
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
+        .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
     let support = actor.saga_support_mut();
     if !requires_compensation {
         let _ = support.clear_accepted_step(saga_type, saga_id);
@@ -1195,9 +1198,7 @@ where
                 hard_deadline_at_millis,
             },
         )
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
+        .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
     let event = compensation_accepted_event(&accepted, accepted_context);
     actor
         .saga_support_mut()
@@ -1418,9 +1419,7 @@ where
                 completed_at_millis: completion.completed_at_millis,
             },
         )
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
+        .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
     let support = actor.saga_support_mut();
     let _ = support.clear_accepted_compensation(saga_type, saga_id);
     let run = support.ensure_run_state(saga_type, saga_id);
@@ -1467,13 +1466,7 @@ where
                     log_event_prefix: "accepted_compensation_quarantine",
                 },
             )
-            .map_err(|source| {
-                accepted_durability_error(
-                    saga_id,
-                    execution_id.clone(),
-                    format!("{source:?}").into(),
-                )
-            })?;
+            .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
         let mut context = accepted.context;
         context.event_timestamp_millis = failure.failed_at_millis;
         let step = context.step_name.clone();
@@ -1493,9 +1486,7 @@ where
                 failed_at_millis: failure.failed_at_millis,
             },
         )
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
+        .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
     let support = actor.saga_support_mut();
     let _ = support.clear_accepted_compensation(saga_type, saga_id);
     let run = support.ensure_run_state(saga_type, saga_id);
@@ -1739,9 +1730,8 @@ fn persist_deadline_renewal<A: SagaStateExt>(
     renewed_at_millis: u64,
 ) -> Result<(), AcceptedStepError> {
     let saga_id = context.saga_id;
-    let durability = |source: SagaStateStoreError| {
-        accepted_durability_error(saga_id, execution_id.clone(), source.to_string().into())
-    };
+    let durability =
+        |source: SagaStateStoreError| accepted_store_error(saga_id, execution_id.clone(), source);
     read_and_check_accepted_run(actor, context, execution_id, |analysis| {
         ensure_run_open_for_accepted(context, execution_id, analysis)?;
         if is_compensation {
@@ -2011,13 +2001,7 @@ where
                         log_event_prefix: "accepted_step_timeout_quarantine",
                     },
                 )
-                .map_err(|source| {
-                    accepted_durability_error(
-                        saga_id,
-                        execution_id.clone(),
-                        format!("{source:?}").into(),
-                    )
-                })?;
+                .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
             let step = accepted.context.step_name.clone();
             let mut context = accepted.context;
             context.event_timestamp_millis = timed_out_at_millis;

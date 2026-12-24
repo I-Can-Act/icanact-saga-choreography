@@ -18,7 +18,7 @@ use crate::{
 
 /// Error returned by strict participant state store operations.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaStateStoreError {
     /// Underlying participant journal storage error.
     #[error("journal store: {0}")]
