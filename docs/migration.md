@@ -53,16 +53,18 @@ operation.
    across, runs; ambiguous callback identity requires application reconciliation.
 7. **Admission and replies are run-scoped.** Starts are reserved before fanout; durable
    starts are journaled strictly. A refused start must not poison the existing owner.
-   Prefer `register_terminal_reply_for_run`, `complete_terminal_reply_for_run`,
-   `reject_terminal_reply_for_run`, `take_terminal_reply_for_run` and
-   `take_terminal_outcome_for_run`. Preserve type/ID/start in the context. Saga-ID-only
-   compatibility lookups follow the newest admitted run, not arbitrary old outcomes.
+   Use `register_terminal_reply_for_run`, `cancel_terminal_reply_for_run`,
+   `take_terminal_reply_for_run`, and `take_terminal_outcome_for_run` with the full
+   `SagaContext` (preserving type, ID, and start). Internal reply completion/rejection
+   (`complete_terminal_reply_for_run` / `reject_terminal_reply_for_run`) is `pub(crate)`
+   and driven only by the resolver and bus admission paths. Legacy ID-only waiter APIs
+   were removed in v0.2 (see the Adversarial QA v2 section below).
 8. **Pruning is destructive.** Permanent fences and unresolved evidence are not routine
    cleanup targets. Resolver compaction preserves fences and all quarantined/unresolved
    history. `prune_saga_strict` and backend pruning remove replay protection.
 
-9. **The shared LMDB schema is 3 and there is no automatic upgrade.** Participant and
-   resolver stores share one environment. Opening a schema 1 or 2 store, an unversioned
+9. **The shared LMDB schema is 4 and there is no automatic upgrade.** Participant and
+   resolver stores share one environment. Opening a schema 1, 2, or 3 store, an unversioned
    store, or the old split `journal`/`dedupe` layout fails without modifying it. Drain
    in-flight sagas and start with a new path; keep the old store for reconciliation.
 10. **Admission lookups and capacity are explicit.** A custom
@@ -110,8 +112,9 @@ operation.
 16. **Unused and duplicate APIs were removed.** Replace each as follows:
     - `record_event`, `check_dedupe`, `prune_saga`: use the `_strict` versions, which
       return storage errors instead of only logging them.
-    - `complete_terminal_reply`, `reject_terminal_reply`, `take_terminal_reply`: use the
-      `_for_run` versions.
+    - `complete_terminal_reply`, `reject_terminal_reply`, `take_terminal_reply`: replaced
+      by internal `pub(crate)` `*_for_run` completion/rejection and public
+      `take_terminal_reply_for_run` / `take_terminal_outcome_for_run`.
     - `bind_sync_workflow_participant_{channel,channel_lazy,tell}`: use the same name with
       `_strict`; the behavior is identical.
     - `SagaChoreographyEvent::step_failed_for_actor_id`: use `step_failed_for_participant`.
@@ -160,6 +163,76 @@ operation.
    `HasAsyncSagaWorkflowParticipants`, `bind_async_workflow_participant_*_strict`,
    `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
    `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.
+
+## 0.2.0 adversarial QA v2 cleanup
+
+The follow-up QA v2 pass tightens encapsulation, removes legacy/unscoped/panicking APIs,
+and aligns storage, resolver, and ingress semantics:
+
+1. **Removed legacy APIs:**
+   - ID-only waiter APIs: `register_terminal_reply`, `cancel_terminal_reply`,
+     `take_terminal_outcome` (use `*_for_run` with full `SagaContext`).
+   - Process-global bus: `global_saga_choreography_bus` (pass an explicit
+     `SagaChoreographyBus`).
+   - Panicking topic subscriptions: `subscribe_fn`, `subscribe_saga_type_fn` (use
+     `subscribe_checked_fn`, `subscribe_workflow_step_fn`, or
+     `subscribe_workflow_step_with_contract_fn`).
+   - Legacy workflow/contract helpers: `WorkflowDependencySpec`, unchecked
+     `workflow_saga_types` / `async_workflow_saga_types` (use `checked_workflow_saga_types` /
+     `checked_async_workflow_saga_types`).
+   - Ad-hoc `.contains(&str)` matching on typed errors (match enum variants directly).
+   - Unscoped `SagaParticipantSupport` / `SagaStateExt` / `durability` accepted-step and
+     accepted-compensation helpers (use `(saga_type, saga_id)`-scoped functions:
+     `complete_accepted_step[_and_publish]`, `fail_accepted_step[_and_publish]`,
+     `record_accepted_step_progress[_and_publish]`, `poll_accepted_step_timeouts`,
+     `complete_accepted_*_compensation[_and_publish]`,
+     `fail_accepted_compensation[_and_publish]`,
+     `record_accepted_compensation_progress[_and_publish]`,
+     `poll_accepted_compensation_timeouts`).
+   - Legacy LMDB helper aliases: `default_runtime_dir`, `SagaLmdbBackedActor`,
+     `open_saga_lmdb_actor`.
+   - Split startup recovery: `collect_startup_recovery_events*` and
+     `recover_accepted_workflow_steps_for_saga_type` (replaced by atomic single-pass
+     `recover_participant_startup_for_saga_type`, `recover_participants_startup`, and
+     `recover_and_publish_participant_startup`).
+2. **Primary vs best-effort publishing:** `SagaChoreographyBus::publish` was renamed to
+   `publish_best_effort`; use `publish_strict` for production paths.
+3. **`SagaContext` encapsulation:** struct fields are now `pub(crate)`; read via getters
+   and construct/derive via `SagaContext::new_root`, `SagaContext::from_parts`,
+   `next_step`, and `with_*` builders.
+4. **Irreversible declared effects & `#[non_exhaustive]` events:**
+   `SagaChoreographyEvent` is now `#[non_exhaustive]` (also `StepAccepted` and
+   `CompensationAccepted`), and `StepCompleted` gained `has_declared_effect: bool`
+   (construct with `SagaChoreographyEvent::step_completed` or
+   `step_completed_with_effect`). The resolver tracks irreversible effects directly,
+   undoes compensable peers first, and emits `SagaQuarantined` instead of `SagaFailed`.
+5. **Typed configuration & open options:**
+   - `SagaBusConfig` (`SagaBusConfig::from_env()`, `SagaChoreographyBus::with_config`)
+     replaces process-global `OnceLock` bus env reads.
+   - `LmdbOpenOptions` and `LmdbMaintenanceConfig` configure `open_with_options` /
+     `open_for_saga_type_with_options`, validating map size against OS page size,
+     enforcing `max_readers >= 8`, running `clear_stale_readers()` on open, and
+     refusing `"r:"` vs `"rt:"` split-brain opens.
+   - `dedupe_key` keeps short markers hex-encoded and hashes longer markers (up to
+     `MAX_DEDUPE_KEY_BYTES` = 4 KiB) with `"h:"` + SHA-256 base64url.
+6. **Binding & ingress hardening:**
+   - Added `ChannelMode::{Eager, Lazy}`, `spawn_and_bind_sync_participant_channel`,
+     `spawn_and_bind_async_participant_channel`, and
+     `spawn_and_bind_*_workflow_channel_with_opts`.
+   - Binding validates participant `depends_on()` strictly against
+     `SagaWorkflowContract` in either registration order (contract-first or bind-first).
+   - Start gating uses `workflow_satisfiable` rather than requiring every unused
+     branch step when `AnyOf`/`Quorum` criteria are satisfied.
+   - The 4-argument managed ingress helpers fail closed when no bus is attached
+     (quarantining non-terminal ingress locally without executing business logic).
+7. **Contract macro cleanup:** `define_saga_workflow_contract!` now accepts bare
+   `on_start` and bare `any` alongside `on_start ()` and `any ()`.
+8. **Async workflow compensation & timeout polling:** added
+   `complete_accepted_async_workflow_compensation[_and_publish]`,
+   `complete_accepted_async_participant_compensation_and_publish`,
+   `complete_accepted_participant_compensation_and_publish`,
+   `complete_accepted_workflow_compensation_and_publish`, and
+   `poll_accepted_compensation_timeouts`.
 
 ## Drain before upgrading from baseline
 

@@ -19,12 +19,13 @@ To make an actor saga-capable:
 1. embed `SagaParticipantSupport<Store>` in the actor
 2. implement `HasSagaParticipantSupport`
 3. implement `SagaParticipant`
-4. route incoming `SagaChoreographyEvent` messages through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)`
+4. route incoming `SagaChoreographyEvent` messages through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)` (or the `*_workflow_participant_saga_ingress` variants)
 5. attach the bus to the embedded support (`saga.attach_bus(bus.clone())`, or
    `SagaParticipantSupportExt::attach_saga_bus`) before the actor can receive saga
-   events. The ingress helpers republish emitted events through the attached bus;
-   with no bus attached, emitted events reach only the emit hooks and are not
-   published. `SagaTestWorld::spawn_*` attaches the world bus for tests; the
+   events. The 4-argument managed ingress helpers **fail closed** (quarantining non-terminal
+   ingress locally without executing business logic) when no bus is attached; the
+   5-argument `*_with_hooks` variants support detached observer/hook mode.
+   `SagaTestWorld::spawn_*` and `spawn_and_bind_*` attach the bus automatically; the
    `bind_*` subscription helpers cannot do it for a running actor.
 
 To make a workflow startup-safe (required for non-test runtime):
@@ -228,7 +229,7 @@ For runtime publishing paths, prefer `publish_strict(...)` so partial delivery i
 - `StepOutput::Completed` is proven by one strict journal append; `CompletedWithEffect`
   persists result/compensation, calls `dispatch_effect`, then records proof after durable handoff.
   A declared effect with no undo is irreversible: later failure needs reconciliation.
-- `fail_accepted_workflow_step(..., requires_compensation=false)` and `FailStep(false)` assert a
+- `fail_accepted_step(..., requires_compensation=false)` (or `fail_accepted_step_and_publish`) and `FailStep(false)` assert a
   safe/no-undo remote contract, not physical cancellation. Use compensation or
   `QuarantineSaga` when late remote effects are possible. During rollback, only an
   unrequested potential queue obligation is removed. An already-owned request for exact-run
@@ -249,11 +250,11 @@ For runtime publishing paths, prefer `publish_strict(...)` so partial delivery i
 
 Saga choreography is async by nature. A sync actor or async actor can participate in the same workflow because the bus carries choreography events, not runtime-specific calls.
 
-Participants whose `execute_step(...)` dispatches external work should return `StepOutput::Accepted { execution_id, policy, compensation_data }`. The normal ingress helper durably records acceptance and publishes `StepAccepted`; the participant then resolves later with `complete_accepted_workflow_step(...)` or `fail_accepted_workflow_step(...)`. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path.
+Participants whose `execute_step(...)` dispatches external work should return `StepOutput::Accepted { execution_id, policy, compensation_data }`. The normal ingress helper durably records acceptance and publishes `StepAccepted`; the participant then resolves later with the `(saga_type, saga_id)`-scoped `complete_accepted_step(...)` / `complete_accepted_step_and_publish(...)` or `fail_accepted_step(...)` / `fail_accepted_step_and_publish(...)`. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path.
 
-Accepted steps carry an `AcceptedStepPolicy`: resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `record_accepted_workflow_step_progress(...)` on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. On restart, persisted accepted-step metadata is recovered and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
+Accepted steps carry an `AcceptedStepPolicy`: resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `record_accepted_step_progress(...)` (or use `record_accepted_step_progress_and_publish(...)`) on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. Poll local expiries with `poll_accepted_step_timeouts(...)` and `poll_accepted_compensation_timeouts(...)`. On restart, persisted accepted-step metadata is recovered atomically by `recover_participant_startup_for_saga_type` / `recover_participants_startup` / `recover_and_publish_participant_startup`, and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
 
-When compensation dispatch is also asynchronous, return `CompensationOutput::Accepted { execution_id, policy }` from `compensate_step(...)`. Resolve workflow-scoped actors with `complete_accepted_workflow_compensation(...)`, sync participants with `complete_accepted_participant_compensation(...)`, or async participants with `complete_accepted_async_participant_compensation(...)`; use `fail_accepted_workflow_compensation(...)` for failure. The completion helpers invoke the matching participant completion hook after durable resolution. Accepted compensation is durable across participant restart. Its idle or hard timeout quarantines the saga because an unresolved external release is ambiguous; the resolver never reports rollback complete before authoritative confirmation.
+When compensation dispatch is also asynchronous, return `CompensationOutput::Accepted { execution_id, policy }` from `compensate_step(...)`. Resolve actors with the `(saga_type, saga_id)`-scoped helpers (each also has an `*_and_publish` variant): `complete_accepted_workflow_compensation(...)`, `complete_accepted_async_workflow_compensation(...)`, `complete_accepted_participant_compensation(...)`, or `complete_accepted_async_participant_compensation(...)`; use `record_accepted_compensation_progress[_and_publish](...)` for heartbeats and `fail_accepted_compensation[_and_publish](...)` for failure. The completion helpers invoke the matching participant completion hook after durable resolution. Accepted compensation is durable across participant restart. Its idle or hard timeout quarantines the saga because an unresolved external release is ambiguous; the resolver never reports rollback complete before authoritative confirmation.
 
 In tests, use `SagaTestWorld::accept_step(...)` with the original saga input and compensation data, `record_accepted_step_progress(...)`, `wait_for_step_accepted(saga_id, step_name, ...)`, `complete_accepted_step(...)`, `fail_accepted_step(...)`, and the accepted-compensation completion/failure helpers instead of hand-building lifecycle events.
 
@@ -275,7 +276,7 @@ fn on_saga_event(
 }
 ```
 
-For async participants, use `apply_async_participant_saga_ingress(...)` (or `apply_async_workflow_participant_saga_ingress(...)` for `AsyncSagaWorkflowParticipant` actors) with the same hook shape.
+For async participants, use `apply_async_participant_saga_ingress(...)` (or `apply_async_workflow_participant_saga_ingress(...)` for `AsyncSagaWorkflowParticipant` actors) with the same hook shape. All 4-argument ingress helpers fail closed when no bus is attached; use `*_with_hooks` only when intentionally running detached with custom emit/invalid hooks. For `CompletedWithEffect`, implement `dispatch_effect` on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or `AsyncSagaWorkflowParticipant`.
 
 ## E2E Test Example
 

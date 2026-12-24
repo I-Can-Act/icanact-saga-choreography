@@ -24,28 +24,40 @@ exactly-once external execution.
 ```
 src/
 ├── lib.rs                 # crate docs and public re-exports
-├── context.rs             # SagaId, SagaContext, PeerId, StepId
-├── events.rs              # SagaChoreographyEvent, ParticipantEvent (archived)
+├── context.rs             # SagaId, SagaContext (encapsulated), PeerId
+├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), ParticipantEvent (archived)
 ├── errors.rs              # StepOutput, StepError, Compensation*, effect dispatch
 ├── state.rs               # typestate participant states and transitions
 ├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
-├── state_ext.rs           # SagaStateExt blanket protocol (strict admission/replay)
+├── state_ext.rs           # SagaStateExt blanket protocol (single-pass admission/replay)
 ├── traits.rs              # SagaParticipant, AsyncSagaParticipant,
 │                          # SagaWorkflowParticipant, AsyncSagaWorkflowParticipant,
 │                          # HasSagaWorkflowParticipants, HasAsyncSagaWorkflowParticipants,
 │                          # DependencySpec
 ├── helpers.rs             # sync/async step execution & compensation protocol
-├── durability.rs          # managed ingress (apply_*), accepted-step lifecycle,
-│                          # recovery
+├── durability/
+│   ├── mod.rs             # durability re-exports and RecoveryCollectionError
+│   ├── ingress.rs         # managed ingress (apply_*) and panic quarantine
+│   ├── accepted.rs        # (saga_type, saga_id)-scoped accepted step/compensation helpers
+│   └── recovery.rs        # atomic single-pass startup recovery & hydration
 ├── journal.rs             # ParticipantStore: InMemoryParticipantStore and
-│                          # LmdbParticipantStore (feature `lmdb`)
-├── lmdb_owner.rs          # path-keyed LMDB env ownership and shared schema 4
-├── bus.rs                 # SagaChoreographyBus: admission gate, resolver hosting,
-│                          # terminal replies, release waiter
-├── binding.rs             # participant subscription/binding helpers (strict variants)
-├── workflow_contract.rs   # SagaWorkflowContract, define_saga_workflow_contract!
-├── resolver.rs            # TerminalResolver state machine and TerminalPolicy
-├── resolver_journal.rs    # TerminalResolverJournal (in-memory and LMDB)
+│                          # LmdbParticipantStore (feature `lmdb`, LmdbOpenOptions,
+│                          # LmdbMaintenanceConfig)
+├── lmdb_owner.rs          # path-keyed LMDB env ownership, shared schema 4,
+│                          # page-size validation, clear_stale_readers, dedupe hashing
+├── bus/
+│   ├── mod.rs             # SagaChoreographyBus, SagaBusConfig, terminal replies,
+│   │                      # release waiter
+│   ├── admission.rs       # AdmissionIndex, ResolverGate, run-phase fencing
+│   ├── ingress.rs         # ticketed per-run ingress ordering
+│   └── resolver_actor.rs  # hosted resolver actor, activation, watchdog ticks
+├── binding.rs             # ChannelMode, strict/checked bindings, spawn_and_bind_*
+├── workflow_contract.rs   # SagaWorkflowContract, workflow_satisfiable,
+│                          # define_saga_workflow_contract!
+├── resolver/
+│   └── mod.rs             # TerminalResolver state machine, O(active) polling,
+│                          # irreversible declared-effect tracking, TerminalPolicy
+├── resolver_journal.rs    # TerminalResolverJournal (in-memory and LMDB, "r:"/"rt:")
 └── testkit.rs             # SagaTestWorld and deterministic helpers
                            # (feature `test-harness`, or crate tests)
 ```
@@ -112,15 +124,17 @@ never fabricates failure for an existing owner:
 1. the run is admitted (durable starts are journaled and reserved before fanout);
 2. a terminal policy/resolver is attached (`attach_terminal_resolver*`, durable in
    production);
-3. a workflow contract is registered, the start step equals `first_step`, and every
-   declared step is bound (`subscribe_workflow_step_fn` or strict binding helpers) —
-   violations publish a diagnostic `SagaFailed` and make `publish_strict` return an
-   admission error;
+3. a workflow contract is registered, the start step equals `first_step`, the bound
+   steps satisfy `workflow_satisfiable` (every required path or satisfiable `AnyOf`/`Quorum`
+   branch is bound and reachable from `on_start`), and every bound participant's
+   `depends_on()` matches its contract step definition (in either registration order) —
+   violations publish a diagnostic `SagaFailed` (for start-time failures) and make
+   `publish_strict` return an admission error;
 4. for durable resolvers, recovery has been activated
    (`activate_terminal_resolver_recovery_for_contract`). Non-durable attachment starts
    activated.
 
-Live fanout below the required minimum (`required_path_steps + terminal_resolver`)
+Live fanout that fails `workflow_satisfiable` (or overflows the delivery receipt)
 quarantines the run, because an effect owner may already have received the event.
 
 ## Terminal Resolution
@@ -151,8 +165,11 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   (`ParticipantForwardOutcomeRecorded`) before publication. Declared effects
   (`CompletedWithEffect`) persist result/compensation first, then call
   `dispatch_effect`, which fails closed (`Unsupported`) by default; only a returned
-  `EffectDispatchOutcome::Durable { receipt }` allows success publication. A declared
-  effect without compensation capability is irreversible.
+  `EffectDispatchOutcome::Durable { receipt }` allows success publication.
+  `StepCompleted` carries `has_declared_effect: bool`; the resolver tracks irreversible
+  declared effects (`has_declared_effect && !compensation_available`) directly, undoes
+  compensable peers first on failure/rollback, and emits `SagaQuarantined` instead of
+  `SagaFailed`.
 - Accepted steps (`StepOutput::Accepted`) persist metadata, input, and compensation
   data before `StepAccepted` publishes; they resolve later through the accepted-step
   completion/failure/progress helpers, never hand-built lifecycle events.
@@ -172,11 +189,15 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   reconciliation evidence, forward-outcome proof, and dependency observations).
   Readers must be upgraded before writers emit newer records.
 - Dedupe markers are run-scoped (`(saga_started_at_millis, saga_type)` prefixed to
-  the event key) and retained as replay fences; `prune`/`prune_saga_strict` are
-  destructive administrative primitives, never routine cleanup.
+  the event key) and retained as replay fences. In LMDB v4, short markers stay
+  hex-encoded within LMDB's 511-byte key limit, while longer markers (up to
+  `MAX_DEDUPE_KEY_BYTES` = 4 KiB) use a disjoint `"h:"` + SHA-256 base64url suffix.
+  `prune_saga_strict` is a destructive administrative primitive, never routine cleanup.
 - The resolver journal (`TerminalResolverJournal`) retains saga-wide history;
-  participant and resolver LMDB stores share schema 4, older schemas are refused on
-  open, and safe compaction (`compact_terminal_detail`) preserves unresolved runs and every fence.
+  participant and resolver LMDB stores share schema 4 (with OS page-size map validation,
+  `max_readers >= 8`, `clear_stale_readers()` on open, and `"r:"` vs `"rt:"` split-brain
+  refusal). Older schemas are refused on open, and safe compaction
+  (`compact_terminal_detail`) preserves unresolved runs and every fence.
 
 ## Failure Philosophy
 
