@@ -9,19 +9,19 @@ use support::{
 };
 
 fn context() -> icanact_saga_choreography::SagaContext {
-    icanact_saga_choreography::SagaContext {
-        saga_id: SagaId(1),
-        saga_type: "t".into(),
-        step_name: "s".into(),
-        correlation_id: 1,
-        causation_id: 1,
-        trace_id: 1,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: Default::default(),
-        saga_started_at_millis: 1,
-        event_timestamp_millis: 1,
-    }
+    icanact_saga_choreography::SagaContext::from_parts(
+        SagaId(1),
+        "t",
+        "s",
+        1,
+        1,
+        1,
+        0,
+        0,
+        Default::default(),
+        1,
+        1,
+    )
 }
 
 fn event() -> ParticipantEvent {

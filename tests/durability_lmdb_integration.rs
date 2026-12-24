@@ -326,12 +326,32 @@ fn prune_saga_removes_lmdb_journal_and_dedupe_state() {
     journal
         .append(
             saga_a,
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_type: "test_saga".into(),
+                saga_started_at_millis: 1200,
+                recorded_at_millis: 1200,
+            },
+        )
+        .expect("run record saga_a should succeed");
+    journal
+        .append(
+            saga_a,
             ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
                 started_at_millis: 1200,
             },
         )
         .expect("append saga_a should succeed");
+    journal
+        .append(
+            saga_b,
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_type: "test_saga".into(),
+                saga_started_at_millis: 1300,
+                recorded_at_millis: 1300,
+            },
+        )
+        .expect("run record saga_b should succeed");
     journal
         .append(
             saga_b,
@@ -349,7 +369,7 @@ fn prune_saga_removes_lmdb_journal_and_dedupe_state() {
         saga: SagaParticipantSupport::new(journal),
     };
     actor
-        .prune_saga_strict(saga_a)
+        .prune_saga_for_type_strict("test_saga", saga_a)
         .expect("terminal saga prune should succeed");
 
     assert!(
@@ -426,34 +446,50 @@ fn open_support_replays_panic_quarantine_once() {
         )
         .expect("append quarantined event should succeed");
 
-    let mut first =
-        open_lmdb_participant_support_for_saga_type(&base, "risk_gate", "mature_pool_refresh")
-            .expect("support should open");
-    let first_events = first.take_startup_recovery_events();
+    let bus = icanact_saga_choreography::SagaChoreographyBus::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    let _sub = bus
+        .subscribe_checked_fn("mature_pool_refresh", move |event| {
+            sink.lock().unwrap().push(event.clone());
+            true
+        })
+        .unwrap();
+
+    let mut first = SagaParticipantSupport::new(
+        LmdbParticipantStore::open(&base, "risk_gate").expect("journal should reopen"),
+    );
+    first.attach_bus(bus.clone());
+    let first_published =
+        icanact_saga_choreography::durability::recover_and_publish_participant_startup(
+            &mut first,
+            &[("risk_gate", "mature_pool_refresh")],
+        )
+        .expect("startup recovery should publish");
+    assert_eq!(first_published, 1);
+    let first_events = seen.lock().unwrap().clone();
     assert_eq!(first_events.len(), 1);
     assert!(matches!(
         &first_events[0],
         SagaChoreographyEvent::SagaQuarantined { context, .. }
-            if context.saga_type.as_ref() == "mature_pool_refresh"
-                && context.saga_id == saga_id
-                && context.saga_started_at_millis == 2_020
+            if context.saga_type() == "mature_pool_refresh"
+                && context.saga_id() == saga_id
+                && context.saga_started_at_millis() == 2_020
     ));
 
-    let mut second =
-        open_lmdb_participant_support_for_saga_type(&base, "risk_gate", "mature_pool_refresh")
-            .expect("support should reopen");
-    let second_events = second.take_startup_recovery_events();
-    assert!(
-        second_events.is_empty(),
-        "dedupe should prevent replaying panic quarantine more than once"
+    let mut second = SagaParticipantSupport::new(
+        LmdbParticipantStore::open(&base, "risk_gate").expect("journal should reopen"),
     );
-
-    let mut default_support =
-        open_lmdb_participant_support(&base, "risk_gate").expect("default support should open");
-    let default_events = default_support.take_startup_recovery_events();
-    assert!(
-        default_events.is_empty(),
-        "panic replay should remain deduped through default open helper"
+    second.attach_bus(bus);
+    let second_published =
+        icanact_saga_choreography::durability::recover_and_publish_participant_startup(
+            &mut second,
+            &[("risk_gate", "mature_pool_refresh")],
+        )
+        .expect("startup recovery should reopen");
+    assert_eq!(
+        second_published, 0,
+        "dedupe should prevent replaying panic quarantine more than once"
     );
 }
 
@@ -604,7 +640,7 @@ mod workflow_reopen {
             icanact_saga_choreography::EffectDispatchOutcome,
             icanact_saga_choreography::EffectDispatchError,
         > {
-            let rows = actor.saga.store().read(request.context.saga_id).unwrap();
+            let rows = actor.saga.store().read(request.context.saga_id()).unwrap();
             assert!(
                 rows.iter().any(|row| matches!(&row.event,
                 ParticipantEvent::StepExecutionCompleted { output, compensation_data, .. }
@@ -632,19 +668,19 @@ mod workflow_reopen {
     }
 
     fn ctx(started_at: u64) -> SagaContext {
-        SagaContext {
-            saga_id: SagaId::new(61),
-            saga_type: "wf_pay".into(),
-            step_name: "pay".into(),
-            correlation_id: 61,
-            causation_id: 61,
-            trace_id: 61,
-            step_index: 0,
-            attempt: 0,
-            initiator_peer_id: PeerId::default(),
-            saga_started_at_millis: started_at,
-            event_timestamp_millis: started_at,
-        }
+        SagaContext::from_parts(
+            SagaId::new(61),
+            "wf_pay",
+            "pay",
+            61,
+            61,
+            61,
+            0,
+            0,
+            PeerId::default(),
+            started_at,
+            started_at,
+        )
     }
 
     fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -705,12 +741,14 @@ mod workflow_reopen {
                     output: out,
                     saga_input: input,
                     compensation_available: comp,
+                    ..
                 },
                 SagaChoreographyEvent::StepCompleted {
                     context: first,
                     output,
                     saga_input,
                     compensation_available,
+                    ..
                 },
             ) => {
                 assert_eq!(
@@ -719,30 +757,30 @@ mod workflow_reopen {
                 );
                 assert_eq!(
                     (
-                        replay.saga_id,
-                        &replay.saga_type,
-                        &replay.step_name,
-                        replay.saga_started_at_millis,
-                        replay.event_timestamp_millis,
-                        replay.trace_id,
-                        replay.causation_id,
-                        replay.correlation_id,
-                        replay.step_index,
-                        replay.attempt,
-                        replay.initiator_peer_id
+                        replay.saga_id(),
+                        replay.saga_type(),
+                        replay.step_name(),
+                        replay.saga_started_at_millis(),
+                        replay.event_timestamp_millis(),
+                        replay.trace_id(),
+                        replay.causation_id(),
+                        replay.correlation_id(),
+                        replay.step_index(),
+                        replay.attempt(),
+                        replay.initiator_peer_id()
                     ),
                     (
-                        first.saga_id,
-                        &first.saga_type,
-                        &first.step_name,
-                        first.saga_started_at_millis,
-                        first.event_timestamp_millis,
-                        first.trace_id,
-                        first.causation_id,
-                        first.correlation_id,
-                        first.step_index,
-                        first.attempt,
-                        first.initiator_peer_id
+                        first.saga_id(),
+                        first.saga_type(),
+                        first.step_name(),
+                        first.saga_started_at_millis(),
+                        first.event_timestamp_millis(),
+                        first.trace_id(),
+                        first.causation_id(),
+                        first.correlation_id(),
+                        first.step_index(),
+                        first.attempt(),
+                        first.initiator_peer_id()
                     )
                 );
             }
@@ -750,14 +788,17 @@ mod workflow_reopen {
         }
         assert_eq!(reopened.pay_calls, 0, "recovery must never re-run the step");
         assert!(matches!(
-            reopened.saga.saga_state(run.saga_id),
+            reopened.saga.saga_state_for_type("wf_pay", run.saga_id()),
             Some(icanact_saga_choreography::SagaStateEntry::Completed(_))
         ));
-        assert!(reopened.saga.has_dependency_fired(run.saga_id));
+        assert!(
+            reopened
+                .saga
+                .has_dependency_fired_for_type("wf_pay", run.saga_id())
+        );
 
         // A re-delivered start (new trace) still cannot repeat the effect.
-        let mut retry = run.clone();
-        retry.trace_id = 999;
+        let retry = run.clone().with_trace_id(999);
         let replay = deliver(&mut reopened, start(&retry));
         assert_eq!(reopened.pay_calls, 0, "{replay:?}");
     }
@@ -790,8 +831,8 @@ mod workflow_reopen {
             let actor = Actor::open(temp.path());
             actor.admit_participant_event_strict(&run).expect("admit");
             actor
-                .record_event_strict(
-                    run.saga_id,
+                .record_event_for_run_strict(
+                    &run,
                     ParticipantEvent::StepExecutionStarted {
                         attempt: 1,
                         started_at_millis: SagaContext::now_millis(),
@@ -803,7 +844,7 @@ mod workflow_reopen {
         let events = reopened.saga.take_startup_recovery_events();
         assert!(
             matches!(events.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-                if context.saga_started_at_millis == 100),
+                if context.saga_started_at_millis() == 100),
             "{events:?}"
         );
         assert_eq!(reopened.pay_calls, 0);
@@ -811,10 +852,19 @@ mod workflow_reopen {
         drop(reopened);
 
         // Partial failure: the result landed but the confirming proof did not.
-        let other = SagaContext {
-            saga_id: SagaId::new(62),
-            ..ctx(300)
-        };
+        let other = SagaContext::from_parts(
+            SagaId::new(62),
+            "wf_pay",
+            "pay",
+            62,
+            62,
+            62,
+            0,
+            0,
+            PeerId::default(),
+            300,
+            300,
+        );
         {
             let actor = Actor::open(temp.path());
             actor.admit_participant_event_strict(&other).expect("admit");
@@ -830,7 +880,7 @@ mod workflow_reopen {
                 },
             ] {
                 actor
-                    .record_event_strict(other.saga_id, event)
+                    .record_event_for_run_strict(&other, event)
                     .expect("append");
             }
         }
@@ -839,7 +889,7 @@ mod workflow_reopen {
         assert!(
             events.iter().any(
                 |e| matches!(e, SagaChoreographyEvent::SagaQuarantined { context, .. }
-                if context.saga_id == SagaId::new(62) && context.saga_started_at_millis == 300)
+                if context.saga_id() == SagaId::new(62) && context.saga_started_at_millis() == 300)
             ),
             "{events:?}"
         );
@@ -875,7 +925,7 @@ mod workflow_reopen {
             deliver(
                 &mut actor,
                 SagaChoreographyEvent::SagaCompleted {
-                    context: run.clone(),
+                    context: run.next_step(icanact_saga_choreography::TERMINAL_RESOLVER_STEP.into()),
                 },
             );
             assert_eq!(actor.pay_calls, 1);
@@ -917,7 +967,7 @@ mod workflow_reopen {
             reopened.saga.take_startup_recovery_events().is_empty(),
             "restart must not auto-resolve quarantined work"
         );
-        let entries = reopened.saga.store().read(run.saga_id).expect("read");
+        let entries = reopened.saga.store().read(run.saga_id()).expect("read");
         // A plain completion's single proof append retains the compensation bytes.
         assert!(entries.iter().any(|e| matches!(
             &e.event,
@@ -941,7 +991,7 @@ mod workflow_reopen {
             reopened
                 .saga
                 .store()
-                .read(run.saga_id)
+                .read(run.saga_id())
                 .unwrap()
                 .iter()
                 .any(|entry| matches!(
@@ -980,7 +1030,7 @@ mod workflow_reopen {
             assert_eq!(env.info().last_txn_id - before, 3);
         }
         let reopened = Actor::open(temp.path());
-        let rows = reopened.saga.store().read(run.saga_id).unwrap();
+        let rows = reopened.saga.store().read(run.saga_id()).unwrap();
         let raw = rows
             .iter()
             .position(|row| matches!(row.event, ParticipantEvent::StepExecutionCompleted { .. }))
@@ -1013,7 +1063,7 @@ mod workflow_reopen {
             );
         }
         let reopened = Actor::open(temp.path());
-        let rows = reopened.saga.store().read(run.saga_id).expect("read");
+        let rows = reopened.saga.store().read(run.saga_id()).expect("read");
         assert!(
             !rows
                 .iter()
@@ -1045,14 +1095,14 @@ mod workflow_reopen {
         let resent = reopened.saga.take_startup_recovery_events();
         assert!(
             matches!(resent.as_slice(), [SagaChoreographyEvent::CompensationCompleted { context }]
-                if context.saga_id == run.saga_id
-                    && context.saga_type.as_ref() == "wf_pay"
-                    && context.saga_started_at_millis == 100
-                    && context.step_name.as_ref() == "pay"),
+                if context.saga_id() == run.saga_id()
+                    && context.saga_type() == "wf_pay"
+                    && context.saga_started_at_millis() == 100
+                    && context.step_name() == "pay"),
             "{resent:?}"
         );
         assert_eq!(reopened.comp_calls, 0, "startup must not undo again");
-        let rows = reopened.saga.store().read(run.saga_id).expect("read");
+        let rows = reopened.saga.store().read(run.saga_id()).expect("read");
         let count = |kind: &str| {
             rows.iter()
                 .filter(|e| format!("{:?}", e.event).starts_with(kind))
@@ -1263,7 +1313,7 @@ mod allof_reopen {
     use super::*;
     use icanact_saga_choreography::durability::{
         apply_sync_workflow_participant_saga_ingress_with_hooks,
-        recover_accepted_workflow_steps_for_saga_type,
+        recover_participant_startup_for_saga_type,
     };
     use icanact_saga_choreography::{
         CompensationError, CompensationOutput, DependencySpec, HasSagaWorkflowParticipants, PeerId,
@@ -1342,19 +1392,19 @@ mod allof_reopen {
     }
 
     fn ctx(started_at: u64) -> SagaContext {
-        SagaContext {
-            saga_id: SagaId::new(81),
-            saga_type: "wf_join".into(),
-            step_name: "join".into(),
-            correlation_id: 81,
-            causation_id: 81,
-            trace_id: 81,
-            step_index: 0,
-            attempt: 0,
-            initiator_peer_id: PeerId::default(),
-            saga_started_at_millis: started_at,
-            event_timestamp_millis: started_at,
-        }
+        SagaContext::from_parts(
+            SagaId::new(81),
+            "wf_join",
+            "join",
+            81,
+            81,
+            81,
+            0,
+            0,
+            PeerId::default(),
+            started_at,
+            started_at,
+        )
     }
 
     fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -1370,14 +1420,8 @@ mod allof_reopen {
     }
 
     fn dependency(run: &SagaContext, step: &str) -> SagaChoreographyEvent {
-        let mut context = run.clone();
-        context.step_name = step.into();
-        SagaChoreographyEvent::StepCompleted {
-            context,
-            output: b"in".to_vec(),
-            saga_input: b"input".to_vec(),
-            compensation_available: false,
-        }
+        let context = run.clone().with_step_name(step);
+        SagaChoreographyEvent::step_completed(context, b"in".to_vec(), b"input".to_vec(), false)
     }
 
     #[test]
@@ -1401,7 +1445,7 @@ mod allof_reopen {
             // Real close/reopen between the two inputs; the replayed first input is a
             // persistent-dedupe duplicate, so only the durable observation can carry it.
             let mut reopened = Actor::open(temp.path());
-            recover_accepted_workflow_steps_for_saga_type(&mut reopened.saga, "join", "wf_join")
+            recover_participant_startup_for_saga_type(&mut reopened.saga, "join", "wf_join")
                 .expect("recovery hydrates");
             assert!(reopened.saga.take_startup_recovery_events().is_empty());
             deliver(&mut reopened, dependency(&run, first));
@@ -1422,17 +1466,6 @@ mod allof_reopen {
     }
 }
 
-fn open_lmdb_participant_support(
-    base: &std::path::Path,
-    key: &str,
-) -> Result<SagaParticipantSupport<LmdbParticipantStore>, String> {
-    open_lmdb_participant_support_for_saga_type(
-        base,
-        key,
-        icanact_saga_choreography::durability::DEFAULT_RECOVERY_SAGA_TYPE,
-    )
-}
-
 #[cfg(feature = "lmdb")]
 fn open_lmdb_participant_support_for_saga_types(
     base: &std::path::Path,
@@ -1447,7 +1480,7 @@ fn open_lmdb_participant_support_for_saga_types(
         .map(|kind| (participant_key, *kind))
         .collect();
     let events =
-        icanact_saga_choreography::durability::collect_startup_recovery_events_for_participants(
+        icanact_saga_choreography::durability::recover_participants_startup(
             &mut support,
             &registrations,
         )
@@ -1466,19 +1499,19 @@ fn open_lmdb_participant_support_for_saga_type(
 
 fn lmdb_v3_ctx(saga_id: u64, saga_type: &str, step_name: &str) -> SagaContext {
     let ts = SagaContext::next_run_start_millis();
-    SagaContext {
-        saga_id: SagaId::new(saga_id),
-        saga_type: saga_type.into(),
-        step_name: step_name.into(),
-        correlation_id: saga_id,
-        causation_id: saga_id,
-        trace_id: saga_id,
-        step_index: 0,
-        attempt: 1,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: ts,
-        event_timestamp_millis: ts,
-    }
+    SagaContext::from_parts(
+        SagaId::new(saga_id),
+        saga_type,
+        step_name,
+        saga_id,
+        saga_id,
+        saga_id,
+        0,
+        1,
+        [0; 32],
+        ts,
+        ts,
+    )
 }
 
 #[test]
@@ -1521,10 +1554,10 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
             (&quarantined, ParticipantTerminalKind::Quarantined),
         ] {
             a.append(
-                context.saga_id,
+                context.saga_id(),
                 ParticipantEvent::ParticipantTerminalRecorded {
-                    saga_type: context.saga_type.clone(),
-                    saga_started_at_millis: context.saga_started_at_millis,
+                    saga_type: context.saga_type().into(),
+                    saga_started_at_millis: context.saga_started_at_millis(),
                     outcome,
                     reason: "terminal".into(),
                     recorded_at_millis: 100,
@@ -1532,8 +1565,7 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
             )
             .unwrap();
         }
-        let mut terminal = run.clone();
-        terminal.event_timestamp_millis = 100;
+        let terminal = run.clone().with_event_timestamp_millis(100);
         resolver
             .append(SagaChoreographyEvent::SagaCompleted { context: terminal })
             .unwrap();
@@ -1546,14 +1578,14 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
             })
             .unwrap();
         assert_eq!(a.compact_terminal_detail(1).unwrap(), 1);
-        assert_eq!(a.read(run.saga_id).unwrap().len(), 1);
+        assert_eq!(a.read(run.saga_id()).unwrap().len(), 1);
         assert_eq!(
-            b.read(run.saga_id).unwrap().len(),
+            b.read(run.saga_id()).unwrap().len(),
             3,
             "other participant's active run survives"
         );
         assert_eq!(resolver.compact_terminal_detail().unwrap(), 1);
-        assert_eq!(resolver.read_saga(run.saga_id).unwrap().len(), 1);
+        assert_eq!(resolver.read_saga(run.saga_id()).unwrap().len(), 1);
         assert_eq!(
             a.prune_resolved_before(100, 1).unwrap(),
             0,
@@ -1562,10 +1594,10 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
         assert_eq!(resolver.prune_resolved_before(100, 1).unwrap(), 0);
         assert_eq!(a.prune_resolved_before(101, 1).unwrap(), 1);
         assert_eq!(resolver.prune_resolved_before(101, 1).unwrap(), 1);
-        assert!(!a.read(active.saga_id).unwrap().is_empty());
-        assert!(!a.read(quarantined.saga_id).unwrap().is_empty());
-        assert_eq!(resolver.read_saga(active.saga_id).unwrap().len(), 1);
-        assert_eq!(resolver.read_saga(quarantined.saga_id).unwrap().len(), 2);
+        assert!(!a.read(active.saga_id()).unwrap().is_empty());
+        assert!(!a.read(quarantined.saga_id()).unwrap().is_empty());
+        assert_eq!(resolver.read_saga(active.saga_id()).unwrap().len(), 1);
+        assert_eq!(resolver.read_saga(quarantined.saga_id()).unwrap().len(), 2);
         drop(a);
         // Dropping one participant must not close the common environment.
         assert_eq!(
@@ -1582,13 +1614,13 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
     let a = LmdbParticipantStore::open(base, "a").unwrap();
     let b = LmdbParticipantStore::open(base, "b").unwrap();
     let resolver = LmdbTerminalResolverJournal::open(base).unwrap();
-    assert!(a.read(run.saga_id).unwrap().is_empty());
-    assert_eq!(b.read(run.saga_id).unwrap().len(), 3);
-    assert!(resolver.read_saga(run.saga_id).unwrap().is_empty());
-    let before = a.read(active.saga_id).unwrap().last().unwrap().sequence;
+    assert!(a.read(run.saga_id()).unwrap().is_empty());
+    assert_eq!(b.read(run.saga_id()).unwrap().len(), 3);
+    assert!(resolver.read_saga(run.saga_id()).unwrap().is_empty());
+    let before = a.read(active.saga_id()).unwrap().last().unwrap().sequence;
     let after = a
         .append(
-            active.saga_id,
+            active.saga_id(),
             ParticipantEvent::StepExecutionStarted {
                 attempt: 2,
                 started_at_millis: 200,
@@ -1604,9 +1636,8 @@ fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reo
 #[test]
 fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_duplication() {
     use icanact_saga_choreography::durability::{
-        collect_startup_recovery_events_for_participants,
-        record_accepted_workflow_compensation_progress, record_accepted_workflow_step_progress,
-        recover_accepted_workflow_steps_for_saga_type,
+        record_accepted_compensation_progress, record_accepted_step_progress,
+        recover_participant_startup_for_saga_type, recover_participants_startup,
     };
     use icanact_saga_choreography::{
         AcceptedStepPolicy, AcceptedStepTimeoutOutcome, StepExecutionId, accept_workflow_step,
@@ -1643,13 +1674,14 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
         .unwrap();
         let old = actor
             .saga
-            .accepted_step(step.saga_id)
+            .accepted_step_for_type("renewals", step.saga_id())
             .unwrap()
             .deadline_at_millis;
         forward_deadline = old + 30_000;
-        let heartbeat = record_accepted_workflow_step_progress(
+        let heartbeat = record_accepted_step_progress(
             &mut actor,
-            step.saga_id,
+            "renewals",
+            step.saga_id(),
             forward_id.clone(),
             old - 30_000,
         )
@@ -1661,11 +1693,11 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
             .saga
             .store()
             .append_batch(
-                undo.saga_id,
+                undo.saga_id(),
                 vec![
                     ParticipantEvent::ParticipantRunRecorded {
-                        saga_type: undo.saga_type.clone(),
-                        saga_started_at_millis: undo.saga_started_at_millis,
+                        saga_type: undo.saga_type().into(),
+                        saga_started_at_millis: undo.saga_started_at_millis(),
                         recorded_at_millis: now,
                     },
                     ParticipantEvent::CompensationRequestRecorded {
@@ -1697,10 +1729,11 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
                 ],
             )
             .unwrap();
-        recover_accepted_workflow_steps_for_saga_type(&mut actor.saga, "work", "renewals").unwrap();
-        let heartbeat = record_accepted_workflow_compensation_progress(
+        recover_participant_startup_for_saga_type(&mut actor.saga, "work", "renewals").unwrap();
+        let heartbeat = record_accepted_compensation_progress(
             &mut actor,
-            undo.saga_id,
+            "renewals",
+            undo.saga_id(),
             undo_id.clone(),
             now + 30_000,
         )
@@ -1711,7 +1744,7 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
         for (context, execution, is_compensation) in
             [(&step, &forward_id, false), (&undo, &undo_id, true)]
         {
-            let rows = actor.saga.store().read(context.saga_id).unwrap();
+            let rows = actor.saga.store().read(context.saga_id()).unwrap();
             assert_eq!(
                 rows.iter()
                     .filter(|row| matches!(
@@ -1723,13 +1756,13 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
                 1
             );
             assert_eq!(rows.iter().filter(|row| matches!(&row.event, ParticipantEvent::AcceptedDeadlineRenewed { context: recorded, execution_id, is_compensation: phase, .. }
-                if recorded.saga_started_at_millis == context.saga_started_at_millis && execution_id == execution && *phase == is_compensation)).count(), 1);
+                if recorded.saga_started_at_millis() == context.saga_started_at_millis() && execution_id == execution && *phase == is_compensation)).count(), 1);
         }
     }
     let mut support =
         SagaParticipantSupport::new(LmdbParticipantStore::open(temp.path(), "work").unwrap());
     let replay =
-        collect_startup_recovery_events_for_participants(&mut support, &[("work", "renewals")])
+        recover_participants_startup(&mut support, &[("work", "renewals")])
             .unwrap();
     assert!(replay.iter().any(|event| matches!(event, SagaChoreographyEvent::StepAccepted { execution_id, deadline_at_millis, .. }
         if execution_id == &forward_id && *deadline_at_millis == forward_deadline)));
@@ -1740,11 +1773,11 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
             .iter()
             .any(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
     );
-    let forward = support.accepted_step(step.saga_id).unwrap();
+    let forward = support.accepted_step_for_type("renewals", step.saga_id()).unwrap();
     assert_eq!(forward.deadline_at_millis, forward_deadline);
     assert_eq!(forward.saga_input, payload);
     assert_eq!(forward.compensation_data, compensation);
-    let recovered_undo = support.accepted_compensation(undo.saga_id).unwrap();
+    let recovered_undo = support.accepted_compensation_for_type("renewals", undo.saga_id()).unwrap();
     assert_eq!(recovered_undo.deadline_at_millis, undo_deadline);
     assert_eq!(recovered_undo.hard_deadline_at_millis, now + 180_000);
     assert_eq!(recovered_undo.saga_input, payload);

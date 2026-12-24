@@ -5,8 +5,8 @@ use icanact_saga_choreography::{
     AcceptedStepCompletion, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, AsyncSagaParticipant,
     CompensationError, CompensationOutput, DependencySpec, HasSagaParticipantSupport,
     InMemoryParticipantStore, ParticipantEvent, ParticipantStore, PeerId, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry, SagaStateExt, StepError,
-    StepExecutionId, StepOutput, complete_accepted_workflow_step,
+    SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry, StepError, StepExecutionId,
+    StepOutput, complete_accepted_step,
 };
 
 struct AsyncTestParticipant {
@@ -89,19 +89,19 @@ fn started_event() -> SagaChoreographyEvent {
 }
 
 fn test_context(saga_id: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(saga_id),
-        saga_type: "order_lifecycle".into(),
-        step_name: "risk_check".into(),
-        correlation_id: saga_id,
-        causation_id: saga_id,
-        trace_id: saga_id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: 1_700_000_000_000,
-        event_timestamp_millis: 1_700_000_000_000,
-    }
+    SagaContext::from_parts(
+        SagaId::new(saga_id),
+        "order_lifecycle",
+        "risk_check",
+        saga_id,
+        saga_id,
+        saga_id,
+        0,
+        0,
+        PeerId::default(),
+        1_700_000_000_000,
+        1_700_000_000_000,
+    )
 }
 
 #[tokio::test]
@@ -129,7 +129,9 @@ async fn async_ingress_executes_on_saga_start_and_emits_step_completed() {
         Some(SagaChoreographyEvent::StepCompleted { .. })
     ));
     assert!(matches!(
-        participant.saga_states_ref().values().next(),
+        participant
+            .saga
+            .saga_state_for_type("order_lifecycle", SagaId::new(1)),
         Some(SagaStateEntry::Completed(_))
     ));
 }
@@ -144,12 +146,12 @@ async fn async_ingress_waits_for_all_dependencies_before_execution() {
 
     apply_async_participant_saga_ingress_with_hooks(
         &mut participant,
-        SagaChoreographyEvent::StepCompleted {
-            context: ctx.next_step("a".into()),
-            output: b"partial".to_vec(),
-            saga_input: b"origin".to_vec(),
-            compensation_available: false,
-        },
+        SagaChoreographyEvent::step_completed(
+            ctx.next_step("a".into()),
+            b"partial".to_vec(),
+            b"origin".to_vec(),
+            false,
+        ),
         |_actor, _incoming| {},
         |_invalid| {},
         |_actor, _event| {},
@@ -161,12 +163,12 @@ async fn async_ingress_waits_for_all_dependencies_before_execution() {
     let mut emitted = Vec::new();
     apply_async_participant_saga_ingress_with_hooks(
         &mut participant,
-        SagaChoreographyEvent::StepCompleted {
-            context: ctx.next_step("b".into()),
-            output: b"final".to_vec(),
-            saga_input: b"origin".to_vec(),
-            compensation_available: false,
-        },
+        SagaChoreographyEvent::step_completed(
+            ctx.next_step("b".into()),
+            b"final".to_vec(),
+            b"origin".to_vec(),
+            false,
+        ),
         |_actor, _incoming| {},
         |_invalid| {},
         |_actor, event| emitted.push(event.clone()),
@@ -232,7 +234,9 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
         })
     ));
     assert!(matches!(
-        participant.saga_states_ref().values().next(),
+        participant
+            .saga
+            .saga_state_for_type("order_lifecycle", SagaId::new(1)),
         Some(SagaStateEntry::Failed(_))
     ));
     let entries = participant
@@ -300,8 +304,9 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
     .await;
 
     assert_eq!(participant.saga.accepted_workflow_step_count(), 0);
-    let late = complete_accepted_workflow_step(
+    let late = complete_accepted_step(
         &mut participant,
+        "order_lifecycle",
         SagaId::new(2),
         execution_id,
         AcceptedStepCompletion {

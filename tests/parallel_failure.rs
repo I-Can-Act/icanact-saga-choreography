@@ -87,19 +87,19 @@ impl<S: ParticipantStore + Send + 'static> SyncActor for P<S> {
     }
 }
 fn ctx(id: u64, step: &str) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(id),
-        saga_type: T.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: id,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: SagaContext::next_run_start_millis(),
-        event_timestamp_millis: SagaContext::now_millis(),
-    }
+    SagaContext::from_parts(
+        SagaId::new(id),
+        T,
+        step,
+        id,
+        id,
+        id,
+        0,
+        0,
+        [0; 32],
+        SagaContext::next_run_start_millis(),
+        SagaContext::now_millis(),
+    )
 }
 fn spawn<S: ParticipantStore + Send + 'static>(
     bus: &SagaChoreographyBus,
@@ -144,7 +144,11 @@ fn outcome(bus: &SagaChoreographyBus, run: &SagaContext) -> SagaTerminalOutcome 
         if let Some(outcome) = bus.take_terminal_outcome_for_run(run) {
             return outcome;
         }
-        assert!(Instant::now() < deadline, "run {} did not end", run.saga_id);
+        assert!(
+            Instant::now() < deadline,
+            "run {} did not end",
+            run.saga_id()
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -247,24 +251,26 @@ fn undo_order_follows_the_workflow_when_an_observer_is_slow() {
         );
         let undone = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&undone);
-        bus.subscribe_saga_type_fn(T, move |event| {
-            match event {
-                SagaChoreographyEvent::StepCompleted { context, .. }
-                    if &*context.step_name == slow =>
-                {
-                    std::thread::sleep(Duration::from_millis(60));
+        let _sub = bus
+            .subscribe_checked_fn(T, move |event| {
+                match event {
+                    SagaChoreographyEvent::StepCompleted { context, .. }
+                        if context.step_name() == slow =>
+                    {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    SagaChoreographyEvent::CompensationRequested {
+                        steps_to_compensate,
+                        ..
+                    } => seen
+                        .lock()
+                        .unwrap()
+                        .push(steps_to_compensate[0].to_string()),
+                    _ => {}
                 }
-                SagaChoreographyEvent::CompensationRequested {
-                    steps_to_compensate,
-                    ..
-                } => seen
-                    .lock()
-                    .unwrap()
-                    .push(steps_to_compensate[0].to_string()),
-                _ => {}
-            }
-            true
-        });
+                true
+            })
+            .unwrap();
         let end = outcome(&bus, &start(&bus, 1));
         assert!(
             matches!(end, SagaTerminalOutcome::Failed { .. }),
