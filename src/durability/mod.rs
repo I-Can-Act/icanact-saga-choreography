@@ -6,7 +6,6 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
@@ -15,20 +14,25 @@ use crate::{
     SagaStateEntry,
 };
 
+#[cfg(any(test, feature = "test-harness"))]
+pub(crate) use accepted::complete_accepted_compensation_for_type;
 pub(crate) use accepted::{
     accept_started_workflow_compensation, accept_started_workflow_step,
-    mark_accepted_step_resolved_for_type, mark_matching_accepted_step_failed,
+    mark_matching_accepted_step_failed,
 };
 pub use accepted::{
     accept_workflow_step, complete_accepted_async_participant_compensation,
-    complete_accepted_participant_compensation, complete_accepted_workflow_compensation,
-    complete_accepted_workflow_compensation_for_type, complete_accepted_workflow_step,
-    complete_accepted_workflow_step_for_type, fail_accepted_workflow_compensation,
-    fail_accepted_workflow_compensation_for_type, fail_accepted_workflow_step,
-    fail_accepted_workflow_step_for_type, poll_accepted_workflow_step_timeouts,
-    record_accepted_workflow_compensation_progress,
-    record_accepted_workflow_compensation_progress_for_type,
-    record_accepted_workflow_step_progress, record_accepted_workflow_step_progress_for_type,
+    complete_accepted_async_participant_compensation_and_publish,
+    complete_accepted_async_workflow_compensation,
+    complete_accepted_async_workflow_compensation_and_publish,
+    complete_accepted_participant_compensation,
+    complete_accepted_participant_compensation_and_publish, complete_accepted_step,
+    complete_accepted_step_and_publish, complete_accepted_workflow_compensation,
+    complete_accepted_workflow_compensation_and_publish, fail_accepted_compensation,
+    fail_accepted_compensation_and_publish, fail_accepted_step, fail_accepted_step_and_publish,
+    poll_accepted_compensation_timeouts, poll_accepted_step_timeouts,
+    record_accepted_compensation_progress, record_accepted_compensation_progress_and_publish,
+    record_accepted_step_progress, record_accepted_step_progress_and_publish,
 };
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
@@ -38,17 +42,18 @@ pub use ingress::{
     apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
     apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
     apply_sync_workflow_participant_saga_ingress_with_hooks, publish_active_saga_panic_quarantine,
+    run_async_participant_phase_with_panic_quarantine,
+    run_async_workflow_participant_phase_with_panic_quarantine,
     run_participant_phase_with_panic_quarantine,
     run_workflow_participant_phase_with_panic_quarantine,
 };
 
 pub(crate) use recovery::no_effect_rejection_proven;
 pub use recovery::{
-    classify_recovery, collect_startup_recovery_events,
-    collect_startup_recovery_events_for_participants,
-    collect_startup_recovery_events_for_saga_type, is_panic_quarantine_reason,
-    panic_message_from_payload, panic_quarantine_reason, panic_quarantine_reason_from_entries,
-    recover_accepted_workflow_steps_for_saga_type,
+    classify_recovery, is_panic_quarantine_reason, panic_message_from_payload,
+    panic_quarantine_reason, panic_quarantine_reason_from_entries,
+    recover_and_publish_participant_startup, recover_participant_startup_for_saga_type,
+    recover_participants_startup,
 };
 
 pub(super) fn duration_to_millis_saturating(duration: Duration) -> u64 {
@@ -105,7 +110,6 @@ pub(super) fn compensation_accepted_event(
 
 pub const PANIC_QUARANTINE_REASON_PREFIX: &str = "panic_during_active_";
 pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
-pub const DEFAULT_RECOVERY_SAGA_TYPE: &str = "default_workflow";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryCollectionError {
@@ -129,6 +133,12 @@ pub enum RecoveryCollectionError {
         saga_id: SagaId,
         source: JournalError,
     },
+    /// Publishing recovered events requires an attached bus.
+    #[error("saga bus is not attached for startup recovery publication")]
+    BusNotAttached,
+    /// Publishing a recovered event failed strictly.
+    #[error("failed to publish recovered event for saga {saga_id}: {error}")]
+    PublishRecovery { saga_id: SagaId, error: Box<str> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +174,7 @@ pub enum RecoveryDecision {
     TerminalNoAction,
 }
 
-pub fn is_valid_emitted_transition(
+pub(crate) fn is_valid_emitted_transition(
     entry: Option<&SagaStateEntry>,
     event: &SagaChoreographyEvent,
 ) -> bool {
@@ -201,45 +211,4 @@ pub fn is_valid_emitted_transition(
         SagaChoreographyEvent::SagaQuarantined { .. } => true,
         _ => true,
     }
-}
-
-pub fn default_runtime_dir(var: &str, fallback: &str) -> PathBuf {
-    default_runtime_dir_from_value(std::env::var_os(var), fallback)
-}
-
-pub(crate) fn default_runtime_dir_from_value(
-    value: Option<std::ffi::OsString>,
-    fallback: &str,
-) -> PathBuf {
-    if let Some(value) = value {
-        return PathBuf::from(value);
-    }
-    if cfg!(test) {
-        use std::sync::OnceLock;
-        static TEST_RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
-        return TEST_RUNTIME_DIR
-            .get_or_init(|| {
-                let nanos = SagaContext::now_millis();
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target")
-                    .join("test-tmp")
-                    .join(format!("saga-runtime-{}-{nanos}", std::process::id()))
-            })
-            .clone();
-    }
-    PathBuf::from(fallback)
-}
-
-pub trait SagaLmdbBackedActor: Sized {
-    fn open_with_saga_lmdb_base(
-        actor_id: &'static str,
-        saga_lmdb_base: &Path,
-    ) -> Result<Self, String>;
-}
-
-pub fn open_saga_lmdb_actor<A: SagaLmdbBackedActor>(
-    actor_id: &'static str,
-    saga_lmdb_base: &Path,
-) -> Result<A, String> {
-    A::open_with_saga_lmdb_base(actor_id, saga_lmdb_base)
 }

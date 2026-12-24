@@ -13,8 +13,7 @@ use std::task::{Context, Poll, Waker};
 use icanact_saga_choreography::durability::{
     apply_async_participant_saga_ingress, apply_sync_participant_saga_ingress,
     apply_sync_workflow_participant_saga_ingress_with_hooks, classify_recovery,
-    collect_startup_recovery_events_for_saga_type, complete_accepted_workflow_step,
-    recover_accepted_workflow_steps_for_saga_type,
+    complete_accepted_step, recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::{
     AcceptedStepCompletion, AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome,
@@ -22,9 +21,9 @@ use icanact_saga_choreography::{
     EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
     HasSagaWorkflowParticipants, InMemoryParticipantStore, JournalEntry, JournalError,
     ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId, RecoveryDecision,
-    SagaBoxFuture, SagaChoreographyEvent, SagaContext, SagaId, SagaParticipant,
-    SagaParticipantSupport, SagaStateEntry, SagaStateExt, SagaWorkflowParticipant, StepError,
-    StepExecutionId, StepOutput,
+    SagaBoxFuture, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
+    SagaParticipant, SagaParticipantSupport, SagaParticipantSupportExt, SagaStateEntry,
+    SagaStateExt, SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput,
 };
 use std::time::Duration;
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -321,19 +320,19 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(SAGA),
-        saga_type: saga_type.into(),
-        step_name: step.into(),
-        correlation_id: SAGA,
-        causation_id: SAGA,
-        trace_id: SAGA,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(SAGA),
+        saga_type,
+        step,
+        SAGA,
+        SAGA,
+        SAGA,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn started(c: &SagaContext) -> SagaChoreographyEvent {
@@ -344,13 +343,13 @@ fn started(c: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed_from(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    let mut c = c.clone();
-    c.step_name = step.into();
+    let c = c.clone().with_step_name(step);
     SagaChoreographyEvent::StepCompleted {
         context: c,
         output: b"in".to_vec(),
         saga_input: b"input".to_vec(),
         compensation_available: false,
+        has_declared_effect: false,
     }
 }
 
@@ -427,7 +426,8 @@ fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Delivery {
 }
 
 fn recover(journal: &Journal, step: &'static str, ty: &'static str) -> Vec<SagaChoreographyEvent> {
-    collect_startup_recovery_events_for_saga_type(journal, step, ty)
+    let mut support = SagaParticipantSupport::new(journal.clone());
+    recover_participant_startup_for_saga_type(&mut support, step, ty)
         .expect("startup recovery should collect")
 }
 
@@ -530,14 +530,18 @@ fn idle_participant_run_record_is_not_stale_execution_however_old() {
     actor.admit_participant_event_strict(&c).unwrap();
 
     let aged = Aged(journal.clone());
-    let events =
-        collect_startup_recovery_events_for_saga_type(&aged, "idle", "wf_idle").expect("collect");
+    let mut aged_support = SagaParticipantSupport::new(aged);
+    let events = recover_participant_startup_for_saga_type(&mut aged_support, "idle", "wf_idle")
+        .expect("collect");
     assert!(
         events.is_empty(),
         "idle run must not be quarantined: {events:?}"
     );
 
-    let decision = classify_recovery(&aged.read(SagaId::new(SAGA)).unwrap(), u64::MAX / 2);
+    let decision = classify_recovery(
+        &aged_support.store().read(SagaId::new(SAGA)).unwrap(),
+        u64::MAX / 2,
+    );
     assert_eq!(decision, RecoveryDecision::Continue);
 }
 
@@ -548,8 +552,9 @@ fn healthy_accepted_deadline_is_replayed_not_quarantined_after_restart() {
     let mut actor = Actor::new(&journal);
     deliver(&mut actor, started(&c));
     let aged = Aged(journal.clone());
-    let events =
-        collect_startup_recovery_events_for_saga_type(&aged, "acc", "wf_acc").expect("collect");
+    let mut aged_support = SagaParticipantSupport::new(aged);
+    let events = recover_participant_startup_for_saga_type(&mut aged_support, "acc", "wf_acc")
+        .expect("collect");
     assert!(
         matches!(
             events.as_slice(),
@@ -571,7 +576,7 @@ fn open_forward_intent_quarantines_at_startup_within_the_age_window() {
     actor.admit_participant_event_strict(&c).unwrap();
     journal
         .append(
-            c.saga_id,
+            c.saga_id(),
             ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
                 started_at_millis: SagaContext::now_millis(),
@@ -581,7 +586,7 @@ fn open_forward_intent_quarantines_at_startup_within_the_age_window() {
     let events = recover(&journal, "pay", "wf_pay");
     assert!(
         matches!(events.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-            if context.saga_started_at_millis == 100),
+            if context.saga_started_at_millis() == 100),
         "{events:?}"
     );
 }
@@ -603,7 +608,7 @@ fn unconfirmed_result_quarantines_visibly_and_is_not_resent() {
             completed_at_millis: 2,
         },
     ] {
-        journal.append(c.saga_id, event).unwrap();
+        journal.append(c.saga_id(), event).unwrap();
     }
     let events = recover(&journal, "pay", "wf_pay");
     assert!(
@@ -644,13 +649,17 @@ fn confirmed_forward_proof_resends_the_original_completion_without_effects() {
     assert_eq!(format!("{:?}", events[0]), format!("{original:?}"));
 
     let mut restarted = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut restarted.saga, "notify", "wf_notify")
+    let _ = recover_participant_startup_for_saga_type(&mut restarted.saga, "notify", "wf_notify")
         .unwrap();
     assert!(matches!(
-        restarted.saga.saga_state(c.saga_id),
+        restarted.saga.saga_state_for_type("wf_notify", c.saga_id()),
         Some(SagaStateEntry::Completed(_))
     ));
-    assert!(restarted.saga.has_dependency_fired(c.saga_id));
+    assert!(
+        restarted
+            .saga
+            .has_dependency_fired_for_type("wf_notify", c.saga_id())
+    );
     assert_eq!(restarted.dispatched, 0, "recovery must never re-dispatch");
 }
 
@@ -712,7 +721,7 @@ fn undo_with_an_unknown_open_undo_intent_quarantines_instead_of_repeating() {
     deliver(&mut first, started(&c));
     journal
         .append(
-            c.saga_id,
+            c.saga_id(),
             ParticipantEvent::CompensationStarted {
                 attempt: 1,
                 started_at_millis: 5,
@@ -778,7 +787,11 @@ fn ordinary_failure_with_accepted_work_escalates_visibly_and_keeps_late_evidence
     let c = ctx("wf_acc", "acc", 100);
     let mut actor = Actor::new(&journal);
     deliver(&mut actor, started(&c));
-    assert!(actor.saga.has_accepted_workflow_step(c.saga_id));
+    assert!(
+        actor
+            .saga
+            .has_accepted_workflow_step_for_type("wf_acc", c.saga_id())
+    );
 
     let out = deliver(&mut actor, failed(&c, "timeout"));
     assert_eq!(
@@ -794,13 +807,16 @@ fn ordinary_failure_with_accepted_work_escalates_visibly_and_keeps_late_evidence
         Some(ParticipantTerminalKind::Quarantined)
     );
     assert!(
-        actor.saga.has_accepted_workflow_step(c.saga_id),
+        actor
+            .saga
+            .has_accepted_workflow_step_for_type("wf_acc", c.saga_id()),
         "accepted work stays retained"
     );
 
-    let late = complete_accepted_workflow_step(
+    let late = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         AcceptedStepCompletion {
             completed_at_millis: 500,
@@ -842,11 +858,10 @@ fn ordinary_failure_of_an_idle_participant_stays_ordinary() {
     deliver(&mut actor, started(&c));
     let out = deliver(&mut actor, failed(&c, "elsewhere"));
     assert_eq!(out.quarantines(), 0, "{:?}", out.valid);
-    assert_eq!((actor.failed_hooks, actor.quarantine_hooks), (1, 0));
-    assert_eq!(
-        actor.terminal_run_outcome_strict(&c).unwrap(),
-        Some(ParticipantTerminalKind::Failed)
-    );
+    // Idle participants (entries.is_empty()) do not write empty terminal tombstones.
+    assert_eq!((actor.failed_hooks, actor.quarantine_hooks), (0, 0));
+    assert_eq!(actor.terminal_run_outcome_strict(&c).unwrap(), None);
+    assert!(entries(&journal).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -855,7 +870,11 @@ fn ordinary_failure_of_an_idle_participant_stays_ordinary() {
 
 fn accept(actor: &mut Actor, c: &SagaContext) {
     deliver(actor, started(c));
-    assert!(actor.saga.has_accepted_workflow_step(c.saga_id));
+    assert!(
+        actor
+            .saga
+            .has_accepted_workflow_step_for_type(c.saga_type(), c.saga_id())
+    );
 }
 
 fn completion() -> AcceptedStepCompletion {
@@ -872,9 +891,10 @@ fn accepted_completion_records_forward_proof_matching_the_returned_event() {
     let c = ctx("wf_acc", "acc", 100);
     let mut actor = Actor::new(&journal);
     accept(&mut actor, &c);
-    let event = complete_accepted_workflow_step(
+    let event = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     )
@@ -901,9 +921,10 @@ fn accepted_completion_fails_closed_when_forward_proof_cannot_be_recorded() {
         JournalOp::Append,
         FaultTrigger::EventKind("ParticipantForwardOutcomeRecorded"),
     );
-    let result = complete_accepted_workflow_step(
+    let result = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     );
@@ -931,20 +952,21 @@ fn low_level_resolution_consults_the_journal_not_the_bounded_cache() {
     // Durable terminal exists, but this process's cache never saw it.
     journal
         .append(
-            c.saga_id,
+            c.saga_id(),
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: c.saga_type.clone(),
-                saga_started_at_millis: c.saga_started_at_millis,
+                saga_type: c.saga_type().into(),
+                saga_started_at_millis: c.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Completed,
                 reason: "done".into(),
                 recorded_at_millis: 1,
             },
         )
         .unwrap();
-    assert!(!actor.is_terminal_saga_latched(c.saga_id));
-    let result = complete_accepted_workflow_step(
+    assert!(!actor.is_terminal_saga_latched_for_type("wf_acc", c.saga_id()));
+    let result = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     );
@@ -1044,7 +1066,7 @@ fn panic_recovery_uses_the_recorded_run_identity() {
     actor.admit_participant_event_strict(&c).unwrap();
     journal
         .append(
-            c.saga_id,
+            c.saga_id(),
             ParticipantEvent::Quarantined {
                 reason: panic_quarantine_reason(ActiveSagaExecutionPhase::StepExecution, "boom"),
                 quarantined_at_millis: 5,
@@ -1054,7 +1076,7 @@ fn panic_recovery_uses_the_recorded_run_identity() {
     let events = recover(&journal, "pay", "wf_pay");
     assert!(
         matches!(events.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-            if context.saga_started_at_millis == 777 && context.saga_type.as_ref() == "wf_pay"),
+            if context.saga_started_at_millis() == 777 && context.saga_type() == "wf_pay"),
         "{events:?}"
     );
 }
@@ -1074,7 +1096,8 @@ fn unidentified_panic_history_requires_explicit_reconciliation() {
             },
         )
         .unwrap();
-    let result = collect_startup_recovery_events_for_saga_type(&journal, "pay", "wf_pay");
+    let mut support = SagaParticipantSupport::new(journal.clone());
+    let result = recover_participant_startup_for_saga_type(&mut support, "pay", "wf_pay");
     assert!(result.is_err(), "no invented run timestamp: {result:?}");
     assert!(
         journal
@@ -1107,6 +1130,11 @@ fn workflow_terminal_callback_runs_once_for_duplicate_ordinary_terminals() {
     );
     assert!(entries(&journal).is_empty());
     assert_eq!(actor.saga.run_started_at_count(), 0);
+    // Idle participants (no durable history) skip empty terminal tombstones and callbacks.
+    assert_eq!(deliver(&mut actor, failed(&c, "x")).terminal_callbacks, 0);
+    assert!(entries(&journal).is_empty());
+    // Once the participant has touched the saga, duplicate terminals fire the callback once.
+    actor.admit_participant_event_strict(&c).unwrap();
     assert_eq!(deliver(&mut actor, failed(&c, "x")).terminal_callbacks, 1);
     assert_eq!(
         deliver(&mut actor, failed(&c, "x")).terminal_callbacks,
@@ -1202,6 +1230,7 @@ fn sync_participant_terminal_callback_is_fenced_for_duplicates_and_foreign_types
     let mut p = SyncP {
         saga: SagaParticipantSupport::new(journal.clone()),
     };
+    p.attach_saga_bus(SagaChoreographyBus::new());
     let count = Cell::new(0usize);
     let c = ctx("wf_sync", "sync_step", 100);
     for event in [
@@ -1222,6 +1251,20 @@ fn sync_participant_terminal_callback_is_fenced_for_duplicates_and_foreign_types
     );
     assert!(entries(&journal).is_empty());
     assert_eq!(p.saga.run_started_at_count(), 0);
+    // Idle participant skips empty terminal tombstone/callback; once admitted, callback fires once.
+    apply_sync_participant_saga_ingress(
+        &mut p,
+        failed(&c, "x"),
+        |_p, e| {
+            if matches!(e, SagaChoreographyEvent::SagaFailed { .. }) {
+                count.set(count.get() + 1)
+            }
+        },
+        |_| {},
+    );
+    assert_eq!(count.get(), 0);
+    assert!(entries(&journal).is_empty());
+    p.admit_participant_event_strict(&c).unwrap();
     for _ in 0..2 {
         apply_sync_participant_saga_ingress(
             &mut p,
@@ -1289,6 +1332,7 @@ fn async_participant_terminal_callback_is_fenced_for_duplicates() {
     let mut p = AsyncP {
         saga: SagaParticipantSupport::new(journal.clone()),
     };
+    p.attach_saga_bus(SagaChoreographyBus::new());
     let count = Cell::new(0usize);
     let c = ctx("wf_async", "async_step", 100);
     for event in [
@@ -1311,6 +1355,26 @@ fn async_participant_terminal_callback_is_fenced_for_duplicates() {
     );
     assert!(entries(&journal).is_empty());
     assert_eq!(p.saga.run_started_at_count(), 0);
+    // Idle participant skips empty terminal tombstone/callback; once admitted, callback fires once.
+    {
+        let mut fut = std::pin::pin!(apply_async_participant_saga_ingress(
+            &mut p,
+            failed(&c, "x"),
+            |_p, e| {
+                if matches!(e, SagaChoreographyEvent::SagaFailed { .. }) {
+                    count.set(count.get() + 1)
+                }
+            },
+            |_| {},
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(()) = fut.as_mut().poll(&mut cx) else {
+            panic!("ingress should be immediately ready");
+        };
+    }
+    assert_eq!(count.get(), 0);
+    assert!(entries(&journal).is_empty());
+    p.admit_participant_event_strict(&c).unwrap();
     for _ in 0..2 {
         let mut fut = std::pin::pin!(apply_async_participant_saga_ingress(
             &mut p,
@@ -1338,19 +1402,20 @@ fn late_accepted_completion_after_cold_quarantine_retains_typed_evidence_and_ret
     accept(&mut actor, &c);
     deliver(&mut actor, failed(&c, "timeout"));
     let mut cold = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "acc", "wf_acc").unwrap();
-    let event = complete_accepted_workflow_step(
+    let _ = recover_participant_startup_for_saga_type(&mut cold.saga, "acc", "wf_acc").unwrap();
+    let event = complete_accepted_step(
         &mut cold,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     )
     .expect("late evidence yields quarantine, never success");
     assert!(
-        matches!(event, SagaChoreographyEvent::SagaQuarantined { ref context, .. } if context.saga_started_at_millis == 100)
+        matches!(event, SagaChoreographyEvent::SagaQuarantined { ref context, .. } if context.saga_started_at_millis() == 100)
     );
     assert!(entries(&journal).iter().any(|e| matches!(&e.event, ParticipantEvent::ParticipantReconciliationEvidence { context, output, compensation_data, .. }
-        if context.saga_started_at_millis == 100 && output == b"done" && compensation_data == b"release")));
+        if context.saga_started_at_millis() == 100 && output == b"done" && compensation_data == b"release")));
     assert_eq!(
         cold.participant_run_evidence_strict(&c)
             .unwrap()
@@ -1369,9 +1434,9 @@ fn late_old_accepted_result_does_not_become_the_successors_generic_result() {
     // Simulate a pre-upgrade unsafe ordinary failure, followed by a new admitted run.
     journal
         .append(
-            old.saga_id,
+            old.saga_id(),
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: old.saga_type.clone(),
+                saga_type: old.saga_type().into(),
                 saga_started_at_millis: 100,
                 outcome: ParticipantTerminalKind::Failed,
                 reason: "legacy failure".into(),
@@ -1395,15 +1460,16 @@ fn late_old_accepted_result_does_not_become_the_successors_generic_result() {
         vec![],
     )
     .unwrap();
-    let event = complete_accepted_workflow_step(
+    let event = complete_accepted_step(
         &mut cold,
-        old.saga_id,
+        "wf_acc",
+        old.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     )
     .expect("old identified evidence remains retainable");
     assert!(
-        matches!(event, SagaChoreographyEvent::SagaQuarantined { ref context, .. } if context.saga_started_at_millis == 100)
+        matches!(event, SagaChoreographyEvent::SagaQuarantined { ref context, .. } if context.saga_started_at_millis() == 100)
     );
     let current = cold.participant_run_evidence_strict(&successor).unwrap();
     assert!(
@@ -1412,7 +1478,10 @@ fn late_old_accepted_result_does_not_become_the_successors_generic_result() {
     );
     assert!(current.accepted_forward_pending);
     assert_eq!(
-        cold.saga.accepted_step(old.saga_id).unwrap().execution_id,
+        cold.saga
+            .accepted_step_for_type("wf_acc", old.saga_id())
+            .unwrap()
+            .execution_id,
         StepExecutionId::new("ext-2")
     );
     assert!(matches!(
@@ -1434,9 +1503,10 @@ fn failed_accepted_result_write_preserves_available_output_and_compensation() {
         JournalOp::Append,
         FaultTrigger::EventKind("ParticipantForwardOutcomeRecorded"),
     );
-    let result = complete_accepted_workflow_step(
+    let result = complete_accepted_step(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         completion(),
     );
@@ -1509,17 +1579,27 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
         vec![9],
     )
     .unwrap();
-    complete_accepted_workflow_step(&mut actor, old.saga_id, execution.clone(), completion())
-        .unwrap();
+    let _ = complete_accepted_step(
+        &mut actor,
+        "wf_acc",
+        old.saga_id(),
+        execution.clone(),
+        completion(),
+    )
+    .unwrap();
     actor
         .retain_terminal_saga_strict(&old, ParticipantTerminalKind::Completed, "done")
         .unwrap();
     assert!(
         actor
             .saga
-            .has_resolved_workflow_step(old.saga_id, &execution)
+            .has_resolved_workflow_step_for_type("wf_acc", old.saga_id(), &execution)
     );
-    assert!(actor.saga.is_terminal_latched(old.saga_id));
+    assert!(
+        actor
+            .saga
+            .is_terminal_latched_for_type("wf_acc", old.saga_id())
+    );
     let accepted = accept_workflow_step(
         &mut actor,
         new.clone(),
@@ -1537,20 +1617,27 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
     assert!(
         matches!(accepted, SagaChoreographyEvent::StepAccepted { execution_id, .. } if execution_id == execution)
     );
-    assert!(!actor.saga.is_terminal_latched(new.saga_id));
     assert!(
         !actor
             .saga
-            .has_resolved_workflow_step(new.saga_id, &execution)
+            .is_terminal_latched_for_type("wf_acc", new.saga_id())
     );
-    assert_eq!(actor.saga.run_started_at(new.saga_id), Some(200));
+    assert!(
+        !actor
+            .saga
+            .has_resolved_workflow_step_for_type("wf_acc", new.saga_id(), &execution)
+    );
+    assert_eq!(
+        actor.saga.run_started_at_for_type("wf_acc", new.saga_id()),
+        Some(200)
+    );
     assert_eq!(
         actor
             .saga
-            .accepted_step(new.saga_id)
+            .accepted_step_for_type("wf_acc", new.saga_id())
             .unwrap()
             .context
-            .saga_started_at_millis,
+            .saga_started_at_millis(),
         200
     );
 }
@@ -1562,12 +1649,16 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
         let mut actor = Actor::new(&journal);
         let c = ctx("wf_idle", "idle", 100);
         actor.admit_participant_event_strict(&c).unwrap();
-        actor.record_saga_run_start_for_type(&c.saga_type, c.saga_id, c.saga_started_at_millis);
+        actor.record_saga_run_start_for_type(
+            c.saga_type(),
+            c.saga_id(),
+            c.saga_started_at_millis(),
+        );
         actor
-            .dependency_completions()
-            .entry((c.saga_type.clone(), c.saga_id))
-            .or_default()
-            .insert("upstream".into());
+            .record_dependency_completion_strict(&c.clone().with_step_name("upstream"))
+            .unwrap();
+        let _ =
+            recover_participant_startup_for_saga_type(&mut actor.saga, "idle", "wf_idle").unwrap();
         let terminal = if failed_terminal {
             failed(&c, "clean failure")
         } else {
@@ -1579,16 +1670,25 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
         );
         assert_eq!(deliver(&mut actor, terminal.clone()).terminal_callbacks, 0);
         assert_eq!(actor.failed_hooks, 0);
-        assert!(!actor.saga.is_terminal_latched(c.saga_id));
+        assert!(
+            !actor
+                .saga
+                .is_terminal_latched_for_type(c.saga_type(), c.saga_id())
+        );
         assert!(
             actor
                 .saga
-                .dependency_completions_for_type(&c.saga_type, c.saga_id)
+                .dependency_completions_for_type(c.saga_type(), c.saga_id())
                 .is_some_and(|deps| deps.contains("upstream"))
         );
         assert_eq!(actor.terminal_run_outcome_strict(&c).unwrap(), None);
         assert_eq!(deliver(&mut actor, terminal.clone()).terminal_callbacks, 1);
-        assert!(!actor.saga.has_dependency_completions(c.saga_id));
+        assert!(
+            actor
+                .saga
+                .dependency_completions_for_type(c.saga_type(), c.saga_id())
+                .is_none()
+        );
         assert_eq!(actor.failed_hooks, usize::from(failed_terminal));
         assert_eq!(deliver(&mut actor, terminal).terminal_callbacks, 0);
         assert_eq!(actor.failed_hooks, usize::from(failed_terminal));
@@ -1607,20 +1707,25 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
 
 #[test]
 fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_survives_restart() {
-    use icanact_saga_choreography::durability::record_accepted_workflow_step_progress;
+    use icanact_saga_choreography::durability::record_accepted_step_progress;
     let journal = stores();
     let mut actor = Actor::new(&journal);
     let c = ctx("wf_acc", "acc", 100);
     accept(&mut actor, &c);
-    let before = actor.saga.accepted_step(c.saga_id).unwrap().clone();
+    let before = actor
+        .saga
+        .accepted_step_for_type("wf_acc", c.saga_id())
+        .unwrap()
+        .clone();
     let rows_before = entries(&journal).len();
     journal.fail_once(
         JournalOp::Append,
         FaultTrigger::EventKind("AcceptedDeadlineRenewed"),
     );
-    let progress = record_accepted_workflow_step_progress(
+    let progress = record_accepted_step_progress(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         before.execution_id.clone(),
         before.deadline_at_millis,
     );
@@ -1628,23 +1733,28 @@ fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_surviv
         progress,
         Err(AcceptedStepError::Durability { .. })
     ));
-    let unchanged = actor.saga.accepted_step(c.saga_id).unwrap();
+    let unchanged = actor
+        .saga
+        .accepted_step_for_type("wf_acc", c.saga_id())
+        .unwrap();
     assert_eq!(unchanged.deadline_at_millis, before.deadline_at_millis);
     assert_eq!(
-        unchanged.context.event_timestamp_millis,
-        before.context.event_timestamp_millis
+        unchanged.context.event_timestamp_millis(),
+        before.context.event_timestamp_millis()
     );
     assert_eq!(entries(&journal).len(), rows_before);
-    let heartbeat = record_accepted_workflow_step_progress(
+    let heartbeat = record_accepted_step_progress(
         &mut actor,
-        c.saga_id,
+        "wf_acc",
+        c.saga_id(),
         before.execution_id.clone(),
-        before.hard_deadline_at_millis,
+        before.deadline_at_millis,
     )
     .unwrap();
+    let expected_deadline = before.deadline_at_millis + 60_000;
     assert!(
         matches!(heartbeat, SagaChoreographyEvent::StepAccepted { deadline_at_millis, .. }
-        if deadline_at_millis == before.hard_deadline_at_millis)
+        if deadline_at_millis == expected_deadline)
     );
     let rows = entries(&journal);
     assert_eq!(rows.len(), rows_before + 1);
@@ -1663,9 +1773,12 @@ fn forward_renewal_append_failure_preserves_deadline_then_compact_renewal_surviv
             < 1024
     );
     let mut cold = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "acc", "wf_acc").unwrap();
-    let recovered = cold.saga.accepted_step(c.saga_id).unwrap();
-    assert_eq!(recovered.deadline_at_millis, before.hard_deadline_at_millis);
+    let _ = recover_participant_startup_for_saga_type(&mut cold.saga, "acc", "wf_acc").unwrap();
+    let recovered = cold
+        .saga
+        .accepted_step_for_type("wf_acc", c.saga_id())
+        .unwrap();
+    assert_eq!(recovered.deadline_at_millis, expected_deadline);
     assert_eq!(recovered.saga_input, before.saga_input);
     assert_eq!(recovered.compensation_data, before.compensation_data);
 }

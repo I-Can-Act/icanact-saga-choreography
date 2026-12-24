@@ -4,19 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn ctx(id: u64, step: &str, start: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(id),
-        saga_type: "integration-qa".into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: id,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: start,
-        event_timestamp_millis: start,
-    }
+    SagaContext::from_parts(
+        SagaId::new(id),
+        "integration-qa",
+        step,
+        id,
+        id,
+        id,
+        0,
+        0,
+        PeerId::default(),
+        start,
+        start,
+    )
 }
 
 define_saga_workflow_contract! {
@@ -43,7 +43,8 @@ fn durable_bus(journal: Arc<InMemoryTerminalResolverJournal>, bind: bool) -> Sag
         for step in ["a", "finish"] {
             bus.subscribe_workflow_step_fn("integration-qa", step, |_| true)
                 .unwrap();
-            bus.subscribe_saga_type_fn("integration-qa", |_| true);
+            bus.subscribe_checked_fn("integration-qa", |_| true)
+                .unwrap();
         }
     }
     bus.activate_terminal_resolver_recovery("integration-qa")
@@ -64,12 +65,7 @@ fn policy() -> TerminalPolicy {
 }
 
 fn effect(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context: c.next_step(step.into()),
-        output: vec![1],
-        saga_input: vec![],
-        compensation_available: true,
-    }
+    SagaChoreographyEvent::step_completed(c.next_step(step.into()), vec![1], vec![], true)
 }
 fn failure(c: &SagaContext) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
@@ -192,7 +188,7 @@ fn late_quarantine_of_an_old_run_fences_an_already_active_successor() {
     });
     assert!(
         matches!(out.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-        if context.saga_started_at_millis == new.saga_started_at_millis),
+        if context.saga_started_at_millis() == new.saga_started_at_millis()),
         "uncertain older ownership must fence the already-active successor: {out:?}"
     );
     assert!(
@@ -216,7 +212,7 @@ fn late_quarantine_durably_overrides_an_ordinary_terminal_tombstone() {
         actor.terminal_run_outcome_strict(&c).unwrap(),
         Some(ParticipantTerminalKind::Quarantined)
     );
-    let later = ctx(5010, "a", c.saga_started_at_millis + 1);
+    let later = ctx(5010, "a", c.saga_started_at_millis() + 1);
     assert!(matches!(
         actor.admit_participant_event_strict(&later).unwrap(),
         ParticipantAdmission::QuarantinedReuse { .. }
@@ -263,12 +259,12 @@ fn stale_start_contract_error_does_not_overwrite_durable_quarantine() {
     // Missing bindings would normally be rejected by a contract. A retained
     // quarantine must take precedence over any fabricated ordinary failure.
     let start = SagaChoreographyEvent::SagaStarted {
-        context: c,
+        context: c.clone(),
         payload: vec![],
     };
     assert!(bus.publish_strict(start).is_err());
     assert!(!matches!(
-        bus.take_terminal_outcome(SagaId::new(5005)),
+        bus.take_terminal_outcome_for_run(&c),
         Some(SagaTerminalOutcome::Failed { .. })
     ));
 }

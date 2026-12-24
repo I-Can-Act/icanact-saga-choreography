@@ -17,25 +17,25 @@ fn actor() -> Actor {
     Actor(SagaParticipantSupport::new(InMemoryParticipantStore::new()))
 }
 fn ctx_of(id: u64, ty: &str, start: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(id),
-        saga_type: ty.into(),
-        step_name: "remote".into(),
-        correlation_id: 1,
-        causation_id: 1,
-        trace_id: 1,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: start,
-        event_timestamp_millis: start,
-    }
+    SagaContext::from_parts(
+        SagaId::new(id),
+        ty,
+        "remote",
+        1,
+        1,
+        1,
+        0,
+        0,
+        PeerId::default(),
+        start,
+        start,
+    )
 }
 fn ctx(start: u64) -> SagaContext {
     ctx_of(1701, "review4-state", start)
 }
 fn append(a: &Actor, c: &SagaContext, event: ParticipantEvent) {
-    a.record_event_strict(c.saga_id, event).unwrap();
+    a.record_event_for_run_strict(c, event).unwrap();
 }
 fn accept(a: &Actor, c: &SagaContext, compensation_data: Vec<u8>) {
     a.admit_participant_event_strict(c).unwrap();

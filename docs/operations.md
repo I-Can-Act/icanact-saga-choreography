@@ -15,18 +15,21 @@ load, Linux/Windows or external-service certification.
    `LmdbTerminalResolverJournal::open_for_saga_type(path, saga_type)` rather than
    sharing an un-scoped `LmdbTerminalResolverJournal::open` handle across types.
    Attachment holds recovery output.
-2. Open participant stores and restore projections before binding ingress.
-   With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call
-   `durability::collect_startup_recovery_events_for_saga_type` for the startup events to
-   deliver in step 3, and `durability::recover_accepted_workflow_steps_for_saga_type` to
-   restore accepted work, confirmed completed projections, recorded unstarted undo
-   requests and current-run fences.
-   One run with missing undo state never blocks the rest of the store: collection
-   reports that run as `SagaQuarantined` and continues, while the restore call visits
-   every run before returning `MissingCompensationState`. A `FailStep` deadline with
-   `requires_compensation=false` that passed during downtime is recorded before its
-   `StepFailed` is returned; if it cannot be recorded, collection returns
-   `PersistRecovery` and nothing is reported.
+2. Open participant stores and restore projections atomically before binding ingress.
+   With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call the single-pass
+   `durability::recover_participant_startup_for_saga_type` (or
+   `durability::recover_participants_startup` for multiple registrations sharing a store)
+   to write any expired `StepExecutionFailed(false)` rejection, hydrate accepted work,
+   confirmed completed projections, recorded unstarted undo requests and current-run
+   fences, and return the startup events to deliver in step 3. If the bus is already
+   attached and participants are bound, `durability::recover_and_publish_participant_startup`
+   runs recovery and strictly publishes recovered events, consuming
+   `PANIC_QUARANTINE_PUBLISH_KEY` only when quarantine replay is actually delivered.
+   One run with missing undo state never blocks the rest of the store: recovery reports
+   that run as `SagaQuarantined` and continues visiting every run. A `FailStep` deadline
+   with `requires_compensation=false` that passed during downtime is recorded before its
+   `StepFailed` is returned and before volatile hydration runs; if it cannot be recorded,
+   recovery returns `PersistRecovery` and nothing is reported.
    Applications remain responsible for their business projections and reconciliation;
    opening stores is not permission to replay unresolved business effects.
 3. Bind every required participant through the strict binding helpers. Deliver the
@@ -126,7 +129,7 @@ age.
 Unidentified execution blocks recovery rather than inventing an outcome.
 
 An accepted deadline does not physically cancel remote work. `FailStep` with
-`requires_compensation=false` (and `fail_accepted_workflow_step(..., false)`) is an
+`requires_compensation=false` (and `fail_accepted_step(..., false)`) is an
 **explicit safe/no-undo remote contract**: the application asserts that the remote side
 rejected the work or that any late effect is harmless. It is not physical cancellation.
 An authoritative durable `StepExecutionFailed(false)` then closes the accepted forward
@@ -165,16 +168,18 @@ forward that buffered start to the bus again. Managed wrappers skip the duplicat
 publication while preserving observer hooks. Raw/custom participants that
 publish `StepStarted` only after running do not provide this visibility.
 
-**Irreversible declared effects.** A `CompletedWithEffect` step with no compensation
-capability is irreversible once dispatch is declared. Any later saga failure (or an
-undo that cannot exist) requires reconciliation/quarantine; it is never an automatic
-ordinary resolution and the library does not invent compensation.
+**Irreversible declared effects.** `StepCompleted` carries `has_declared_effect: bool`.
+A `CompletedWithEffect` step with `compensation_available == false` is irreversible once
+dispatch is declared. The resolver tracks these steps directly; on any later failure or
+rollback, compensable peers are undone first and the resolver emits `SagaQuarantined`
+instead of `SagaFailed`. The library never invents compensation.
 
 ## Declared effect hooks
 
-`CompletedWithEffect` uses `dispatch_effect` on `SagaParticipant`, `AsyncSagaParticipant`
-or `SagaWorkflowParticipant`. It receives an `EffectDispatchRequest`; success requires
-`EffectDispatchOutcome::Durable { receipt }`. Only the async participant hook is a future.
+`CompletedWithEffect` uses `dispatch_effect` on `SagaParticipant`, `AsyncSagaParticipant`,
+`SagaWorkflowParticipant`, or `AsyncSagaWorkflowParticipant`. It receives an
+`EffectDispatchRequest`; success requires `EffectDispatchOutcome::Durable { receipt }`.
+The async participant and async workflow hooks return futures.
 The default returns `EffectDispatchError::Unsupported`; unsupported or failed dispatch
 quarantines and never publishes step success. Compensation metadata is persisted before
 dispatch. Plain `Completed` does not require a hook; arbitrary effects inside
@@ -232,17 +237,35 @@ application's responsibility.
 - Shared LMDB schema is **v4**; opening an unversioned, v1, v2, v3, or split
   `journal`/`dedupe` layout fails closed without modifying it.
 - Both `LmdbParticipantStore::open` and `LmdbTerminalResolverJournal::open` /
-  `open_for_saga_type` default to `SAGA_LMDB_MAP_SIZE_BYTES` (`1 GiB`), and
-  `SAGA_LMDB_MAX_READERS` optionally overrides LMDB's TLS reader-slot table size for
-  high-thread-count shared directories. `open()` reuses
+  `open_for_saga_type` accept explicit `LmdbOpenOptions` (via `open_with_options` /
+  `open_for_saga_type_with_options`) with `map_size_bytes`, optional `max_readers`
+  (`>= 8`), and optional `LmdbMaintenanceConfig { compact_interval, runs_per_batch }`.
+  `LmdbOpenOptions::from_env()` reads `SAGA_LMDB_MAP_SIZE_BYTES` (default `1 GiB`) and
+  optional `SAGA_LMDB_MAX_READERS`. Map sizes are validated to be `>= max(8192, OS page size)`
+  and a multiple of OS page size; `env.clear_stale_readers()` runs when opening an
+  environment. `open()` reuses
   an already-open environment on the same canonical path regardless of the initial
-  opener's map size, while two explicit `open_with_map_size` calls with conflicting sizes
-  fail with a clear error (and `map_size == 0` is rejected). Choose capacity at startup,
-  monitor retained usage, and follow backend/backup procedures for resizing; there is no
-  implied live-resize API.
+  opener's map size, while two explicit `open_with_map_size` / `open_with_options` calls
+  with conflicting sizes fail with a clear error (and `map_size == 0` is rejected). Choose
+  capacity at startup, monitor retained usage, and follow backend/backup procedures for
+  resizing; there is no implied live-resize API.
+- `SagaBusConfig` (`SagaChoreographyBus::with_config`) provides typed per-bus settings
+  instead of process-global `OnceLock` reads. `SagaBusConfig::from_env()` reads:
+  - `SAGA_ADMISSION_CAPACITY` (default `262,144` resident IDs and full runs per resolver)
+  - `SAGA_TERMINAL_RETENTION_LIMIT`
+  - `SAGA_TERMINAL_WATCHDOG_TICK_MS`
+  - `SAGA_TERMINAL_LATCH_RETENTION` (also read by standalone `TerminalResolver`)
+  - `SAGA_WAITER_TTL_MS`
+  Participant volatile latch retention defaults to `4,096` and reads
+  `SAGA_PARTICIPANT_TERMINAL_LATCH_RETENTION`.
 - Multiple workflows can share one LMDB directory via `(saga_id, saga_type, start)`
   participant keys and `LmdbTerminalResolverJournal::open_for_saga_type(path, saga_type)`
-  (`rt:{hex(saga_type)}:` prefix-disjoint from `"r:"`).
+  (`rt:{hex(saga_type)}:` prefix-disjoint from `"r:"`). Opening an unscoped `"r:"` handle
+  when `"rt:"` history exists (or opening `"rt:"` when unscoped `"r:"` history for that
+  saga type exists) is refused to prevent split-brain.
+- LMDB dedupe keys keep short markers hex-encoded within LMDB's 511-byte key limit and
+  hash longer markers (up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) with `"h:"` + SHA-256
+  base64url.
 - LMDB environments are path-keyed within the process. Crate-owned participant
   journal/dedupe and resolver-journal handles for the same path share one environment
   registration: the environment is prepared for closing only when the **last**
@@ -333,7 +356,7 @@ A cold undo request hydrates retained compensation; a proved completed undo whos
 acknowledgement was lost resends only `CompensationCompleted` at startup (no new request or
 physical undo; ambiguous or terminally resolved history is not resent). Missing confirmation is not automatic success.
 
-`complete_accepted_workflow_step` may return `SagaQuarantined` for late identified
+`complete_accepted_step` (and `complete_accepted_step_and_publish`) may return `SagaQuarantined` for late identified
 completion, including after cold restart. Publish the returned event, not only
 `StepCompleted`; typed reconciliation evidence retains the late output/compensation under
 its original run without contaminating a successor. Result-write errors retain evidence

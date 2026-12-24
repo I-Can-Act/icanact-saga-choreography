@@ -60,31 +60,35 @@ impl std::fmt::Display for SagaId {
 /// Peer ID type (matches icanact-core)
 pub type PeerId = [u8; 32];
 
-/// Correlation context passed with every saga event
+/// Correlation context passed with every saga event.
+///
+/// Fields are encapsulated so run-identity fencing (`saga_id`, `saga_type`,
+/// `saga_started_at_millis`) and trace lineage cannot be mutated out from under
+/// replay protection after construction.
 #[derive(Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SagaContext {
     /// Unique saga execution identifier
-    pub saga_id: SagaId,
+    pub(crate) saga_id: SagaId,
     /// Type of saga (e.g., "order_workflow")
-    pub saga_type: Box<str>,
+    pub(crate) saga_type: Box<str>,
     /// Name of the current step
-    pub step_name: Box<str>,
+    pub(crate) step_name: Box<str>,
     /// Correlation ID linking all events in this saga
-    pub correlation_id: u64,
+    pub(crate) correlation_id: u64,
     /// ID of the event that caused this one
-    pub causation_id: u64,
+    pub(crate) causation_id: u64,
     /// Per-event trace/span ID. `correlation_id` is stable for the saga.
-    pub trace_id: u64,
+    pub(crate) trace_id: u64,
     /// Index of this step in the workflow
-    pub step_index: usize,
+    pub(crate) step_index: usize,
     /// Retry attempt number (0 = first attempt)
-    pub attempt: u32,
+    pub(crate) attempt: u32,
     /// Peer ID of the saga initiator
-    pub initiator_peer_id: PeerId,
+    pub(crate) initiator_peer_id: PeerId,
     /// Logical run identity allocated by `next_run_start_millis`, not a timeout anchor.
-    pub saga_started_at_millis: u64,
+    pub(crate) saga_started_at_millis: u64,
     /// Timestamp of this event (millis since UNIX epoch)
-    pub event_timestamp_millis: u64,
+    pub(crate) event_timestamp_millis: u64,
 }
 
 impl SagaContext {
@@ -116,12 +120,21 @@ impl SagaContext {
         allocate_run_start(&LAST_RUN_START, Self::now_millis())
     }
 
+    /// Read the latest observed/allocated run-start token without advancing it.
+    #[must_use]
+    pub fn current_run_start_millis() -> u64 {
+        LAST_RUN_START.load(Ordering::Acquire)
+    }
+
     /// Retained identities must precede all subsequently allocated run tokens.
     pub(crate) fn observe_run_start_millis(retained: u64) {
-        LAST_RUN_START.fetch_max(retained, Ordering::Relaxed);
+        if retained < u64::MAX {
+            LAST_RUN_START.fetch_max(retained, Ordering::AcqRel);
+        }
     }
 
     /// Construct a root context for a new saga run with a fresh run identity and trace ID.
+    #[must_use]
     pub fn new_root(
         saga_id: SagaId,
         saga_type: impl Into<Box<str>>,
@@ -145,7 +158,143 @@ impl SagaContext {
         }
     }
 
+    /// Construct an explicit saga context with caller-specified fields (for deterministic replay/recovery).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        step_name: impl Into<Box<str>>,
+        correlation_id: u64,
+        causation_id: u64,
+        trace_id: u64,
+        step_index: usize,
+        attempt: u32,
+        initiator_peer_id: PeerId,
+        saga_started_at_millis: u64,
+        event_timestamp_millis: u64,
+    ) -> Self {
+        Self::observe_run_start_millis(saga_started_at_millis);
+        Self {
+            saga_id,
+            saga_type: saga_type.into(),
+            step_name: step_name.into(),
+            correlation_id,
+            causation_id,
+            trace_id,
+            step_index,
+            attempt,
+            initiator_peer_id,
+            saga_started_at_millis,
+            event_timestamp_millis,
+        }
+    }
+
+    #[must_use]
+    pub fn saga_id(&self) -> SagaId {
+        self.saga_id
+    }
+
+    #[must_use]
+    pub fn saga_type(&self) -> &str {
+        &self.saga_type
+    }
+
+    #[must_use]
+    pub fn step_name(&self) -> &str {
+        &self.step_name
+    }
+
+    #[must_use]
+    pub fn correlation_id(&self) -> u64 {
+        self.correlation_id
+    }
+
+    #[must_use]
+    pub fn causation_id(&self) -> u64 {
+        self.causation_id
+    }
+
+    #[must_use]
+    pub fn trace_id(&self) -> u64 {
+        self.trace_id
+    }
+
+    #[must_use]
+    pub fn step_index(&self) -> usize {
+        self.step_index
+    }
+
+    #[must_use]
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    #[must_use]
+    pub fn initiator_peer_id(&self) -> PeerId {
+        self.initiator_peer_id
+    }
+
+    #[must_use]
+    pub fn saga_started_at_millis(&self) -> u64 {
+        self.saga_started_at_millis
+    }
+
+    #[must_use]
+    pub fn event_timestamp_millis(&self) -> u64 {
+        self.event_timestamp_millis
+    }
+
+    #[must_use]
+    pub fn with_step_name(mut self, step_name: impl Into<Box<str>>) -> Self {
+        self.step_name = step_name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_correlation_id(mut self, correlation_id: u64) -> Self {
+        self.correlation_id = correlation_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_causation_id(mut self, causation_id: u64) -> Self {
+        self.causation_id = causation_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_trace_id(mut self, trace_id: u64) -> Self {
+        self.trace_id = trace_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_step_index(mut self, step_index: usize) -> Self {
+        self.step_index = step_index;
+        self
+    }
+
+    #[must_use]
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    #[must_use]
+    pub fn with_initiator_peer_id(mut self, initiator_peer_id: PeerId) -> Self {
+        self.initiator_peer_id = initiator_peer_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_event_timestamp_millis(mut self, event_timestamp_millis: u64) -> Self {
+        self.event_timestamp_millis = event_timestamp_millis;
+        self
+    }
+
     /// Create a context for the next step in sequence
+    #[must_use]
     pub fn next_step(&self, step_name: Box<str>) -> Self {
         Self {
             step_name,
@@ -170,8 +319,13 @@ impl std::fmt::Debug for SagaContext {
             .field("saga_id", &self.saga_id)
             .field("saga_type", &self.saga_type)
             .field("step_name", &self.step_name)
+            .field("saga_started_at_millis", &self.saga_started_at_millis)
+            .field("correlation_id", &self.correlation_id)
+            .field("causation_id", &self.causation_id)
+            .field("trace_id", &self.trace_id)
             .field("step_index", &self.step_index)
             .field("attempt", &self.attempt)
+            .field("event_timestamp_millis", &self.event_timestamp_millis)
             .finish()
     }
 }

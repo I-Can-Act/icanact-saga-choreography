@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use icanact_saga_choreography::durability::{
-    RecoveryCollectionError, collect_startup_recovery_events_for_participants,
+    RecoveryCollectionError, recover_participants_startup,
 };
 use icanact_saga_choreography::*;
 
@@ -77,11 +77,11 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                         .append_for_run(
                             &ctx,
                             ParticipantEvent::ParticipantTerminalRecorded {
-                                saga_type: ctx.saga_type.clone(),
-                                saga_started_at_millis: ctx.saga_started_at_millis,
+                                saga_type: ctx.saga_type().into(),
+                                saga_started_at_millis: ctx.saga_started_at_millis(),
                                 outcome: ParticipantTerminalKind::Completed,
                                 reason: "ok".into(),
-                                recorded_at_millis: ctx.saga_started_at_millis + 5,
+                                recorded_at_millis: ctx.saga_started_at_millis() + 5,
                             },
                         )
                         .unwrap();
@@ -222,7 +222,7 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
                         compensation_data: vec![],
                         effect: None,
                         receipt: None,
-                        recorded_at_millis: ctx_b.saga_started_at_millis + 5,
+                        recorded_at_millis: ctx_b.saga_started_at_millis() + 5,
                     },
                 },
             )
@@ -231,11 +231,11 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
             .append_for_run(
                 &ctx_b,
                 ParticipantEvent::ParticipantTerminalRecorded {
-                    saga_type: ctx_b.saga_type.clone(),
-                    saga_started_at_millis: ctx_b.saga_started_at_millis,
+                    saga_type: ctx_b.saga_type().into(),
+                    saga_started_at_millis: ctx_b.saga_started_at_millis(),
                     outcome: ParticipantTerminalKind::Completed,
                     reason: "beta done".into(),
-                    recorded_at_millis: ctx_b.saga_started_at_millis + 10,
+                    recorded_at_millis: ctx_b.saga_started_at_millis() + 10,
                 },
             )
             .unwrap();
@@ -248,7 +248,7 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
                 &ctx_a,
                 ParticipantEvent::Quarantined {
                     reason: "alpha hardware fault".into(),
-                    quarantined_at_millis: ctx_a.saga_started_at_millis + 20,
+                    quarantined_at_millis: ctx_a.saga_started_at_millis() + 20,
                 },
             )
             .unwrap();
@@ -258,7 +258,7 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
         LmdbParticipantStore::open_with_map_size(dir.path(), "multi-wf-actor", 32 * 1024 * 1024)
             .unwrap();
     let mut support = SagaParticipantSupport::new(store);
-    let recovered = collect_startup_recovery_events_for_participants(
+    let recovered = recover_participants_startup(
         &mut support,
         &[("shared_step", "wf_alpha"), ("shared_step", "wf_beta")],
     )
@@ -273,8 +273,8 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
     assert!(matches!(
         &recovered[0],
         SagaChoreographyEvent::SagaQuarantined { context, reason, .. }
-            if context.saga_type.as_ref() == "wf_alpha"
-                && context.saga_id == shared_id
+            if context.saga_type() == "wf_alpha"
+                && context.saga_id() == shared_id
                 && reason.contains("alpha hardware fault")
     ));
 }
@@ -302,9 +302,9 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
         .append_for_run(
             &typed_ctx,
             ParticipantEvent::ParticipantRunRecorded {
-                saga_type: typed_ctx.saga_type.clone(),
-                saga_started_at_millis: typed_ctx.saga_started_at_millis,
-                recorded_at_millis: typed_ctx.saga_started_at_millis,
+                saga_type: typed_ctx.saga_type().into(),
+                saga_started_at_millis: typed_ctx.saga_started_at_millis(),
+                recorded_at_millis: typed_ctx.saga_started_at_millis(),
             },
         )
         .unwrap();
@@ -319,11 +319,7 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
     );
 
     let mut support = actor.saga;
-    let err = collect_startup_recovery_events_for_participants(
-        &mut support,
-        &[("step_a", "orders_lmdb")],
-    )
-    .unwrap_err();
+    let err = recover_participants_startup(&mut support, &[("step_a", "orders_lmdb")]).unwrap_err();
     assert!(matches!(
         err,
         RecoveryCollectionError::ReadSaga { saga_id, .. } if saga_id == id
@@ -351,11 +347,11 @@ fn slmdb03_tag17_reconciliation_evidence_survives_compaction_and_pruning() {
         .append_for_run(
             &ctx,
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: ctx.saga_type.clone(),
-                saga_started_at_millis: ctx.saga_started_at_millis,
+                saga_type: ctx.saga_type().into(),
+                saga_started_at_millis: ctx.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Failed,
                 reason: "ordinary fail".into(),
-                recorded_at_millis: ctx.saga_started_at_millis + 5,
+                recorded_at_millis: ctx.saga_started_at_millis() + 5,
             },
         )
         .unwrap();
@@ -369,7 +365,7 @@ fn slmdb03_tag17_reconciliation_evidence_survives_compaction_and_pruning() {
                 effect: Some("wire_transfer".into()),
                 receipt: Some("wire-rcpt-515".into()),
                 reason: "late proof failure".into(),
-                recorded_at_millis: ctx.saga_started_at_millis + 10,
+                recorded_at_millis: ctx.saga_started_at_millis() + 10,
             },
         )
         .unwrap();
@@ -429,7 +425,8 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
         .attach_durable_terminal_resolver_for_contract::<RefundsLmdbContract, _>("r2", unscoped_2)
         .unwrap_err();
     assert!(
-        err.contains("already used by saga_type=orders_lmdb"),
+        err.to_string()
+            .contains("already used by saga_type=orders_lmdb"),
         "expected namespace collision refusal, got: {err}"
     );
 
@@ -484,7 +481,8 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
         .admit_and_record_intent(&long_run, "fwd", "saga_started")
         .unwrap();
 
-    // 36-byte UUID marker (72 hex bytes): fits on `short_run`, exceeds 511 on `long_run` (`446 + 72 = 518`).
+    // 36-byte UUID marker succeeds on both `short_run` and `long_run` via SHA-256 key compaction;
+    // dedupe keys exceeding 4096 bytes are rejected before LMDB write.
     let uuid_marker = "550e8400-e29b-41d4-a716-446655440000";
     assert!(
         store
@@ -494,20 +492,35 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
     assert!(
         store
             .check_and_mark_for_run(&long_run, uuid_marker)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .check_and_mark_for_run(&long_run, uuid_marker)
+            .unwrap()
+    );
+    assert!(
+        store
+            .check_and_mark_for_run(&long_run, &"k".repeat(4097))
             .is_err()
     );
 
-    // `remove_processed` across `id` must cleanly delete from `short_run` without aborting on `long_run`!
+    // `remove_processed` across `id` must cleanly delete from both runs!
     store.remove_processed(id, uuid_marker).unwrap();
     assert!(
         store
             .check_and_mark_for_run(&short_run, uuid_marker)
             .unwrap()
     );
+    assert!(
+        store
+            .check_and_mark_for_run(&long_run, uuid_marker)
+            .unwrap()
+    );
 
     // High-water mark must remain monotonic across full pruning and reopen!
     let hw_before = store.max_run_start_millis().unwrap();
-    assert!(hw_before >= long_run.saga_started_at_millis);
+    assert!(hw_before >= long_run.saga_started_at_millis());
     store.prune(id).unwrap();
     assert_eq!(store.max_run_start_millis().unwrap(), hw_before);
     drop(store);
@@ -592,11 +605,11 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
         .append_for_run(
             &ok_ctx,
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: ok_ctx.saga_type.clone(),
-                saga_started_at_millis: ok_ctx.saga_started_at_millis,
+                saga_type: ok_ctx.saga_type().into(),
+                saga_started_at_millis: ok_ctx.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Completed,
                 reason: "done".into(),
-                recorded_at_millis: ok_ctx.saga_started_at_millis + 5,
+                recorded_at_millis: ok_ctx.saga_started_at_millis() + 5,
             },
         )
         .unwrap();
@@ -615,7 +628,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
                 reason: "boom".into(),
                 failure: sample_failure("step_b"),
                 steps_to_compensate: vec!["step_a".into()],
-                requested_at_millis: fail_ctx.saga_started_at_millis + 2,
+                requested_at_millis: fail_ctx.saga_started_at_millis() + 2,
             },
         )
         .unwrap();
@@ -623,7 +636,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
         .append_for_run(
             &fail_ctx,
             ParticipantEvent::CompensationCompleted {
-                completed_at_millis: fail_ctx.saga_started_at_millis + 3,
+                completed_at_millis: fail_ctx.saga_started_at_millis() + 3,
             },
         )
         .unwrap();
@@ -631,11 +644,11 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
         .append_for_run(
             &fail_ctx,
             ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: fail_ctx.saga_type.clone(),
-                saga_started_at_millis: fail_ctx.saga_started_at_millis,
+                saga_type: fail_ctx.saga_type().into(),
+                saga_started_at_millis: fail_ctx.saga_started_at_millis(),
                 outcome: ParticipantTerminalKind::Failed,
                 reason: "rolled back".into(),
-                recorded_at_millis: fail_ctx.saga_started_at_millis + 4,
+                recorded_at_millis: fail_ctx.saga_started_at_millis() + 4,
             },
         )
         .unwrap();
@@ -724,22 +737,22 @@ fn assert_multibatch_compaction_holds_back_run_identity<S: ParticipantStore>(sto
     let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
     let mut events = Vec::with_capacity(262);
     events.push(ParticipantEvent::ParticipantRunRecorded {
-        saga_type: ctx.saga_type.clone(),
-        saga_started_at_millis: ctx.saga_started_at_millis,
-        recorded_at_millis: ctx.saga_started_at_millis,
+        saga_type: ctx.saga_type().into(),
+        saga_started_at_millis: ctx.saga_started_at_millis(),
+        recorded_at_millis: ctx.saga_started_at_millis(),
     });
     for attempt in 1..=260u32 {
         events.push(ParticipantEvent::StepExecutionStarted {
             attempt,
-            started_at_millis: ctx.saga_started_at_millis + u64::from(attempt),
+            started_at_millis: ctx.saga_started_at_millis() + u64::from(attempt),
         });
     }
     events.push(ParticipantEvent::ParticipantTerminalRecorded {
-        saga_type: ctx.saga_type.clone(),
-        saga_started_at_millis: ctx.saga_started_at_millis,
+        saga_type: ctx.saga_type().into(),
+        saga_started_at_millis: ctx.saga_started_at_millis(),
         outcome: ParticipantTerminalKind::Completed,
         reason: "done".into(),
-        recorded_at_millis: ctx.saga_started_at_millis + 300,
+        recorded_at_millis: ctx.saga_started_at_millis() + 300,
     });
     store.append_batch_for_run(&ctx, events).unwrap();
     assert_eq!(store.read(id).unwrap().len(), 262);

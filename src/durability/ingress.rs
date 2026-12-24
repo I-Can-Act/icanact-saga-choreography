@@ -1,29 +1,121 @@
 //! Managed sync/async participant and workflow ingress and panic quarantine.
 
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
 use super::recovery::{panic_message_from_payload, panic_quarantine_reason};
 use super::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
     PANIC_QUARANTINE_PUBLISH_KEY, is_valid_emitted_transition,
 };
-use crate::support::scope_key;
+use crate::helpers::{
+    CatchUnwindFuture, Who, build_quarantine_batch_from_entries, quarantine_run_local_no_bus,
+};
 use crate::{
-    AsyncSagaParticipant, AsyncSagaWorkflowParticipant, HasAsyncSagaWorkflowParticipants,
-    HasSagaParticipantSupport, HasSagaWorkflowParticipants, ParticipantEvent, ParticipantStore,
-    SagaChoreographyEvent, SagaContext, SagaParticipant, SagaParticipantSupport, SagaStateEntry,
-    SagaStateExt, SagaWorkflowParticipant,
+    AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
+    HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
+    ParticipantAdmission, ParticipantStore, SagaChoreographyEvent, SagaContext, SagaParticipant,
+    SagaParticipantSupport, SagaStateEntry, SagaStateExt, SagaWorkflowParticipant,
 };
 
 struct IngressHooks<FT, FI, FE> {
     apply_terminal: FT,
     on_invalid: FI,
     on_emitted: FE,
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_bus_attached<A, FWho>(
+    actor: &mut A,
+    event: &SagaChoreographyEvent,
+    who: FWho,
+    matches_type: bool,
+    dependencies: DependencySpec,
+    require_attached_bus: bool,
+    on_invalid: &mut dyn FnMut(&SagaChoreographyEvent),
+) -> bool
+where
+    A: SagaStateExt,
+    FWho: FnOnce(&A) -> Who,
+{
+    if actor.saga_support().bus.is_some() {
+        return true;
+    }
+    if require_attached_bus {
+        if !event.is_terminal() {
+            if !matches_type {
+                return false;
+            }
+            let identity = who(actor);
+            let relevant = match event {
+                SagaChoreographyEvent::SagaStarted { .. } => dependencies.is_on_saga_start(),
+                SagaChoreographyEvent::StepCompleted { context, .. } => match dependencies {
+                    DependencySpec::OnSagaStart => false,
+                    DependencySpec::After(step) => context.step_name.as_ref() == step,
+                    DependencySpec::AnyOf(steps) | DependencySpec::AllOf(steps) => {
+                        steps.contains(&context.step_name.as_ref())
+                    }
+                },
+                SagaChoreographyEvent::CompensationRequested {
+                    steps_to_compensate,
+                    ..
+                } => steps_to_compensate
+                    .first()
+                    .is_some_and(|head| head.as_ref() == identity.step.as_ref()),
+                _ => false,
+            };
+            if !relevant {
+                return false;
+            }
+            if matches!(
+                actor.inspect_participant_event_strict(event.context()),
+                Ok(ParticipantAdmission::TerminalReplay { .. }
+                    | ParticipantAdmission::StaleRun { .. }
+                    | ParticipantAdmission::ActiveRunReuse { .. }
+                    | ParticipantAdmission::QuarantinedReuse { .. })
+            ) {
+                return false;
+            }
+            tracing::error!(
+                target: "core::saga",
+                event = "saga_ingress_bus_not_attached_fail_closed",
+                saga_id = event.context().saga_id.get(),
+                saga_type = %event.context().saga_type,
+                event_type = event.event_type()
+            );
+            quarantine_run_local_no_bus(
+                actor,
+                &identity,
+                event.context(),
+                "saga bus is not attached; ingress failed closed".into(),
+                on_invalid,
+            );
+            return false;
+        }
+        tracing::warn!(
+            target: "core::saga",
+            event = "saga_ingress_bus_not_attached_terminal",
+            saga_id = event.context().saga_id.get(),
+            saga_type = %event.context().saga_type,
+            event_type = event.event_type()
+        );
+    } else {
+        tracing::debug!(
+            target: "core::saga",
+            event = "saga_ingress_detached_hooks_mode",
+            saga_id = event.context().saga_id.get(),
+            saga_type = %event.context().saga_type,
+            event_type = event.event_type()
+        );
+    }
+    true
 }
 
 fn finalize_saga_ingress<A, FT, FI, FE>(
     actor: &mut A,
     retained: bool,
-    terminal_event: &SagaChoreographyEvent,
+    terminal_event: Option<&SagaChoreographyEvent>,
     emitted: Vec<SagaChoreographyEvent>,
     failure_event: &'static str,
     mut hooks: IngressHooks<FT, FI, FE>,
@@ -33,8 +125,8 @@ fn finalize_saga_ingress<A, FT, FI, FE>(
     FI: FnMut(&SagaChoreographyEvent),
     FE: FnMut(&mut A, &SagaChoreographyEvent),
 {
-    if retained {
-        (hooks.apply_terminal)(actor, terminal_event);
+    if retained && let Some(term) = terminal_event {
+        (hooks.apply_terminal)(actor, term);
     }
 
     publish_emitted(
@@ -43,7 +135,7 @@ fn finalize_saga_ingress<A, FT, FI, FE>(
         failure_event,
         hooks.on_invalid,
         hooks.on_emitted,
-        hooks.warn_if_no_bus,
+        hooks.require_attached_bus,
     );
 }
 
@@ -95,15 +187,30 @@ fn apply_sync_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvalid, FOnE
     apply_terminal_side_effects: FApplyTerminal,
     mut on_invalid_transition: FOnInvalid,
     mut on_emitted_transition: FOnEmitted,
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     P: SagaParticipant + SagaStateExt,
     FApplyTerminal: FnMut(&mut P, &SagaChoreographyEvent),
     FOnInvalid: FnMut(&SagaChoreographyEvent),
     FOnEmitted: FnMut(&mut P, &SagaChoreographyEvent),
 {
+    let matches_type = participant
+        .saga_types()
+        .contains(&event.context().saga_type.as_ref());
+    let dependencies = participant.depends_on();
+    if !check_bus_attached(
+        participant,
+        &event,
+        Who::sync,
+        matches_type,
+        dependencies,
+        require_attached_bus,
+        &mut on_invalid_transition,
+    ) {
+        return;
+    }
     let mut emitted = Vec::new();
-    let terminal_event = event.clone();
+    let terminal_event = event.is_terminal().then(|| event.clone());
     let retained = crate::helpers::handle_saga_event_core(
         participant,
         event,
@@ -114,21 +221,21 @@ fn apply_sync_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvalid, FOnE
                 start,
                 &mut on_invalid_transition,
                 &mut on_emitted_transition,
-                warn_if_no_bus,
+                require_attached_bus,
             )
         },
     );
     finalize_saga_ingress(
         participant,
         retained,
-        &terminal_event,
+        terminal_event.as_ref(),
         emitted,
         "participant_ingress_emit_publish_failed",
         IngressHooks {
             apply_terminal: apply_terminal_side_effects,
             on_invalid: on_invalid_transition,
             on_emitted: on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         },
     );
 }
@@ -187,7 +294,7 @@ fn handle_workflow_resolution_failure<A>(
     event: &SagaChoreographyEvent,
     err: String,
     on_invalid_transition: &mut impl FnMut(&SagaChoreographyEvent),
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     A: HasSagaParticipantSupport,
 {
@@ -207,13 +314,13 @@ fn handle_workflow_resolution_failure<A>(
                 error = ?publish_err
             );
         }
-    } else if warn_if_no_bus {
+    } else if require_attached_bus {
         warn_bus_not_attached(&framework_failure);
     }
 }
 
 fn warn_bus_not_attached(event: &SagaChoreographyEvent) {
-    tracing::warn!(
+    tracing::error!(
         target: "core::saga",
         event = "saga_ingress_bus_not_attached",
         saga_id = event.context().saga_id.get(),
@@ -275,7 +382,7 @@ fn apply_sync_workflow_participant_saga_ingress_inner<A, FApplyTerminal, FOnInva
     apply_terminal_side_effects: FApplyTerminal,
     mut on_invalid_transition: FOnInvalid,
     mut on_emitted_transition: FOnEmitted,
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     A: HasSagaParticipantSupport + HasSagaWorkflowParticipants + Send + 'static,
     FApplyTerminal: FnMut(&mut A, &SagaChoreographyEvent),
@@ -291,11 +398,22 @@ fn apply_sync_workflow_participant_saga_ingress_inner<A, FApplyTerminal, FOnInva
                 &event,
                 err,
                 &mut on_invalid_transition,
-                warn_if_no_bus,
+                require_attached_bus,
             );
             return;
         }
     };
+    if !check_bus_attached(
+        actor,
+        &event,
+        |_| Who::from_parts(workflow.step_name(), workflow.participant_id_owned()),
+        true,
+        workflow.depends_on(),
+        require_attached_bus,
+        &mut on_invalid_transition,
+    ) {
+        return;
+    }
 
     let mut emitted = Vec::new();
     let mut publish_start = |actor: &mut A, start: SagaChoreographyEvent| {
@@ -304,10 +422,10 @@ fn apply_sync_workflow_participant_saga_ingress_inner<A, FApplyTerminal, FOnInva
             start,
             &mut on_invalid_transition,
             &mut on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         )
     };
-    let terminal_event = event.clone();
+    let terminal_event = event.is_terminal().then(|| event.clone());
     let retained = crate::helpers::handle_workflow_saga_event_with_emit(
         actor,
         workflow,
@@ -318,14 +436,14 @@ fn apply_sync_workflow_participant_saga_ingress_inner<A, FApplyTerminal, FOnInva
     finalize_saga_ingress(
         actor,
         retained,
-        &terminal_event,
+        terminal_event.as_ref(),
         emitted,
         "workflow_participant_ingress_emit_publish_failed",
         IngressHooks {
             apply_terminal: apply_terminal_side_effects,
             on_invalid: on_invalid_transition,
             on_emitted: on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         },
     );
 }
@@ -338,17 +456,17 @@ fn publish_emitted<A>(
     failure_event: &'static str,
     mut on_invalid_transition: impl FnMut(&SagaChoreographyEvent),
     mut on_emitted_transition: impl FnMut(&mut A, &SagaChoreographyEvent),
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     A: HasSagaParticipantSupport,
 {
     let saga_bus = actor.saga_support().bus.clone();
     for next_event in emitted {
-        let key = scope_key(
+        let state = actor.saga_support().saga_state_for_type(
             &next_event.context().saga_type,
             next_event.context().saga_id,
         );
-        if !is_valid_emitted_transition(actor.saga_states_ref().get(&key), &next_event) {
+        if !is_valid_emitted_transition(state, &next_event) {
             on_invalid_transition(&next_event);
             continue;
         }
@@ -362,7 +480,7 @@ fn publish_emitted<A>(
             if let Err(err) = bus.publish_strict(next_event) {
                 tracing::error!(target: "core::saga", event = failure_event, error = ?err);
             }
-        } else if warn_if_no_bus {
+        } else if require_attached_bus {
             warn_bus_not_attached(&next_event);
         }
     }
@@ -375,20 +493,23 @@ fn publish_workflow_step_started<A>(
     start: SagaChoreographyEvent,
     on_invalid_transition: &mut dyn FnMut(&SagaChoreographyEvent),
     on_emitted_transition: &mut dyn FnMut(&mut A, &SagaChoreographyEvent),
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) -> Result<(), Box<str>>
 where
     A: HasSagaParticipantSupport,
 {
-    let key = scope_key(&start.context().saga_type, start.context().saga_id);
-    if !is_valid_emitted_transition(actor.saga_states_ref().get(&key), &start) {
+    let state = actor
+        .saga_support()
+        .saga_state_for_type(&start.context().saga_type, start.context().saga_id);
+    if !is_valid_emitted_transition(state, &start) {
         on_invalid_transition(&start);
         return Err("step start is not a valid transition; effect not run".into());
     }
     on_emitted_transition(actor, &start);
     let Some(bus) = actor.saga_support().bus.clone() else {
-        if warn_if_no_bus {
+        if require_attached_bus {
             warn_bus_not_attached(&start);
+            return Err("saga bus is not attached; effect not run".into());
         }
         return Ok(());
     };
@@ -452,15 +573,30 @@ async fn apply_async_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvali
     apply_terminal_side_effects: FApplyTerminal,
     mut on_invalid_transition: FOnInvalid,
     mut on_emitted_transition: FOnEmitted,
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     P: AsyncSagaParticipant + SagaStateExt,
     FApplyTerminal: FnMut(&mut P, &SagaChoreographyEvent),
     FOnInvalid: FnMut(&SagaChoreographyEvent),
     FOnEmitted: FnMut(&mut P, &SagaChoreographyEvent),
 {
+    let matches_type = participant
+        .saga_types()
+        .contains(&event.context().saga_type.as_ref());
+    let dependencies = participant.depends_on();
+    if !check_bus_attached(
+        participant,
+        &event,
+        Who::asynchronous,
+        matches_type,
+        dependencies,
+        require_attached_bus,
+        &mut on_invalid_transition,
+    ) {
+        return;
+    }
     let mut emitted = Vec::new();
-    let terminal_event = event.clone();
+    let terminal_event = event.is_terminal().then(|| event.clone());
     let retained = crate::helpers::handle_async_saga_event_core(
         participant,
         event,
@@ -471,7 +607,7 @@ async fn apply_async_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvali
                 start,
                 &mut on_invalid_transition,
                 &mut on_emitted_transition,
-                warn_if_no_bus,
+                require_attached_bus,
             )
         },
     )
@@ -479,14 +615,14 @@ async fn apply_async_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvali
     finalize_saga_ingress(
         participant,
         retained,
-        &terminal_event,
+        terminal_event.as_ref(),
         emitted,
         "async_participant_ingress_emit_publish_failed",
         IngressHooks {
             apply_terminal: apply_terminal_side_effects,
             on_invalid: on_invalid_transition,
             on_emitted: on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         },
     );
 }
@@ -551,7 +687,7 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
     apply_terminal_side_effects: FApplyTerminal,
     mut on_invalid_transition: FOnInvalid,
     mut on_emitted_transition: FOnEmitted,
-    warn_if_no_bus: bool,
+    require_attached_bus: bool,
 ) where
     A: HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants + Send + 'static,
     FApplyTerminal: FnMut(&mut A, &SagaChoreographyEvent),
@@ -567,11 +703,22 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
                 &event,
                 err,
                 &mut on_invalid_transition,
-                warn_if_no_bus,
+                require_attached_bus,
             );
             return;
         }
     };
+    if !check_bus_attached(
+        actor,
+        &event,
+        |_| Who::from_parts(workflow.step_name(), workflow.participant_id_owned()),
+        true,
+        workflow.depends_on(),
+        require_attached_bus,
+        &mut on_invalid_transition,
+    ) {
+        return;
+    }
 
     let mut emitted = Vec::new();
     let mut publish_start = |actor: &mut A, start: SagaChoreographyEvent| {
@@ -580,10 +727,10 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
             start,
             &mut on_invalid_transition,
             &mut on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         )
     };
-    let terminal_event = event.clone();
+    let terminal_event = event.is_terminal().then(|| event.clone());
     let retained = crate::helpers::handle_async_workflow_saga_event_with_emit(
         actor,
         workflow,
@@ -595,14 +742,14 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
     finalize_saga_ingress(
         actor,
         retained,
-        &terminal_event,
+        terminal_event.as_ref(),
         emitted,
         "async_workflow_participant_ingress_emit_publish_failed",
         IngressHooks {
             apply_terminal: apply_terminal_side_effects,
             on_invalid: on_invalid_transition,
             on_emitted: on_emitted_transition,
-            warn_if_no_bus,
+            require_attached_bus,
         },
     );
 }
@@ -624,7 +771,7 @@ where
         phase,
     });
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(actor)));
+    let result = catch_unwind(AssertUnwindSafe(|| run(actor)));
 
     *actor.active_saga_execution_slot() = None;
 
@@ -640,7 +787,49 @@ where
                 step_name.as_str(),
                 participant_id,
             );
-            std::panic::resume_unwind(panic_payload);
+            resume_unwind(panic_payload);
+        }
+    }
+}
+
+async fn run_async_phase_with_panic_quarantine<A, R, F, Fut, M>(
+    actor: &mut A,
+    context: &SagaContext,
+    phase: ActiveSagaExecutionPhase,
+    run: F,
+    metadata: M,
+) -> R
+where
+    A: HasSagaParticipantSupport + HasActiveSagaExecution,
+    F: FnOnce(&mut A) -> Fut,
+    Fut: Future<Output = R> + Unpin,
+    M: FnOnce(&A) -> (String, Box<str>),
+{
+    *actor.active_saga_execution_slot() = Some(ActiveSagaExecution {
+        context: context.clone(),
+        phase,
+    });
+
+    let result = match catch_unwind(AssertUnwindSafe(|| run(actor))) {
+        Ok(fut) => CatchUnwindFuture(fut).await,
+        Err(panic_payload) => Err(panic_payload),
+    };
+
+    *actor.active_saga_execution_slot() = None;
+
+    match result {
+        Ok(out) => out,
+        Err(panic_payload) => {
+            let (step_name, participant_id) = metadata(actor);
+            publish_active_saga_panic_quarantine(
+                actor.saga_support_mut(),
+                context,
+                phase,
+                panic_payload.as_ref(),
+                step_name.as_str(),
+                participant_id,
+            );
+            resume_unwind(panic_payload);
         }
     }
 }
@@ -678,6 +867,45 @@ where
             workflow.participant_id_owned(),
         )
     })
+}
+
+pub async fn run_async_participant_phase_with_panic_quarantine<A, R, F, Fut>(
+    actor: &mut A,
+    context: &SagaContext,
+    phase: ActiveSagaExecutionPhase,
+    run: F,
+) -> R
+where
+    A: AsyncSagaParticipant + HasSagaParticipantSupport + HasActiveSagaExecution,
+    F: FnOnce(&mut A) -> Fut,
+    Fut: Future<Output = R> + Unpin,
+{
+    run_async_phase_with_panic_quarantine(actor, context, phase, run, |actor| {
+        (actor.step_name().to_string(), actor.participant_id_owned())
+    })
+    .await
+}
+
+pub async fn run_async_workflow_participant_phase_with_panic_quarantine<A, W, R, F, Fut>(
+    actor: &mut A,
+    workflow: &'static W,
+    context: &SagaContext,
+    phase: ActiveSagaExecutionPhase,
+    run: F,
+) -> R
+where
+    A: HasSagaParticipantSupport + HasActiveSagaExecution,
+    W: AsyncSagaWorkflowParticipant<A>,
+    F: FnOnce(&mut A) -> Fut,
+    Fut: Future<Output = R> + Unpin,
+{
+    run_async_phase_with_panic_quarantine(actor, context, phase, run, |_| {
+        (
+            workflow.step_name().to_string(),
+            workflow.participant_id_owned(),
+        )
+    })
+    .await
 }
 
 pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
@@ -737,26 +965,45 @@ where
     let message = panic_message_from_payload(panic_payload);
     let reason = panic_quarantine_reason(phase, message.as_ref());
     let now = SagaContext::now_millis();
-    let key = scope_key(&context.saga_type, context.saga_id);
 
-    if let Some(entry) = saga.saga_states.remove(&key) {
-        let quarantined = entry.into_quarantined(reason.clone(), now);
-        saga.saga_states
-            .insert(key.clone(), SagaStateEntry::Quarantined(quarantined));
+    let existing_started = saga
+        .run_state(&context.saga_type, context.saga_id)
+        .and_then(|run| run.run_started_at_millis);
+    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
+        && let Some(run) = saga.run_state_mut(&context.saga_type, context.saga_id)
+        && let Some(entry) = run.state.take()
+    {
+        run.state = Some(SagaStateEntry::Quarantined(
+            entry.into_quarantined(reason.clone(), now),
+        ));
     }
-    if saga.terminal_sagas.insert(key.clone()) {
-        // Never enqueue quarantined runs into FIFO eviction.
-    } else {
-        saga.terminal_saga_order.retain(|entry| entry != &key);
+    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
+        saga.ensure_run_state(&context.saga_type, context.saga_id)
+            .run_started_at_millis = Some(context.saga_started_at_millis);
+        saga.latch_terminal_scope(&context.saga_type, context.saga_id, true);
     }
 
-    if let Err(err) = saga.store.append_for_run(
-        context,
-        ParticipantEvent::Quarantined {
-            reason: reason.clone(),
-            quarantined_at_millis: now,
-        },
-    ) {
+    let entries = match saga
+        .store
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+    {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            tracing::error!(
+                target: "core::saga",
+                event = "panic_quarantine_journal_read_failed",
+                saga_id = context.saga_id.get(),
+                error = %err
+            );
+            None
+        }
+    };
+
+    let batch =
+        build_quarantine_batch_from_entries(entries.as_deref(), context, &reason, now, true);
+    if !batch.is_empty()
+        && let Err(err) = saga.store.append_batch_for_run(context, batch)
+    {
         tracing::error!(
             target: "core::saga",
             event = "panic_quarantine_journal_append_failed",
@@ -766,7 +1013,7 @@ where
     }
 
     let emitted = SagaChoreographyEvent::SagaQuarantined {
-        context: context.next_step(step_name.into()),
+        context: context.clone(),
         reason,
         step: step_name.to_string().into_boxed_str(),
         participant_id,
@@ -798,5 +1045,6 @@ where
             }
         }
     }
+
     emitted
 }

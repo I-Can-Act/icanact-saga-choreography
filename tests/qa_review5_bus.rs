@@ -29,19 +29,19 @@ define_saga_workflow_contract! {
 const TYPE: &str = "qa_review5";
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId(id),
-        saga_type: TYPE.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: 0,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId(id),
+        TYPE,
+        step,
+        id,
+        0,
+        id,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        started_at,
+    )
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -52,13 +52,13 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreographyEvent {
-    let mut context = ctx.next_step(step.into());
-    context.trace_id = trace;
+    let context = ctx.next_step(step.into()).with_trace_id(trace);
     SagaChoreographyEvent::StepCompleted {
         context,
         output: vec![1],
         saga_input: vec![9],
         compensation_available: true,
+        has_declared_effect: false,
     }
 }
 
@@ -97,7 +97,7 @@ fn is_quarantined(e: &SagaChoreographyEvent) -> bool {
 }
 
 fn quarantined_run(started_at: u64) -> impl Fn(&SagaChoreographyEvent) -> bool {
-    move |e| is_quarantined(e) && e.context().saga_started_at_millis == started_at
+    move |e| is_quarantined(e) && e.context().saga_started_at_millis() == started_at
 }
 
 fn prepared_bus(extra_subscribers: usize) -> (SagaChoreographyBus, Seen) {
@@ -108,12 +108,13 @@ fn prepared_bus(extra_subscribers: usize) -> (SagaChoreographyBus, Seen) {
     bus.subscribe_workflow_step_fn(TYPE, "b", |_| true).unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn(TYPE, move |event| {
+    bus.subscribe_checked_fn(TYPE, move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     for _ in 0..extra_subscribers {
-        bus.subscribe_saga_type_fn(TYPE, |_| true);
+        bus.subscribe_checked_fn(TYPE, |_| true).unwrap();
     }
     (bus, seen)
 }
@@ -258,38 +259,28 @@ impl TerminalResolverJournal for FaultJournal {
 enum ProbeMsg {
     Register {
         bus: SagaChoreographyBus,
-        context: Option<SagaContext>,
-        saga_id: SagaId,
+        context: SagaContext,
         reply: SagaReplyToHandle,
     },
 }
 
 type WaiterOutcome = Result<SagaReplyToResult, String>;
 
-/// Registers a run-scoped (`Some`) or id-scoped (`None`) waiter, off any actor.
-fn waiter(
-    bus: &SagaChoreographyBus,
-    saga_id: SagaId,
-    context: Option<&SagaContext>,
-) -> mpsc::Receiver<WaiterOutcome> {
+/// Registers a run-scoped waiter, off any actor.
+fn waiter(bus: &SagaChoreographyBus, context: &SagaContext) -> mpsc::Receiver<WaiterOutcome> {
     let (probe, handle) = local_sync::mpsc::spawn(8, |msg: ProbeMsg| match msg {
         ProbeMsg::Register {
             bus,
             context,
-            saga_id,
             reply,
         } => {
-            let _ = match context {
-                Some(context) => bus.register_terminal_reply_for_run(&context, reply),
-                None => bus.register_terminal_reply(saga_id, reply),
-            };
+            let _ = bus.register_terminal_reply_for_run(&context, reply);
         }
     });
     let pending = probe
         .ask_delegated(|reply| ProbeMsg::Register {
             bus: bus.clone(),
-            context: context.cloned(),
-            saga_id,
+            context: context.clone(),
             reply,
         })
         .expect("waiter registered");
@@ -344,20 +335,33 @@ fn participant_quarantine_resolves_bound_run_and_id_waiters_only() {
         let ctx = context_at(5_001, "a", base);
         let foreign = context_at(5_002, "a", base);
         let successor = context_at(5_001, "a", base + 7);
+        let other_type = SagaContext::from_parts(
+            ctx.saga_id(),
+            "other_review5",
+            ctx.step_name(),
+            ctx.correlation_id(),
+            ctx.causation_id(),
+            ctx.trace_id(),
+            ctx.step_index(),
+            ctx.attempt(),
+            ctx.initiator_peer_id(),
+            ctx.saga_started_at_millis(),
+            ctx.event_timestamp_millis(),
+        );
 
-        let run_rx = waiter(&bus, ctx.saga_id, Some(&ctx));
-        let foreign_rx = waiter(&bus, foreign.saga_id, Some(&foreign));
-        let successor_rx = waiter(&bus, successor.saga_id, Some(&successor));
+        let run_rx = waiter(&bus, &ctx);
+        let foreign_rx = waiter(&bus, &foreign);
+        let successor_rx = waiter(&bus, &successor);
+        let other_type_rx = waiter(&bus, &other_type);
         bus.publish_strict(started(&ctx)).unwrap();
-        let id_rx = waiter(&bus, ctx.saga_id, None);
 
         // Participant-originated (not resolver-originated) quarantine.
-        bus.publish(participant_quarantine(&ctx, "result write failed"));
+        let _ = bus.publish_best_effort(participant_quarantine(&ctx, "result write failed"));
 
         expect_quarantine_reply(&run_rx, &format!("run waiter durable={durable}"));
-        expect_quarantine_reply(&id_rx, &format!("id waiter durable={durable}"));
         expect_unresolved(&foreign_rx, "foreign run");
         expect_unresolved(&successor_rx, "successor run");
+        expect_unresolved(&other_type_rx, "cross-type run");
     }
 }
 
@@ -378,9 +382,9 @@ fn delivery_shortfall_quarantine_resolves_the_run_waiter() {
     bus.activate_terminal_resolver_recovery_for_contract::<Review5Contract>()
         .unwrap();
     let ctx = context_at(5_010, "a", SagaContext::now_millis());
-    let run_rx = waiter(&bus, ctx.saga_id, Some(&ctx));
+    let run_rx = waiter(&bus, &ctx);
     // A failed required-role receipt quarantines the admitted start.
-    let _ = bus.publish(started(&ctx));
+    let _ = bus.publish_best_effort(started(&ctx));
     expect_quarantine_reply(&run_rx, "delivery shortfall");
     assert!(matches!(
         bus.take_terminal_outcome_for_run(&ctx),
@@ -399,9 +403,10 @@ fn parent_review5_recovery_quarantine_resolves_held_waiters_at_activation_only()
         Arc::clone(&journal),
     )
     .unwrap();
-    let run_rx = waiter(&bus, ctx.saga_id, Some(&ctx));
-    let id_rx = waiter(&bus, ctx.saga_id, None);
-    bus.publish(participant_quarantine(
+    let run_rx = waiter(&bus, &ctx);
+    let foreign_ctx = context_at(5_021, "a", ctx.saga_started_at_millis());
+    let foreign_rx = waiter(&bus, &foreign_ctx);
+    let _ = bus.publish_best_effort(participant_quarantine(
         &ctx,
         "startup participant uncertainty",
     ));
@@ -409,12 +414,12 @@ fn parent_review5_recovery_quarantine_resolves_held_waiters_at_activation_only()
         .rows_matching(is_quarantined)
         == 1));
     expect_unresolved(&run_rx, "full-run recovery output before activation");
-    expect_unresolved(&id_rx, "bound legacy recovery output before activation");
+    expect_unresolved(&foreign_rx, "unrelated waiter before activation");
 
     bus.activate_terminal_resolver_recovery_for_contract::<Review5Contract>()
         .unwrap();
     expect_quarantine_reply(&run_rx, "held full-run quarantine at activation");
-    expect_quarantine_reply(&id_rx, "held legacy quarantine at activation");
+    expect_unresolved(&foreign_rx, "unrelated waiter after activation");
     bus.activate_terminal_resolver_recovery_for_contract::<Review5Contract>()
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -450,7 +455,7 @@ fn late_old_quarantine_racing_successor_admission_quarantines_the_successor() {
     // The old quarantine is journaled (parked) but not yet indexed when the
     // successor is admitted.
     journal.park_next("late old uncertainty");
-    bus.publish(participant_quarantine(&old, "late old uncertainty"));
+    let _ = bus.publish_best_effort(participant_quarantine(&old, "late old uncertainty"));
     assert!(journal.wait_parked(), "old quarantine reached the journal");
     bus.publish_strict(started(&new)).unwrap();
     journal.release();
@@ -458,20 +463,20 @@ fn late_old_quarantine_racing_successor_admission_quarantines_the_successor() {
     assert!(
         wait_until(Duration::from_secs(3), || count(
             &seen,
-            quarantined_run(new.saga_started_at_millis)
+            quarantined_run(new.saga_started_at_millis())
         ) >= 1),
         "the successor admitted in the window must be visibly quarantined"
     );
     assert!(wait_until(Duration::from_secs(3), || {
-        journal.rows_matching(quarantined_run(new.saga_started_at_millis)) >= 1
+        journal.rows_matching(quarantined_run(new.saga_started_at_millis())) >= 1
     }));
     bus.publish_strict(step_completed(&new, "a", 3)).ok();
     bus.publish_strict(step_completed(&new, "b", 4)).ok();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         count(&seen, |e| is_completed(e)
-            && e.context().saga_started_at_millis
-                == new.saga_started_at_millis),
+            && e.context().saga_started_at_millis()
+                == new.saga_started_at_millis()),
         0,
         "the successor cannot complete behind an unresolved quarantine"
     );
@@ -505,12 +510,12 @@ fn restart_order_case(quarantine_first: bool) {
     assert!(
         wait_until(Duration::from_secs(3), || count(
             &seen,
-            quarantined_run(new.saga_started_at_millis)
+            quarantined_run(new.saga_started_at_millis())
         ) >= 1),
         "restart must quarantine the successor (quarantine_first={quarantine_first})"
     );
     assert!(wait_until(Duration::from_secs(3), || journal
-        .rows_matching(quarantined_run(new.saga_started_at_millis))
+        .rows_matching(quarantined_run(new.saga_started_at_millis()))
         >= 1));
     assert_eq!(count(&seen, is_completed), 0);
     drop(bus);
@@ -521,7 +526,7 @@ fn restart_order_case(quarantine_first: bool) {
     assert_eq!(count(&seen, is_quarantined), 0, "no repeated output");
     assert_eq!(journal.rows().len(), before, "no repeated journal rows");
     assert_eq!(
-        journal.rows_matching(quarantined_run(new.saga_started_at_millis)),
+        journal.rows_matching(quarantined_run(new.saga_started_at_millis())),
         1,
         "exactly one successor quarantine row: {:?}",
         journal.rows()
@@ -549,7 +554,7 @@ fn outage_quarantine(
     assert!(wait_until(Duration::from_secs(3), || journal
         .rows_matching(|event| {
             matches!(event, SagaChoreographyEvent::SagaStarted { .. })
-                && event.context().saga_id == ctx.saga_id
+                && event.context().saga_id() == ctx.saga_id()
         })
         == 1));
     journal.fail_append.store(true, Ordering::SeqCst);
@@ -573,7 +578,7 @@ fn pending_quarantine_fence_is_retried_after_recovery_without_new_evidence() {
         bus.publish_strict(started(&context_at(
             5_301,
             "a",
-            ctx.saga_started_at_millis + 5
+            ctx.saga_started_at_millis() + 5
         )))
         .is_err(),
         "successor refused during the outage"
@@ -584,7 +589,7 @@ fn pending_quarantine_fence_is_retried_after_recovery_without_new_evidence() {
     // No further evidence event: the watchdog tick alone must fence storage.
     assert!(
         wait_until(Duration::from_secs(5), || journal
-            .rows_matching(quarantined_run(ctx.saga_started_at_millis))
+            .rows_matching(quarantined_run(ctx.saga_started_at_millis()))
             >= 1),
         "recovered storage receives the pending quarantine fence"
     );
@@ -615,7 +620,7 @@ fn already_durable_quarantine_does_not_append_a_fence_before_each_late_event() {
     let (bus, _seen) = durable_bus(Arc::clone(&journal));
     let ctx = context_at(5_401, "a", SagaContext::now_millis());
     bus.publish_strict(started(&ctx)).unwrap();
-    bus.publish(participant_quarantine(&ctx, "durable uncertainty"));
+    let _ = bus.publish_best_effort(participant_quarantine(&ctx, "durable uncertainty"));
     assert!(wait_until(Duration::from_secs(3), || journal
         .rows_matching(is_quarantined)
         == 1));
@@ -713,8 +718,8 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
                 .unwrap()
                 .iter()
                 .any(|row| is_completed(&row.event)
-                    && row.event.context().saga_started_at_millis
-                        == ctx.saga_started_at_millis)));
+                    && row.event.context().saga_started_at_millis()
+                        == ctx.saga_started_at_millis())));
         }
         assert_eq!(count(&seen, is_completed), 2);
         let release = bus.release_waiter();
@@ -724,8 +729,8 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
     }
     let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
     let (bus, seen) = durable_bus(Arc::clone(&journal));
-    let successor_rx = waiter(&bus, new.saga_id, Some(&new));
-    bus.publish(participant_quarantine(
+    let successor_rx = waiter(&bus, &new);
+    let _ = bus.publish_best_effort(participant_quarantine(
         &old,
         "late old uncertainty after both ordinary terminals",
     ));
@@ -735,7 +740,9 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
             .read_all()
             .unwrap()
             .iter()
-            .any(|row| quarantined_run(new.saga_started_at_millis)(&row.event))),
+            .any(|row| quarantined_run(new.saga_started_at_millis())(
+                &row.event
+            ))),
         "successor quarantine must be durable after resolver cache/history detail loss"
     );
     assert_eq!(
@@ -773,8 +780,8 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
                 .unwrap()
                 .iter()
                 .any(|row| is_completed(&row.event)
-                    && row.event.context().saga_started_at_millis
-                        == ctx.saga_started_at_millis)));
+                    && row.event.context().saga_started_at_millis()
+                        == ctx.saga_started_at_millis())));
         }
         let release = bus.release_waiter();
         drop(bus);
@@ -796,7 +803,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
         Arc::clone(&journal),
     )
     .unwrap();
-    let successor_rx = waiter(&bus, new.saga_id, Some(&new));
+    let successor_rx = waiter(&bus, &new);
     expect_unresolved(&successor_rx, "successor recovery before activation");
     assert_eq!(count(&seen, is_quarantined), 0);
     bus.activate_terminal_resolver_recovery_for_contract::<Review5Contract>()
@@ -809,7 +816,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
         .read_all()
         .unwrap()
         .iter()
-        .any(|row| quarantined_run(new.saga_started_at_millis)(
+        .any(|row| quarantined_run(new.saga_started_at_millis())(
             &row.event
         ))));
     let release = bus.release_waiter();
@@ -823,7 +830,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
             .read_all()
             .unwrap()
             .iter()
-            .filter(|row| quarantined_run(new.saga_started_at_millis)(&row.event))
+            .filter(|row| quarantined_run(new.saga_started_at_millis())(&row.event))
             .count(),
         1,
         "exactly one durable successor quarantine"
@@ -842,7 +849,7 @@ fn lmdb_pending_fence_survives_close_and_reopen_after_tick_recovery() {
         let (bus, _seen) = outage_quarantine(&journal, &ctx);
         journal.fail_append.store(false, Ordering::SeqCst);
         assert!(wait_until(Duration::from_secs(5), || journal
-            .rows_matching(quarantined_run(ctx.saga_started_at_millis))
+            .rows_matching(quarantined_run(ctx.saga_started_at_millis()))
             >= 1));
         let release = bus.release_waiter();
         drop(bus);
@@ -874,7 +881,7 @@ fn activation_handoff_requeues_a_failed_exact_quarantine_append_without_new_ingr
         Arc::clone(&journal),
     )
     .unwrap();
-    let reply = waiter(&bus, new.saga_id, Some(&new));
+    let reply = waiter(&bus, &new);
     journal.fail_append.store(true, Ordering::SeqCst);
     bus.activate_terminal_resolver_recovery_for_contract::<Review5Contract>()
         .unwrap();
@@ -884,21 +891,21 @@ fn activation_handoff_requeues_a_failed_exact_quarantine_append_without_new_ingr
         .load(Ordering::SeqCst)
         > 0));
     assert_eq!(
-        journal.rows_matching(quarantined_run(new.saga_started_at_millis)),
+        journal.rows_matching(quarantined_run(new.saga_started_at_millis())),
         0
     );
     journal.fail_append.store(false, Ordering::SeqCst);
     assert!(wait_until(Duration::from_secs(3), || journal
-        .rows_matching(quarantined_run(new.saga_started_at_millis))
+        .rows_matching(quarantined_run(new.saga_started_at_millis()))
         == 1));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
-        journal.rows_matching(quarantined_run(new.saga_started_at_millis)),
+        journal.rows_matching(quarantined_run(new.saga_started_at_millis())),
         1
     );
     assert_eq!(count(&seen, is_completed), 0);
     assert!(
-        bus.publish_strict(started(&context_at(new.saga_id.get(), "a", base + 2)))
+        bus.publish_strict(started(&context_at(new.saga_id().get(), "a", base + 2)))
             .is_err()
     );
 }
@@ -922,7 +929,7 @@ fn watchdog_keeps_retrying_when_the_last_fence_is_in_flight() {
     journal.fail_append.store(false, Ordering::SeqCst);
     assert!(
         wait_until(Duration::from_secs(3), || journal
-            .rows_matching(quarantined_run(ctx.saga_started_at_millis))
+            .rows_matching(quarantined_run(ctx.saga_started_at_millis()))
             >= 1),
         "an in-flight failed append must not put the watchdog to sleep forever"
     );

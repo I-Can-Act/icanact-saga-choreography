@@ -26,11 +26,21 @@ pub(super) struct IngressOrder {
     runs: Mutex<HashMap<(SagaId, u64), RunIngress>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IngressDelivery {
+    Enqueued,
+    Buffered,
+    DroppedAndFenced,
+}
+
 #[derive(Default)]
 struct RunIngress {
     /// Ticket of the front slot.
     first: u64,
     slots: VecDeque<IngressSlot>,
+    /// Once any ticket of this run drops or fails enqueue, no later buffered
+    /// event may sneak into the resolver.
+    fenced: bool,
 }
 
 enum IngressSlot {
@@ -39,14 +49,15 @@ enum IngressSlot {
     Abandoned,
 }
 
-/// Place of one publication in its run. Dropping it unfilled (fanout panicked or
-/// the resolver was not selected) lets later events pass and fences any buffered
-/// event whose resolver enqueue fails.
+/// Place of one publication in its run. Dropping it unfilled (for example,
+/// subscriber panic during `SagaStarted` or step fanout) immediately fences the
+/// run and discards buffered slots so `active_runs` and `SagaId` never wedge.
 pub(super) struct IngressTicket<'a> {
     gate: &'a ResolverGate,
     bus: Weak<BusInner>,
     resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
     run: (SagaId, u64),
+    context: SagaContext,
     ticket: u64,
     filled: bool,
 }
@@ -74,6 +85,7 @@ impl ResolverGate {
             bus,
             resolver,
             run,
+            context: context.clone(),
             ticket,
             filled: false,
         })
@@ -89,66 +101,153 @@ impl IngressOrder {
     }
 }
 
+fn discard_buffered_and_drain(queue: &mut RunIngress) {
+    queue.fenced = true;
+    for slot in &mut queue.slots {
+        if matches!(slot, IngressSlot::Ready(_)) {
+            *slot = IngressSlot::Abandoned;
+        }
+    }
+    while !matches!(queue.slots.front(), None | Some(IngressSlot::FanningOut)) {
+        queue.first += 1;
+        let _ = queue.slots.pop_front();
+    }
+}
+
+fn fence_and_broadcast(
+    bus: &Weak<BusInner>,
+    gate: &ResolverGate,
+    context: &SagaContext,
+    reason: &'static str,
+    should_wake: bool,
+) {
+    if let Some(inner) = bus.upgrade() {
+        let bus = SagaChoreographyBus {
+            inner: Arc::clone(&inner),
+        };
+        let quarantine = bus.fence_delivery(context, reason.into());
+        if should_wake {
+            bus.wake_watchdog();
+        }
+        let diagnostic = Publication {
+            event: quarantine,
+            delivered_steps: Mutex::default(),
+        };
+        let _ = bus
+            .inner
+            .bus
+            .publish_checked(context.saga_type.as_ref(), &diagnostic);
+    } else {
+        let _ = gate.raise(context, RunPhase::Quarantined);
+    }
+}
+
 impl IngressTicket<'_> {
-    /// Queues the event in publication order. `false` means the resolver refused
-    /// an event of this run, which the caller must fence.
-    pub(super) fn deliver(mut self, ingress: ResolverIngress) -> bool {
+    /// Queues the event in publication order. On first enqueue failure, fences
+    /// the run immediately while holding the ingress queue, discards all
+    /// remaining buffered `Ready` slots, and broadcasts `SagaQuarantined` once.
+    pub(super) fn deliver(mut self, ingress: ResolverIngress) -> IngressDelivery {
         self.filled = true;
-        self.fill(IngressSlot::Ready(Box::new(ingress)))
+        self.fill_ready(Box::new(ingress))
     }
 
-    fn fill(&self, slot: IngressSlot) -> bool {
-        let mut failed_contexts = Vec::new();
-        {
+    /// Abandons the ticket explicitly (for example, resolver was not selected)
+    /// and fences the run exactly once.
+    pub(super) fn abandon(mut self, reason: &'static str) -> IngressDelivery {
+        self.filled = true;
+        self.fill_abandoned(reason)
+    }
+
+    fn fill_ready(&self, ingress: Box<ResolverIngress>) -> IngressDelivery {
+        let failed = {
             let mut runs = self.gate.ingress.lock();
             let Some(queue) = runs.get_mut(&self.run) else {
-                return false;
+                return IngressDelivery::DroppedAndFenced;
             };
-            queue.slots[(self.ticket - queue.first) as usize] = slot;
+            let idx = (self.ticket - queue.first) as usize;
+            if queue.fenced {
+                queue.slots[idx] = IngressSlot::Abandoned;
+                discard_buffered_and_drain(queue);
+                if queue.slots.is_empty() {
+                    runs.remove(&self.run);
+                }
+                return IngressDelivery::DroppedAndFenced;
+            }
+            queue.slots[idx] = IngressSlot::Ready(ingress);
+            let mut failed_context = None;
             while !matches!(queue.slots.front(), None | Some(IngressSlot::FanningOut)) {
                 queue.first += 1;
                 // The enqueue never blocks; holding the lock keeps the order.
-                if let Some(IngressSlot::Ready(ingress)) = queue.slots.pop_front()
-                    && let Err(failed_context) = self.gate.enqueue_ingest(self.resolver, ingress)
+                if let Some(IngressSlot::Ready(next)) = queue.slots.pop_front()
+                    && let Err(context) = self.gate.enqueue_ingest(self.resolver, next)
                 {
-                    failed_contexts.push(failed_context);
+                    let should_wake = self.gate.raise(&context, RunPhase::Quarantined);
+                    discard_buffered_and_drain(queue);
+                    failed_context = Some((context, should_wake));
+                    break;
                 }
             }
+            let enqueued = queue.first > self.ticket;
             if queue.slots.is_empty() {
                 runs.remove(&self.run);
             }
-        }
-        if failed_contexts.is_empty() {
-            return true;
-        }
-        let inner = self.bus.upgrade();
-        for failed_context in failed_contexts {
-            let reason = "terminal resolver ingress unavailable during ordered drain; reconciliation required";
-            if let Some(inner) = &inner {
-                let bus = SagaChoreographyBus {
-                    inner: Arc::clone(inner),
-                };
-                let quarantine = bus.fence_delivery(&failed_context, reason.into());
-                let diagnostic = Publication {
-                    event: quarantine,
-                    delivered_steps: Mutex::default(),
-                };
-                let _ = bus
-                    .inner
-                    .bus
-                    .publish_checked(failed_context.saga_type.as_ref(), &diagnostic);
-            } else {
-                self.gate.raise(&failed_context, RunPhase::Quarantined);
+            failed_context.map_or(
+                if enqueued {
+                    Ok(IngressDelivery::Enqueued)
+                } else {
+                    Ok(IngressDelivery::Buffered)
+                },
+                Err,
+            )
+        };
+        match failed {
+            Ok(delivery) => delivery,
+            Err((failed_context, should_wake)) => {
+                fence_and_broadcast(
+                    &self.bus,
+                    self.gate,
+                    &failed_context,
+                    "terminal resolver ingress unavailable during ordered drain; reconciliation required",
+                    should_wake,
+                );
+                IngressDelivery::DroppedAndFenced
             }
         }
-        false
+    }
+
+    fn fill_abandoned(&self, reason: &'static str) -> IngressDelivery {
+        let (should_fence, should_wake) = {
+            let mut runs = self.gate.ingress.lock();
+            let Some(queue) = runs.get_mut(&self.run) else {
+                return IngressDelivery::DroppedAndFenced;
+            };
+            queue.slots[(self.ticket - queue.first) as usize] = IngressSlot::Abandoned;
+            let should_fence = !queue.fenced;
+            let should_wake = if should_fence {
+                self.gate.raise(&self.context, RunPhase::Quarantined)
+            } else {
+                false
+            };
+            discard_buffered_and_drain(queue);
+            if queue.slots.is_empty() {
+                runs.remove(&self.run);
+            }
+            (should_fence, should_wake)
+        };
+        if should_fence {
+            fence_and_broadcast(&self.bus, self.gate, &self.context, reason, should_wake);
+        }
+        IngressDelivery::DroppedAndFenced
     }
 }
 
 impl Drop for IngressTicket<'_> {
     fn drop(&mut self) {
         if !self.filled {
-            self.fill(IngressSlot::Abandoned);
+            self.filled = true;
+            let _ = self.fill_abandoned(
+                "terminal resolver ingress ticket dropped before delivery; reconciliation required",
+            );
         }
     }
 }

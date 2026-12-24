@@ -212,19 +212,19 @@ impl World {
 }
 
 fn ctx(started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(7),
-        saga_type: "order".into(),
-        step_name: "start".into(),
-        correlation_id: 7,
-        causation_id: 7,
-        trace_id: 7,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(7),
+        "order",
+        "start",
+        7,
+        7,
+        7,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn start(started_at: u64) -> SagaChoreographyEvent {
@@ -420,8 +420,7 @@ fn changed_delivery_trace_cannot_reopen_a_durably_started_step() {
         drive(mode, &mut actor, start(100));
         let mut retry = start(100);
         if let SagaChoreographyEvent::SagaStarted { context, .. } = &mut retry {
-            context.trace_id = 999;
-            context.attempt = 1;
+            *context = context.clone().with_trace_id(999).with_attempt(1);
         }
         let out = drive(mode, &mut actor, retry);
         assert_eq!(
@@ -624,6 +623,10 @@ fn failed_undo_intent_write_runs_no_undo_and_quarantines() {
         drive(mode, &mut actor, start(100));
         world.journal.fail_always(
             JournalOp::Append,
+            FaultTrigger::EventKind("CompensationStarted"),
+        );
+        world.journal.fail_always(
+            JournalOp::AppendBatch,
             FaultTrigger::EventKind("CompensationStarted"),
         );
         let out = drive(mode, &mut actor, comp_request(100, &["a"]));

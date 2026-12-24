@@ -31,7 +31,9 @@ fn a_journal_in_use_by_another_saga_type_is_refused_at_attach() {
         .attach_durable_terminal_resolver_for_contract::<Refunds, _>("r", shared)
         .unwrap_err();
     assert!(
-        error.contains("already used by saga_type=orders"),
+        error
+            .to_string()
+            .contains("already used by saga_type=orders"),
         "{error}"
     );
 
@@ -71,6 +73,9 @@ fn concurrent_attaches_of_one_journal_have_one_winner() {
             "orders={orders:?} refunds={refunds:?}"
         );
         let error = orders.err().or(refunds.err()).unwrap();
-        assert!(error.contains("already used by saga_type="), "{error}");
+        assert!(
+            error.to_string().contains("already used by saga_type="),
+            "{error}"
+        );
     }
 }

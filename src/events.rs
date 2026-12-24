@@ -15,6 +15,7 @@ pub struct SagaFailureDetails {
 }
 
 /// Events published via the local saga event bus.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum SagaChoreographyEvent {
     /// Emitted when a new SAGA orchestration begins.
@@ -76,6 +77,10 @@ pub enum SagaChoreographyEvent {
         saga_input: Vec<u8>,
         /// Whether compensation logic is available for this step if rollback is needed.
         compensation_available: bool,
+        /// Whether an external declared effect (`CompletedWithEffect`) was durably dispatched.
+        /// When `true` and `compensation_available == false`, the effect is irreversible and
+        /// any subsequent rollback/failure must quarantine rather than report ordinary failure.
+        has_declared_effect: bool,
     },
     /// Emitted when a step fails during execution.
     StepFailed {
@@ -172,6 +177,39 @@ pub struct SagaReplyTo {
 }
 
 impl SagaChoreographyEvent {
+    #[must_use]
+    pub fn step_completed(
+        context: SagaContext,
+        output: Vec<u8>,
+        saga_input: Vec<u8>,
+        compensation_available: bool,
+    ) -> Self {
+        Self::StepCompleted {
+            context,
+            output,
+            saga_input,
+            compensation_available,
+            has_declared_effect: false,
+        }
+    }
+
+    #[must_use]
+    pub fn step_completed_with_effect(
+        context: SagaContext,
+        output: Vec<u8>,
+        saga_input: Vec<u8>,
+        compensation_available: bool,
+    ) -> Self {
+        Self::StepCompleted {
+            context,
+            output,
+            saga_input,
+            compensation_available,
+            has_declared_effect: true,
+        }
+    }
+
+    #[must_use]
     pub fn saga_failed_default(context: SagaContext, reason: Box<str>) -> Self {
         Self::SagaFailed {
             context,
@@ -312,12 +350,14 @@ pub struct ParticipantForwardOutcome {
 }
 
 impl ParticipantForwardOutcome {
+    #[must_use]
     pub fn completion_event(&self) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepCompleted {
             context: self.context.clone(),
             output: self.output.clone(),
             saga_input: self.saga_input.clone(),
             compensation_available: !self.compensation_data.is_empty(),
+            has_declared_effect: self.effect.is_some(),
         }
     }
 }

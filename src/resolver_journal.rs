@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use crate::journal::{MemoryRuns, RunSummary, context_key};
+use crate::journal::{MemoryRuns, RowDisposition, RunSummary, context_key};
 use crate::{SagaChoreographyEvent, SagaId};
 
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -112,6 +112,75 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
     }
 }
 
+impl<T: TerminalResolverJournal + ?Sized> TerminalResolverJournal for std::sync::Arc<T> {
+    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
+        (**self).max_run_start_millis()
+    }
+    fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
+        (**self).append(event)
+    }
+    fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        (**self).read_all()
+    }
+    fn read_saga(
+        &self,
+        saga_id: SagaId,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        (**self).read_saga(saga_id)
+    }
+    fn read_saga_bounded(
+        &self,
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        (**self).read_saga_bounded(saga_id, max_entries)
+    }
+    fn read_saga_for_type_bounded(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        (**self).read_saga_for_type_bounded(saga_type, saga_id, max_entries)
+    }
+    fn visit_unresolved_runs(
+        &self,
+        visitor: &mut dyn FnMut(
+            &TerminalResolverJournalEntry,
+        ) -> Result<(), TerminalResolverJournalError>,
+    ) -> Result<(), TerminalResolverJournalError> {
+        (**self).visit_unresolved_runs(visitor)
+    }
+    fn visit_unresolved_runs_for_saga_type(
+        &self,
+        saga_type: &str,
+        visitor: &mut dyn FnMut(
+            &TerminalResolverJournalEntry,
+        ) -> Result<(), TerminalResolverJournalError>,
+    ) -> Result<(), TerminalResolverJournalError> {
+        (**self).visit_unresolved_runs_for_saga_type(saga_type, visitor)
+    }
+    fn compact_terminal_detail_batched(
+        &self,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        (**self).compact_terminal_detail_batched(batch_limit)
+    }
+    fn compact_terminal_detail(&self) -> Result<usize, TerminalResolverJournalError> {
+        (**self).compact_terminal_detail()
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, TerminalResolverJournalError> {
+        (**self).prune_resolved_before(cutoff_millis, batch_limit)
+    }
+    fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
+        (**self).storage_namespace_id()
+    }
+}
+
 fn phase(event: &SagaChoreographyEvent) -> u8 {
     match event {
         SagaChoreographyEvent::SagaCompleted { .. } => 1,
@@ -125,10 +194,12 @@ fn keep_effect(entry: &TerminalResolverJournalEntry, summary: &RunSummary) -> bo
         && matches!(
             entry.event,
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } | SagaChoreographyEvent::StepAccepted { .. }
+            } if compensation_available || has_declared_effect
         )
+        || (summary.phase == 2 && matches!(entry.event, SagaChoreographyEvent::StepAccepted { .. }))
 }
 fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
     TerminalResolverJournalError::Storage(error.to_string().into())
@@ -284,7 +355,13 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
         &self,
         batch_limit: usize,
     ) -> Result<usize, TerminalResolverJournalError> {
-        Ok(self.state()?.maintain(None, batch_limit, keep_effect))
+        Ok(self.state()?.maintain(None, batch_limit, |e, s| {
+            if keep_effect(e, s) {
+                RowDisposition::Keep
+            } else {
+                RowDisposition::Delete
+            }
+        }))
     }
     fn prune_resolved_before(
         &self,
@@ -293,14 +370,20 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
     ) -> Result<usize, TerminalResolverJournalError> {
         Ok(self
             .state()?
-            .maintain(Some(cutoff_millis), batch_limit, keep_effect))
+            .maintain(Some(cutoff_millis), batch_limit, |_, _| {
+                RowDisposition::Delete
+            }))
     }
 }
 
 #[cfg(feature = "lmdb")]
 pub mod lmdb {
     use super::*;
-    use crate::lmdb_owner::{IndexedStore, LmdbEnvOwner, decode_rkyv, hex, parse_run, run_key};
+    use crate::lmdb_owner::{
+        IndexedStore, LmdbEnvOwner, decode_rkyv, hex, parse_row_key, parse_saga_id, run_key,
+        run_key_matches, saga_type_matches, validate_rkyv,
+    };
+    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use std::path::Path;
 
     fn saga_type_namespace(saga_type: &str) -> Result<String, TerminalResolverJournalError> {
@@ -318,7 +401,7 @@ pub mod lmdb {
     impl LmdbTerminalResolverJournal {
         pub fn open(path: &Path) -> Result<Self, TerminalResolverJournalError> {
             let owner = LmdbEnvOwner::acquire_schema(path).map_err(storage)?;
-            Self::with_owner(owner, "r:".into(), None)
+            Self::with_owner(owner, "r:".into(), None, None)
         }
         pub fn open_with_map_size(
             path: &Path,
@@ -326,7 +409,15 @@ pub mod lmdb {
         ) -> Result<Self, TerminalResolverJournalError> {
             let owner = LmdbEnvOwner::acquire_schema_with_map_size(path, map_size_bytes)
                 .map_err(storage)?;
-            Self::with_owner(owner, "r:".into(), None)
+            Self::with_owner(owner, "r:".into(), None, None)
+        }
+        pub fn open_with_options(
+            path: &Path,
+            options: LmdbOpenOptions,
+        ) -> Result<Self, TerminalResolverJournalError> {
+            let owner =
+                LmdbEnvOwner::acquire_schema_with_options(path, &options).map_err(storage)?;
+            Self::with_owner(owner, "r:".into(), None, options.maintenance)
         }
         pub fn open_for_saga_type(
             path: &Path,
@@ -334,7 +425,7 @@ pub mod lmdb {
         ) -> Result<Self, TerminalResolverJournalError> {
             let namespace = saga_type_namespace(saga_type)?;
             let owner = LmdbEnvOwner::acquire_schema(path).map_err(storage)?;
-            Self::with_owner(owner, namespace, Some(saga_type.into()))
+            Self::with_owner(owner, namespace, Some(saga_type.into()), None)
         }
         pub fn open_for_saga_type_with_map_size(
             path: &Path,
@@ -344,15 +435,90 @@ pub mod lmdb {
             let namespace = saga_type_namespace(saga_type)?;
             let owner = LmdbEnvOwner::acquire_schema_with_map_size(path, map_size_bytes)
                 .map_err(storage)?;
-            Self::with_owner(owner, namespace, Some(saga_type.into()))
+            Self::with_owner(owner, namespace, Some(saga_type.into()), None)
+        }
+        pub fn open_for_saga_type_with_options(
+            path: &Path,
+            saga_type: &str,
+            options: LmdbOpenOptions,
+        ) -> Result<Self, TerminalResolverJournalError> {
+            let namespace = saga_type_namespace(saga_type)?;
+            let owner =
+                LmdbEnvOwner::acquire_schema_with_options(path, &options).map_err(storage)?;
+            Self::with_owner(
+                owner,
+                namespace,
+                Some(saga_type.into()),
+                options.maintenance,
+            )
         }
         fn with_owner(
             owner: LmdbEnvOwner,
             namespace: String,
             expected_saga_type: Option<Box<str>>,
+            maintenance: Option<LmdbMaintenanceConfig>,
         ) -> Result<Self, TerminalResolverJournalError> {
+            let expected_check = expected_saga_type.clone();
+            let mut db =
+                IndexedStore::open_with_check(owner, "resolver", namespace, |txn, tables| {
+                    if let Some(expected) = &expected_check {
+                        let r_type_key = format!("resolver:r_type:{}", hex(expected));
+                        if tables
+                            .meta
+                            .get(txn, &r_type_key)
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                        {
+                            return Err(format!(
+                                "cannot open saga-type-scoped resolver journal for saga_type={expected}: unscoped \"r:\" history already exists"
+                            ));
+                        }
+                        for row in tables
+                            .resolver_runs
+                            .prefix_iter(txn, "r:")
+                            .map_err(|e| e.to_string())?
+                        {
+                            let (key, _) = row.map_err(|e| e.to_string())?;
+                            if saga_type_matches("r:", key, expected)? {
+                                return Err(format!(
+                                    "cannot open saga-type-scoped resolver journal for saga_type={expected}: unscoped \"r:\" history already exists"
+                                ));
+                            }
+                        }
+                    } else if tables
+                        .resolver_runs
+                        .prefix_iter(txn, "rt:")
+                        .map_err(|e| e.to_string())?
+                        .next()
+                        .is_some()
+                        || tables
+                            .meta
+                            .prefix_iter(txn, "resolver:rt:")
+                            .map_err(|e| e.to_string())?
+                            .next()
+                            .is_some()
+                    {
+                        return Err(
+                            "cannot open unscoped resolver journal: saga-type-scoped \"rt:\" history already exists"
+                                .into(),
+                        );
+                    }
+                    Ok(())
+                })
+                .map_err(storage)?;
+            if let Some(config) = maintenance {
+                let ns = db.namespace.clone();
+                db.register_maintenance(
+                    &config,
+                    move |key, bytes, summary| {
+                        decide_resolver_compaction_row(&ns, key, bytes, summary)
+                    },
+                    false,
+                )
+                .map_err(storage)?;
+            }
             Ok(Self {
-                db: IndexedStore::open(owner, "resolver", namespace).map_err(storage)?,
+                db,
                 expected_saga_type,
             })
         }
@@ -407,6 +573,26 @@ pub mod lmdb {
                 )));
             }
             let mut txn = self.db.env.write_txn().map_err(storage)?;
+            if self.expected_saga_type.is_none() {
+                let saga_type = event.context().saga_type.as_ref();
+                let type_hex = hex(saga_type);
+                let rt_counter = format!("resolver:rt:{type_hex}:next_sequence");
+                if self
+                    .db
+                    .meta
+                    .get(&txn, &rt_counter)
+                    .map_err(storage)?
+                    .is_some()
+                {
+                    return Err(storage(format!(
+                        "cannot append saga_type={saga_type} to unscoped \"r:\" resolver journal: saga-type-scoped \"rt:\" history already exists"
+                    )));
+                }
+                self.db
+                    .meta
+                    .put(&mut txn, &format!("resolver:r_type:{type_hex}"), "1")
+                    .map_err(storage)?;
+            }
             let key =
                 run_key(&self.db.namespace, &context_key(event.context())).map_err(storage)?;
             let sequence = self.db.next(&mut txn, 1).map_err(|e| {
@@ -432,7 +618,7 @@ pub mod lmdb {
             max_entries: usize,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             let txn = self.db.env.read_txn().map_err(storage)?;
-            let prefix = format!("{}{:020}:", self.db.namespace, saga_id.get());
+            let prefix = self.db.saga_prefix(saga_id.get());
             let mut rows = Vec::new();
             for row in self.db.rows.prefix_iter(&txn, &prefix).map_err(storage)? {
                 let (key, bytes) = row.map_err(storage)?;
@@ -451,12 +637,7 @@ pub mod lmdb {
             max_entries: usize,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             let txn = self.db.env.read_txn().map_err(storage)?;
-            let prefix = format!(
-                "{}{:020}:{}:",
-                self.db.namespace,
-                saga_id.get(),
-                hex(saga_type)
-            );
+            let prefix = self.db.saga_type_prefix(saga_type, saga_id.get());
             let mut rows = Vec::new();
             for row in self.db.rows.prefix_iter(&txn, &prefix).map_err(storage)? {
                 let (key, bytes) = row.map_err(storage)?;
@@ -499,7 +680,7 @@ pub mod lmdb {
                 .map_err(storage)?
             {
                 let (key, _) = run.map_err(storage)?;
-                parse_run(&self.db.namespace, key).map_err(storage)?;
+                parse_saga_id(&self.db.namespace, key).map_err(storage)?;
                 for row in self.db.rows.prefix_iter(&txn, key).map_err(storage)? {
                     let (row_key, bytes) = row.map_err(storage)?;
                     visitor(&decode_indexed_entry(&self.db.namespace, row_key, bytes)?)?;
@@ -522,12 +703,7 @@ pub mod lmdb {
                 .map_err(storage)?
             {
                 let (key, _) = run.map_err(storage)?;
-                if parse_run(&self.db.namespace, key)
-                    .map_err(storage)?
-                    .1
-                    .as_ref()
-                    != saga_type
-                {
+                if !saga_type_matches(&self.db.namespace, key, saga_type).map_err(storage)? {
                     continue;
                 }
                 for row in self.db.rows.prefix_iter(&txn, key).map_err(storage)? {
@@ -546,11 +722,7 @@ pub mod lmdb {
                     None,
                     batch_limit,
                     |key, bytes, summary| {
-                        Ok(keep_effect(
-                            &decode_indexed_entry(&self.db.namespace, key, bytes)
-                                .map_err(|e| e.to_string())?,
-                            summary,
-                        ))
+                        decide_resolver_compaction_row(&self.db.namespace, key, bytes, summary)
                     },
                     None,
                 )
@@ -562,7 +734,12 @@ pub mod lmdb {
             batch_limit: usize,
         ) -> Result<usize, TerminalResolverJournalError> {
             self.db
-                .maintain(Some(cutoff_millis), batch_limit, |_, _, _| Ok(false), None)
+                .maintain(
+                    Some(cutoff_millis),
+                    batch_limit,
+                    |_, _, _| Ok(RowDisposition::Delete),
+                    None,
+                )
                 .map_err(storage)
         }
         fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
@@ -572,14 +749,36 @@ pub mod lmdb {
             ))
         }
     }
+    fn decide_resolver_compaction_row(
+        namespace: &str,
+        key: &str,
+        bytes: &[u8],
+        summary: &RunSummary,
+    ) -> Result<RowDisposition, String> {
+        if summary.phase != 2 {
+            let (run_prefix, _) = parse_row_key(key)?;
+            let _ = parse_saga_id(namespace, run_prefix)?;
+            validate_rkyv::<TerminalResolverJournalEntry>(bytes)?;
+            return Ok(RowDisposition::Delete);
+        }
+        let entry = decode_indexed_entry(namespace, key, bytes).map_err(|e| e.to_string())?;
+        Ok(if keep_effect(&entry, summary) {
+            RowDisposition::Keep
+        } else {
+            RowDisposition::Delete
+        })
+    }
     fn decode_indexed_entry(
         namespace: &str,
         key: &str,
         bytes: &[u8],
     ) -> Result<TerminalResolverJournalEntry, TerminalResolverJournalError> {
         let entry = decode_entry(bytes)?;
-        let run = run_key(namespace, &context_key(entry.event.context())).map_err(storage)?;
-        if key != format!("{run}{:020}", entry.sequence) {
+        let (run_prefix, seq) = parse_row_key(key).map_err(storage)?;
+        if seq != entry.sequence
+            || !run_key_matches(namespace, run_prefix, &context_key(entry.event.context()))
+                .map_err(storage)?
+        {
             return Err(storage("resolver index row identity mismatch"));
         }
         Ok(entry)
@@ -810,6 +1009,7 @@ mod wave1c_tests {
                     output: vec![1],
                     saga_input: vec![2],
                     compensation_available: true,
+                    has_declared_effect: false,
                 })
                 .unwrap();
             if id == 0 {
@@ -1090,5 +1290,250 @@ mod wave1c_tests {
         })
         .unwrap();
         assert_eq!(a_unresolved, 1);
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_refuses_r_and_rt_split_brain_in_both_directions() {
+        let dir_r_first = tempfile::tempdir().unwrap();
+        let unscoped = lmdb::LmdbTerminalResolverJournal::open(dir_r_first.path()).unwrap();
+        unscoped.append(start_typed("wf_a", 1, 10)).unwrap();
+        drop(unscoped);
+        let err = lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_r_first.path(), "wf_a")
+            .unwrap_err();
+        assert!(err.to_string().contains("\"r:\""));
+        // Distinct saga_type not present in "r:" is permitted.
+        let wf_b =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_r_first.path(), "wf_b")
+                .unwrap();
+        assert!(wf_b.read_all().unwrap().is_empty());
+        drop(wf_b);
+
+        let dir_rt_first = tempfile::tempdir().unwrap();
+        let scoped =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_rt_first.path(), "wf_a")
+                .unwrap();
+        scoped.append(start_typed("wf_a", 2, 20)).unwrap();
+        drop(scoped);
+        let err = lmdb::LmdbTerminalResolverJournal::open(dir_rt_first.path()).unwrap_err();
+        assert!(err.to_string().contains("\"rt:\""));
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_resolver_open_options_and_arc_impl_work() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = lmdb::LmdbOpenOptions::default()
+            .with_map_size_bytes(16 * 1024 * 1024)
+            .with_max_readers(32)
+            .with_maintenance(lmdb::LmdbMaintenanceConfig {
+                compact_interval: Duration::from_millis(15),
+                runs_per_batch: 16,
+            });
+        let journal = Arc::new(
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type_with_options(
+                dir.path(),
+                "wf_opts",
+                opts,
+            )
+            .unwrap(),
+        );
+        let e = start_typed("wf_opts", 10, 50);
+        let ctx = e.context().clone();
+        assert_eq!(journal.append(e).unwrap(), 1);
+        assert_eq!(
+            journal
+                .append(SagaChoreographyEvent::SagaCompleted { context: ctx })
+                .unwrap(),
+            2
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while journal.read_saga(SagaId::new(10)).unwrap().len() > 1
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            journal
+                .read_saga_for_type_bounded("wf_opts", SagaId::new(10), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(journal.storage_namespace_id().is_some());
+        assert_eq!(journal.max_run_start_millis().unwrap(), 50);
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_background_maintenance_rejects_corrupted_non_terminal_row_without_deleting() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = lmdb::LmdbOpenOptions::default().with_maintenance(lmdb::LmdbMaintenanceConfig {
+            compact_interval: Duration::from_millis(15),
+            runs_per_batch: 16,
+        });
+        let journal =
+            lmdb::LmdbTerminalResolverJournal::open_with_options(dir.path(), opts).unwrap();
+        let e = start_typed("wf_corrupt", 1, 10);
+        let ctx = e.context().clone();
+        let start_seq = journal.append(e).unwrap();
+        // Keep the run open briefly, corrupt the non-terminal row, then mark it completed
+        // so background maintenance sees summary.phase != 2 on that row and runs validation.
+        let owner = crate::lmdb_owner::LmdbEnvOwner::acquire(dir.path()).unwrap();
+        let corrupt_bytes = b"not-valid-rkyv";
+        let corrupted_key = {
+            let mut txn = owner.env().write_txn().unwrap();
+            let rows = owner
+                .env()
+                .open_database::<heed::types::Str, heed::types::Bytes>(
+                    &txn,
+                    Some("resolver_events"),
+                )
+                .unwrap()
+                .unwrap();
+            let key = rows
+                .iter(&txn)
+                .unwrap()
+                .map(|r| r.unwrap().0.to_owned())
+                .find(|k| k.ends_with(&format!("{start_seq:020}")))
+                .expect("start row must exist");
+            rows.put(&mut txn, &key, corrupt_bytes).unwrap();
+            txn.commit().unwrap();
+            key
+        };
+        journal
+            .append(SagaChoreographyEvent::SagaCompleted { context: ctx })
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Corrupted non-terminal row must not have been deleted by background maintenance.
+        let rtxn = owner.env().read_txn().unwrap();
+        let rows = owner
+            .env()
+            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("resolver_events"))
+            .unwrap()
+            .unwrap();
+        let stored = rows
+            .get(&rtxn, &corrupted_key)
+            .unwrap()
+            .expect("corrupted row must survive background maintenance");
+        assert_eq!(stored, corrupt_bytes);
+        drop(rtxn);
+
+        // Foreground compaction must also reject the corrupted row without deleting it.
+        assert!(journal.compact_terminal_detail_batched(16).is_err());
+        let rtxn = owner.env().read_txn().unwrap();
+        let rows = owner
+            .env()
+            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("resolver_events"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows.get(&rtxn, &corrupted_key).unwrap(),
+            Some(corrupt_bytes.as_slice())
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_refuses_r_and_rt_split_brain_across_empty_pruned_and_concurrent_handles() {
+        // 1. Empty "rt:" handle blocks unscoped "r:" open.
+        let dir_empty_rt = tempfile::tempdir().unwrap();
+        let empty_rt =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_empty_rt.path(), "wf_a")
+                .unwrap();
+        drop(empty_rt);
+        let err = lmdb::LmdbTerminalResolverJournal::open(dir_empty_rt.path()).unwrap_err();
+        assert!(err.to_string().contains("\"rt:\""));
+
+        // 2. Pruned "rt:" history still blocks unscoped "r:" open.
+        let dir_pruned_rt = tempfile::tempdir().unwrap();
+        let pruned_rt =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_pruned_rt.path(), "wf_a")
+                .unwrap();
+        let e = start_typed("wf_a", 1, 10);
+        let ctx = e.context().clone();
+        pruned_rt.append(e).unwrap();
+        pruned_rt
+            .append(SagaChoreographyEvent::SagaCompleted { context: ctx })
+            .unwrap();
+        assert_eq!(pruned_rt.prune_resolved_before(u64::MAX, 16).unwrap(), 1);
+        assert!(pruned_rt.read_all().unwrap().is_empty());
+        drop(pruned_rt);
+        let err = lmdb::LmdbTerminalResolverJournal::open(dir_pruned_rt.path()).unwrap_err();
+        assert!(err.to_string().contains("\"rt:\""));
+
+        // 3. Pruned "r:" history still blocks scoped "rt:" open for that saga_type,
+        // while still allowing a distinct saga_type.
+        let dir_pruned_r = tempfile::tempdir().unwrap();
+        let pruned_r = lmdb::LmdbTerminalResolverJournal::open(dir_pruned_r.path()).unwrap();
+        let e = start_typed("wf_a", 2, 10);
+        let ctx = e.context().clone();
+        pruned_r.append(e).unwrap();
+        pruned_r
+            .append(SagaChoreographyEvent::SagaCompleted { context: ctx })
+            .unwrap();
+        assert_eq!(pruned_r.prune_resolved_before(u64::MAX, 16).unwrap(), 1);
+        assert!(pruned_r.read_all().unwrap().is_empty());
+        drop(pruned_r);
+        let err =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_pruned_r.path(), "wf_a")
+                .unwrap_err();
+        assert!(err.to_string().contains("\"r:\""));
+        let wf_b =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_pruned_r.path(), "wf_b")
+                .unwrap();
+        assert!(wf_b.read_all().unwrap().is_empty());
+        drop(wf_b);
+
+        // 4. Concurrent live handles: empty "r:" opened before "rt:wf_a:" must refuse
+        // appending "wf_a", and appending "wf_b" to "r:" blocks opening "rt:wf_b:".
+        let dir_live = tempfile::tempdir().unwrap();
+        let unscoped = lmdb::LmdbTerminalResolverJournal::open(dir_live.path()).unwrap();
+        let scoped_a =
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_live.path(), "wf_a").unwrap();
+        let err = unscoped.append(start_typed("wf_a", 10, 50)).unwrap_err();
+        assert!(err.to_string().contains("\"rt:\""));
+        assert_eq!(unscoped.append(start_typed("wf_b", 11, 50)).unwrap(), 1);
+        let err = lmdb::LmdbTerminalResolverJournal::open_for_saga_type(dir_live.path(), "wf_b")
+            .unwrap_err();
+        assert!(err.to_string().contains("\"r:\""));
+        assert_eq!(scoped_a.append(start_typed("wf_a", 12, 50)).unwrap(), 1);
+        assert_eq!(scoped_a.read_all().unwrap().len(), 1);
+        assert_eq!(unscoped.read_all().unwrap().len(), 1);
+
+        // 5. Concurrent open race never lets both handles append the same saga_type.
+        for round in 0..8 {
+            let dir_race = tempfile::tempdir().unwrap();
+            let path = dir_race.path();
+            let barrier = std::sync::Barrier::new(2);
+            let (r_appended, rt_appended) = std::thread::scope(|scope| {
+                let b1 = &barrier;
+                let h_r = scope.spawn(move || {
+                    b1.wait();
+                    lmdb::LmdbTerminalResolverJournal::open(path)
+                        .and_then(|j| j.append(start_typed("wf_race", round, 100)))
+                        .is_ok()
+                });
+                let b2 = &barrier;
+                let h_rt = scope.spawn(move || {
+                    b2.wait();
+                    lmdb::LmdbTerminalResolverJournal::open_for_saga_type(path, "wf_race")
+                        .and_then(|j| j.append(start_typed("wf_race", round, 100)))
+                        .is_ok()
+                });
+                (h_r.join().unwrap(), h_rt.join().unwrap())
+            });
+            assert!(
+                !(r_appended && rt_appended),
+                "round {round}: split-brain append succeeded in both \"r:\" and \"rt:\""
+            );
+        }
     }
 }

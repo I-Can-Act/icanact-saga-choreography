@@ -19,8 +19,8 @@ use std::task::{Context, Waker};
 use std::time::Duration;
 
 use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks,
-    collect_startup_recovery_events_for_saga_type, fail_accepted_workflow_step,
+    apply_sync_workflow_participant_saga_ingress_with_hooks, fail_accepted_step,
+    recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -183,19 +183,19 @@ impl World {
 }
 
 fn context_for(ty: &str, step: &str) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(SAGA),
-        saga_type: ty.into(),
-        step_name: step.into(),
-        correlation_id: SAGA,
-        causation_id: SAGA,
-        trace_id: SAGA,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: 100,
-        event_timestamp_millis: 100,
-    }
+    SagaContext::from_parts(
+        SagaId::new(SAGA),
+        ty,
+        step,
+        SAGA,
+        SAGA,
+        SAGA,
+        0,
+        0,
+        PeerId::default(),
+        100,
+        100,
+    )
 }
 
 fn run_ctx() -> SagaContext {
@@ -218,8 +218,8 @@ fn request_event(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
     }
 }
 
-fn append(a: &Actor, event: ParticipantEvent) {
-    a.record_event_strict(SagaId::new(SAGA), event).unwrap();
+fn append(a: &Actor, c: &SagaContext, event: ParticipantEvent) {
+    a.record_event_for_run_strict(c, event).unwrap();
 }
 
 fn accepted_row(c: &SagaContext, participant: &str) -> ParticipantEvent {
@@ -252,8 +252,8 @@ fn failed_row(requires_compensation: bool) -> ParticipantEvent {
 fn seed_rejection(a: &Actor, participant: &str) {
     let c = run_ctx();
     a.admit_participant_event_strict(&c).unwrap();
-    append(a, accepted_row(&c, participant));
-    append(a, failed_row(false));
+    append(a, &c, accepted_row(&c, participant));
+    append(a, &c, failed_row(false));
 }
 
 fn drive(
@@ -361,42 +361,45 @@ fn real_or_unknown_evidence_is_never_acknowledged_as_no_effect() {
     type Seed = fn(&Actor);
     let cases: [(&str, Seed); 4] = [
         ("unknown: failure without accepted metadata", |a| {
-            a.admit_participant_event_strict(&run_ctx()).unwrap();
-            append(a, failed_row(false));
+            let c = run_ctx();
+            a.admit_participant_event_strict(&c).unwrap();
+            append(a, &c, failed_row(false));
         }),
         ("actual result then rejection", |a| {
             let c = run_ctx();
             a.admit_participant_event_strict(&c).unwrap();
-            append(a, accepted_row(&c, "a"));
+            append(a, &c, accepted_row(&c, "a"));
             append(
                 a,
+                &c,
                 ParticipantEvent::StepExecutionCompleted {
                     output: vec![1],
                     compensation_data: vec![42],
                     completed_at_millis: 105,
                 },
             );
-            append(a, failed_row(false));
+            append(a, &c, failed_row(false));
         }),
         ("prior compensating failure", |a| {
             let c = run_ctx();
             a.admit_participant_event_strict(&c).unwrap();
-            append(a, accepted_row(&c, "a"));
-            append(a, failed_row(true));
-            append(a, failed_row(false));
+            append(a, &c, accepted_row(&c, "a"));
+            append(a, &c, failed_row(true));
+            append(a, &c, failed_row(false));
         }),
         ("open undo before rejection", |a| {
             let c = run_ctx();
             a.admit_participant_event_strict(&c).unwrap();
-            append(a, accepted_row(&c, "a"));
+            append(a, &c, accepted_row(&c, "a"));
             append(
                 a,
+                &c,
                 ParticipantEvent::CompensationStarted {
                     attempt: 1,
                     started_at_millis: 106,
                 },
             );
-            append(a, failed_row(false));
+            append(a, &c, failed_row(false));
         }),
     ];
     for mode in MODES {
@@ -436,7 +439,7 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
         .unwrap();
         // Model a durable application disposition before volatile cleanup. The
         // journal is authority; an accepted cache entry is not proof of an effect.
-        append(&actor, failed_row(false));
+        append(&actor, &c, failed_row(false));
         assert!(
             actor
                 .participant_run_evidence_strict(&c)
@@ -444,7 +447,7 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
                 .forward_definitively_rejected
         );
         assert!(matches!(
-            actor.saga_support().saga_state(c.saga_id),
+            actor.saga_support().saga_state_for_type(TYPE, c.saga_id()),
             Some(SagaStateEntry::Executing(_))
         ));
         let out = drive(mode, &mut actor, request_event(&c, "a"));
@@ -456,7 +459,11 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
         assert_eq!(acks(&out), 1, "{mode:?}: {out:?}");
         assert_eq!(world.count("CompensationCompleted"), 1);
         assert_eq!(world.count("CompensationStarted"), 0);
-        assert!(!actor.saga_support().has_accepted_workflow_step(c.saga_id));
+        assert!(
+            !actor
+                .saga_support()
+                .has_accepted_workflow_step_for_type(TYPE, c.saga_id())
+        );
     }
 }
 
@@ -586,9 +593,10 @@ fn wf_rejected(world: &World) -> WfActor {
         out.iter().any(|e| e.event_type() == "step_accepted"),
         "{out:?}"
     );
-    fail_accepted_workflow_step(
+    let _ = fail_accepted_step(
         &mut actor,
-        c.saga_id,
+        "qa_r4p_wf",
+        c.saga_id(),
         StepExecutionId::new("ext-1"),
         AcceptedStepFailure {
             reason: "remote rejected".into(),
@@ -644,7 +652,8 @@ fn workflow_failed_completion_append_publishes_no_ack_and_quarantines() {
 }
 
 fn recover(world: &World) -> Vec<SagaChoreographyEvent> {
-    collect_startup_recovery_events_for_saga_type(&world.journal, "accf", "qa_r4p_wf")
+    let mut support = SagaParticipantSupport::new(world.journal.clone());
+    recover_participant_startup_for_saga_type(&mut support, "accf", "qa_r4p_wf")
         .expect("startup recovery")
 }
 
@@ -656,6 +665,7 @@ fn startup_replays_an_unanswered_request_and_resends_a_proven_ack() {
     let c = wf_ctx();
     append(
         &actor.inner,
+        &c,
         ParticipantEvent::CompensationRequestRecorded {
             context: c.clone(),
             failed_step: "z".into(),
@@ -712,6 +722,7 @@ fn startup_ignores_unproved_no_effect_completion_and_open_undo() {
         let c = wf_ctx();
         append(
             &actor.inner,
+            &c,
             ParticipantEvent::CompensationRequestRecorded {
                 context: c.clone(),
                 failed_step: "z".into(),
@@ -743,10 +754,11 @@ fn startup_ignores_unproved_no_effect_completion_and_open_undo() {
                 started_at_millis: 170,
             },
         };
-        append(&actor.inner, event);
+        append(&actor.inner, &c, event);
         if conflict != "open-undo" {
             append(
                 &actor.inner,
+                &c,
                 ParticipantEvent::CompensationCompleted {
                     completed_at_millis: 180,
                 },
@@ -775,6 +787,7 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
         seed.admit_participant_event_strict(&c).unwrap();
         append(
             &seed,
+            &c,
             ParticipantEvent::CompensationRequestRecorded {
                 context: c.clone(),
                 failed_step: "z".into(),
@@ -792,6 +805,7 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
         );
         append(
             &seed,
+            &c,
             ParticipantEvent::AcceptedCompensationRecorded {
                 context: c.clone(),
                 participant_id: "a".into(),
@@ -806,7 +820,8 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
             },
         );
         let mut actor = world.restarted_actor();
-        recover_accepted_workflow_steps_for_saga_type(actor.saga_support_mut(), "a", TYPE).unwrap();
+        let _ =
+            recover_participant_startup_for_saga_type(actor.saga_support_mut(), "a", TYPE).unwrap();
         let mut complete = |execution_id: &str| {
             let execution_id = StepExecutionId::new(execution_id);
             let completion = AcceptedCompensationCompletion {
@@ -815,13 +830,15 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
             match mode {
                 Mode::Sync => complete_accepted_participant_compensation(
                     &mut actor,
-                    c.saga_id,
+                    TYPE,
+                    c.saga_id(),
                     execution_id,
                     completion,
                 ),
                 Mode::Async => complete_accepted_async_participant_compensation(
                     &mut actor,
-                    c.saga_id,
+                    TYPE,
+                    c.saga_id(),
                     execution_id,
                     completion,
                 ),
@@ -839,7 +856,7 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
         let event = complete("undo-1").unwrap();
         assert!(
             matches!(&event, SagaChoreographyEvent::CompensationCompleted { context }
-                if context.saga_id == c.saga_id && context.step_name == c.step_name),
+                if context.saga_id() == c.saga_id() && context.step_name() == c.step_name()),
             "{mode:?}: {event:?}"
         );
         assert_eq!(world.completed_hooks(), 1, "{mode:?}");
@@ -858,9 +875,21 @@ fn failed_event() -> SagaChoreographyEvent {
 
 /// A healthy confirmed run stored next to the run under test.
 fn seed_healthy_run(world: &World) -> SagaId {
-    let mut healthy = run_ctx();
-    healthy.saga_id = SagaId::new(SAGA + 1);
-    let id = healthy.saga_id;
+    let base = run_ctx();
+    let id = SagaId::new(SAGA + 1);
+    let healthy = SagaContext::from_parts(
+        id,
+        base.saga_type(),
+        base.step_name(),
+        base.correlation_id(),
+        base.causation_id(),
+        base.trace_id(),
+        base.step_index(),
+        base.attempt(),
+        base.initiator_peer_id(),
+        base.saga_started_at_millis(),
+        base.event_timestamp_millis(),
+    );
     apply_sync_participant_saga_ingress_with_hooks(
         &mut world.actor(),
         SagaChoreographyEvent::SagaStarted {
@@ -892,26 +921,29 @@ fn startup_recovers_a_rejected_undo_interrupted_before_its_completion_was_saved(
             FaultTrigger::EventKind("ParticipantTerminalRecorded"),
         );
         world.journal.fail_always(
+            JournalOp::AppendBatch,
+            FaultTrigger::EventKind("ParticipantTerminalRecorded"),
+        );
+        world.journal.fail_always(
             JournalOp::Append,
             FaultTrigger::EventKind("ParticipantReconciliationEvidence"),
         );
         world
             .journal
             .fail_always(JournalOp::Append, FaultTrigger::EventKind("Quarantined"));
+        world.journal.fail_always(
+            JournalOp::AppendBatch,
+            FaultTrigger::EventKind("Quarantined"),
+        );
         drive(mode, &mut actor, request_event(&run_ctx(), "a"));
         drop(actor);
         world.journal.disarm();
 
         let mut cold = world.restarted_actor();
-        durability::recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "a", TYPE)
-            .unwrap();
-        let events = durability::collect_startup_recovery_events_for_participants(
-            &mut cold.saga,
-            &[("a", TYPE)],
-        )
-        .unwrap();
+        let events =
+            durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]).unwrap();
         assert!(
-            events.iter().any(|e| e.context().saga_id == healthy
+            events.iter().any(|e| e.context().saga_id() == healthy
                 && matches!(e, SagaChoreographyEvent::StepCompleted { .. })),
             "{mode:?}: healthy run recovered: {events:?}"
         );
@@ -943,6 +975,7 @@ fn missing_undo_state_quarantines_only_its_own_run() {
     };
     append(
         &actor,
+        &c,
         ParticipantEvent::CompensationRequestRecorded {
             context,
             failed_step,
@@ -955,25 +988,12 @@ fn missing_undo_state_quarantines_only_its_own_run() {
     let healthy = seed_healthy_run(&world);
 
     let mut cold = world.restarted_actor();
-    let events = durability::collect_startup_recovery_events_for_participants(
-        &mut cold.saga,
-        &[("a", TYPE)],
-    )
-    .unwrap();
-    assert!(events.iter().any(|e| e.context().saga_id == c.saga_id
+    let events = durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]).unwrap();
+    assert!(events.iter().any(|e| e.context().saga_id() == c.saga_id()
         && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })));
-    assert!(events.iter().any(|e| e.context().saga_id == healthy
+    assert!(events.iter().any(|e| e.context().saga_id() == healthy
         && matches!(e, SagaChoreographyEvent::StepCompleted { .. })));
-
-    // The restore-only entry point has no event to report, so it stays loud,
-    // but only after restoring the healthy run.
-    let mut cold = world.restarted_actor();
-    assert!(matches!(
-        durability::recover_accepted_workflow_steps_for_saga_type(&mut cold.saga, "a", TYPE),
-        Err(durability::RecoveryCollectionError::MissingCompensationState { saga_id })
-            if saga_id == c.saga_id
-    ));
-    assert!(cold.saga.saga_state(healthy).is_some());
+    assert!(cold.saga.saga_state_for_type(TYPE, healthy).is_some());
 }
 
 #[test]
@@ -983,7 +1003,7 @@ fn safe_accepted_timeout_during_downtime_still_fails_ordinarily() {
         let actor = world.actor();
         let c = context_for(TYPE, "a");
         actor.admit_participant_event_strict(&c).unwrap();
-        append(&actor, accepted_row(&c, "a"));
+        append(&actor, &c, accepted_row(&c, "a"));
         drop(actor);
 
         // The disposition is never published unless it was saved.
@@ -993,19 +1013,13 @@ fn safe_accepted_timeout_during_downtime_still_fails_ordinarily() {
         );
         let mut cold = world.restarted_actor();
         assert!(matches!(
-            durability::collect_startup_recovery_events_for_participants(
-                &mut cold.saga,
-                &[("a", TYPE)],
-            ),
+            durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]),
             Err(durability::RecoveryCollectionError::PersistRecovery { .. })
         ));
 
         let mut cold = world.restarted_actor();
-        let events = durability::collect_startup_recovery_events_for_participants(
-            &mut cold.saga,
-            &[("a", TYPE)],
-        )
-        .unwrap();
+        let events =
+            durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]).unwrap();
         assert!(
             matches!(
                 events.as_slice(),

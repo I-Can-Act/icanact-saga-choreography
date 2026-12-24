@@ -20,6 +20,7 @@ pub(super) struct ResolverGate {
     pub(super) saga_type: Box<str>,
     pub(super) journal: Option<Arc<dyn TerminalResolverJournal>>,
     pub(super) activated: AtomicBool,
+    pub(super) recovery_finished: AtomicBool,
     pub(super) backlog: AtomicUsize,
     pub(super) has_watchdog_work: AtomicBool,
     /// Bounded run index that serializes start admission. With a journal it is
@@ -40,7 +41,7 @@ pub(super) struct AdmissionLimits {
     pub(super) max_fingerprints: usize,
 }
 
-const DEFAULT_ADMISSION_CAPACITY: usize = 1 << 18;
+pub(super) const DEFAULT_ADMISSION_CAPACITY: usize = 1 << 18;
 const DEFAULT_SAGA_LOOKUP_ROW_LIMIT: usize = 1 << 16;
 
 impl Default for AdmissionLimits {
@@ -67,27 +68,6 @@ impl AdmissionLimits {
     /// Bounded and small: it is practical slack, not a future-run reservation.
     fn fingerprint_headroom(&self) -> usize {
         (self.max_fingerprints / 4).min(64)
-    }
-
-    /// `SAGA_ADMISSION_CAPACITY` bounds resident saga ids and runs per resolver.
-    pub(super) fn from_env() -> Self {
-        match std::env::var("SAGA_ADMISSION_CAPACITY") {
-            Ok(raw) => match raw.parse::<usize>() {
-                Ok(value) if value > 0 => Self::with_capacity(value),
-                Ok(_) => Self::default(),
-                Err(error) => {
-                    tracing::error!(
-                        target: "core::saga",
-                        event = "saga_admission_capacity_parse_failed",
-                        env = "SAGA_ADMISSION_CAPACITY",
-                        value = %raw,
-                        error = %error
-                    );
-                    Self::default()
-                }
-            },
-            Err(_) => Self::default(),
-        }
     }
 }
 
@@ -134,13 +114,11 @@ pub(super) enum Fence {
     Escalate,
 }
 
-/// Why a start was refused, and which waiters the refusal may fail.
+/// Why a start was refused, and whether the refusal may fail its run waiter.
 pub(super) struct Refusal {
     pub(super) reason: Box<str>,
-    /// The refused run is not an admitted run, so its own waiter may fail.
+    /// The refused run is not an already-admitted run, so its waiter may fail.
     pub(super) reject_run_waiter: bool,
-    /// No run of the id is open, so an id-scoped waiter cannot belong to an owner.
-    pub(super) reject_id_waiter: bool,
 }
 
 type CompletedFingerprint = (Box<str>, u64);
@@ -344,20 +322,38 @@ impl AdmissionIndex {
     /// its new run would silently turn a complete resident history into a partial one.
     pub(super) fn make_room_for(&mut self, protected: Option<SagaId>) {
         if self.ephemeral {
-            while (self.ids.len() >= self.limits.max_ids
-                || self.runs >= self.limits.max_ids
-                || self
-                    .fingerprints
-                    .saturating_add(self.limits.fingerprint_headroom())
-                    >= self.limits.max_fingerprints)
-                && !self.ordinary_runs.is_empty()
-            {
-                let (id, started) = self.ordinary_runs.pop_front().unwrap();
+            let candidates = self.ordinary_runs.len();
+            for _ in 0..candidates {
+                if self.ids.len() < self.limits.max_ids
+                    && self.runs < self.limits.max_ids
+                    && self
+                        .fingerprints
+                        .saturating_add(self.limits.fingerprint_headroom())
+                        < self.limits.max_fingerprints
+                {
+                    break;
+                }
+                let Some((id, started)) = self.ordinary_runs.pop_front() else {
+                    break;
+                };
                 if let Some(entry) = self.ids.get_mut(&id)
                     && let Some(position) = entry.runs.iter().position(|r| {
                         r.started_at_millis == started && r.phase.is_ordinary_terminal()
                     })
                 {
+                    if protected == Some(id) {
+                        // Never evict older failed runs/fingerprints or the sole
+                        // replay-fencing completed run of the protected id.
+                        let subsumed_completed = entry.runs[position].phase == RunPhase::Completed
+                            && entry.runs.iter().any(|other| {
+                                other.phase == RunPhase::Completed
+                                    && other.started_at_millis > started
+                            });
+                        if !subsumed_completed {
+                            self.ordinary_runs.push_back((id, started));
+                            continue;
+                        }
+                    }
                     let run = entry.runs.remove(position);
                     self.runs -= 1;
                     self.fingerprints -= run.completed.len() + run.accepted.len();
@@ -514,9 +510,10 @@ impl AdmissionIndex {
         }
         let new_fingerprint = match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } => !run
+            } if *compensation_available || *has_declared_effect => !run
                 .completed
                 .contains(&(context.step_name.clone(), context.trace_id)),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => !run
@@ -537,9 +534,10 @@ impl AdmissionIndex {
         };
         let inserted = match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } => run
+            } if *compensation_available || *has_declared_effect => run
                 .completed
                 .insert((context.step_name.clone(), context.trace_id)),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => run
@@ -564,28 +562,45 @@ impl AdmissionIndex {
             .is_some_and(|run| std::mem::take(&mut run.prejournaled))
     }
 
-    fn has_open_run(&self, saga_id: SagaId) -> bool {
-        self.ids.get(&saga_id).is_some_and(|entry| {
-            entry
-                .runs
-                .iter()
-                .any(|run| matches!(run.phase, RunPhase::Active | RunPhase::Quarantined))
-        })
+    /// Queues an unpersisted quarantine fence for watchdog retry, or latches
+    /// `overflowed` if the bounded pending queue cannot accept it and the run
+    /// is not resident in memory.
+    pub(super) fn queue_pending_fence_or_overflow(&mut self, context: &SagaContext) {
+        let key = (context.saga_id, context.saga_started_at_millis);
+        if self.phase(context) == Some(RunPhase::Quarantined) && self.quarantine_durable(context) {
+            return;
+        }
+        if self.pending_fence_keys.contains(&key) {
+            return;
+        }
+        if self.pending_durable_quarantine.len() >= self.limits.max_ids {
+            let keys = &self.pending_fence_keys;
+            self.pending_durable_quarantine
+                .retain(|c| keys.contains(&(c.saga_id, c.saga_started_at_millis)));
+        }
+        if self.pending_durable_quarantine.len() >= self.limits.max_ids {
+            if self.run(context).is_none() {
+                self.overflowed = true;
+            }
+            return;
+        }
+        self.pending_fence_keys.insert(key);
+        self.pending_durable_quarantine.push_back(context.clone());
     }
 
-    /// Starts of the id's runs that are still open (not resolved, not quarantined).
-    fn active_starts(&self, saga_id: SagaId) -> impl Iterator<Item = u64> + '_ {
-        self.ids.get(&saga_id).into_iter().flat_map(|entry| {
-            entry
-                .runs
-                .iter()
-                .filter(|run| run.phase == RunPhase::Active)
-                .map(|run| run.started_at_millis)
-        })
+    pub(super) fn has_pending_fence_for_id(&self, saga_id: SagaId) -> bool {
+        !self.pending_fence_keys.is_empty()
+            && self.pending_fence_keys.iter().any(|(id, _)| *id == saga_id)
     }
 
     /// Replay, quarantine and active-ownership rules for a new start.
     fn start_refusal(&self, start: &SagaContext) -> Option<String> {
+        if self.has_pending_fence_for_id(start.saga_id) {
+            return Some(format!(
+                "saga id is quarantined and unresolved; saga_id={}",
+                start.saga_id.get()
+            ));
+        }
         let runs = &self.ids.get(&start.saga_id)?.runs;
         if runs.iter().any(|run| run.phase == RunPhase::Quarantined) {
             return Some(format!(
@@ -650,6 +665,13 @@ impl AdmissionIndex {
 
     fn fence(&self, event: &SagaChoreographyEvent) -> Fence {
         let context = event.context();
+        if !self.pending_fence_keys.is_empty()
+            && self
+                .pending_fence_keys
+                .contains(&(context.saga_id, context.saga_started_at_millis))
+        {
+            return Fence::RetainOnly;
+        }
         let Some(run) = self.run(context) else {
             return if self.overflowed || self.is_incomplete(context.saga_id) {
                 Fence::RetainOnly
@@ -669,11 +691,13 @@ impl AdmissionIndex {
             RunPhase::Completed => Fence::Drop,
             RunPhase::Failed => match event {
                 SagaChoreographyEvent::StepCompleted {
-                    compensation_available: true,
+                    compensation_available,
+                    has_declared_effect,
                     ..
-                } if !run
-                    .completed
-                    .contains(&(context.step_name.clone(), context.trace_id)) =>
+                } if (*compensation_available || *has_declared_effect)
+                    && !run
+                        .completed
+                        .contains(&(context.step_name.clone(), context.trace_id)) =>
                 {
                     Fence::Escalate
                 }
@@ -699,9 +723,10 @@ impl ResolverGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn sync_watchdog_work(&self, index: &AdmissionIndex) {
-        self.has_watchdog_work
-            .store(index.has_watchdog_work(), Ordering::Release);
+    pub(super) fn sync_watchdog_work(&self, index: &AdmissionIndex) -> bool {
+        let now = index.has_watchdog_work();
+        let prev = self.has_watchdog_work.swap(now, Ordering::AcqRel);
+        !prev && now
     }
 
     pub(super) fn start_backlog_limit(&self) -> usize {
@@ -812,7 +837,9 @@ impl ResolverGate {
                 .into());
             }
         }
-        index.clear_incomplete(saga_id);
+        if !index.has_pending_fence_for_id(saga_id) {
+            index.clear_incomplete(saga_id);
+        }
         Ok(())
     }
 
@@ -859,10 +886,19 @@ impl ResolverGate {
         self.sync_watchdog_work(&index);
     }
 
-    /// Resident quarantined run whose durable quarantine row is not yet proven.
+    /// Resident or unrepresented quarantined run whose durable quarantine row is not yet proven.
     pub(super) fn quarantine_pending(&self, context: &SagaContext) -> bool {
         let index = self.index();
-        index.phase(context) == Some(RunPhase::Quarantined) && !index.quarantine_durable(context)
+        let key = (context.saga_id, context.saga_started_at_millis);
+        index.pending_fence_keys.contains(&key)
+            || (index.phase(context) == Some(RunPhase::Quarantined)
+                && !index.quarantine_durable(context))
+    }
+
+    pub(super) fn is_fence_pending(&self, context: &SagaContext) -> bool {
+        self.index()
+            .pending_fence_keys
+            .contains(&(context.saga_id, context.saga_started_at_millis))
     }
 
     pub(super) fn quarantine_durable(&self, context: &SagaContext) -> bool {
@@ -871,6 +907,15 @@ impl ResolverGate {
 
     pub(super) fn phase(&self, context: &SagaContext) -> Option<RunPhase> {
         self.index().phase(context)
+    }
+
+    pub(super) fn is_quarantined(&self, context: &SagaContext) -> bool {
+        let index = self.index();
+        index.phase(context) == Some(RunPhase::Quarantined)
+            || (!index.ephemeral
+                && index
+                    .pending_fence_keys
+                    .contains(&(context.saga_id, context.saga_started_at_millis)))
     }
 
     /// Run authority within this resolver's saga type: preserve a resident hit,
@@ -889,30 +934,35 @@ impl ResolverGate {
         index.phase(context).is_some()
     }
 
-    pub(super) fn raise(&self, context: &SagaContext, phase: RunPhase) {
+    /// Raises the run phase; returns `true` if watchdog work transitioned from idle to active.
+    pub(super) fn raise(&self, context: &SagaContext, phase: RunPhase) -> bool {
+        let mut index = self.index();
+        let raised = index.raise(context.saga_id, context.saga_started_at_millis, phase);
+        if phase == RunPhase::Quarantined && !index.ephemeral && (!raised || self.journal.is_some())
         {
-            let mut index = self.index();
-            let _ = index.raise(context.saga_id, context.saga_started_at_millis, phase);
-            self.sync_watchdog_work(&index);
+            // Keep unpersisted quarantines in `pending_durable_quarantine`
+            // so they survive even when `saga_id` is already in `ids` at
+            // run capacity, or latch `overflowed = true` if unqueueable.
+            index.queue_pending_fence_or_overflow(context);
         }
-        if phase == RunPhase::Quarantined {
-            self.track_pending_fence(context);
-        }
+        self.sync_watchdog_work(&index)
     }
-    pub(super) fn track_pending_fence(&self, context: &SagaContext) {
+
+    /// Ensures an unpersisted quarantine fence is queued; returns `true` on watchdog transition.
+    pub(super) fn track_pending_fence(&self, context: &SagaContext) -> bool {
         if self.journal.is_none() {
-            return;
+            return false;
         }
         let mut index = self.index();
-        if index.phase(context) == Some(RunPhase::Quarantined)
-            && !index.quarantine_durable(context)
-            && index
-                .pending_fence_keys
-                .insert((context.saga_id, context.saga_started_at_millis))
+        let key = (context.saga_id, context.saga_started_at_millis);
+        if (index.phase(context) == Some(RunPhase::Quarantined)
+            && !index.quarantine_durable(context))
+            || index.pending_fence_keys.contains(&key)
         {
-            index.pending_durable_quarantine.push_back(context.clone());
-            self.sync_watchdog_work(&index);
+            index.queue_pending_fence_or_overflow(context);
+            return self.sync_watchdog_work(&index);
         }
+        false
     }
 
     pub(super) fn has_successor(&self, context: &SagaContext) -> bool {
@@ -927,11 +977,6 @@ impl ResolverGate {
         self.index().take_prejournaled(context)
     }
 
-    /// Active runs of the id (all open runs of this resolver's saga type).
-    pub(super) fn active_starts(&self, saga_id: SagaId) -> Vec<u64> {
-        self.index().active_starts(saga_id).collect()
-    }
-
     fn check_start_preconditions(&self, context: &SagaContext) -> Result<(), Refusal> {
         if !self.activated.load(Ordering::Acquire) {
             return Err(Refusal {
@@ -942,7 +987,6 @@ impl ResolverGate {
                 )
                 .into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         let backlog = self.backlog.load(Ordering::Acquire);
@@ -956,7 +1000,6 @@ impl ResolverGate {
                 )
                 .into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         Ok(())
@@ -966,20 +1009,18 @@ impl ResolverGate {
         &self,
         index: &mut AdmissionIndex,
         context: &SagaContext,
+        step_count: usize,
     ) -> Result<(), Refusal> {
         if let Err(reason) = self.ensure_resident(index, context.saga_id) {
             return Err(Refusal {
                 reason,
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         if let Some(reason) = index.start_refusal(context) {
             return Err(Refusal {
                 reason: reason.into(),
-                reject_run_waiter: true,
-                reject_id_waiter: !index.has_open_run(context.saga_id)
-                    || index.phase(context).is_some(),
+                reject_run_waiter: index.phase(context).is_none(),
             });
         }
         if !index.has_capacity_for(context) {
@@ -993,12 +1034,16 @@ impl ResolverGate {
                 )
                 .into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         let backlog = self.backlog.load(Ordering::Acquire);
         let active_runs = index.active_runs();
-        if active_runs.saturating_mul(4).saturating_add(backlog) >= RESOLVER_MAILBOX_CAPACITY {
+        let reserve_per_run = step_count.saturating_mul(3).saturating_add(1).max(4);
+        if active_runs
+            .saturating_mul(reserve_per_run)
+            .saturating_add(backlog)
+            >= RESOLVER_MAILBOX_CAPACITY
+        {
             return Err(Refusal {
                 reason: format!(
                     "terminal resolver is overloaded; retry later; saga_type={} saga_id={} active_runs={active_runs} backlog={backlog}",
@@ -1007,7 +1052,6 @@ impl ResolverGate {
                 )
                 .into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         Ok(())
@@ -1016,38 +1060,38 @@ impl ResolverGate {
     /// Read-only admission check used when a start also has a contract violation,
     /// so existing owner/replay/overload refusals take precedence without
     /// journaling or reserving an invalid start.
-    pub(super) fn check_start_admissible(&self, context: &SagaContext) -> Result<(), Refusal> {
-        self.check_start_preconditions(context)?;
-        let Ok(mut index) = self.admission.lock() else {
-            return Err(Refusal {
-                reason: "terminal resolver admission index unavailable".into(),
-                reject_run_waiter: true,
-                reject_id_waiter: true,
-            });
-        };
-        self.check_index_admissible(&mut index, context)
-    }
-
-    /// Serialized start admission: check, journal the intent strictly, then
-    /// reserve the run. Nothing is fanned out unless this returns `Ok`.
-    ///
-    /// The strict append (an fsync for durable journals) stays inside the
-    /// critical section: admission authority requires check-then-append to be
-    /// atomic per resolver, so durable starts of one saga type are serialized.
-    pub(super) fn admit_start(
+    pub(super) fn check_start_admissible(
         &self,
-        event: &SagaChoreographyEvent,
         context: &SagaContext,
+        step_count: usize,
     ) -> Result<(), Refusal> {
         self.check_start_preconditions(context)?;
         let Ok(mut index) = self.admission.lock() else {
             return Err(Refusal {
                 reason: "terminal resolver admission index unavailable".into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         };
-        self.check_index_admissible(&mut index, context)?;
+        self.check_index_admissible(&mut index, context, step_count)
+    }
+
+    /// Serialized start admission: check, journal the intent strictly, then
+    /// reserve the run. Nothing is fanned out unless this returns `Ok`.
+    /// Returns `Ok(true)` when the gate transitioned from idle to having watchdog work.
+    pub(super) fn admit_start(
+        &self,
+        event: &SagaChoreographyEvent,
+        context: &SagaContext,
+        step_count: usize,
+    ) -> Result<bool, Refusal> {
+        self.check_start_preconditions(context)?;
+        let Ok(mut index) = self.admission.lock() else {
+            return Err(Refusal {
+                reason: "terminal resolver admission index unavailable".into(),
+                reject_run_waiter: true,
+            });
+        };
+        self.check_index_admissible(&mut index, context, step_count)?;
         if let Some(journal) = &self.journal
             && let Err(error) = journal.append(event.clone())
         {
@@ -1058,7 +1102,6 @@ impl ResolverGate {
                 )
                 .into(),
                 reject_run_waiter: true,
-                reject_id_waiter: true,
             });
         }
         index.raise(
@@ -1069,7 +1112,6 @@ impl ResolverGate {
         if self.journal.is_some() {
             index.mark_prejournaled(context);
         }
-        self.sync_watchdog_work(&index);
-        Ok(())
+        Ok(self.sync_watchdog_work(&index))
     }
 }

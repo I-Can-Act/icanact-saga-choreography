@@ -123,7 +123,7 @@ impl SagaParticipant for SyncParticipant {
         context: &icanact_saga_choreography::SagaContext,
         input: &[u8],
     ) -> Result<StepOutput, StepError> {
-        self.last_saga_id = Some(context.saga_id);
+        self.last_saga_id = Some(context.saga_id());
         self.executed_inputs.push(input.to_vec());
         if self.fail_on_execute {
             return Err(StepError::RequireCompensation {
@@ -745,12 +745,14 @@ fn participant_shutdown_unsubscribes_from_bus() {
         .with_saga_type("order_lifecycle")
         .with_step_name("step_a")
         .build();
-    let stats = world.bus().publish(SagaChoreographyEvent::StepCompleted {
-        context,
-        output: Vec::new(),
-        saga_input: Vec::new(),
-        compensation_available: false,
-    });
+    let stats = world
+        .bus()
+        .publish_best_effort(SagaChoreographyEvent::step_completed(
+            context,
+            Vec::new(),
+            Vec::new(),
+            false,
+        ));
 
     assert_eq!(
         stats.delivered, stats.attempted,
@@ -784,7 +786,7 @@ fn sync_world_runs_real_saga_workflow_and_exposes_actor_state() {
         .with_saga_type("order_lifecycle")
         .with_step_name("start")
         .build();
-    let saga_id = ctx.saga_id;
+    let saga_id = ctx.saga_id();
 
     assert!(step_a.actor_ref().tell(SyncCmd::AddBusinessFlag("warm")));
     world.start_saga(ctx, b"payload".to_vec());
@@ -812,7 +814,7 @@ fn sync_world_runs_real_saga_workflow_and_exposes_actor_state() {
     assert!(world
         .transcript_for_saga(saga_id)
         .iter()
-        .any(|event| matches!(event, SagaChoreographyEvent::StepCompleted { context, .. } if context.step_name.as_ref() == "step_b")));
+        .any(|event| matches!(event, SagaChoreographyEvent::StepCompleted { context, .. } if context.step_name() == "step_b")));
     let a_state = wait_for_sync_snapshot(
         &step_a.actor_ref(),
         |snapshot: &SyncSnapshot| {
@@ -855,7 +857,7 @@ fn sync_world_runs_real_workflow_participant_path() {
 
     world.start_saga(ctx.clone(), b"workflow-input".to_vec());
 
-    let terminal = world.wait_for_terminal(ctx.saga_id, Duration::from_secs(2));
+    let terminal = world.wait_for_terminal(ctx.saga_id(), Duration::from_secs(2));
     assert!(
         matches!(terminal, SagaTerminalOutcome::Completed { .. }),
         "unexpected terminal outcome: {terminal:?}"
@@ -868,22 +870,22 @@ fn sync_world_runs_real_workflow_participant_path() {
     );
     assert!(snapshot.alpha_inputs.is_empty());
     assert_eq!(snapshot.beta_inputs, vec![b"workflow-input".to_vec()]);
-    let workflow_events = world.transcript_for_saga(ctx.saga_id);
+    let workflow_events = world.transcript_for_saga(ctx.saga_id());
     let started_index = workflow_events
         .iter()
-        .position(|event| matches!(event, SagaChoreographyEvent::StepStarted { context } if context.step_name.as_ref() == "beta_step"))
+        .position(|event| matches!(event, SagaChoreographyEvent::StepStarted { context } if context.step_name() == "beta_step"))
         .expect("workflow participant should start step");
     assert!(
         !workflow_events.iter().any(|event| matches!(
             event,
             SagaChoreographyEvent::StepAccepted { context, .. }
-                if context.step_name.as_ref() == "beta_step"
+                if context.step_name() == "beta_step"
         )),
         "sync workflow transcript must not record fake accepted-step events: {workflow_events:?}"
     );
     let completed_index = workflow_events
         .iter()
-        .position(|event| matches!(event, SagaChoreographyEvent::StepCompleted { context, .. } if context.step_name.as_ref() == "beta_step"))
+        .position(|event| matches!(event, SagaChoreographyEvent::StepCompleted { context, .. } if context.step_name() == "beta_step"))
         .expect("workflow participant should complete step");
     assert!(
         started_index < completed_index,
@@ -931,7 +933,7 @@ fn sync_world_spawn_args_runs_real_saga_workflow() {
         .build();
     world.start_saga(ctx.clone(), b"payload".to_vec());
 
-    let terminal = world.wait_for_terminal(ctx.saga_id, Duration::from_secs(2));
+    let terminal = world.wait_for_terminal(ctx.saga_id(), Duration::from_secs(2));
     assert!(
         matches!(terminal, SagaTerminalOutcome::Completed { .. }),
         "unexpected terminal outcome: {terminal:?}"
@@ -966,7 +968,7 @@ fn sync_world_drives_compensation_flow_without_changing_actor_contracts() {
 
     world.start_saga(ctx.clone(), b"payload".to_vec());
 
-    let terminal = world.wait_for_terminal(ctx.saga_id, Duration::from_secs(2));
+    let terminal = world.wait_for_terminal(ctx.saga_id(), Duration::from_secs(2));
     assert!(matches!(terminal, SagaTerminalOutcome::Failed { .. }));
 
     let a_state = wait_for_sync_snapshot(
@@ -977,7 +979,7 @@ fn sync_world_drives_compensation_flow_without_changing_actor_contracts() {
     assert_eq!(a_state.compensated, 1);
     assert!(
         world
-            .transcript_for_saga(ctx.saga_id)
+            .transcript_for_saga(ctx.saga_id())
             .iter()
             .any(|event| { matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) })
     );
@@ -996,7 +998,8 @@ async fn async_world_runs_real_async_participant_path() {
         .expect("terminal resolver should attach");
     let _pad_sub = world
         .bus()
-        .subscribe_saga_type_fn("order_lifecycle", |_event| true);
+        .subscribe_checked_fn("order_lifecycle", |_event| true)
+        .unwrap();
     let actor = world
         .spawn_async_channel_participant(AsyncParticipant::default(), "saga", 1024)
         .await;
@@ -1015,7 +1018,7 @@ async fn async_world_runs_real_async_participant_path() {
                 matches!(
                     event,
                     SagaChoreographyEvent::StepCompleted { context, .. }
-                        if context.saga_id == ctx.saga_id && context.step_name.as_ref() == "async_step"
+                        if context.saga_id() == ctx.saga_id() && context.step_name() == "async_step"
                 )
             },
             Duration::from_secs(2),
@@ -1048,7 +1051,8 @@ async fn async_world_spawn_args_runs_real_async_participant_path() {
         .expect("terminal resolver should attach");
     let _pad_sub = world
         .bus()
-        .subscribe_saga_type_fn("order_lifecycle", |_event| true);
+        .subscribe_checked_fn("order_lifecycle", |_event| true)
+        .unwrap();
     let actor = world
         .spawn_async_channel_participant(AsyncParticipant::default(), "saga", 1024)
         .await;
@@ -1067,7 +1071,7 @@ async fn async_world_spawn_args_runs_real_async_participant_path() {
                 matches!(
                     event,
                     SagaChoreographyEvent::StepCompleted { context, .. }
-                        if context.saga_id == ctx.saga_id && context.step_name.as_ref() == "async_step"
+                        if context.saga_id() == ctx.saga_id() && context.step_name() == "async_step"
                 )
             },
             Duration::from_secs(2),

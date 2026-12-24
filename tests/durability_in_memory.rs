@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use icanact_saga_choreography::durability::{
     apply_sync_workflow_participant_saga_ingress_with_hooks,
-    collect_startup_recovery_events_for_saga_type, recover_accepted_workflow_steps_for_saga_type,
+    recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::{
     AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError, CompensationOutput,
@@ -167,11 +167,12 @@ fn stale_generic_execution_or_undo_recovers_as_quarantine_with_original_identity
                 event,
             },
         ]);
+        let mut support = SagaParticipantSupport::new(journal);
         let events =
-            collect_startup_recovery_events_for_saga_type(&journal, "pay", "wf_pay").unwrap();
+            recover_participant_startup_for_saga_type(&mut support, "pay", "wf_pay").unwrap();
         assert!(
             matches!(events.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-            if context.saga_started_at_millis == 10),
+            if context.saga_started_at_millis() == 10),
             "stale intent is uncertain, not an ordinary failure: {events:?}"
         );
     }
@@ -182,7 +183,7 @@ fn stale_accepted_timeout_cannot_resolve_a_new_run_with_the_same_execution_id() 
     let journal = Journal::new(InMemoryParticipantStore::new());
 
     let c = ctx("wf_accept", "reserve", 300);
-    append(&journal, c.saga_id, run_recorded("wf_accept", 300));
+    append(&journal, c.saga_id(), run_recorded("wf_accept", 300));
     let mut actor = Actor::new(&journal);
     icanact_saga_choreography::durability::accept_workflow_step(
         &mut actor,
@@ -205,7 +206,9 @@ fn stale_accepted_timeout_cannot_resolve_a_new_run_with_the_same_execution_id() 
         ),
     );
     assert!(
-        actor.saga.has_accepted_workflow_step(c.saga_id),
+        actor
+            .saga
+            .has_accepted_workflow_step_for_type("wf_accept", c.saga_id()),
         "stale timeout must not remove the later run's accepted owner"
     );
 }
@@ -284,19 +287,19 @@ impl SagaWorkflowParticipant<Actor> for AcceptingWorkflow {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(52),
-        saga_type: saga_type.into(),
-        step_name: step.into(),
-        correlation_id: 52,
-        causation_id: 52,
-        trace_id: 52,
-        step_index: 1,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(52),
+        saga_type,
+        step,
+        52,
+        52,
+        52,
+        1,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -368,7 +371,7 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
 
     let old = ctx("wf_accept", "reserve", 100);
-    let id = old.saga_id;
+    let id = old.saga_id();
     append(&journal, id, run_recorded("wf_accept", 100));
     append(&journal, id, started_event());
     append(&journal, id, accepted_step(&old, false));
@@ -383,17 +386,15 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
     // The new run holds an open forward intent with unknown outcome, which is unsafe
     // at any age and must be quarantined visibly. The resolved old run's accepted step
     // must neither be replayed nor attributed to the new run.
+    let mut support = SagaParticipantSupport::new(journal.clone());
     let events =
-        collect_startup_recovery_events_for_saga_type(&journal, "reserve", "wf_accept").unwrap();
+        recover_participant_startup_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
     assert!(
         matches!(events.as_slice(),
             [SagaChoreographyEvent::SagaQuarantined { context, .. }]
-                if context.saga_started_at_millis == 200),
+                if context.saga_started_at_millis() == 200),
         "old run replayed into new run, or the new run's open intent was not quarantined: {events:?}"
     );
-
-    let mut support = SagaParticipantSupport::new(journal.clone());
-    recover_accepted_workflow_steps_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
     assert_eq!(
         support.accepted_workflow_step_count(),
         0,
@@ -405,7 +406,7 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
 #[test]
 fn recovery_skips_resolved_run_but_durable_fence_survives() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
-    let id = ctx("wf_pay", "pay", 100).saga_id;
+    let id = ctx("wf_pay", "pay", 100).saga_id();
     append(&journal, id, run_recorded("wf_pay", 100));
     append(&journal, id, started_event());
     append(
@@ -415,7 +416,7 @@ fn recovery_skips_resolved_run_but_durable_fence_survives() {
     );
 
     let mut support = SagaParticipantSupport::new(journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut support, "pay", "wf_pay").unwrap();
+    recover_participant_startup_for_saga_type(&mut support, "pay", "wf_pay").unwrap();
     // Startup scans only unresolved runs, so resolved fences stay in storage,
     // not in an eagerly warmed (bounded) cache.
     assert_eq!(support.terminal_latched_count(), 0);
@@ -438,7 +439,7 @@ fn restart_never_auto_resolves_quarantined_accepted_work() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
 
     let run = ctx("wf_accept", "reserve", 100);
-    let id = run.saga_id;
+    let id = run.saga_id();
     append(&journal, id, run_recorded("wf_accept", 100));
     append(&journal, id, started_event());
     // Expired accepted step that would otherwise be failed and compensated.
@@ -450,14 +451,13 @@ fn restart_never_auto_resolves_quarantined_accepted_work() {
     );
     let before = journal.read(id).unwrap().len();
 
+    let mut support = SagaParticipantSupport::new(journal.clone());
     let events =
-        collect_startup_recovery_events_for_saga_type(&journal, "reserve", "wf_accept").unwrap();
+        recover_participant_startup_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
     assert!(
         events.is_empty(),
         "quarantined work auto-resolved: {events:?}"
     );
-    let mut support = SagaParticipantSupport::new(journal.clone());
-    recover_accepted_workflow_steps_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
     assert_eq!(support.accepted_workflow_step_count(), 0);
     assert_eq!(journal.read(id).unwrap().len(), before, "evidence mutated");
 }
@@ -467,17 +467,23 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
 
     let run = ctx("wf_pay", "pay", 100);
-    let id = run.saga_id;
+    let id = run.saga_id();
     let request_ctx = ctx("wf_pay", "coordinator", 100);
     append(&journal, id, run_recorded("wf_pay", 100));
     append(&journal, id, started_event());
     append(
         &journal,
         id,
-        ParticipantEvent::StepExecutionCompleted {
-            output: b"paid".to_vec(),
-            compensation_data: b"refund".to_vec(),
-            completed_at_millis: 2,
+        ParticipantEvent::ParticipantForwardOutcomeRecorded {
+            outcome: icanact_saga_choreography::ParticipantForwardOutcome {
+                context: run.clone(),
+                output: b"paid".to_vec(),
+                saga_input: b"in".to_vec(),
+                compensation_data: b"refund".to_vec(),
+                effect: None,
+                receipt: None,
+                recorded_at_millis: 2,
+            },
         },
     );
     append(
@@ -502,7 +508,9 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     let probe = Actor::new(&journal);
     let key = format!(
         "{}:{}:compensation_requested:{}:ship",
-        request_ctx.trace_id, request_ctx.saga_started_at_millis, request_ctx.step_name
+        request_ctx.trace_id(),
+        request_ctx.saga_started_at_millis(),
+        request_ctx.step_name()
     );
     probe
         .saga
@@ -510,7 +518,9 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
         .check_and_mark_for_run(&request_ctx, &key)
         .unwrap();
 
-    let events = collect_startup_recovery_events_for_saga_type(&journal, "pay", "wf_pay").unwrap();
+    let mut restarted = Actor::new(&journal);
+    let events =
+        recover_participant_startup_for_saga_type(&mut restarted.saga, "pay", "wf_pay").unwrap();
     let [
         request @ SagaChoreographyEvent::CompensationRequested {
             steps_to_compensate,
@@ -522,8 +532,6 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     };
     assert_eq!(steps_to_compensate.len(), 1);
 
-    let mut restarted = Actor::new(&journal);
-    recover_accepted_workflow_steps_for_saga_type(&mut restarted.saga, "pay", "wf_pay").unwrap();
     let emitted = deliver(&mut restarted, request.clone());
     assert_eq!(restarted.comp_calls, 1);
     assert!(
@@ -563,8 +571,10 @@ fn accepted_step_recovery_matches_what_ingress_emitted() {
         panic!("ingress must emit StepAccepted: {emitted:?}");
     };
 
+    let mut recovery_support = SagaParticipantSupport::new(journal.clone());
     let recovered =
-        collect_startup_recovery_events_for_saga_type(&journal, "reserve", "wf_accept").unwrap();
+        recover_participant_startup_for_saga_type(&mut recovery_support, "reserve", "wf_accept")
+            .unwrap();
     let [
         SagaChoreographyEvent::StepAccepted {
             execution_id: r_exec,

@@ -16,7 +16,7 @@ use std::sync::{
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use icanact_saga_choreography::durability::fail_accepted_workflow_step;
+use icanact_saga_choreography::durability::fail_accepted_step;
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -323,19 +323,19 @@ impl World {
 }
 
 fn run_ctx() -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(SAGA),
-        saga_type: TYPE.into(),
-        step_name: "start".into(),
-        correlation_id: SAGA,
-        causation_id: SAGA,
-        trace_id: SAGA,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: 100,
-        event_timestamp_millis: 100,
-    }
+    SagaContext::from_parts(
+        SagaId::new(SAGA),
+        TYPE,
+        "start",
+        SAGA,
+        SAGA,
+        SAGA,
+        0,
+        0,
+        PeerId::default(),
+        100,
+        100,
+    )
 }
 
 fn started_event() -> SagaChoreographyEvent {
@@ -423,10 +423,12 @@ fn managed_rejection_with_lagging_cache(world: &World, mode: Mode) -> Actor {
     assert!(
         actor
             .saga_support()
-            .has_accepted_workflow_step(SagaId::new(SAGA))
+            .has_accepted_workflow_step_for_type(TYPE, SagaId::new(SAGA))
     );
     assert_eq!(
-        actor.saga_support().run_started_at(SagaId::new(SAGA)),
+        actor
+            .saga_support()
+            .run_started_at_for_type(TYPE, SagaId::new(SAGA)),
         Some(100),
         "{mode:?}: managed run marker must match"
     );
@@ -446,13 +448,15 @@ fn managed_rejection_with_lagging_cache(world: &World, mode: Mode) -> Actor {
     // Lag position: rejection row is durable; cache/state are stale.
     assert_eq!(world.count("StepExecutionFailed"), 1, "{mode:?}");
     assert!(matches!(
-        actor.saga_support().saga_state(SagaId::new(SAGA)),
+        actor
+            .saga_support()
+            .saga_state_for_type(TYPE, SagaId::new(SAGA)),
         Some(SagaStateEntry::Executing(_))
     ));
     assert!(
         actor
             .saga_support()
-            .has_accepted_workflow_step(SagaId::new(SAGA))
+            .has_accepted_workflow_step_for_type(TYPE, SagaId::new(SAGA))
     );
     assert!(
         actor
@@ -483,17 +487,21 @@ fn managed_post_append_read_lag_never_runs_physical_undo() {
         assert!(
             !actor
                 .saga_support()
-                .has_accepted_workflow_step(SagaId::new(SAGA)),
+                .has_accepted_workflow_step_for_type(TYPE, SagaId::new(SAGA)),
             "{mode:?}: stale accepted cache evicted"
         );
         assert!(
-            actor
-                .saga_support()
-                .has_resolved_workflow_step(SagaId::new(SAGA), &StepExecutionId::new("exec-1")),
+            actor.saga_support().has_resolved_workflow_step_for_type(
+                TYPE,
+                SagaId::new(SAGA),
+                &StepExecutionId::new("exec-1")
+            ),
             "{mode:?}: accepted step marked resolved"
         );
         assert!(matches!(
-            actor.saga_support().saga_state(SagaId::new(SAGA)),
+            actor
+                .saga_support()
+                .saga_state_for_type(TYPE, SagaId::new(SAGA)),
             Some(SagaStateEntry::Compensated(_))
         ));
     }
@@ -516,9 +524,9 @@ fn managed_lag_proof_write_failure_quarantines_without_ack_or_undo() {
         assert!(
             out.iter().any(|event| matches!(event,
                 SagaChoreographyEvent::SagaQuarantined { context, .. }
-                    if context.saga_type.as_ref() == TYPE
-                        && context.saga_id == run_ctx().saga_id
-                        && context.saga_started_at_millis == 100
+                    if context.saga_type() == TYPE
+                        && context.saga_id() == run_ctx().saga_id()
+                        && context.saga_started_at_millis() == 100
             )),
             "{mode:?}: quarantine must be emitted for the original run: {out:?}"
         );
@@ -529,7 +537,9 @@ fn managed_lag_proof_write_failure_quarantines_without_ack_or_undo() {
         );
         assert_eq!(world.count("CompensationRequestRecorded"), 1, "{mode:?}");
         assert!(matches!(
-            actor.saga_support().saga_state(SagaId::new(SAGA)),
+            actor
+                .saga_support()
+                .saga_state_for_type(TYPE, SagaId::new(SAGA)),
             Some(SagaStateEntry::Quarantined(_))
         ));
     }
@@ -564,9 +574,9 @@ fn managed_owned_request_post_append_read_error_never_uses_stale_cache() {
         assert!(
             out.iter().any(|event| matches!(event,
                 SagaChoreographyEvent::SagaQuarantined { context, reason, .. }
-                    if context.saga_type.as_ref() == TYPE
-                        && context.saga_id == run_ctx().saga_id
-                        && context.saga_started_at_millis == 100
+                    if context.saga_type() == TYPE
+                        && context.saga_id() == run_ctx().saga_id()
+                        && context.saga_started_at_millis() == 100
                         && reason.contains("undo evidence unavailable before local cache use")
             )),
             "{mode:?}: targeted evidence failure must quarantine: {out:?}"
@@ -625,8 +635,9 @@ fn managed_true_failure_keeps_real_undo_ownership() {
         let world = World::new();
         let mut actor = world.actor();
         drive(mode, &mut actor, started_event());
-        fail_accepted_workflow_step(
+        let _ = fail_accepted_step(
             &mut actor,
+            TYPE,
             SagaId::new(SAGA),
             StepExecutionId::new("exec-1"),
             rejection(true),

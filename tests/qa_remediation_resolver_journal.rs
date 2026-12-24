@@ -11,19 +11,19 @@ use icanact_saga_choreography::{
 };
 
 fn ctx(saga_id: u64, saga_type: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(saga_id),
-        saga_type: saga_type.into(),
-        step_name: "step".into(),
-        correlation_id: 1,
-        causation_id: 1,
-        trace_id: 1,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(saga_id),
+        saga_type,
+        "step",
+        1,
+        1,
+        1,
+        0,
+        0,
+        [0; 32],
+        started_at,
+        started_at,
+    )
 }
 
 fn started(saga_id: u64, saga_type: &str, started_at: u64, len: usize) -> SagaChoreographyEvent {
@@ -211,14 +211,8 @@ fn failed(saga_id: u64, saga_type: &str, started_at: u64) -> SagaChoreographyEve
 }
 
 fn effect(saga_id: u64, saga_type: &str, started_at: u64, trace: u64) -> SagaChoreographyEvent {
-    let mut context = ctx(saga_id, saga_type, started_at);
-    context.trace_id = trace;
-    SagaChoreographyEvent::StepCompleted {
-        context,
-        output: vec![1],
-        saga_input: vec![1],
-        compensation_available: true,
-    }
+    let context = ctx(saga_id, saga_type, started_at).with_trace_id(trace);
+    SagaChoreographyEvent::step_completed(context, vec![1], vec![1], true)
 }
 
 fn sequences(entries: &[TerminalResolverJournalEntry]) -> Vec<u64> {
@@ -404,7 +398,7 @@ fn lmdb_failed_append_leaves_rows_and_lookup_index_consistent() {
     for id in 0..5u64 {
         let expected: Vec<u64> = all
             .iter()
-            .filter(|entry| entry.event.context().saga_id == SagaId::new(id))
+            .filter(|entry| entry.event.context().saga_id() == SagaId::new(id))
             .map(|entry| entry.sequence)
             .collect();
         assert_eq!(

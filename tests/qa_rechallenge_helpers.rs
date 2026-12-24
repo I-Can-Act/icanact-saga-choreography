@@ -256,25 +256,23 @@ fn kinds(rows: &[ParticipantEvent]) -> Vec<&'static str> {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(id),
-        saga_type: TYPE.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: id,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: started_at,
-        event_timestamp_millis: started_at,
-    }
+    SagaContext::from_parts(
+        SagaId::new(id),
+        TYPE,
+        step,
+        id,
+        id,
+        id,
+        0,
+        0,
+        PeerId::default(),
+        started_at,
+        started_at,
+    )
 }
 
 fn ctx(step: &str, trace: u64, started_at: u64) -> SagaContext {
-    let mut context = context_at(7, step, started_at);
-    context.trace_id = trace;
-    context
+    context_at(7, step, started_at).with_trace_id(trace)
 }
 
 fn start_of(context: &SagaContext) -> SagaChoreographyEvent {
@@ -289,12 +287,7 @@ fn start() -> SagaChoreographyEvent {
 }
 
 fn dep_completed(step: &str, trace: u64, started_at: u64) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context: ctx(step, trace, started_at),
-        output: vec![5],
-        saga_input: vec![9],
-        compensation_available: false,
-    }
+    SagaChoreographyEvent::step_completed(ctx(step, trace, started_at), vec![5], vec![9], false)
 }
 
 fn comp_request() -> SagaChoreographyEvent {
@@ -399,15 +392,17 @@ fn real_bus(reject_step_started: bool) -> (SagaChoreographyBus, Seen) {
     .unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
-    bus.subscribe_saga_type_fn(TYPE, move |event| {
+    bus.subscribe_checked_fn(TYPE, move |event| {
         sink.lock().unwrap().push(event.clone());
         true
-    });
+    })
+    .unwrap();
     if reject_step_started {
-        bus.subscribe_saga_type_fn(TYPE, |event| !is_step_started(event));
+        bus.subscribe_checked_fn(TYPE, |event| !is_step_started(event))
+            .unwrap();
     }
     for _ in 0..2 {
-        bus.subscribe_saga_type_fn(TYPE, |_| true);
+        bus.subscribe_checked_fn(TYPE, |_| true).unwrap();
     }
     (bus, seen)
 }
@@ -844,7 +839,7 @@ fn allof_observations_are_durable_before_atomic_intent_admission() {
         assert!(
             world.rows().iter().any(|event| matches!(event,
             ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. }
-                if context.step_name.as_ref() == "x")),
+                if context.step_name() == "x")),
             "{mode:?}: dependency observation must precede even a failed atomic admission"
         );
     }
@@ -855,7 +850,7 @@ fn failed_dependency_observation_quarantines_before_any_effect() {
     for mode in MODES {
         let world = World::new();
         world.journal.fail_always(
-            JournalOp::Append,
+            JournalOp::AppendBatch,
             FaultTrigger::EventKind("ParticipantDependencyCompletedRecorded"),
         );
         let mut actor = allof_actor(&world);

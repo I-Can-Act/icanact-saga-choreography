@@ -36,6 +36,11 @@ name = "saga_testkit_smoke"
 path = "tests/saga_testkit_smoke.rs"
 required-features = ["test-harness"]
 
+[[test]]
+name = "qa_v2_adversarial_regressions"
+path = "tests/qa_v2_adversarial_regressions.rs"
+required-features = ["lmdb", "test-harness"]
+
 [dependencies]
 # Core dependencies
 # Pin the reviewed actor-core contract so dependents use one actor type identity.

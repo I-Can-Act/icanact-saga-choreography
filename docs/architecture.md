@@ -22,9 +22,9 @@ At saga start, framework enforcement is fail-fast:
 - Missing terminal policy for the saga type: immediate `SagaFailed`.
 - Missing workflow contract for the saga type: immediate `SagaFailed`.
 - `SagaStarted.context.step_name` does not match contract `first_step`: immediate `SagaFailed`.
-- Any declared contract step is not bound to a participant: immediate `SagaFailed` with `missing_steps=...`.
-- Live start-event fanout below contract minimum (`required_path_steps + terminal_resolver`, where required-path steps are the success-criteria steps plus their transitive dependencies): `SagaQuarantined`, because an effect owner may already have received the start. A pre-fanout ownership refusal does not fabricate a foreign failure/quarantine; `publish_strict` instead returns `Err(SagaBusPublishError::AdmissionRejected)` and `publish` returns empty stats.
-- Invalid workflow contracts are rejected at registration (duplicate steps, undeclared dependencies, cycles, required terminal steps missing).
+- Binding must leave the workflow satisfiable (`workflow_satisfiable`: every required path or satisfiable `AnyOf`/`Quorum` branch is bound and reachable from `on_start`), and each participant's declared `depends_on()` must match its `SagaWorkflowContract` step definition in either registration order (contract-first or bind-first). Unsatisfiable starts fail with `missing_steps=...`.
+- Live start-event fanout that fails `workflow_satisfiable` (or overflows the delivery receipt) quarantines the run with `SagaQuarantined`, because an effect owner may already have received the start. A pre-fanout ownership refusal does not fabricate a foreign failure/quarantine; `publish_strict` instead returns `Err(SagaBusPublishError::AdmissionRejected)` and `publish_best_effort` returns empty stats.
+- Invalid workflow contracts are rejected at registration (duplicate steps, undeclared dependencies, cycles, required terminal steps missing, or undeclared `failure_authority` steps).
 
 This prevents runtime “partial wiring” where a saga starts and then stalls waiting for steps that can never run.
 
@@ -59,10 +59,10 @@ flowchart LR
 | Events | `SagaChoreographyEvent`, `ParticipantEvent` | Publish/consume events for the saga type |
 | Execution contract | `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant` traits | Implement `execute_step`, `compensate_step`, and dependencies |
 | Workflow contract | `SagaWorkflowContract`, `validate_workflow_contract`, `define_saga_workflow_contract!` | Declare stable saga graph (`first_step`, step dependencies, terminal criteria) |
-| Start gating | Saga bus enforces registered contract + terminal policy + bound steps before accepting `SagaStarted` | Ensure startup registers all required contracts/bindings |
+| Start gating | Saga bus enforces registered contract + terminal policy + `workflow_satisfiable` bound steps + matching `depends_on()` before accepting `SagaStarted` | Ensure startup registers all required contracts/bindings |
 | State access contract | `HasSagaParticipantSupport` + blanket `SagaStateExt` | Expose the embedded `saga` field |
 | Persistence contract | `ParticipantStore` trait (events and dedupe markers), plus provided `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`) | Choose a provided backend or implement the trait for a custom store |
-| Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, `apply_async_workflow_participant_saga_ingress`, strict workflow binding helpers (`bind_*_workflow_participant_*_strict`), `spawn_and_bind_*` (`handle_*_saga_event_with_emit` are `pub(crate)` internal protocol core) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
+| Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, `apply_sync_workflow_participant_saga_ingress`, `apply_async_workflow_participant_saga_ingress` (and `*_with_hooks`), strict workflow binding helpers (`bind_*_workflow_participant_*_strict`), `spawn_and_bind_*` (`handle_*_saga_event_with_emit` are `pub(crate)` internal protocol core) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
 | Observability | `tracing` events, participant/terminal hooks | Collect traces and export metrics from the hooks |
 | E2E test harness | `SagaTestWorld`, transcript capture, terminal waits | Spawn real actors and assert through actor refs, transcript, and shared stores |
 
@@ -121,11 +121,11 @@ sequenceDiagram
    step identity, forward execution, compensation, and dependencies.
 5. Add a saga event variant to the actor command enum and route it through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)`.
 6. On startup, register the workflow contract and attach one durable terminal resolver journal per saga type.
-7. Bind a participant to every step:
-   use strict workflow bind helpers for `HasSagaWorkflowParticipants`, otherwise `subscribe_workflow_step_fn`.
+7. Bind participants so the workflow is satisfiable (`workflow_satisfiable`):
+   use strict workflow bind helpers for `HasSagaWorkflowParticipants` / `HasAsyncSagaWorkflowParticipants` (which also verify `depends_on()` against the contract), otherwise `subscribe_workflow_step_fn` / `subscribe_workflow_step_with_contract_fn`.
 8. Activate terminal-resolver recovery for each contract after all participant bindings are live.
 9. Start sagas by publishing `SagaStarted` with context step name exactly equal to contract `first_step`.
-10. Run recovery/reconciliation on startup via your durability layer and expose stats/admin commands.
+10. Run atomic startup recovery/hydration via `durability::recover_participant_startup_for_saga_type`, `durability::recover_participants_startup`, or `durability::recover_and_publish_participant_startup`, and expose stats/admin commands.
 
 ## Testing Model
 
@@ -140,14 +140,21 @@ sequenceDiagram
 
 - Journal records participant-local events in append order (`ParticipantEvent`).
 - Dedupe store prevents duplicate processing for the same saga event.
-- For incoming events the framework builds an event key of
-  `trace_id:saga_started_at_millis:event_type:step_name`, with `failed_step` appended
-  for compensation requests, and stores it in run-scoped `ParticipantStore` dedupe keys
-  (`run\u{1f}<saga_started_at_millis>\u{1f}<saga_type>\u{1f}<event key>`), so a later run
-  of the same saga ID never collides with an earlier run's markers.
-- Shared LMDB schema **4** uses `(saga_id, saga_type, start)` participant keys and
-  supports multiple per-workflow `LmdbTerminalResolverJournal::open_for_saga_type`
-  handles in one LMDB directory; older schemas are refused fail-closed on open.
+- Dedupe markers are plain logical keys (such as `"forward"` and panic-quarantine replay
+  markers, up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) stored inside run-scoped
+  `ParticipantStore` namespaces (`{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
+  in LMDB v4, `(saga_id, saga_type, saga_started_at_millis)` in memory), so a later run of
+  the same saga ID never collides with an earlier run's markers. In LMDB v4, short markers
+  are stored hex-encoded within LMDB's 511-byte key limit, while longer markers use a
+  disjoint `"h:"` + SHA-256 base64url suffix.
+- Shared LMDB schema **4** uses `{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
+  participant keys and supports multiple per-workflow
+  `LmdbTerminalResolverJournal::open_for_saga_type` handles (`rt:{hex(saga_type)}:`) in
+  one LMDB directory; older schemas are refused fail-closed on open. Opening an unscoped
+  `"r:"` handle when `"rt:"` history exists (or opening `"rt:"` for a `saga_type` with
+  existing unscoped `"r:"` history) is refused to prevent split-brain. Map sizes are
+  validated against OS page size (`>= max(8192, page_size)` and a multiple of page size),
+  and `env.clear_stale_readers()` runs on environment open.
 - In this repository, in-memory implementations are available for tests/examples.
 - For production, use the provided LMDB/Heed backend (`LmdbParticipantStore`, feature
   `lmdb`) or implement `ParticipantStore` for another durable store.
@@ -163,7 +170,7 @@ sequenceDiagram
 - Ordinary terminal events clear only volatile run tracking; durable terminal tombstones, journal history and dedupe markers remain. Quarantine also retains in-memory state and accepted metadata.
 - Quarantined sagas are intentionally preserved for manual investigation and are never pruned automatically; operators resolve them administratively.
 - Terminal and quarantine outcomes are durably fenced and rehydrated at startup so replayed events are rejected at managed ingress and stale or replayed terminal side-effect hooks are fenced; arbitrary application hooks must still be idempotent. Startup order: attach -> bind/hydrate -> activate -> new starts.
-- Success and failure are distinct phases: late compensable evidence after `SagaCompleted` keeps the successful effect; after failure it quarantines. A `SagaFailed` reply can be superseded by `SagaQuarantined` on genuinely later evidence. Declared effects with no undo are irreversible and need reconciliation after later failure; `FailStep(requires_compensation=false)` is an explicit safe/no-undo remote contract, not cancellation.
+- Success and failure are distinct phases: late compensable evidence after `SagaCompleted` keeps the successful effect; after failure it quarantines. A `SagaFailed` reply can be superseded by `SagaQuarantined` on genuinely later evidence. `StepCompleted` carries `has_declared_effect: bool` so the resolver directly tracks irreversible declared effects (those with `compensation_available == false`); on failure or rollback, compensable peers are undone first and the resolver emits `SagaQuarantined` instead of `SagaFailed`. `FailStep(requires_compensation=false)` is an explicit safe/no-undo remote contract, not cancellation.
 - Managed attached-bus ingress publishes `StepStarted` strictly after durable intent and before business execution. AllOf dependency completions are journaled (tag 16) before being marked seen, so restart restores them.
 - Reverse compensation is serialized with a single owner; terminal failure is published only after all owed compensation completes, otherwise the saga is quarantined.
 - Effect dispatch is explicit and fails closed by default. Retained terminal records need capacity/compaction maintenance. Durable cache reclamation can release reloadable failed fingerprints without forgetting full-run authority; complete per-ID reloads preserve protected history. Active/quarantined and ephemeral ownership remain irreducible costs.

@@ -111,19 +111,19 @@ impl SyncActor for P {
     }
 }
 fn ctx(id: u64, step: &str) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(id),
-        saga_type: T.into(),
-        step_name: step.into(),
-        correlation_id: id,
-        causation_id: id,
-        trace_id: id,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: SagaContext::next_run_start_millis(),
-        event_timestamp_millis: SagaContext::now_millis(),
-    }
+    SagaContext::from_parts(
+        SagaId::new(id),
+        T,
+        step,
+        id,
+        id,
+        id,
+        0,
+        0,
+        [0; 32],
+        SagaContext::next_run_start_millis(),
+        SagaContext::now_millis(),
+    )
 }
 
 fn spawn(
@@ -165,8 +165,12 @@ fn assert_completes(bus: &SagaChoreographyBus, run: &SagaContext, deadline: Inst
     loop {
         match bus.take_terminal_outcome_for_run(run) {
             Some(SagaTerminalOutcome::Completed { .. }) => return,
-            Some(other) => panic!("admitted run {} ended {other:?}", run.saga_id),
-            None => assert!(Instant::now() < deadline, "run {} did not end", run.saga_id),
+            Some(other) => panic!("admitted run {} ended {other:?}", run.saga_id()),
+            None => assert!(
+                Instant::now() < deadline,
+                "run {} did not end",
+                run.saga_id()
+            ),
         }
         std::thread::sleep(Duration::from_millis(1));
     }

@@ -22,23 +22,26 @@ fn actor() -> (Actor, Journal) {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
     (Actor(SagaParticipantSupport::new(journal.clone())), journal)
 }
+fn ctx_for(saga_type: &str, step: &str, start: u64) -> SagaContext {
+    SagaContext::from_parts(
+        SagaId::new(1601),
+        saga_type,
+        step,
+        1,
+        1,
+        1,
+        0,
+        0,
+        PeerId::default(),
+        start,
+        start,
+    )
+}
 fn ctx(start: u64) -> SagaContext {
-    SagaContext {
-        saga_id: SagaId::new(1601),
-        saga_type: "rechallenge-state".into(),
-        step_name: "remote".into(),
-        correlation_id: 1,
-        causation_id: 1,
-        trace_id: 1,
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: PeerId::default(),
-        saga_started_at_millis: start,
-        event_timestamp_millis: start,
-    }
+    ctx_for("rechallenge-state", "remote", start)
 }
 fn append(actor: &Actor, c: &SagaContext, event: ParticipantEvent) {
-    actor.record_event_strict(c.saga_id, event).unwrap();
+    actor.record_event_for_run_strict(c, event).unwrap();
 }
 fn accept(actor: &Actor, c: &SagaContext, compensation_data: Vec<u8>) {
     actor.admit_participant_event_strict(c).unwrap();
@@ -208,17 +211,17 @@ fn definite_failure_classification_is_run_scoped_and_survives_cold_reconstructio
             .failure_requires_quarantine()
     );
     // the failure marker belongs to the old run only
-    let mut newer = ctx(200);
+    let newer = ctx(200);
     assert!(
         !restarted
             .participant_run_evidence_strict(&newer)
             .unwrap()
             .failure_requires_quarantine()
     );
-    newer.saga_type = "other".into();
+    let other_type = ctx_for("other", "remote", 200);
     assert!(
         !restarted
-            .participant_run_evidence_strict(&newer)
+            .participant_run_evidence_strict(&other_type)
             .unwrap()
             .failure_requires_quarantine()
     );
@@ -234,8 +237,8 @@ fn storage_faults_around_authoritative_failure_are_visible_and_never_close_work(
         FaultTrigger::EventKind("StepExecutionFailed"),
     );
     assert!(
-        a.record_event_strict(
-            c.saga_id,
+        a.record_event_for_run_strict(
+            &c,
             ParticipantEvent::StepExecutionFailed {
                 error: "x".into(),
                 requires_compensation: false,
@@ -400,9 +403,7 @@ fn existing_archive_tags_zero_to_fifteen_keep_their_layout() {
 }
 
 fn dep(start: u64, step: &str) -> SagaContext {
-    let mut c = ctx(start);
-    c.step_name = step.into();
-    c
+    ctx(start).with_step_name(step)
 }
 
 #[test]
@@ -418,8 +419,8 @@ fn dependency_completion_appends_archive_tag_16_and_roundtrips() {
             context,
             recorded_at_millis,
         } => {
-            assert_eq!(&*context.step_name, "reserve");
-            assert_eq!(context.saga_started_at_millis, 100);
+            assert_eq!(context.step_name(), "reserve");
+            assert_eq!(context.saga_started_at_millis(), 100);
             assert_eq!(recorded_at_millis, 77);
         }
         _ => unreachable!(),
@@ -436,8 +437,7 @@ fn dependency_completions_are_exact_run_scoped_and_survive_cold_reconstruction()
         .unwrap();
     a.record_dependency_completion_strict(&dep(200, "ship"))
         .unwrap(); // newer run
-    let mut other_type = dep(100, "foreign");
-    other_type.saga_type = "other".into();
+    let other_type = ctx_for("other", "foreign", 100);
     a.record_dependency_completion_strict(&other_type).unwrap();
     let cold = Actor(SagaParticipantSupport::new(journal));
     let got = cold.completed_dependency_steps_strict(&c).unwrap();

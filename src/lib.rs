@@ -113,20 +113,21 @@ mod workflow_contract;
 
 // Types & Bindings
 pub use binding::{
-    SagaBindError, SagaParticipantChannel, async_workflow_saga_types,
-    bind_async_participant_channel, bind_async_participant_channel_lazy,
-    bind_async_participant_tell, bind_async_workflow_participant_channel_lazy_strict,
+    ChannelMode, SagaBindError, SagaParticipantChannel, bind_async_participant_channel,
+    bind_async_participant_channel_lazy, bind_async_participant_tell,
+    bind_async_workflow_participant_channel_lazy_strict,
     bind_async_workflow_participant_channel_strict, bind_async_workflow_participant_tell_strict,
     bind_sync_participant_channel, bind_sync_participant_channel_lazy, bind_sync_participant_tell,
     bind_sync_workflow_participant_channel_lazy_strict,
     bind_sync_workflow_participant_channel_strict, bind_sync_workflow_participant_tell_strict,
     checked_async_workflow_saga_types, checked_workflow_saga_types,
-    spawn_and_bind_async_workflow_channel_strict, spawn_and_bind_sync_workflow_channel_strict,
-    workflow_saga_types,
+    spawn_and_bind_async_participant_channel, spawn_and_bind_async_workflow_channel_strict,
+    spawn_and_bind_async_workflow_channel_with_opts, spawn_and_bind_sync_participant_channel,
+    spawn_and_bind_sync_workflow_channel_strict, spawn_and_bind_sync_workflow_channel_with_opts,
 };
 pub use bus::{
-    SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError, SagaChoreographyBus,
-    global_saga_choreography_bus,
+    SagaBusConfig, SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError,
+    SagaChoreographyBus,
 };
 pub use context::{PeerId, SagaContext, SagaId};
 pub use durability::{
@@ -136,18 +137,23 @@ pub use durability::{
     apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
     apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
     apply_sync_workflow_participant_saga_ingress_with_hooks, classify_recovery,
-    collect_startup_recovery_events, collect_startup_recovery_events_for_participants,
-    collect_startup_recovery_events_for_saga_type,
-    complete_accepted_async_participant_compensation, complete_accepted_participant_compensation,
-    complete_accepted_workflow_compensation, complete_accepted_workflow_compensation_for_type,
-    complete_accepted_workflow_step, complete_accepted_workflow_step_for_type,
-    fail_accepted_workflow_compensation, fail_accepted_workflow_compensation_for_type,
-    fail_accepted_workflow_step, fail_accepted_workflow_step_for_type,
-    poll_accepted_workflow_step_timeouts, publish_active_saga_panic_quarantine,
-    record_accepted_workflow_compensation_progress,
-    record_accepted_workflow_compensation_progress_for_type,
-    record_accepted_workflow_step_progress, record_accepted_workflow_step_progress_for_type,
-    recover_accepted_workflow_steps_for_saga_type, run_participant_phase_with_panic_quarantine,
+    complete_accepted_async_participant_compensation,
+    complete_accepted_async_participant_compensation_and_publish,
+    complete_accepted_async_workflow_compensation,
+    complete_accepted_async_workflow_compensation_and_publish,
+    complete_accepted_participant_compensation,
+    complete_accepted_participant_compensation_and_publish, complete_accepted_step,
+    complete_accepted_step_and_publish, complete_accepted_workflow_compensation,
+    complete_accepted_workflow_compensation_and_publish, fail_accepted_compensation,
+    fail_accepted_compensation_and_publish, fail_accepted_step, fail_accepted_step_and_publish,
+    poll_accepted_compensation_timeouts, poll_accepted_step_timeouts,
+    publish_active_saga_panic_quarantine, record_accepted_compensation_progress,
+    record_accepted_compensation_progress_and_publish, record_accepted_step_progress,
+    record_accepted_step_progress_and_publish, recover_and_publish_participant_startup,
+    recover_participant_startup_for_saga_type, recover_participants_startup,
+    run_async_participant_phase_with_panic_quarantine,
+    run_async_workflow_participant_phase_with_panic_quarantine,
+    run_participant_phase_with_panic_quarantine,
     run_workflow_participant_phase_with_panic_quarantine,
 };
 
@@ -187,7 +193,7 @@ pub use traits::{
 
 // Storage
 #[cfg(feature = "lmdb")]
-pub use journal::lmdb::LmdbParticipantStore;
+pub use journal::lmdb::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
 pub use journal::{
     InMemoryParticipantStore, JournalEntry, JournalError, ParticipantStore, StoreAdmission,
 };
@@ -213,7 +219,7 @@ pub use testkit::{
 #[cfg(any(test, feature = "test-harness"))]
 pub use testkit::{SagaTestWorld, SyncSagaParticipantHandle};
 pub use workflow_contract::{
-    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract, WorkflowDependencySpec,
+    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract,
     required_steps_from_success_criteria, validate_workflow_contract,
 };
 

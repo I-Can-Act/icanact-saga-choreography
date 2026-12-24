@@ -56,19 +56,19 @@ impl DeterministicContextBuilder {
     }
 
     pub fn build(self) -> SagaContext {
-        SagaContext {
-            saga_id: SagaId::new(self.saga_id),
-            saga_type: self.saga_type.into_boxed_str(),
-            step_name: self.step_name.into_boxed_str(),
-            correlation_id: self.correlation_id,
-            causation_id: self.causation_id,
-            trace_id: self.trace_id,
-            step_index: 0,
-            attempt: 0,
-            initiator_peer_id: [0; 32],
-            saga_started_at_millis: self.started_at_millis,
-            event_timestamp_millis: self.event_at_millis,
-        }
+        SagaContext::from_parts(
+            SagaId::new(self.saga_id),
+            self.saga_type,
+            self.step_name,
+            self.correlation_id,
+            self.causation_id,
+            self.trace_id,
+            0,
+            0,
+            [0; 32],
+            self.started_at_millis,
+            self.event_at_millis,
+        )
     }
 }
 
@@ -82,12 +82,7 @@ pub fn step_completed(
     saga_input: Vec<u8>,
     compensation_available: bool,
 ) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context,
-        output,
-        saga_input,
-        compensation_available,
-    }
+    SagaChoreographyEvent::step_completed(context, output, saga_input, compensation_available)
 }
 
 pub fn step_failed(
@@ -157,9 +152,10 @@ pub fn drive_workflow_scenario<A>(
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepError, AcceptedStepFailure, AcceptedStepPolicy, StepExecutionId,
-    accept_workflow_step, complete_accepted_workflow_compensation, complete_accepted_workflow_step,
-    fail_accepted_workflow_compensation, fail_accepted_workflow_step,
-    record_accepted_workflow_step_progress,
+    accept_workflow_step, complete_accepted_async_participant_compensation,
+    complete_accepted_async_workflow_compensation, complete_accepted_participant_compensation,
+    complete_accepted_step, complete_accepted_workflow_compensation, fail_accepted_compensation,
+    fail_accepted_step, record_accepted_compensation_progress, record_accepted_step_progress,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Once};
@@ -284,7 +280,7 @@ impl SagaTestWorld {
 
     pub fn publish(&self, event: SagaChoreographyEvent) -> PublishStats {
         self.ensure_capture_saga_type(event.context().saga_type.as_ref());
-        self.bus.publish(event)
+        self.bus.publish_strict(event).unwrap_or_default()
     }
 
     pub fn start_saga(&self, context: SagaContext, payload: Vec<u8>) -> PublishStats {
@@ -368,6 +364,7 @@ impl SagaTestWorld {
     pub fn complete_accepted_step<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         completion: AcceptedStepCompletion,
@@ -375,11 +372,11 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event = complete_accepted_workflow_step(actor, saga_id, execution_id, completion)?;
+        let event = complete_accepted_step(actor, saga_type, saga_id, execution_id, completion)?;
         Ok(self.publish(event))
     }
 
-    #[allow(clippy::too_many_arguments)] // signature refactor deferred to W6 R23
+    #[allow(clippy::too_many_arguments)]
     pub fn accept_step<A>(
         &self,
         actor: &mut A,
@@ -408,6 +405,28 @@ impl SagaTestWorld {
     pub fn complete_accepted_compensation<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<icanact_core::local::PublishStats, AcceptedStepError>
+    where
+        A: SagaStateExt,
+    {
+        let event = crate::durability::complete_accepted_compensation_for_type(
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+            completion,
+        )?;
+        Ok(self.publish(event))
+    }
+
+    pub fn complete_accepted_workflow_compensation<A>(
+        &self,
+        actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         completion: AcceptedCompensationCompletion,
@@ -415,14 +434,83 @@ impl SagaTestWorld {
     where
         A: SagaStateExt + HasSagaWorkflowParticipants,
     {
-        let event =
-            complete_accepted_workflow_compensation(actor, saga_id, execution_id, completion)?;
+        let event = complete_accepted_workflow_compensation(
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+            completion,
+        )?;
+        Ok(self.publish(event))
+    }
+
+    pub fn complete_accepted_async_workflow_compensation<A>(
+        &self,
+        actor: &mut A,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<icanact_core::local::PublishStats, AcceptedStepError>
+    where
+        A: SagaStateExt + HasAsyncSagaWorkflowParticipants,
+    {
+        let event = complete_accepted_async_workflow_compensation(
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+            completion,
+        )?;
+        Ok(self.publish(event))
+    }
+
+    pub fn complete_accepted_participant_compensation<P>(
+        &self,
+        participant: &mut P,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<icanact_core::local::PublishStats, AcceptedStepError>
+    where
+        P: SagaStateExt + SagaParticipant,
+    {
+        let event = complete_accepted_participant_compensation(
+            participant,
+            saga_type,
+            saga_id,
+            execution_id,
+            completion,
+        )?;
+        Ok(self.publish(event))
+    }
+
+    pub fn complete_accepted_async_participant_compensation<P>(
+        &self,
+        participant: &mut P,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<icanact_core::local::PublishStats, AcceptedStepError>
+    where
+        P: SagaStateExt + AsyncSagaParticipant,
+    {
+        let event = complete_accepted_async_participant_compensation(
+            participant,
+            saga_type,
+            saga_id,
+            execution_id,
+            completion,
+        )?;
         Ok(self.publish(event))
     }
 
     pub fn fail_accepted_compensation<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         failure: AcceptedCompensationFailure,
@@ -430,13 +518,14 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event = fail_accepted_workflow_compensation(actor, saga_id, execution_id, failure)?;
+        let event = fail_accepted_compensation(actor, saga_type, saga_id, execution_id, failure)?;
         Ok(self.publish(event))
     }
 
     pub fn record_accepted_step_progress<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         now_millis: u64,
@@ -445,13 +534,14 @@ impl SagaTestWorld {
         A: SagaStateExt,
     {
         let event =
-            record_accepted_workflow_step_progress(actor, saga_id, execution_id, now_millis)?;
+            record_accepted_step_progress(actor, saga_type, saga_id, execution_id, now_millis)?;
         Ok(self.publish(event))
     }
 
     pub fn record_accepted_compensation_progress<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         now_millis: u64,
@@ -459,8 +549,9 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event = crate::record_accepted_workflow_compensation_progress(
+        let event = record_accepted_compensation_progress(
             actor,
+            saga_type,
             saga_id,
             execution_id,
             now_millis,
@@ -471,6 +562,7 @@ impl SagaTestWorld {
     pub fn fail_accepted_step<A>(
         &self,
         actor: &mut A,
+        saga_type: &str,
         saga_id: SagaId,
         execution_id: StepExecutionId,
         failure: AcceptedStepFailure,
@@ -478,7 +570,7 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event = fail_accepted_workflow_step(actor, saga_id, execution_id, failure)?;
+        let event = fail_accepted_step(actor, saga_type, saga_id, execution_id, failure)?;
         Ok(self.publish(event))
     }
 
@@ -610,7 +702,9 @@ impl SagaTestWorld {
                         .is_ok()
                 };
                 if step_name.is_empty() {
-                    self.bus.subscribe_saga_type_fn(saga_type, forward)
+                    self.bus
+                        .subscribe_checked_fn(saga_type, forward)
+                        .expect("valid saga_type topic")
                 } else {
                     self.bus
                         .subscribe_workflow_step_fn(saga_type, &step_name, forward)
@@ -628,7 +722,30 @@ impl SagaTestWorld {
 
     pub fn spawn_sync_workflow_channel_participant<A, C>(
         &self,
+        actor: A,
+        channel_name: &str,
+        channel_capacity: usize,
+    ) -> SyncSagaParticipantHandle<A>
+    where
+        A: icanact_core::local_sync::SyncActor
+            + HasSagaParticipantSupport
+            + HasSagaWorkflowParticipants,
+        A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+        <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        C: Send + 'static,
+    {
+        self.spawn_sync_workflow_channel_participant_with_opts(
+            actor,
+            icanact_core::local_sync::SpawnOpts::default(),
+            channel_name,
+            channel_capacity,
+        )
+    }
+
+    pub fn spawn_sync_workflow_channel_participant_with_opts<A, C>(
+        &self,
         mut actor: A,
+        opts: icanact_core::local_sync::SpawnOpts,
         channel_name: &str,
         channel_capacity: usize,
     ) -> SyncSagaParticipantHandle<A>
@@ -647,7 +764,7 @@ impl SagaTestWorld {
             self.ensure_capture_saga_type(saga_type);
         }
 
-        let (actor_ref, handle) = icanact_core::local_sync::spawn(actor);
+        let (actor_ref, handle) = icanact_core::local_sync::spawn_with_opts(actor, opts);
         let subs = bind_sync_workflow_participant_channel_strict::<A, C>(
             &self.bus,
             &actor_ref,
@@ -776,7 +893,9 @@ impl SagaTestWorld {
                         .is_ok()
                 };
                 if step_name.is_empty() {
-                    self.bus.subscribe_saga_type_fn(saga_type, forward)
+                    self.bus
+                        .subscribe_checked_fn(saga_type, forward)
+                        .expect("valid saga_type topic")
                 } else {
                     self.bus
                         .subscribe_workflow_step_fn(saga_type, &step_name, forward)
@@ -794,7 +913,30 @@ impl SagaTestWorld {
 
     pub async fn spawn_async_workflow_channel_participant<A, C>(
         &self,
+        actor: A,
+        channel_name: &str,
+        channel_capacity: usize,
+    ) -> AsyncSagaParticipantHandle<A>
+    where
+        A: icanact_core::local_async::AsyncActor
+            + HasSagaParticipantSupport
+            + HasAsyncSagaWorkflowParticipants,
+        <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        C: Send + 'static,
+    {
+        self.spawn_async_workflow_channel_participant_with_opts(
+            actor,
+            icanact_core::local_async::SpawnOpts::default(),
+            channel_name,
+            channel_capacity,
+        )
+        .await
+    }
+
+    pub async fn spawn_async_workflow_channel_participant_with_opts<A, C>(
+        &self,
         mut actor: A,
+        opts: icanact_core::local_async::SpawnOpts,
         channel_name: &str,
         channel_capacity: usize,
     ) -> AsyncSagaParticipantHandle<A>
@@ -812,11 +954,7 @@ impl SagaTestWorld {
             self.ensure_capture_saga_type(saga_type);
         }
 
-        let (actor_ref, handle) = icanact_core::local_async::spawn_with_opts(
-            actor,
-            icanact_core::local_async::SpawnOpts::default(),
-        )
-        .await;
+        let (actor_ref, handle) = icanact_core::local_async::spawn_with_opts(actor, opts).await;
         let subs = bind_async_workflow_participant_channel_strict::<A, C>(
             &self.bus,
             &actor_ref,
@@ -878,10 +1016,13 @@ impl SagaTestWorld {
             return;
         }
         let transcript_ref = self.transcript_ref.clone();
-        let sub = self.bus.subscribe_saga_type_fn(saga_type, move |event| {
-            transcript_ref.tell(TranscriptTell::Record(event.clone()));
-            true
-        });
+        let sub = self
+            .bus
+            .subscribe_checked_fn(saga_type, move |event| {
+                transcript_ref.tell(TranscriptTell::Record(event.clone()));
+                true
+            })
+            .expect("valid saga_type topic");
         self.capture_subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -909,7 +1050,9 @@ impl SagaTestWorld {
             let forward =
                 move |event: &SagaChoreographyEvent| actor_ref.tell(map_event(event.clone()));
             let sub = if step_name.is_empty() {
-                self.bus.subscribe_saga_type_fn(saga_type, forward)
+                self.bus
+                    .subscribe_checked_fn(saga_type, forward)
+                    .expect("valid saga_type topic")
             } else {
                 self.bus
                     .subscribe_workflow_step_fn(saga_type, step_name, forward)
@@ -941,7 +1084,9 @@ impl SagaTestWorld {
             let forward =
                 move |event: &SagaChoreographyEvent| actor_ref.tell(map_event(event.clone()));
             let sub = if step_name.is_empty() {
-                self.bus.subscribe_saga_type_fn(saga_type, forward)
+                self.bus
+                    .subscribe_checked_fn(saga_type, forward)
+                    .expect("valid saga_type topic")
             } else {
                 self.bus
                     .subscribe_workflow_step_fn(saga_type, step_name, forward)

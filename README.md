@@ -41,12 +41,13 @@ define_saga_workflow_contract! {
     pub struct OpenPositionContract {
         saga_type: "open_position",
         first_step: risk_check,
-        failure_authority: deny_steps [create_order],
+        // `failure_authority: any` is also supported as bare syntax alongside `on_start`.
+        failure_authority: deny_steps [risk_check],
         required_steps: [create_order],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
-            risk_check => { participant: "risk", depends_on: on_start () },
+            risk_check => { participant: "risk", depends_on: on_start },
             create_order => { participant: "order-manager", depends_on: after [risk_check] }
         }
     }
@@ -83,7 +84,7 @@ path: it stops the resolver and its watchdog, does not resolve waiters, and new 
 for the saga type fail closed until a replacement is attached (and, for durable
 resolvers, recovery is activated).
 
-Startup order is: attach resolver -> bind/hydrate participants -> activate recovery -> accept
+Startup order is: attach resolver -> recover/hydrate & bind participants (`recover_participant_startup_for_saga_type` / `recover_participants_startup`, or `recover_and_publish_participant_startup` when publishing directly) -> activate recovery -> accept
 new starts. Shared LMDB schema v4 supports multiple participants and multiple per-workflow
 `LmdbTerminalResolverJournal::open_for_saga_type` handles in one LMDB directory. Under
 resolver overload, `SagaStarted` backpressure refuses new starts before journaling or
@@ -127,8 +128,9 @@ use stable external idempotency keys and reconciliation. See
 - LMDB durability integration: `cargo test --features lmdb`
 - Everything: `cargo test --features lmdb,test-harness`
 
-Markdown examples (including the one above) are not compiled by `cargo test`;
-only the rustdoc examples in `src/` run as doctests.
+`README.md` Rust examples (including the one above) are compiled as `ReadmeDoctests` by
+`cargo test --doc --features lmdb` (blocks marked `no_run` are type-checked without
+executing). Rustdoc examples in `src/` also run as doctests.
 
 ## Docs
 

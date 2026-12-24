@@ -7,13 +7,13 @@
 //! and implement [`crate::HasSagaParticipantSupport`]. This crate will then
 //! provide `SagaStateExt` automatically.
 
-use crate::support::{SagaScopeKey, scope_key};
+use std::collections::HashSet;
+
 use crate::{
     HasSagaParticipantSupport, JournalEntry, JournalError, ParticipantEvent,
     ParticipantForwardOutcome, ParticipantStore, ParticipantTerminalKind, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaStateEntry,
+    SagaContext, SagaId,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SagaStateStoreError {
@@ -97,6 +97,16 @@ impl ParticipantRunEvidence {
                 && self.forward_outcome.is_none()
                 && !self.undo_completed)
     }
+
+    /// Completion may be ordinary only when this participant has no open,
+    /// unconfirmed, or unreconciled work for the run.
+    pub fn completion_requires_quarantine(&self) -> bool {
+        self.forward_intent_open
+            || self.accepted_forward_pending
+            || self.undo_intent_open
+            || self.needs_reconciliation
+            || (self.forward_result_recorded && self.forward_outcome.is_none())
+    }
 }
 
 /// Fail closed when the store's durable run-token high-water mark could not be read at startup.
@@ -112,32 +122,6 @@ where
     Ok(())
 }
 
-/// Bound an orphan volatile map without evicting protected keys.
-pub(crate) fn bound_orphan_map<V>(
-    map: &mut HashMap<SagaScopeKey, V>,
-    cap: usize,
-    mut is_protected: impl FnMut(&SagaScopeKey) -> bool,
-) {
-    if map.len() <= cap {
-        return;
-    }
-    let mut excess = map.len() - cap;
-    let evictable: Vec<SagaScopeKey> = map
-        .keys()
-        .filter(|key| !is_protected(key))
-        .take(excess)
-        .cloned()
-        .collect();
-    for key in evictable {
-        if map.remove(&key).is_some() {
-            excess = excess.saturating_sub(1);
-            if excess == 0 {
-                break;
-            }
-        }
-    }
-}
-
 mod private {
     pub trait Sealed {}
     impl<T: crate::HasSagaParticipantSupport + ?Sized> Sealed for T {}
@@ -149,79 +133,19 @@ mod private {
 /// [`crate::HasSagaParticipantSupport`]. Manual `SagaStateExt` implementations
 /// are intentionally not supported.
 pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
-    /// Returns mutable access to the workflow-scoped saga state map.
-    fn saga_states(&mut self) -> &mut HashMap<SagaScopeKey, SagaStateEntry> {
-        &mut self.saga_support_mut().saga_states
-    }
-
-    /// Returns immutable access to the workflow-scoped saga state map.
-    fn saga_states_ref(&self) -> &HashMap<SagaScopeKey, SagaStateEntry> {
-        &self.saga_support().saga_states
-    }
-
-    /// Returns mutable access to per-run dependency completion tracking.
-    fn dependency_completions(&mut self) -> &mut HashMap<SagaScopeKey, HashSet<Box<str>>> {
-        &mut self.saga_support_mut().dependency_completions
-    }
-
-    /// Returns mutable access to per-run dependency fire tracking.
-    fn dependency_fired(&mut self) -> &mut HashSet<SagaScopeKey> {
-        &mut self.saga_support_mut().dependency_fired
-    }
-
     /// Clears per-run in-memory tracking for one `(saga_type, saga_id)` before a new run or prune.
     fn clear_in_memory_saga_run_tracking_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
-        let key = scope_key(saga_type, saga_id);
         let support = self.saga_support_mut();
-        support.saga_states.remove(&key);
-        support.dependency_completions.remove(&key);
-        support.dependency_fired.remove(&key);
-        support.accepted_workflow_steps.remove(&key);
-        support.accepted_workflow_compensations.remove(&key);
-        support.resolved_workflow_steps.remove(&key);
-    }
-
-    /// Clears per-run in-memory tracking across all workflows for a saga id.
-    fn clear_in_memory_saga_run_tracking(&mut self, saga_id: SagaId) {
-        let support = self.saga_support_mut();
-        support.saga_states.retain(|(_, id), _| *id != saga_id);
-        support
-            .dependency_completions
-            .retain(|(_, id), _| *id != saga_id);
-        support.dependency_fired.retain(|(_, id)| *id != saga_id);
-        support
-            .accepted_workflow_steps
-            .retain(|(_, id), _| *id != saga_id);
-        support
-            .accepted_workflow_compensations
-            .retain(|(_, id), _| *id != saga_id);
-        support
-            .resolved_workflow_steps
-            .retain(|(_, id), _| *id != saga_id);
-    }
-
-    /// Returns mutable access to terminal saga latches.
-    fn terminal_sagas(&mut self) -> &mut HashSet<SagaScopeKey> {
-        &mut self.saga_support_mut().terminal_sagas
-    }
-
-    fn terminal_saga_order(&mut self) -> &mut VecDeque<SagaScopeKey> {
-        &mut self.saga_support_mut().terminal_saga_order
-    }
-
-    /// Returns true when any workflow for `saga_id` is currently latched as terminal.
-    fn is_terminal_saga_latched(&self, saga_id: SagaId) -> bool {
-        self.saga_support()
-            .terminal_sagas
-            .iter()
-            .any(|(_, id)| *id == saga_id)
+        if let Some(run) = support.run_state_mut(saga_type, saga_id) {
+            run.clear_run_tracking();
+        }
+        support.maybe_remove_if_empty(saga_type, saga_id);
     }
 
     /// Returns true when `(saga_type, saga_id)` is currently latched as terminal.
     fn is_terminal_saga_latched_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
         self.saga_support()
-            .terminal_sagas
-            .contains(&scope_key(saga_type, saga_id))
+            .is_terminal_latched_for_type(saga_type, saga_id)
     }
 
     fn record_saga_run_start_for_type(
@@ -230,79 +154,27 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         saga_id: SagaId,
         started_at_millis: u64,
     ) {
-        let key = scope_key(saga_type, saga_id);
-        self.saga_support_mut()
-            .saga_run_started_at
-            .insert(key, started_at_millis);
+        let support = self.saga_support_mut();
+        support
+            .ensure_run_state(saga_type, saga_id)
+            .run_started_at_millis = Some(started_at_millis);
+        support.track_orphan_candidate(saga_type, saga_id);
     }
 
     fn terminal_latch_retention_limit(&self) -> usize {
-        static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *LIMIT.get_or_init(
-            || match std::env::var("SAGA_PARTICIPANT_TERMINAL_LATCH_RETENTION") {
-                Ok(raw) => match raw.parse::<usize>() {
-                    Ok(parsed) if parsed > 0 => parsed,
-                    _ => 4096,
-                },
-                Err(_) => 4096,
-            },
-        )
+        self.saga_support().latch_retention_limit()
     }
 
-    /// Latches `(saga_type, saga_id)` as terminal. Quarantined runs are pinned in
-    /// `terminal_sagas` and never enqueued into the FIFO eviction queue.
+    /// Latches `(saga_type, saga_id)` as terminal. Quarantined runs are pinned and
+    /// never enqueued into the FIFO eviction queue; their volatile payloads are dropped.
     fn latch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId, is_quarantined: bool) {
-        let key = scope_key(saga_type, saga_id);
-        let cap = self.terminal_latch_retention_limit();
-        let inserted = self.terminal_sagas().insert(key.clone());
-        if is_quarantined {
-            if !inserted {
-                self.terminal_saga_order().retain(|entry| entry != &key);
-            }
-            return;
-        }
-        if !inserted {
-            return;
-        }
-        self.terminal_saga_order().push_back(key);
-        while self.terminal_saga_order().len() > cap {
-            let Some(evicted) = self.terminal_saga_order().pop_front() else {
-                break;
-            };
-            self.terminal_sagas().remove(&evicted);
-            let support = self.saga_support_mut();
-            support.saga_states.remove(&evicted);
-            support.dependency_completions.remove(&evicted);
-            support.dependency_fired.remove(&evicted);
-            support.accepted_workflow_steps.remove(&evicted);
-            support.accepted_workflow_compensations.remove(&evicted);
-            support.resolved_workflow_steps.remove(&evicted);
-            support.saga_run_started_at.remove(&evicted);
-        }
-        let support = self.saga_support_mut();
-        let states = &support.saga_states;
-        let accepted_steps = &support.accepted_workflow_steps;
-        let accepted_comps = &support.accepted_workflow_compensations;
-        let terminals = &support.terminal_sagas;
-        bound_orphan_map(&mut support.dependency_completions, cap, |k| {
-            states.contains_key(k)
-                || accepted_steps.contains_key(k)
-                || accepted_comps.contains_key(k)
-                || terminals.contains(k)
-        });
-        bound_orphan_map(&mut support.resolved_workflow_steps, cap, |k| {
-            states.contains_key(k)
-                || accepted_steps.contains_key(k)
-                || accepted_comps.contains_key(k)
-                || terminals.contains(k)
-        });
+        self.saga_support_mut()
+            .latch_terminal_scope(saga_type, saga_id, is_quarantined);
     }
 
     fn unlatch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
-        let key = scope_key(saga_type, saga_id);
-        if self.terminal_sagas().remove(&key) {
-            self.terminal_saga_order().retain(|entry| entry != &key);
-        }
+        self.saga_support_mut()
+            .unlatch_terminal_scope(saga_type, saga_id);
     }
 
     /// Returns the participant journal for event persistence.
@@ -313,18 +185,6 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
     /// Returns the current monotonic-anchored wall-clock timestamp in milliseconds.
     fn now_millis(&self) -> u64 {
         crate::SagaContext::now_millis()
-    }
-
-    /// Records an event to the saga journal (unscoped compatibility wrapper).
-    fn record_event_strict(
-        &self,
-        saga_id: SagaId,
-        event: ParticipantEvent,
-    ) -> Result<(), SagaStateStoreError> {
-        self.saga_store()
-            .append(saga_id, event)
-            .map(|_| ())
-            .map_err(SagaStateStoreError::Journal)
     }
 
     /// Records an event scoped to the exact run identified by `context`.
@@ -357,30 +217,9 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         saga_type: &str,
         saga_id: SagaId,
     ) -> Result<(), SagaStateStoreError> {
-        let key = scope_key(saga_type, saga_id);
-        self.clear_in_memory_saga_run_tracking_for_type(saga_type, saga_id);
-        self.unlatch_terminal_for_type(saga_type, saga_id);
-        self.saga_support_mut().saga_run_started_at.remove(&key);
+        let _ = self.saga_support_mut().remove_run_state(saga_type, saga_id);
         self.saga_store()
             .prune_for_saga_type(saga_type, saga_id)
-            .map_err(SagaStateStoreError::Journal)
-    }
-
-    /// Removes all state associated with a saga id across all workflows.
-    ///
-    /// This destructive administrative primitive removes the durable replay fence
-    /// as well as volatile state, journal history and dedupe entries. Never use it
-    /// as routine terminal cleanup or to unblock a quarantine.
-    fn prune_saga_strict(&mut self, saga_id: SagaId) -> Result<(), SagaStateStoreError> {
-        self.clear_in_memory_saga_run_tracking(saga_id);
-        let support = self.saga_support_mut();
-        support.terminal_sagas.retain(|(_, id)| *id != saga_id);
-        support.terminal_saga_order.retain(|(_, id)| *id != saga_id);
-        support
-            .saga_run_started_at
-            .retain(|(_, id), _| *id != saga_id);
-        self.saga_store()
-            .prune(saga_id)
             .map_err(SagaStateStoreError::Journal)
     }
 
@@ -393,7 +232,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(scan_runs(&entries)
+        Ok(analyze_entries(&entries, Some(context))
             .terminal_of(context)
             .map(|(kind, _)| kind))
     }
@@ -410,8 +249,9 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        let admission = inspect_with_legacy_check(self, &entries, context)?;
-        if admission.is_admitted() && !scan_runs(&entries).contains(context) {
+        let analysis = analyze_entries(&entries, Some(context));
+        let admission = analysis.inspect_admission(context);
+        if admission.is_admitted() && !analysis.contains(context) {
             self.record_event_for_run_strict(
                 context,
                 ParticipantEvent::ParticipantRunRecorded {
@@ -433,7 +273,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        inspect_with_legacy_check(self, &entries, context)
+        Ok(analyze_entries(&entries, Some(context)).inspect_admission(context))
     }
 
     /// Checks the current run's durable forward intent/evidence. A changed
@@ -446,7 +286,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(forward_execution_recorded_from_entries(&entries, context))
+        Ok(analyze_entries(&entries, Some(context)).target_forward_execution_recorded)
     }
 
     /// Loads only this run's evidence, separating implicit rows by run records
@@ -459,7 +299,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(run_evidence(&entries, context))
+        Ok(analyze_entries(&entries, Some(context)).evidence)
     }
 
     /// Durable proof after business/effect success and before completion publication.
@@ -500,7 +340,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(completed_dependency_steps_from_entries(&entries, context))
+        Ok(analyze_entries(&entries, Some(context)).completed_dependencies)
     }
 
     /// Retains typed reconciliation data after a result-write failure.
@@ -572,39 +412,45 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
 
     /// Checks whether a specific `(saga_type, saga_id)` run is actively running.
     fn is_saga_active_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
-        self.saga_states_ref()
-            .get(&scope_key(saga_type, saga_id))
+        self.saga_support()
+            .saga_state_for_type(saga_type, saga_id)
             .is_some_and(|entry| !entry.is_terminal())
-    }
-
-    /// Checks whether any workflow run for `saga_id` is still actively running.
-    fn is_saga_active(&self, saga_id: SagaId) -> bool {
-        self.saga_states_ref()
-            .iter()
-            .any(|((_, id), entry)| *id == saga_id && !entry.is_terminal())
     }
 
     /// Returns a deduplicated list of all saga identifiers with an active run.
     fn active_saga_ids(&self) -> Vec<SagaId> {
         let mut seen = HashSet::new();
-        self.saga_states_ref()
+        self.saga_support()
+            .runs
             .iter()
-            .filter(|(_, entry)| !entry.is_terminal())
-            .filter_map(|((_, id), _)| seen.insert(*id).then_some(*id))
+            .filter(|(key, run)| {
+                run.state.as_ref().is_some_and(|e| !e.is_terminal())
+                    && self
+                        .saga_support()
+                        .saga_state_for_type(key.saga_type(), key.saga_id())
+                        .is_some()
+            })
+            .filter_map(|(key, _)| seen.insert(key.saga_id()).then_some(key.saga_id()))
             .collect()
     }
 
     /// Returns the count of currently active (non-terminal) workflow runs.
     fn active_saga_count(&self) -> usize {
-        self.saga_states_ref()
-            .values()
-            .filter(|e| !e.is_terminal())
+        self.saga_support()
+            .runs
+            .iter()
+            .filter(|(key, _)| {
+                self.saga_support()
+                    .saga_state_for_type(key.saga_type(), key.saga_id())
+                    .is_some_and(|e| !e.is_terminal())
+            })
             .count()
     }
 }
 
-pub(crate) fn retain_terminal_saga_with_outcome_strict<A>(
+pub(crate) fn retain_terminal_from_entries_strict<A>(
     actor: &mut A,
+    entries: &[JournalEntry],
     context: &SagaContext,
     outcome: ParticipantTerminalKind,
     reason: &str,
@@ -612,18 +458,16 @@ pub(crate) fn retain_terminal_saga_with_outcome_strict<A>(
 where
     A: SagaStateExt + ?Sized,
 {
-    let entries = actor
-        .saga_store()
-        .read_for_saga_type(&context.saga_type, context.saga_id)
-        .map_err(SagaStateStoreError::Journal)?;
-    let runs = scan_runs(&entries);
-    let previous_tombstone = runs.tombstone_of(context).map(|(kind, _)| kind);
-    let evidence = run_evidence(&entries, context);
+    let analysis = analyze_entries(entries, Some(context));
+    let previous_tombstone = analysis.tombstone_of(context).map(|(kind, _)| kind);
+    let evidence = &analysis.evidence;
     let already_quarantined =
         evidence.quarantined || previous_tombstone == Some(ParticipantTerminalKind::Quarantined);
     let unsafe_failure =
         outcome == ParticipantTerminalKind::Failed && evidence.failure_requires_quarantine();
-    let effective_outcome = if already_quarantined || unsafe_failure {
+    let unsafe_completion =
+        outcome == ParticipantTerminalKind::Completed && evidence.completion_requires_quarantine();
+    let effective_outcome = if already_quarantined || unsafe_failure || unsafe_completion {
         ParticipantTerminalKind::Quarantined
     } else {
         outcome
@@ -673,8 +517,25 @@ where
     Ok(final_outcome)
 }
 
-pub(crate) fn retain_terminal_event_with_outcome_strict<A>(
+pub(crate) fn retain_terminal_saga_with_outcome_strict<A>(
     actor: &mut A,
+    context: &SagaContext,
+    outcome: ParticipantTerminalKind,
+    reason: &str,
+) -> Result<ParticipantTerminalKind, SagaStateStoreError>
+where
+    A: SagaStateExt + ?Sized,
+{
+    let entries = actor
+        .saga_store()
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .map_err(SagaStateStoreError::Journal)?;
+    retain_terminal_from_entries_strict(actor, &entries, context, outcome, reason)
+}
+
+pub(crate) fn retain_terminal_event_from_entries_strict<A>(
+    actor: &mut A,
+    entries: &[JournalEntry],
     event: &SagaChoreographyEvent,
 ) -> Result<Option<ParticipantTerminalKind>, SagaStateStoreError>
 where
@@ -692,18 +553,21 @@ where
         }
         _ => return Ok(None),
     };
-    retain_terminal_saga_with_outcome_strict(actor, event.context(), outcome, reason).map(Some)
+    retain_terminal_from_entries_strict(actor, entries, event.context(), outcome, reason).map(Some)
 }
 
-pub(crate) fn inspect_with_legacy_check<A>(
-    _actor: &A,
-    entries: &[JournalEntry],
-    context: &SagaContext,
-) -> Result<ParticipantAdmission, SagaStateStoreError>
+pub(crate) fn retain_terminal_event_with_outcome_strict<A>(
+    actor: &mut A,
+    event: &SagaChoreographyEvent,
+) -> Result<Option<ParticipantTerminalKind>, SagaStateStoreError>
 where
     A: SagaStateExt + ?Sized,
 {
-    Ok(inspect_participant_event_from_entries(entries, context))
+    let entries = actor
+        .saga_store()
+        .read_for_saga_type(&event.context().saga_type, event.context().saga_id)
+        .map_err(SagaStateStoreError::Journal)?;
+    retain_terminal_event_from_entries_strict(actor, &entries, event)
 }
 
 pub(crate) fn compacted_failed_tombstone_owner(
@@ -744,11 +608,12 @@ fn is_identifying_event(event: &ParticipantEvent) -> bool {
             | ParticipantEvent::ParticipantReconciliationEvidence { .. }
             | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
             | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
+            | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
     )
 }
 
-pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
-    let any_empty_type = entries.iter().any(|entry| match &entry.event {
+fn has_empty_saga_type(event: &ParticipantEvent) -> bool {
+    match event {
         ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
             outcome.context.saga_type.is_empty()
         }
@@ -764,403 +629,146 @@ pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
             context.saga_type.is_empty()
         }
         _ => false,
-    });
-    if any_empty_type {
-        return true;
     }
-
-    // Track segments between run boundaries:
-    // - Before the first `ParticipantRunRecorded`, every non-tombstone /
-    //   non-dependency segment must either contain an identifying typed event
-    //   or consist solely of `CompensationCompleted` rows belonging to a
-    //   following `ParticipantTerminalRecorded { outcome: Failed }` (produced
-    //   when `compact_terminal_detail` preserves undo completion on Failed runs).
-    // - After a `ParticipantTerminalRecorded` closes the active run, an orphan
-    //   `StepTriggered` / `StepExecutionStarted` before the next
-    //   `ParticipantRunRecorded` is legacy unless identified in the same segment.
-    let mut active: Option<(&str, u64)> = None;
-    let mut active_closed = false;
-    let mut segment_has_implicit = false;
-    let mut segment_has_start_orphan = false;
-    let mut segment_identified = false;
-
-    for (index, entry) in entries.iter().enumerate() {
-        match &entry.event {
-            ParticipantEvent::ParticipantRunRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => {
-                if (active.is_none() && segment_has_implicit && !segment_identified)
-                    || (active_closed && segment_has_start_orphan && !segment_identified)
-                {
-                    return true;
-                }
-                active = Some((saga_type.as_ref(), *saga_started_at_millis));
-                active_closed = false;
-                segment_has_implicit = false;
-                segment_has_start_orphan = false;
-                segment_identified = false;
-            }
-            ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => {
-                if (active.is_none() && segment_has_implicit && !segment_identified)
-                    || (active_closed && segment_has_start_orphan && !segment_identified)
-                {
-                    return true;
-                }
-                if active == Some((saga_type.as_ref(), *saga_started_at_millis)) {
-                    active_closed = true;
-                }
-                segment_has_implicit = false;
-                segment_has_start_orphan = false;
-                segment_identified = false;
-            }
-            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
-            event if is_identifying_event(event) => {
-                segment_identified = true;
-            }
-            ParticipantEvent::CompensationCompleted { .. } => {
-                if (active.is_none() || active_closed)
-                    && compacted_failed_tombstone_owner(entries, index).is_some()
-                {
-                    continue;
-                }
-                if active.is_none() {
-                    segment_has_implicit = true;
-                }
-            }
-            ParticipantEvent::StepTriggered { .. }
-            | ParticipantEvent::StepExecutionStarted { .. } => {
-                if active.is_none() {
-                    segment_has_implicit = true;
-                } else if active_closed {
-                    segment_has_start_orphan = true;
-                }
-            }
-            _ => {
-                if active.is_none() {
-                    segment_has_implicit = true;
-                }
-            }
-        }
-    }
-
-    (active.is_none() && segment_has_implicit && !segment_identified)
-        || (active_closed && segment_has_start_orphan && !segment_identified)
 }
 
-pub(crate) fn inspect_participant_event_from_entries(
-    entries: &[JournalEntry],
-    context: &SagaContext,
-) -> ParticipantAdmission {
-    if has_legacy_untyped_entries(entries) {
-        return ParticipantAdmission::LegacyHistory;
-    }
-    let runs = scan_runs(entries);
-    let type_runs: Vec<&RunRecord<'_>> = runs
-        .runs
-        .iter()
-        .filter(|run| run.saga_type == context.saga_type.as_ref())
-        .collect();
-    if let Some((outcome, _)) = runs.terminal_of(context) {
-        return ParticipantAdmission::TerminalReplay { outcome };
-    }
-    if let Some(latest) = type_runs.iter().map(|r| r.started_at).max()
-        && context.saga_started_at_millis < latest
-    {
-        return ParticipantAdmission::StaleRun {
-            latest_started_at_millis: latest,
-        };
-    }
-    if let Some((started_at, reason)) =
-        type_runs
-            .iter()
-            .find_map(|run| match run.effective_terminal() {
-                Some((ParticipantTerminalKind::Quarantined, reason)) => {
-                    Some((run.started_at, reason))
-                }
-                _ => None,
-            })
-    {
-        return ParticipantAdmission::QuarantinedReuse {
-            quarantined_started_at_millis: started_at,
-            reason: reason.into(),
-        };
-    }
-    if !runs.contains(context)
-        && let Some(active) = type_runs
-            .iter()
-            .find(|run| run.effective_terminal().is_none())
-    {
-        return ParticipantAdmission::ActiveRunReuse {
-            active_started_at_millis: active.started_at,
-        };
-    }
-    ParticipantAdmission::Admitted
+fn is_forward_execution_marker(event: &ParticipantEvent) -> bool {
+    matches!(
+        event,
+        ParticipantEvent::StepExecutionStarted { .. }
+            | ParticipantEvent::StepExecutionCompleted { .. }
+            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
+            | ParticipantEvent::Quarantined { .. }
+            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
+    )
 }
 
-pub(crate) fn completed_dependency_steps_from_entries(
-    entries: &[JournalEntry],
-    context: &SagaContext,
-) -> HashSet<Box<str>> {
-    entries
-        .iter()
-        .filter_map(|entry| match &entry.event {
-            ParticipantEvent::ParticipantDependencyCompletedRecorded { context: seen, .. }
-                if seen.saga_id == context.saga_id
-                    && seen.saga_type == context.saga_type
-                    && seen.saga_started_at_millis == context.saga_started_at_millis =>
-            {
-                Some(seen.step_name.clone())
-            }
-            _ => None,
-        })
-        .collect()
+#[derive(Default)]
+struct EvidenceFold {
+    evidence: ParticipantRunEvidence,
+    undo_seen: bool,
+    forward_compensation_required: bool,
 }
 
-pub(crate) fn forward_execution_recorded_from_entries(
-    entries: &[JournalEntry],
-    context: &SagaContext,
-) -> bool {
-    let start = entries.iter().rposition(|entry| {
-        matches!(
-            &entry.event,
-            ParticipantEvent::ParticipantRunRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } if saga_type == &context.saga_type
-                && *saga_started_at_millis == context.saga_started_at_millis
-        )
-    });
-    if start.is_none()
-        && entries.iter().any(|entry| {
-            matches!(
-                entry.event,
-                ParticipantEvent::ParticipantRunRecorded { .. }
-                    | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            )
-        })
-    {
-        return false;
-    }
-    let slice_start = start.unwrap_or(0);
-    let slice = &entries[slice_start..];
-    // Stop at the next ParticipantRunRecorded belonging to a different run.
-    let end = if start.is_some() {
-        slice[1..]
-            .iter()
-            .position(|entry| {
-                matches!(
-                    &entry.event,
-                    ParticipantEvent::ParticipantRunRecorded {
-                        saga_type,
-                        saga_started_at_millis,
-                        ..
-                    } if saga_type != &context.saga_type
-                        || *saga_started_at_millis != context.saga_started_at_millis
-                )
-            })
-            .map_or(slice.len(), |offset| offset + 1)
-    } else {
-        slice.len()
-    };
-    slice[..end].iter().any(|entry| {
-        matches!(
-            entry.event,
-            ParticipantEvent::StepExecutionStarted { .. }
-                | ParticipantEvent::StepExecutionCompleted { .. }
-                | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-                | ParticipantEvent::Quarantined { .. }
-                | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-                | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-        )
-    })
-}
-
-pub(crate) fn run_evidence(
-    entries: &[JournalEntry],
-    context: &SagaContext,
-) -> ParticipantRunEvidence {
-    let mut evidence = ParticipantRunEvidence::default();
-    let legacy = !entries
-        .iter()
-        .any(|entry| matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }));
-    let mut active: Option<(&str, u64)> = None;
-    let mut active_closed = false;
-    let mut undo_seen = false;
-    let mut forward_compensation_required = false;
-    let matches_target = |run: (&str, u64)| {
-        run.0 == context.saga_type.as_ref() && run.1 == context.saga_started_at_millis
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        if let ParticipantEvent::ParticipantRunRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        } = &entry.event
-        {
-            active = Some((saga_type.as_ref(), *saga_started_at_millis));
-            active_closed = false;
-        }
-        let same = |ctx: &SagaContext| {
-            ctx.saga_id == context.saga_id
-                && ctx.saga_type == context.saga_type
-                && ctx.saga_started_at_millis == context.saga_started_at_millis
-        };
-        let belongs = match &entry.event {
-            ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-            | ParticipantEvent::AcceptedStepRecorded { context, .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-            | ParticipantEvent::CompensationRequestRecorded { context, .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-                same(context)
-            }
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                same(&outcome.context)
-            }
-            ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => {
-                saga_type == &context.saga_type
-                    && *saga_started_at_millis == context.saga_started_at_millis
-            }
-            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
-                if let Some(owner) = compacted_failed_tombstone_owner(entries, index) {
-                    matches_target(owner)
-                } else {
-                    legacy || active.is_some_and(matches_target)
-                }
-            }
-            _ => legacy || active.is_some_and(matches_target),
-        };
-        if let ParticipantEvent::ParticipantTerminalRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        } = &entry.event
-            && active == Some((saga_type.as_ref(), *saga_started_at_millis))
-        {
-            active_closed = true;
-        }
-        if !belongs {
-            continue;
-        }
-        evidence.last_updated_at_millis = evidence
+impl EvidenceFold {
+    fn apply(&mut self, entry: &JournalEntry) {
+        self.evidence.last_updated_at_millis = self
+            .evidence
             .last_updated_at_millis
             .max(entry.recorded_at_millis);
         match &entry.event {
             ParticipantEvent::StepExecutionStarted { .. } => {
-                evidence.forward_intent_open = true;
-                evidence.forward_definitively_rejected = false;
+                self.evidence.forward_intent_open = true;
+                self.evidence.forward_definitively_rejected = false;
             }
             ParticipantEvent::AcceptedStepRecorded {
                 compensation_data, ..
             } => {
-                evidence.forward_definitively_rejected = false;
-                evidence.accepted_forward_pending = true;
-                evidence.compensation_data = compensation_data.clone();
+                self.evidence.forward_intent_open = false;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.accepted_forward_pending = true;
+                self.evidence.compensation_data = compensation_data.clone();
             }
             ParticipantEvent::CompensationRequestRecorded { .. } => {
-                evidence.undo_required = true;
+                self.evidence.undo_required = true;
             }
             ParticipantEvent::StepExecutionCompleted {
                 output,
                 compensation_data,
                 ..
             } => {
-                evidence.forward_intent_open = false;
-                evidence.accepted_forward_pending = false;
-                evidence.forward_definitively_rejected = false;
-                evidence.forward_result_recorded = true;
-                evidence.forward_outcome = None;
-                evidence.output = output.clone();
-                evidence.compensation_data = compensation_data.clone();
-                if undo_seen {
-                    evidence.needs_reconciliation = true;
+                self.evidence.forward_intent_open = false;
+                self.evidence.accepted_forward_pending = false;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_result_recorded = true;
+                self.evidence.forward_outcome = None;
+                self.evidence.output = output.clone();
+                self.evidence.compensation_data = compensation_data.clone();
+                if self.undo_seen {
+                    self.evidence.needs_reconciliation = true;
                 }
-                evidence.undo_completed = false;
+                self.evidence.undo_completed = false;
             }
             ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                evidence.forward_intent_open = false;
-                evidence.accepted_forward_pending = false;
-                evidence.forward_definitively_rejected = false;
-                evidence.forward_result_recorded = true;
-                evidence.output = outcome.output.clone();
-                evidence.compensation_data = outcome.compensation_data.clone();
-                evidence.forward_outcome = Some(outcome.clone());
-                if undo_seen {
-                    evidence.needs_reconciliation = true;
+                self.evidence.forward_intent_open = false;
+                self.evidence.accepted_forward_pending = false;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_result_recorded = true;
+                self.evidence.output = outcome.output.clone();
+                self.evidence.compensation_data = outcome.compensation_data.clone();
+                self.evidence.forward_outcome = Some(outcome.clone());
+                if self.undo_seen {
+                    self.evidence.needs_reconciliation = true;
                 }
+                self.evidence.undo_completed = false;
             }
             ParticipantEvent::StepExecutionFailed {
                 requires_compensation,
                 ..
             } => {
-                evidence.forward_intent_open = false;
+                self.evidence.forward_intent_open = false;
                 if *requires_compensation {
-                    forward_compensation_required = true;
-                    evidence.undo_required = true;
-                    evidence.undo_completed = false;
-                    evidence.forward_definitively_rejected = false;
+                    self.forward_compensation_required = true;
+                    self.evidence.undo_required = true;
+                    self.evidence.undo_completed = false;
+                    self.evidence.forward_definitively_rejected = false;
                 } else {
-                    if evidence.accepted_forward_pending
-                        && !evidence.forward_result_recorded
-                        && !evidence.needs_reconciliation
-                        && !evidence.quarantined
-                        && !forward_compensation_required
-                        && !undo_seen
+                    if self.evidence.accepted_forward_pending
+                        && !self.evidence.forward_result_recorded
+                        && !self.evidence.needs_reconciliation
+                        && !self.evidence.quarantined
+                        && !self.forward_compensation_required
+                        && !self.undo_seen
                     {
-                        evidence.forward_definitively_rejected = true;
+                        self.evidence.forward_definitively_rejected = true;
                     }
-                    evidence.accepted_forward_pending = false;
-                    if !evidence.forward_result_recorded
-                        && !evidence.needs_reconciliation
-                        && !evidence.undo_required
+                    self.evidence.accepted_forward_pending = false;
+                    if !self.evidence.forward_result_recorded
+                        && !self.evidence.needs_reconciliation
+                        && !self.evidence.undo_required
                     {
-                        evidence.compensation_data.clear();
+                        self.evidence.compensation_data.clear();
                     }
                 }
             }
             ParticipantEvent::CompensationStarted { .. }
             | ParticipantEvent::AcceptedCompensationRecorded { .. } => {
-                undo_seen = true;
-                evidence.undo_required = true;
-                evidence.undo_intent_open = true;
-                evidence.forward_definitively_rejected = false;
+                self.undo_seen = true;
+                self.evidence.undo_required = true;
+                self.evidence.undo_intent_open = true;
+                self.evidence.forward_definitively_rejected = false;
             }
             ParticipantEvent::CompensationCompleted { .. } => {
-                undo_seen = true;
-                evidence.undo_required = true;
-                evidence.undo_intent_open = false;
-                evidence.undo_completed = true;
-                evidence.accepted_forward_pending = false;
-                evidence.forward_intent_open = false;
+                self.undo_seen = true;
+                self.evidence.undo_required = true;
+                self.evidence.undo_intent_open = false;
+                self.evidence.undo_completed = true;
+                self.evidence.accepted_forward_pending = false;
+                self.evidence.forward_intent_open = false;
+                if self.evidence.forward_result_recorded
+                    || self.evidence.forward_outcome.is_some()
+                    || self.forward_compensation_required
+                {
+                    self.evidence.forward_definitively_rejected = false;
+                }
             }
             ParticipantEvent::CompensationFailed { .. } => {
-                undo_seen = true;
-                evidence.undo_required = true;
-                evidence.undo_intent_open = true;
-                evidence.needs_reconciliation = true;
-                evidence.forward_definitively_rejected = false;
+                self.undo_seen = true;
+                self.evidence.undo_required = true;
+                self.evidence.undo_intent_open = true;
+                self.evidence.needs_reconciliation = true;
+                self.evidence.forward_definitively_rejected = false;
             }
             ParticipantEvent::ParticipantReconciliationEvidence {
                 output,
                 compensation_data,
                 ..
             } => {
-                evidence.needs_reconciliation = true;
-                evidence.forward_definitively_rejected = false;
-                evidence.output = output.clone();
-                evidence.compensation_data = compensation_data.clone();
+                self.evidence.needs_reconciliation = true;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.output = output.clone();
+                self.evidence.compensation_data = compensation_data.clone();
             }
             ParticipantEvent::ParticipantEffectReconciliationEvidence {
                 output,
@@ -1169,35 +777,31 @@ pub(crate) fn run_evidence(
                 receipt,
                 ..
             } => {
-                evidence.needs_reconciliation = true;
-                evidence.forward_definitively_rejected = false;
-                evidence.output = output.clone();
-                evidence.compensation_data = compensation_data.clone();
-                evidence.reconciliation_effect = effect.clone();
-                evidence.reconciliation_receipt = receipt.clone();
+                self.evidence.needs_reconciliation = true;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.output = output.clone();
+                self.evidence.compensation_data = compensation_data.clone();
+                self.evidence.reconciliation_effect = effect.clone();
+                self.evidence.reconciliation_receipt = receipt.clone();
             }
             ParticipantEvent::Quarantined { .. }
             | ParticipantEvent::ParticipantTerminalRecorded {
                 outcome: ParticipantTerminalKind::Quarantined,
                 ..
             } => {
-                evidence.quarantined = true;
-                evidence.forward_definitively_rejected = false;
+                self.evidence.quarantined = true;
+                self.evidence.forward_definitively_rejected = false;
             }
             _ => {}
         }
     }
-    evidence
 }
 
-/// Durable run history of one saga id, derived from journal run/terminal/quarantine records.
-pub(crate) struct RunScan<'a> {
-    pub(crate) runs: Vec<RunRecord<'a>>,
-}
-
+/// Durable run record derived during the single-pass journal analysis.
 pub(crate) struct RunRecord<'a> {
     pub(crate) saga_type: &'a str,
     pub(crate) started_at: u64,
+    pub(crate) has_run_record: bool,
     pub(crate) terminal_tombstone: Option<(ParticipantTerminalKind, &'a str)>,
     pub(crate) quarantined_event: Option<&'a str>,
 }
@@ -1214,74 +818,22 @@ impl<'a> RunRecord<'a> {
     }
 }
 
-pub(crate) fn scan_runs(entries: &[JournalEntry]) -> RunScan<'_> {
-    let mut runs: Vec<RunRecord<'_>> = Vec::new();
-    let mut active_idx: Option<usize> = None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::ParticipantRunRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => {
-                if let Some(idx) = runs.iter().position(|r| {
-                    r.saga_type == &**saga_type && r.started_at == *saga_started_at_millis
-                }) {
-                    active_idx = Some(idx);
-                } else {
-                    runs.push(RunRecord {
-                        saga_type,
-                        started_at: *saga_started_at_millis,
-                        terminal_tombstone: None,
-                        quarantined_event: None,
-                    });
-                    active_idx = Some(runs.len() - 1);
-                }
-            }
-            ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type,
-                saga_started_at_millis,
-                outcome,
-                reason,
-                ..
-            } => match runs
-                .iter_mut()
-                .find(|r| r.saga_type == &**saga_type && r.started_at == *saga_started_at_millis)
-            {
-                Some(run) => {
-                    if *outcome == ParticipantTerminalKind::Quarantined {
-                        run.terminal_tombstone = Some((*outcome, reason));
-                    } else {
-                        run.terminal_tombstone.get_or_insert((*outcome, reason));
-                    }
-                }
-                None => {
-                    runs.push(RunRecord {
-                        saga_type,
-                        started_at: *saga_started_at_millis,
-                        terminal_tombstone: Some((*outcome, reason)),
-                        quarantined_event: None,
-                    });
-                }
-            },
-            ParticipantEvent::Quarantined { reason, .. } => {
-                let target_idx = active_idx
-                    .filter(|&idx| idx < runs.len())
-                    .or_else(|| runs.len().checked_sub(1));
-                if let Some(run) = target_idx.and_then(|idx| runs.get_mut(idx)) {
-                    run.quarantined_event.get_or_insert(reason);
-                }
-            }
-            _ => {}
-        }
-    }
-    RunScan { runs }
+/// Complete result of the single-pass journal analyzer.
+pub(crate) struct JournalAnalysis<'a> {
+    pub(crate) has_legacy: bool,
+    pub(crate) runs: Vec<RunRecord<'a>>,
+    pub(crate) evidence: ParticipantRunEvidence,
+    pub(crate) completed_dependencies: HashSet<Box<str>>,
+    pub(crate) target_forward_execution_recorded: bool,
+    pub(crate) target_has_run_record: bool,
+    pub(crate) latest_target_comp_request_head: Option<&'a str>,
 }
 
-impl<'a> RunScan<'a> {
+impl<'a> JournalAnalysis<'a> {
     fn find(&self, context: &SagaContext) -> Option<&RunRecord<'a>> {
         self.runs.iter().find(|r| {
-            r.saga_type == &*context.saga_type && r.started_at == context.saga_started_at_millis
+            r.saga_type == context.saga_type.as_ref()
+                && r.started_at == context.saga_started_at_millis
         })
     }
 
@@ -1302,23 +854,374 @@ impl<'a> RunScan<'a> {
     ) -> Option<(ParticipantTerminalKind, &'a str)> {
         self.find(context).and_then(RunRecord::effective_terminal)
     }
+
+    pub(crate) fn inspect_admission(&self, context: &SagaContext) -> ParticipantAdmission {
+        if self.has_legacy {
+            return ParticipantAdmission::LegacyHistory;
+        }
+        let type_runs: Vec<&RunRecord<'_>> = self
+            .runs
+            .iter()
+            .filter(|run| run.saga_type == context.saga_type.as_ref())
+            .collect();
+        if let Some((outcome, _)) = self.terminal_of(context) {
+            return ParticipantAdmission::TerminalReplay { outcome };
+        }
+        if let Some(latest) = type_runs.iter().map(|r| r.started_at).max()
+            && context.saga_started_at_millis < latest
+        {
+            return ParticipantAdmission::StaleRun {
+                latest_started_at_millis: latest,
+            };
+        }
+        if let Some((started_at, reason)) =
+            type_runs
+                .iter()
+                .find_map(|run| match run.effective_terminal() {
+                    Some((ParticipantTerminalKind::Quarantined, reason)) => {
+                        Some((run.started_at, reason))
+                    }
+                    _ => None,
+                })
+        {
+            return ParticipantAdmission::QuarantinedReuse {
+                quarantined_started_at_millis: started_at,
+                reason: reason.into(),
+            };
+        }
+        if !self.contains(context)
+            && let Some(active) = type_runs
+                .iter()
+                .find(|run| run.effective_terminal().is_none())
+        {
+            return ParticipantAdmission::ActiveRunReuse {
+                active_started_at_millis: active.started_at,
+            };
+        }
+        ParticipantAdmission::Admitted
+    }
+}
+
+/// Single-pass journal analyzer replacing separate legacy, run, dependency,
+/// forward-execution, and evidence scans.
+pub(crate) fn analyze_entries<'a>(
+    entries: &'a [JournalEntry],
+    target_context: Option<&SagaContext>,
+) -> JournalAnalysis<'a> {
+    let mut has_legacy = false;
+    let mut runs: Vec<RunRecord<'a>> = Vec::new();
+    let mut active: Option<(&'a str, u64)> = None;
+    let mut active_idx: Option<usize> = None;
+    let mut active_closed = false;
+    let mut saw_run_record = false;
+    let mut saw_terminal_record = false;
+    let mut segment_has_implicit = false;
+    let mut segment_has_start_orphan = false;
+    let mut segment_identified = false;
+
+    let mut fold = EvidenceFold::default();
+    let mut pre_run_implicit_indices: Vec<usize> = Vec::new();
+    let mut completed_dependencies: HashSet<Box<str>> = HashSet::new();
+    let mut target_forward_execution_recorded = false;
+    let mut target_run_slice_active = false;
+    let mut target_has_run_record = false;
+    let mut latest_target_comp_request_head: Option<&'a str> = None;
+
+    let matches_target_run = |run: (&str, u64)| {
+        target_context.is_some_and(|ctx| {
+            run.0 == ctx.saga_type.as_ref() && run.1 == ctx.saga_started_at_millis
+        })
+    };
+    let same_target_ctx = |ctx: &SagaContext| {
+        target_context.is_some_and(|target| {
+            ctx.saga_id == target.saga_id
+                && ctx.saga_type == target.saga_type
+                && ctx.saga_started_at_millis == target.saga_started_at_millis
+        })
+    };
+
+    for (index, entry) in entries.iter().enumerate() {
+        let event = &entry.event;
+        if has_empty_saga_type(event) {
+            has_legacy = true;
+        }
+
+        // 1. Update run boundaries & legacy tracking.
+        match event {
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_type,
+                saga_started_at_millis,
+                ..
+            } => {
+                if (active.is_none() && segment_has_implicit && !segment_identified)
+                    || (active_closed && segment_has_start_orphan && !segment_identified)
+                {
+                    has_legacy = true;
+                }
+                saw_run_record = true;
+                active = Some((saga_type.as_ref(), *saga_started_at_millis));
+                active_closed = false;
+                segment_has_implicit = false;
+                segment_has_start_orphan = false;
+                segment_identified = false;
+
+                if let Some(idx) = runs.iter().position(|r| {
+                    r.saga_type == saga_type.as_ref() && r.started_at == *saga_started_at_millis
+                }) {
+                    runs[idx].has_run_record = true;
+                    active_idx = Some(idx);
+                } else {
+                    runs.push(RunRecord {
+                        saga_type,
+                        started_at: *saga_started_at_millis,
+                        has_run_record: true,
+                        terminal_tombstone: None,
+                        quarantined_event: None,
+                    });
+                    active_idx = Some(runs.len() - 1);
+                }
+
+                if matches_target_run((saga_type.as_ref(), *saga_started_at_millis)) {
+                    if !target_has_run_record {
+                        target_forward_execution_recorded = false;
+                    }
+                    target_has_run_record = true;
+                    target_run_slice_active = true;
+                } else {
+                    target_run_slice_active = false;
+                }
+            }
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type,
+                saga_started_at_millis,
+                outcome,
+                reason,
+                ..
+            } => {
+                if (active.is_none() && segment_has_implicit && !segment_identified)
+                    || (active_closed && segment_has_start_orphan && !segment_identified)
+                {
+                    has_legacy = true;
+                }
+                saw_terminal_record = true;
+                match runs.iter_mut().find(|r| {
+                    r.saga_type == saga_type.as_ref() && r.started_at == *saga_started_at_millis
+                }) {
+                    Some(run) => {
+                        if *outcome == ParticipantTerminalKind::Quarantined {
+                            run.terminal_tombstone = Some((*outcome, reason));
+                        } else {
+                            run.terminal_tombstone.get_or_insert((*outcome, reason));
+                        }
+                    }
+                    None => {
+                        runs.push(RunRecord {
+                            saga_type,
+                            started_at: *saga_started_at_millis,
+                            has_run_record: false,
+                            terminal_tombstone: Some((*outcome, reason)),
+                            quarantined_event: None,
+                        });
+                    }
+                }
+                if active == Some((saga_type.as_ref(), *saga_started_at_millis)) {
+                    active_closed = true;
+                }
+                segment_has_implicit = false;
+                segment_has_start_orphan = false;
+                segment_identified = false;
+            }
+            ParticipantEvent::Quarantined { reason, .. } => {
+                // Respect active_closed so a Quarantined event written after Run 1 closed
+                // never poisons Run 1 from Completed to Quarantined.
+                if !active_closed && let Some(idx) = active_idx.filter(|&idx| idx < runs.len()) {
+                    runs[idx].quarantined_event.get_or_insert(reason);
+                }
+                if active.is_none() {
+                    segment_has_implicit = true;
+                }
+            }
+            e if is_identifying_event(e) => {
+                segment_identified = true;
+            }
+            ParticipantEvent::CompensationCompleted { .. } => {
+                if (active.is_none() || active_closed)
+                    && compacted_failed_tombstone_owner(entries, index).is_some()
+                {
+                    // Preserved compacted undo completion for the following Failed tombstone.
+                } else if active.is_none() {
+                    segment_has_implicit = true;
+                }
+            }
+            ParticipantEvent::StepTriggered { .. }
+            | ParticipantEvent::StepExecutionStarted { .. } => {
+                if active.is_none() {
+                    segment_has_implicit = true;
+                } else if active_closed {
+                    segment_has_start_orphan = true;
+                }
+            }
+            _ => {
+                if active.is_none() {
+                    segment_has_implicit = true;
+                }
+            }
+        }
+
+        if target_context.is_none() {
+            continue;
+        }
+
+        // 2. Track target dependency completions, comp request head, forward marker, and evidence.
+        if let ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } = event
+            && same_target_ctx(context)
+        {
+            completed_dependencies.insert(context.step_name.clone());
+        }
+        if let ParticipantEvent::CompensationRequestRecorded {
+            context,
+            steps_to_compensate,
+            ..
+        } = event
+            && same_target_ctx(context)
+        {
+            latest_target_comp_request_head = steps_to_compensate.first().map(AsRef::as_ref);
+        }
+
+        if target_run_slice_active && !active_closed && is_forward_execution_marker(event) {
+            target_forward_execution_recorded = true;
+        }
+
+        let explicit_belongs = match event {
+            ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
+            | ParticipantEvent::AcceptedStepRecorded { context, .. }
+            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
+            | ParticipantEvent::CompensationRequestRecorded { context, .. }
+            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
+            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
+                Some(same_target_ctx(context))
+            }
+            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
+                Some(same_target_ctx(&outcome.context))
+            }
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type,
+                saga_started_at_millis,
+                ..
+            } => Some(matches_target_run((
+                saga_type.as_ref(),
+                *saga_started_at_millis,
+            ))),
+            ParticipantEvent::ParticipantRunRecorded { .. } => Some(false),
+            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
+                if let Some(owner) = compacted_failed_tombstone_owner(entries, index) {
+                    Some(matches_target_run(owner))
+                } else if !saw_run_record && active.is_none() {
+                    pre_run_implicit_indices.push(index);
+                    Some(false)
+                } else {
+                    Some(!active_closed && active.is_some_and(matches_target_run))
+                }
+            }
+            _ => None,
+        };
+
+        match explicit_belongs {
+            Some(true) => fold.apply(entry),
+            Some(false) => {}
+            None => {
+                let allow_after_close = !matches!(event, ParticipantEvent::Quarantined { .. });
+                if (!active_closed || allow_after_close) && active.is_some_and(matches_target_run) {
+                    fold.apply(entry);
+                } else if !saw_run_record && active.is_none() {
+                    pre_run_implicit_indices.push(index);
+                }
+            }
+        }
+    }
+
+    if (active.is_none() && segment_has_implicit && !segment_identified)
+        || (active_closed && segment_has_start_orphan && !segment_identified)
+    {
+        has_legacy = true;
+    }
+
+    if target_context.is_some() && !saw_run_record {
+        // Re-fold in chronological order when no ParticipantRunRecorded exists (legacy journal).
+        if !pre_run_implicit_indices.is_empty() {
+            let mut merged = EvidenceFold::default();
+            let mut pre_iter = pre_run_implicit_indices.iter().copied().peekable();
+            for (index, entry) in entries.iter().enumerate() {
+                let is_pre = pre_iter.peek().copied() == Some(index);
+                if is_pre {
+                    pre_iter.next();
+                    merged.apply(entry);
+                    if !saw_terminal_record && is_forward_execution_marker(&entry.event) {
+                        target_forward_execution_recorded = true;
+                    }
+                    continue;
+                }
+                let explicit = match &entry.event {
+                    ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
+                    | ParticipantEvent::AcceptedStepRecorded { context, .. }
+                    | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
+                    | ParticipantEvent::CompensationRequestRecorded { context, .. }
+                    | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
+                    | ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                        context, ..
+                    }
+                    | ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                        context, ..
+                    } => same_target_ctx(context),
+                    ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
+                        same_target_ctx(&outcome.context)
+                    }
+                    ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type,
+                        saga_started_at_millis,
+                        ..
+                    } => matches_target_run((saga_type.as_ref(), *saga_started_at_millis)),
+                    ParticipantEvent::CompensationCompleted { .. } => {
+                        compacted_failed_tombstone_owner(entries, index)
+                            .is_some_and(matches_target_run)
+                    }
+                    _ => false,
+                };
+                if explicit {
+                    merged.apply(entry);
+                }
+            }
+            fold = merged;
+        }
+    }
+
+    JournalAnalysis {
+        has_legacy,
+        runs,
+        evidence: fold.evidence,
+        completed_dependencies,
+        target_forward_execution_recorded,
+        target_has_run_record,
+        latest_target_comp_request_head,
+    }
+}
+
+pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
+    analyze_entries(entries, None).has_legacy
 }
 
 impl<T> SagaStateExt for T where T: HasSagaParticipantSupport {}
 
 #[cfg(test)]
 mod tests {
-    use crate::support::scope_key;
     use crate::{
         DeterministicContextBuilder, HasSagaParticipantSupport, InMemoryParticipantStore,
         ParticipantAdmission, ParticipantEvent, ParticipantStore, ParticipantTerminalKind, SagaId,
         SagaParticipantSupport,
     };
 
-    use super::{
-        SagaStateExt, forward_execution_recorded_from_entries,
-        inspect_participant_event_from_entries,
-    };
+    use super::{SagaStateExt, analyze_entries};
 
     struct DummyParticipant {
         saga: SagaParticipantSupport<InMemoryParticipantStore>,
@@ -1348,53 +1251,37 @@ mod tests {
     fn prune_removes_all_volatile_metadata_and_preserves_other_sagas() {
         let mut actor = DummyParticipant::new();
         let wf = "wf_a";
-        let k1 = scope_key(wf, SagaId::new(1));
-        let k2 = scope_key(wf, SagaId::new(2));
-        for id in [SagaId::new(1), SagaId::new(2)] {
-            let key = scope_key(wf, id);
+        let s1 = SagaId::new(1);
+        let s2 = SagaId::new(2);
+        for id in [s1, s2] {
             actor.record_saga_run_start_for_type(wf, id, 100);
             actor.latch_terminal_for_type(wf, id, false);
-            actor
-                .saga
-                .resolved_workflow_steps
-                .entry(key.clone())
-                .or_default()
+            let run = actor.saga.ensure_run_state(wf, id);
+            run.resolved_steps
                 .insert(crate::StepExecutionId::new("one"));
-            actor
-                .saga
-                .resolved_workflow_steps
-                .entry(key.clone())
-                .or_default()
+            run.resolved_steps
                 .insert(crate::StepExecutionId::new("two"));
-            actor.saga.dependency_fired.insert(key.clone());
-            actor
-                .saga
-                .dependency_completions
-                .entry(key)
-                .or_default()
-                .insert("upstream".into());
+            run.dependency_fired = true;
+            run.dependency_completions.insert("upstream".into());
         }
         assert_eq!(actor.saga.resolved_workflow_step_count(), 4);
-        actor.prune_saga_strict(SagaId::new(1)).unwrap();
+        actor.prune_saga_for_type_strict(wf, s1).unwrap();
         assert_eq!(actor.saga.resolved_workflow_step_count(), 2);
-        assert!(!actor.saga.resolved_workflow_steps.contains_key(&k1));
-        assert!(!actor.saga.saga_run_started_at.contains_key(&k1));
-        assert!(!actor.saga.terminal_sagas.contains(&k1));
-        assert_eq!(
-            actor
-                .saga
-                .terminal_saga_order
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec![k2.clone()]
-        );
-        assert!(!actor.saga.dependency_fired.contains(&k1));
-        assert!(!actor.saga.dependency_completions.contains_key(&k1));
-        actor.clear_in_memory_saga_run_tracking(SagaId::new(2));
-        assert!(actor.saga.resolved_workflow_steps.is_empty());
+        assert!(!actor.saga.has_resolved_workflow_step_for_type(
+            wf,
+            s1,
+            &crate::StepExecutionId::new("one")
+        ));
+        assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
+        assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
+        assert_eq!(actor.saga.terminal_saga_order.len(), 1);
+        assert_eq!(actor.saga.terminal_saga_order[0].saga_id(), s2);
+        assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
+        assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
+        actor.clear_in_memory_saga_run_tracking_for_type(wf, s2);
+        assert_eq!(actor.saga.resolved_workflow_step_count(), 0);
         assert!(
-            actor.saga.terminal_sagas.contains(&k2),
+            actor.saga.is_terminal_latched_for_type(wf, s2),
             "ordinary settlement must preserve durable replay latch cache"
         );
     }
@@ -1409,7 +1296,7 @@ mod tests {
             actor.latch_terminal_for_type("wf", SagaId::new(i as u64 + 1), false);
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
-        assert!(actor.terminal_saga_order().len() <= cap);
+        assert!(actor.saga.terminal_saga_order.len() <= cap);
         assert!(!actor.is_terminal_saga_latched_for_type("wf", SagaId::new(1)));
     }
 
@@ -1458,6 +1345,83 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_after_closed_run_does_not_poison_run_one() {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(21)
+            .build();
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: r1.saga_started_at_millis,
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: r1.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 2,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 3,
+                event: ParticipantEvent::Quarantined {
+                    reason: "unrelated later error".into(),
+                    quarantined_at_millis: 3,
+                },
+            },
+        ];
+        let analysis = analyze_entries(&entries, Some(&r1));
+        assert!(!analysis.has_legacy);
+        assert_eq!(
+            analysis.terminal_of(&r1).map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Completed)
+        );
+        assert!(!analysis.evidence.quarantined);
+    }
+
+    #[test]
+    fn saga_completed_escalates_to_quarantined_on_open_work() {
+        let mut actor = DummyParticipant::new();
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(33)
+            .build();
+        assert!(
+            actor
+                .admit_participant_event_strict(&ctx)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .record_event_for_run_strict(
+                &ctx,
+                ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 10,
+                },
+            )
+            .unwrap();
+        let outcome = super::retain_terminal_saga_with_outcome_strict(
+            &mut actor,
+            &ctx,
+            ParticipantTerminalKind::Completed,
+            "premature complete",
+        )
+        .unwrap();
+        assert_eq!(outcome, ParticipantTerminalKind::Quarantined);
+    }
+
+    #[test]
     fn forward_execution_scan_stops_at_next_run() {
         let r1 = DeterministicContextBuilder::default()
             .with_saga_type("wf")
@@ -1493,8 +1457,60 @@ mod tests {
                 },
             },
         ];
-        assert!(!forward_execution_recorded_from_entries(&entries, &r1));
-        assert!(forward_execution_recorded_from_entries(&entries, &r2));
+        assert!(!analyze_entries(&entries, Some(&r1)).target_forward_execution_recorded);
+        assert!(analyze_entries(&entries, Some(&r2)).target_forward_execution_recorded);
+    }
+
+    #[test]
+    fn dependency_completed_identifies_segment_and_evidence_clears_flags() {
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(15)
+            .build();
+        let outcome = crate::ParticipantForwardOutcome {
+            context: ctx.clone(),
+            output: vec![1],
+            saga_input: vec![2],
+            compensation_data: vec![3],
+            effect: None,
+            receipt: None,
+            recorded_at_millis: 5,
+        };
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                    context: ctx.clone(),
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: 2,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 3,
+                event: ParticipantEvent::CompensationCompleted {
+                    completed_at_millis: 3,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 4,
+                recorded_at_millis: 4,
+                event: ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome },
+            },
+        ];
+        let analysis = analyze_entries(&entries, Some(&ctx));
+        assert!(!analysis.has_legacy);
+        assert!(!analysis.evidence.undo_completed);
+        assert!(analysis.evidence.needs_reconciliation);
     }
 
     #[test]
@@ -1516,7 +1532,11 @@ mod tests {
                 recorded_at_millis: 1,
             },
         }];
-        assert!(inspect_participant_event_from_entries(&entries, &wf_b).is_admitted());
+        assert!(
+            analyze_entries(&entries, Some(&wf_b))
+                .inspect_admission(&wf_b)
+                .is_admitted()
+        );
     }
 
     #[test]

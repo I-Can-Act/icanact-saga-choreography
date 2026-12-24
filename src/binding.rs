@@ -2,11 +2,24 @@ use icanact_core::local::FirehoseSubscription;
 use std::sync::{Arc, Mutex};
 
 use crate::bus::SagaBusSetupError;
-use crate::traits::{AsyncSagaWorkflowParticipant, HasAsyncSagaWorkflowParticipants};
+use crate::traits::HasAsyncSagaWorkflowParticipants;
 use crate::{
-    AllowsSagaTellIngress, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
-    SagaChoreographyBus, SagaChoreographyEvent, SagaWorkflowParticipant,
+    AllowsSagaTellIngress, DependencySpec, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
+    SagaChoreographyBus, SagaChoreographyEvent,
 };
+
+/// Channel registration mode for saga participant bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelMode {
+    Eager,
+    Lazy,
+}
+
+impl ChannelMode {
+    fn is_lazy(self) -> bool {
+        matches!(self, Self::Lazy)
+    }
+}
 
 /// Typed error returned when binding or spawning saga participant routes fails.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -22,12 +35,6 @@ pub enum SagaBindError {
     },
     #[error("{0}")]
     BusSetup(#[from] SagaBusSetupError),
-}
-
-impl SagaBindError {
-    pub fn contains(&self, pat: &str) -> bool {
-        self.to_string().contains(pat)
-    }
 }
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -210,32 +217,6 @@ fn checked_unique_saga_types<A>(
     Ok(saga_types)
 }
 
-fn dedupe_saga_types(
-    saga_type_lists: impl IntoIterator<Item = &'static [&'static str]>,
-) -> Vec<&'static str> {
-    let mut saga_types = Vec::new();
-    for list in saga_type_lists {
-        for saga_type in list {
-            if !saga_types.contains(saga_type) {
-                saga_types.push(*saga_type);
-            }
-        }
-    }
-    saga_types
-}
-
-pub fn workflow_saga_types<A>(
-    workflows: &[&'static dyn SagaWorkflowParticipant<A>],
-) -> Vec<&'static str> {
-    dedupe_saga_types(workflows.iter().map(|w| w.saga_types()))
-}
-
-pub fn async_workflow_saga_types<A>(
-    workflows: &[&'static dyn AsyncSagaWorkflowParticipant<A>],
-) -> Vec<&'static str> {
-    dedupe_saga_types(workflows.iter().map(|w| w.saga_types()))
-}
-
 pub fn checked_workflow_saga_types<A>() -> Result<Vec<&'static str>, SagaBindError>
 where
     A: HasSagaWorkflowParticipants,
@@ -291,40 +272,66 @@ where
     })
 }
 
+struct WorkflowRoute {
+    saga_type: &'static str,
+    step_name: &'static str,
+    participant_id: &'static str,
+    depends_on: DependencySpec,
+}
+
 fn subscribe_workflow_routes<F>(
     bus: &SagaChoreographyBus,
-    routes: impl IntoIterator<Item = (&'static str, &'static str)>,
+    routes: impl IntoIterator<Item = WorkflowRoute>,
     forward: F,
 ) -> Result<Vec<FirehoseSubscription>, SagaBindError>
 where
     F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
 {
     let forward = Arc::new(forward);
-    subscribe_with_rollback(bus, routes, |(saga_type, step_name)| {
+    subscribe_with_rollback(bus, routes, |route| {
         let forward = Arc::clone(&forward);
-        bus.subscribe_workflow_step_fn(saga_type, step_name, move |event| forward(event))
+        bus.subscribe_workflow_step_with_contract_fn(
+            route.saga_type,
+            route.step_name,
+            Some(route.participant_id),
+            Some(route.depends_on),
+            move |event| forward(event),
+        )
     })
 }
 
-fn sync_workflow_routes<A: HasSagaWorkflowParticipants>()
--> impl Iterator<Item = (&'static str, &'static str)> {
+fn sync_workflow_routes<A: HasSagaWorkflowParticipants>() -> impl Iterator<Item = WorkflowRoute> {
     A::saga_workflows().iter().flat_map(|workflow| {
         let step_name = workflow.step_name();
+        let participant_id = workflow.participant_id();
+        let depends_on = workflow.depends_on();
         workflow
             .saga_types()
             .iter()
-            .map(move |saga_type| (*saga_type, step_name))
+            .map(move |saga_type| WorkflowRoute {
+                saga_type,
+                step_name,
+                participant_id,
+                depends_on,
+            })
     })
 }
 
 fn async_workflow_routes<A: HasAsyncSagaWorkflowParticipants>()
--> impl Iterator<Item = (&'static str, &'static str)> {
+-> impl Iterator<Item = WorkflowRoute> {
     A::async_saga_workflows().iter().flat_map(|workflow| {
         let step_name = workflow.step_name();
+        let participant_id = workflow.participant_id();
+        let depends_on = workflow.depends_on();
         workflow
             .saga_types()
             .iter()
-            .map(move |saga_type| (*saga_type, step_name))
+            .map(move |saga_type| WorkflowRoute {
+                saga_type,
+                step_name,
+                participant_id,
+                depends_on,
+            })
     })
 }
 
@@ -334,7 +341,7 @@ fn bind_sync_participant_channel_with_mode<A, C>(
     saga_types: &[&'static str],
     channel_name: &str,
     capacity: usize,
-    lazy: bool,
+    mode: ChannelMode,
 ) -> Result<Vec<FirehoseSubscription>, SagaBindError>
 where
     A: icanact_core::local_sync::SyncActor + Send + 'static,
@@ -344,7 +351,8 @@ where
     C: Send + 'static,
 {
     validate_saga_types(saga_types)?;
-    let forward = sync_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, lazy)?;
+    let forward =
+        sync_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, mode.is_lazy())?;
     subscribe_saga_types(bus, saga_types, forward)
 }
 
@@ -353,7 +361,7 @@ fn bind_sync_workflow_participant_channel_with_mode<A, C>(
     actor_ref: &icanact_core::local_sync::SyncActorRef<A>,
     channel_name: &str,
     capacity: usize,
-    lazy: bool,
+    mode: ChannelMode,
 ) -> Result<Vec<FirehoseSubscription>, SagaBindError>
 where
     A: icanact_core::local_sync::SyncActor + HasSagaWorkflowParticipants + Send + 'static,
@@ -363,7 +371,8 @@ where
     C: Send + 'static,
 {
     checked_workflow_saga_types::<A>()?;
-    let forward = sync_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, lazy)?;
+    let forward =
+        sync_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, mode.is_lazy())?;
     subscribe_workflow_routes(bus, sync_workflow_routes::<A>(), forward)
 }
 
@@ -373,7 +382,7 @@ fn bind_async_participant_channel_with_mode<A, C>(
     saga_types: &[&'static str],
     channel_name: &str,
     capacity: usize,
-    lazy: bool,
+    mode: ChannelMode,
 ) -> Result<Vec<FirehoseSubscription>, SagaBindError>
 where
     A: icanact_core::local_async::AsyncActor + Send + 'static,
@@ -382,7 +391,8 @@ where
     C: Send + 'static,
 {
     validate_saga_types(saga_types)?;
-    let forward = async_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, lazy)?;
+    let forward =
+        async_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, mode.is_lazy())?;
     subscribe_saga_types(bus, saga_types, forward)
 }
 
@@ -391,7 +401,7 @@ fn bind_async_workflow_participant_channel_with_mode<A, C>(
     actor_ref: &icanact_core::local_async::AsyncActorRef<A>,
     channel_name: &str,
     capacity: usize,
-    lazy: bool,
+    mode: ChannelMode,
 ) -> Result<Vec<FirehoseSubscription>, SagaBindError>
 where
     A: icanact_core::local_async::AsyncActor + HasAsyncSagaWorkflowParticipants + Send + 'static,
@@ -400,7 +410,8 @@ where
     C: Send + 'static,
 {
     checked_async_workflow_saga_types::<A>()?;
-    let forward = async_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, lazy)?;
+    let forward =
+        async_channel_forwarder::<A, C>(actor_ref, channel_name, capacity, mode.is_lazy())?;
     subscribe_workflow_routes(bus, async_workflow_routes::<A>(), forward)
 }
 
@@ -424,7 +435,7 @@ where
         saga_types,
         channel_name,
         capacity,
-        true,
+        ChannelMode::Lazy,
     )
 }
 
@@ -448,7 +459,7 @@ where
         saga_types,
         channel_name,
         capacity,
-        false,
+        ChannelMode::Eager,
     )
 }
 
@@ -470,7 +481,7 @@ where
         actor_ref,
         channel_name,
         capacity,
-        false,
+        ChannelMode::Eager,
     )
 }
 
@@ -492,7 +503,7 @@ where
         actor_ref,
         channel_name,
         capacity,
-        true,
+        ChannelMode::Lazy,
     )
 }
 
@@ -551,7 +562,7 @@ where
         saga_types,
         channel_name,
         capacity,
-        true,
+        ChannelMode::Lazy,
     )
 }
 
@@ -574,7 +585,7 @@ where
         saga_types,
         channel_name,
         capacity,
-        false,
+        ChannelMode::Eager,
     )
 }
 
@@ -595,7 +606,7 @@ where
         actor_ref,
         channel_name,
         capacity,
-        false,
+        ChannelMode::Eager,
     )
 }
 
@@ -616,7 +627,7 @@ where
         actor_ref,
         channel_name,
         capacity,
-        true,
+        ChannelMode::Lazy,
     )
 }
 
@@ -656,11 +667,99 @@ where
     )
 }
 
-pub fn spawn_and_bind_sync_workflow_channel_strict<A, C>(
+/// Spawns a sync participant actor with `bus` attached and binds its channel route.
+pub fn spawn_and_bind_sync_participant_channel<A, C>(
+    bus: &SagaChoreographyBus,
+    mut actor: A,
+    saga_types: &[&'static str],
+    channel_name: &str,
+    capacity: usize,
+    mode: ChannelMode,
+) -> Result<
+    (
+        icanact_core::local_sync::SyncActorRef<A>,
+        icanact_core::local_sync::ActorHandle,
+        Vec<FirehoseSubscription>,
+    ),
+    SagaBindError,
+>
+where
+    A: icanact_core::local_sync::SyncActor + HasSagaParticipantSupport + Send + 'static,
+    <A as icanact_core::local_sync::SyncActor>::Channel:
+        From<SagaParticipantChannel<C>> + Send + 'static,
+    A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+    C: Send + 'static,
+{
+    validate_saga_types(saga_types)?;
+    actor.saga_support_mut().attach_bus(bus.clone());
+    let (actor_ref, handle) = icanact_core::local_sync::spawn(actor);
+    match bind_sync_participant_channel_with_mode::<A, C>(
+        bus,
+        &actor_ref,
+        saga_types,
+        channel_name,
+        capacity,
+        mode,
+    ) {
+        Ok(subs) => Ok((actor_ref, handle, subs)),
+        Err(err) => {
+            handle.shutdown();
+            Err(err)
+        }
+    }
+}
+
+/// Spawns an async participant actor with `bus` attached and binds its channel route.
+pub async fn spawn_and_bind_async_participant_channel<A, C>(
+    bus: &SagaChoreographyBus,
+    mut actor: A,
+    saga_types: &[&'static str],
+    channel_name: &str,
+    capacity: usize,
+    mode: ChannelMode,
+) -> Result<
+    (
+        icanact_core::local_async::AsyncActorRef<A>,
+        icanact_core::local_async::ActorHandle,
+        Vec<FirehoseSubscription>,
+    ),
+    SagaBindError,
+>
+where
+    A: icanact_core::local_async::AsyncActor + HasSagaParticipantSupport + Send + 'static,
+    <A as icanact_core::local_async::AsyncActor>::Channel:
+        From<SagaParticipantChannel<C>> + Send + 'static,
+    C: Send + 'static,
+{
+    validate_saga_types(saga_types)?;
+    actor.saga_support_mut().attach_bus(bus.clone());
+    let (actor_ref, handle) =
+        icanact_core::local_async::spawn_with_opts(actor, Default::default()).await;
+    match bind_async_participant_channel_with_mode::<A, C>(
+        bus,
+        &actor_ref,
+        saga_types,
+        channel_name,
+        capacity,
+        mode,
+    ) {
+        Ok(subs) => Ok((actor_ref, handle, subs)),
+        Err(err) => {
+            handle.shutdown().await;
+            Err(err)
+        }
+    }
+}
+
+/// Spawns a sync workflow actor with `bus` attached, custom spawn options, and
+/// validated workflow-step channel bindings.
+pub fn spawn_and_bind_sync_workflow_channel_with_opts<A, C>(
     bus: &SagaChoreographyBus,
     mut actor: A,
     channel_name: &str,
     capacity: usize,
+    mode: ChannelMode,
+    spawn_opts: icanact_core::local_sync::SpawnOpts,
 ) -> Result<
     (
         icanact_core::local_sync::SyncActorRef<A>,
@@ -682,12 +781,13 @@ where
 {
     checked_workflow_saga_types::<A>()?;
     actor.saga_support_mut().attach_bus(bus.clone());
-    let (actor_ref, handle) = icanact_core::local_sync::spawn(actor);
-    match bind_sync_workflow_participant_channel_strict::<A, C>(
+    let (actor_ref, handle) = icanact_core::local_sync::spawn_with_opts(actor, spawn_opts);
+    match bind_sync_workflow_participant_channel_with_mode::<A, C>(
         bus,
         &actor_ref,
         channel_name,
         capacity,
+        mode,
     ) {
         Ok(subs) => Ok((actor_ref, handle, subs)),
         Err(err) => {
@@ -697,11 +797,15 @@ where
     }
 }
 
-pub async fn spawn_and_bind_async_workflow_channel_strict<A, C>(
+/// Spawns an async workflow actor with `bus` attached, custom spawn options, and
+/// validated workflow-step channel bindings.
+pub async fn spawn_and_bind_async_workflow_channel_with_opts<A, C>(
     bus: &SagaChoreographyBus,
     mut actor: A,
     channel_name: &str,
     capacity: usize,
+    mode: ChannelMode,
+    spawn_opts: icanact_core::local_async::SpawnOpts,
 ) -> Result<
     (
         icanact_core::local_async::AsyncActorRef<A>,
@@ -722,13 +826,13 @@ where
 {
     checked_async_workflow_saga_types::<A>()?;
     actor.saga_support_mut().attach_bus(bus.clone());
-    let (actor_ref, handle) =
-        icanact_core::local_async::spawn_with_opts(actor, Default::default()).await;
-    match bind_async_workflow_participant_channel_strict::<A, C>(
+    let (actor_ref, handle) = icanact_core::local_async::spawn_with_opts(actor, spawn_opts).await;
+    match bind_async_workflow_participant_channel_with_mode::<A, C>(
         bus,
         &actor_ref,
         channel_name,
         capacity,
+        mode,
     ) {
         Ok(subs) => Ok((actor_ref, handle, subs)),
         Err(err) => {
@@ -736,6 +840,74 @@ where
             Err(err)
         }
     }
+}
+
+pub fn spawn_and_bind_sync_workflow_channel_strict<A, C>(
+    bus: &SagaChoreographyBus,
+    actor: A,
+    channel_name: &str,
+    capacity: usize,
+) -> Result<
+    (
+        icanact_core::local_sync::SyncActorRef<A>,
+        icanact_core::local_sync::ActorHandle,
+        Vec<FirehoseSubscription>,
+    ),
+    SagaBindError,
+>
+where
+    A: icanact_core::local_sync::SyncActor
+        + HasSagaParticipantSupport
+        + HasSagaWorkflowParticipants
+        + Send
+        + 'static,
+    <A as icanact_core::local_sync::SyncActor>::Channel:
+        From<SagaParticipantChannel<C>> + Send + 'static,
+    A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+    C: Send + 'static,
+{
+    spawn_and_bind_sync_workflow_channel_with_opts::<A, C>(
+        bus,
+        actor,
+        channel_name,
+        capacity,
+        ChannelMode::Eager,
+        Default::default(),
+    )
+}
+
+pub async fn spawn_and_bind_async_workflow_channel_strict<A, C>(
+    bus: &SagaChoreographyBus,
+    actor: A,
+    channel_name: &str,
+    capacity: usize,
+) -> Result<
+    (
+        icanact_core::local_async::AsyncActorRef<A>,
+        icanact_core::local_async::ActorHandle,
+        Vec<FirehoseSubscription>,
+    ),
+    SagaBindError,
+>
+where
+    A: icanact_core::local_async::AsyncActor
+        + HasSagaParticipantSupport
+        + HasAsyncSagaWorkflowParticipants
+        + Send
+        + 'static,
+    <A as icanact_core::local_async::AsyncActor>::Channel:
+        From<SagaParticipantChannel<C>> + Send + 'static,
+    C: Send + 'static,
+{
+    spawn_and_bind_async_workflow_channel_with_opts::<A, C>(
+        bus,
+        actor,
+        channel_name,
+        capacity,
+        ChannelMode::Eager,
+        Default::default(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -965,14 +1137,14 @@ mod tests {
         )
         .expect("non-strict workflow binding should succeed");
 
-        let saga_id = SagaId::new(7001);
-        let _ = bus.publish(SagaChoreographyEvent::SagaStarted {
-            context: context("gate_step", saga_id.get()),
+        let start_ctx = context("gate_step", 7001);
+        let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaStarted {
+            context: start_ctx.clone(),
             payload: Vec::new(),
         });
 
         assert!(
-            bus.take_terminal_outcome(saga_id).is_none(),
+            bus.take_terminal_outcome_for_run(&start_ctx).is_none(),
             "workflow bindings now supply live step routes"
         );
 
@@ -996,14 +1168,14 @@ mod tests {
         )
         .expect("strict workflow binding should succeed");
 
-        let saga_id = SagaId::new(7002);
-        let _ = bus.publish(SagaChoreographyEvent::SagaStarted {
-            context: context("gate_step", saga_id.get()),
+        let start_ctx = context("gate_step", 7002);
+        let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaStarted {
+            context: start_ctx.clone(),
             payload: Vec::new(),
         });
 
         assert!(
-            bus.take_terminal_outcome(saga_id).is_none(),
+            bus.take_terminal_outcome_for_run(&start_ctx).is_none(),
             "strict binding should avoid immediate unbound-step failure"
         );
 
@@ -1080,7 +1252,8 @@ mod tests {
         )
         .expect_err("duplicate workflow saga type must be rejected");
         assert!(
-            err.contains("duplicate workflow registration for saga_type"),
+            err.to_string()
+                .contains("duplicate workflow registration for saga_type"),
             "unexpected error: {err}"
         );
         handle.shutdown();
@@ -1128,10 +1301,10 @@ mod tests {
                 std::thread::yield_now();
             }
             handle.shutdown();
-            let id = SagaId::new(7101 + variant * 2);
+            let fail_ctx = context("gate_step", 7101 + variant * 2);
             let err = bus
                 .publish_strict(SagaChoreographyEvent::SagaStarted {
-                    context: context("gate_step", id.get()),
+                    context: fail_ctx.clone(),
                     payload: vec![],
                 })
                 .expect_err("stopped participant must return false");
@@ -1148,7 +1321,7 @@ mod tests {
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
-                if let Some(outcome) = bus.take_terminal_outcome(id) {
+                if let Some(outcome) = bus.take_terminal_outcome_for_run(&fail_ctx) {
                     assert!(matches!(
                         outcome,
                         crate::SagaTerminalOutcome::Quarantined { .. }
@@ -1236,7 +1409,7 @@ mod tests {
             let event = SagaChoreographyEvent::SagaCompleted {
                 context: context("gate_step", 7200 + variant),
             };
-            assert_eq!(bus.publish(event.clone()).delivered, 1);
+            assert_eq!(bus.publish_best_effort(event.clone()).delivered, 1);
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while received.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                     tokio::task::yield_now().await;
@@ -1246,7 +1419,7 @@ mod tests {
             .expect("actor received event");
             handle.shutdown().await;
             assert_eq!(
-                bus.publish(event).delivered,
+                bus.publish_best_effort(event).delivered,
                 0,
                 "stopped actor; variant={variant}"
             );
@@ -1352,7 +1525,7 @@ mod tests {
             super::SagaBindError::BusSetup(crate::bus::SagaBusSetupError::InvalidTopic(_))
         ));
         assert_eq!(
-            bus.publish(SagaChoreographyEvent::SagaCompleted {
+            bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
                 context: context("gate_step", 7400),
             })
             .attempted,
@@ -1471,7 +1644,7 @@ mod tests {
         let event = SagaChoreographyEvent::SagaCompleted {
             context: context("gate_step", 7401),
         };
-        assert_eq!(bus.publish(event).delivered, 1);
+        assert_eq!(bus.publish_best_effort(event).delivered, 1);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while received.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -1573,7 +1746,7 @@ mod tests {
         .expect("spawn_and_bind_sync_workflow_channel_strict should succeed");
         assert_eq!(subs.len(), 1);
         assert_eq!(
-            bus.publish(SagaChoreographyEvent::SagaCompleted {
+            bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
                 context: context("gate_step", 7402),
             })
             .delivered,
@@ -1591,5 +1764,213 @@ mod tests {
             bus.unsubscribe(sub);
         }
         handle.shutdown();
+    }
+
+    #[test]
+    fn workflow_binding_rejects_depends_on_mismatch_in_both_orders() {
+        use crate::DependencySpec;
+
+        struct MismatchedActor;
+        struct MismatchedWorkflow;
+        static MISMATCHED_WF: MismatchedWorkflow = MismatchedWorkflow;
+        static MISMATCHED_WFS: [&'static dyn SagaWorkflowParticipant<MismatchedActor>; 1] =
+            [&MISMATCHED_WF];
+
+        impl SyncActor for MismatchedActor {
+            type Contract = local_sync::contract::TellAsk;
+            type Tell = TestTell;
+            type Ask = ();
+            type Reply = ();
+            type Channel = SagaParticipantChannel<()>;
+            type PubSub = ();
+            type Broadcast = ();
+            fn handle_tell(&mut self, _msg: Self::Tell) {}
+            fn handle_ask(&mut self, _msg: Self::Ask) -> Self::Reply {}
+            fn handle_channel(&mut self, _channel_id: local_sync::ChannelId, _msg: Self::Channel) {}
+        }
+
+        impl SagaWorkflowParticipant<MismatchedActor> for MismatchedWorkflow {
+            fn step_name(&self) -> &'static str {
+                "gate_step"
+            }
+            fn saga_types(&self) -> &[&'static str] {
+                &["binding_test"]
+            }
+            fn depends_on(&self) -> DependencySpec {
+                DependencySpec::After("nonexistent_upstream")
+            }
+            fn execute_step(
+                &self,
+                _actor: &mut MismatchedActor,
+                _context: &SagaContext,
+                _input: &[u8],
+            ) -> Result<StepOutput, StepError> {
+                Ok(StepOutput::Completed {
+                    output: Vec::new(),
+                    compensation_data: Vec::new(),
+                })
+            }
+            fn compensate_step(
+                &self,
+                _actor: &mut MismatchedActor,
+                _context: &SagaContext,
+                _compensation_data: &[u8],
+            ) -> Result<crate::CompensationOutput, CompensationError> {
+                Ok(crate::CompensationOutput::Completed)
+            }
+        }
+
+        impl HasSagaWorkflowParticipants for MismatchedActor {
+            fn saga_workflows() -> &'static [&'static dyn SagaWorkflowParticipant<Self>] {
+                &MISMATCHED_WFS
+            }
+        }
+
+        // Order 1: contract registered before binding.
+        let bus = SagaChoreographyBus::new();
+        bus.register_workflow_contract_provider::<BindingWorkflowContract>()
+            .unwrap();
+        let (actor_ref, handle) = local_sync::spawn(MismatchedActor);
+        let err = bind_sync_workflow_participant_channel_strict::<MismatchedActor, ()>(
+            &bus, &actor_ref, "saga", 4,
+        )
+        .expect_err("contract-first bind must reject depends_on mismatch");
+        assert!(matches!(
+            err,
+            super::SagaBindError::BusSetup(
+                crate::bus::SagaBusSetupError::StepDependencyMismatch { .. }
+            )
+        ));
+        handle.shutdown();
+
+        // Order 2: binding registered before contract.
+        let bus = SagaChoreographyBus::new();
+        let (actor_ref, handle) = local_sync::spawn(MismatchedActor);
+        let subs = bind_sync_workflow_participant_channel_strict::<MismatchedActor, ()>(
+            &bus, &actor_ref, "saga", 4,
+        )
+        .expect("bind before contract registers dependency spec");
+        let err = bus
+            .register_workflow_contract_provider::<BindingWorkflowContract>()
+            .expect_err("bind-first contract registration must reject depends_on mismatch");
+        assert!(matches!(
+            err,
+            crate::bus::SagaBusSetupError::StepDependencyMismatch { .. }
+        ));
+        for sub in subs {
+            bus.unsubscribe(sub);
+        }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn spawn_and_bind_sync_participant_channel_attaches_bus() {
+        use crate::{HasSagaParticipantSupport, InMemoryParticipantStore, SagaParticipantSupport};
+
+        struct ParticipantActor {
+            saga: SagaParticipantSupport<InMemoryParticipantStore>,
+        }
+        impl HasSagaParticipantSupport for ParticipantActor {
+            type Store = InMemoryParticipantStore;
+            fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+                &self.saga
+            }
+            fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+                &mut self.saga
+            }
+        }
+        impl SyncActor for ParticipantActor {
+            type Contract = local_sync::contract::TellAsk;
+            type Tell = TestTell;
+            type Ask = bool;
+            type Reply = bool;
+            type Channel = SagaParticipantChannel<()>;
+            type PubSub = ();
+            type Broadcast = ();
+            fn handle_tell(&mut self, _msg: Self::Tell) {}
+            fn handle_ask(&mut self, _msg: Self::Ask) -> Self::Reply {
+                self.saga.bus().is_some()
+            }
+            fn handle_channel(&mut self, _channel_id: local_sync::ChannelId, _msg: Self::Channel) {}
+        }
+
+        let bus = SagaChoreographyBus::new();
+        let actor = ParticipantActor {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        };
+        let (actor_ref, handle, subs) =
+            super::spawn_and_bind_sync_participant_channel::<ParticipantActor, ()>(
+                &bus,
+                actor,
+                &["binding_test"],
+                "saga",
+                4,
+                super::ChannelMode::Eager,
+            )
+            .expect("spawn_and_bind_sync_participant_channel should succeed");
+        assert!(actor_ref.ask(true).expect("bus should be attached"));
+        assert_eq!(subs.len(), 1);
+        for sub in subs {
+            bus.unsubscribe(sub);
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn spawn_and_bind_async_participant_channel_attaches_bus() {
+        use crate::{HasSagaParticipantSupport, InMemoryParticipantStore, SagaParticipantSupport};
+        use icanact_core::local_async::{self, AsyncActor, AsyncContext};
+
+        struct AsyncParticipantActor {
+            saga: SagaParticipantSupport<InMemoryParticipantStore>,
+        }
+        impl HasSagaParticipantSupport for AsyncParticipantActor {
+            type Store = InMemoryParticipantStore;
+            fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+                &self.saga
+            }
+            fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+                &mut self.saga
+            }
+        }
+        impl AsyncActor for AsyncParticipantActor {
+            type Contract = local_async::contract::TellAsk;
+            type Tell = TestTell;
+            type Ask = bool;
+            type Reply = bool;
+            type Channel = SagaParticipantChannel<()>;
+            type PubSub = ();
+            type Broadcast = ();
+            fn supports_channels() -> bool {
+                true
+            }
+            async fn handle_tell(&mut self, _: TestTell, _: &mut AsyncContext) {}
+            async fn handle_ask(&mut self, _: bool) -> bool {
+                self.saga.bus().is_some()
+            }
+            async fn handle_channel(&mut self, _: local_async::ChannelId, _: Self::Channel) {}
+        }
+
+        let bus = SagaChoreographyBus::new();
+        let actor = AsyncParticipantActor {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        };
+        let (actor_ref, handle, subs) =
+            super::spawn_and_bind_async_participant_channel::<AsyncParticipantActor, ()>(
+                &bus,
+                actor,
+                &["binding_test"],
+                "saga",
+                4,
+                super::ChannelMode::Eager,
+            )
+            .await
+            .expect("spawn_and_bind_async_participant_channel should succeed");
+        assert!(actor_ref.ask(true).await.expect("bus should be attached"));
+        assert_eq!(subs.len(), 1);
+        for sub in subs {
+            bus.unsubscribe(sub);
+        }
+        handle.shutdown().await;
     }
 }

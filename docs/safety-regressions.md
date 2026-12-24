@@ -369,7 +369,7 @@ this ledger is not completed verification, review or production certification.
 See [operations.md](operations.md) for startup, capacity, archives, destructive admin
 primitives and external idempotency. This change does not establish Linux/Windows runtime,
 production load, real external-service or current dependency-advisory certification;
-README examples are not rustdoc-tested.
+`README.md` examples are compiled as `ReadmeDoctests` under `--features lmdb`.
 
 ## Adversarial QA & 0.2.0 Remediation Coverage
 
@@ -411,3 +411,75 @@ in `tests/qa_adversarial_remediation.rs` alongside the unit suites in `src/bus.r
   `HasAsyncSagaWorkflowParticipants`, `bind_async_workflow_participant_*_strict`,
   `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
   `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.
+
+## Adversarial QA v2 remediation coverage
+
+The follow-up QA v2 pass addresses `PB-01`..`PB-09`, `PERF-01`..`PERF-02`,
+`SIMP-01`..`SIMP-03`, and `API-01`..`API-02`. Dedicated cross-subsystem regressions are
+tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit suites in
+`src/lmdb_owner.rs`, `src/journal.rs`, `src/resolver_journal.rs`, `src/resolver/tests.rs`,
+`src/bus/tests.rs`, `src/binding.rs`, `src/durability/tests.rs`, `src/support.rs`,
+`src/context.rs`, and `src/workflow_contract.rs`:
+
+- **PB-01 (LMDB v4 open safety & split-brain protection):** `LmdbOpenOptions` with OS
+  page-size map validation, `max_readers >= 8`, `env.clear_stale_readers()` on open,
+  and `"r:"` vs `"rt:"` split-brain refusal (`src/lmdb_owner.rs`,
+  `src/resolver_journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-02 (dedupe key bounds & compaction safety):** hex encoding for short markers and
+  disjoint `"h:"` + SHA-256 base64url hashing up to `MAX_DEDUPE_KEY_BYTES` (4 KiB),
+  atomic map-full rollback, and sequence-exhaustion checks (`src/lmdb_owner.rs`,
+  `src/journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-03 (bus concurrency, ingress ordering & fail-closed unattached ingress):** per-run
+  ticketed ingress order, `SagaBusConfig`, watchdog/detach hygiene, and fail-closed
+  4-argument managed ingress when no bus is attached (`src/bus/tests.rs`,
+  `src/durability/tests.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-04 (irreversible declared effects):** `StepCompleted.has_declared_effect: bool`,
+  resolver tracking of irreversible declared effects, undoing compensable peers first,
+  and emitting `SagaQuarantined` instead of `SagaFailed` (`src/resolver/tests.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-05 (atomic startup recovery & accepted-step/compensation lifecycle):** single-pass
+  `recover_participant_startup_for_saga_type` / `recover_participants_startup` /
+  `recover_and_publish_participant_startup` writing expired rejections before hydration,
+  plus `poll_accepted_compensation_timeouts` (`src/durability/tests.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-06 (DAG soundness, `workflow_satisfiable` & `depends_on` verification):** start
+  gating via `workflow_satisfiable`, bidirectional participant `depends_on()` verification
+  against `SagaWorkflowContract`, and recovery separation (`src/resolver/tests.rs`,
+  `src/workflow_contract.rs`, `src/binding.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-07 (waiter isolation & non-poisoning admission):** run-scoped waiters only (ID-only
+  waiter APIs removed), non-poisoning duplicate-start refusal, and typed error matching
+  (`src/bus/tests.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-08 (async workflow safety & compensation completion):**
+  `complete_accepted_async_workflow_compensation[_and_publish]`, `*_and_publish` variants,
+  cancellation reconciliation, and `AsyncSagaWorkflowParticipant::dispatch_effect`
+  (`src/durability/tests.rs`, `src/support.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **PB-09 (`SagaContext` encapsulation & `#[non_exhaustive]` events):** `pub(crate)`
+  fields behind getters + `new_root`/`from_parts`/`with_*`, `#[non_exhaustive]` on
+  `SagaChoreographyEvent` / `StepAccepted` / `CompensationAccepted`, and removal of
+  `global_saga_choreography_bus` (`src/context.rs`, `src/bus/tests.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).
+- **PERF-01 (O(active) resolver polling & bounded LMDB maintenance):** O(active) watchdog
+  timeout polling in `src/resolver/mod.rs` and `LmdbMaintenanceConfig` background
+  compaction batches (`src/resolver/tests.rs`, `src/lmdb_owner.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).
+- **PERF-02 (single-pass `StateExt` & startup recovery):** single-pass run evidence
+  scanning in `src/state_ext.rs` and single unresolved-index scan across multiple
+  registrations in `recover_participants_startup` (`src/durability/tests.rs`,
+  `src/journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+- **SIMP-01 (modularized bus, durability, and resolver):** split `src/bus/`,
+  `src/durability/`, and `src/resolver/` into focused submodules and deduplicated helper
+  protocol core (`src/bus/tests.rs`, `src/durability/tests.rs`, `src/resolver/tests.rs`).
+- **SIMP-02 (removed legacy/duplicate/unscoped APIs):** dropped ID-only waiters,
+  `global_saga_choreography_bus`, panicking `subscribe_fn`/`subscribe_saga_type_fn`,
+  `WorkflowDependencySpec`, unchecked `workflow_saga_types`, legacy LMDB aliases, and
+  split startup recovery (`src/binding.rs`, `src/durability/tests.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).
+- **SIMP-03 (clean workflow contract macro):** bare `on_start` and bare `any` syntax in
+  `define_saga_workflow_contract!` (`src/workflow_contract.rs`, `ReadmeDoctests`).
+- **API-01 (typed configs & `ChannelMode` binding ergonomics):** `SagaBusConfig`,
+  `LmdbOpenOptions`, `LmdbMaintenanceConfig`, `ChannelMode`, and `spawn_and_bind_*`
+  helpers (`src/bus/tests.rs`, `src/binding.rs`, `src/lmdb_owner.rs`).
+- **API-02 (async workflow parity & scoped `*_and_publish` ergonomics):**
+  `checked_*_workflow_saga_types`, `complete_accepted_*_and_publish`, and
+  `recover_and_publish_participant_startup` (`src/binding.rs`, `src/durability/tests.rs`,
+  `tests/qa_v2_adversarial_regressions.rs`).

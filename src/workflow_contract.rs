@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::{SuccessCriteria, TerminalPolicy};
+use crate::{DependencySpec, SuccessCriteria, TerminalPolicy};
 
 /// Maximum permitted byte length for a `saga_type` topic string.
 pub const MAX_SAGA_TYPE_BYTES: usize = 100;
@@ -25,14 +25,11 @@ pub(crate) fn validate_saga_topic(topic: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Contracts and participants declare dependencies with the same type.
-pub type WorkflowDependencySpec = crate::DependencySpec;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SagaWorkflowStepContract {
     pub step_name: &'static str,
     pub participant_id: &'static str,
-    pub depends_on: WorkflowDependencySpec,
+    pub depends_on: DependencySpec,
 }
 
 /// Validation error returned when a saga workflow contract or policy is malformed.
@@ -43,14 +40,11 @@ pub enum SagaContractError {
 }
 
 impl SagaContractError {
+    #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Validation(msg) => msg.as_ref(),
         }
-    }
-
-    pub fn contains(&self, pat: &str) -> bool {
-        self.as_str().contains(pat)
     }
 
     fn validation(msg: String) -> Self {
@@ -64,6 +58,7 @@ pub trait SagaWorkflowContract {
     fn steps() -> &'static [SagaWorkflowStepContract];
     fn terminal_policy() -> TerminalPolicy;
 
+    #[must_use = "contract validation errors must be checked"]
     fn validate() -> Result<(), SagaContractError> {
         let policy = Self::terminal_policy();
         validate_workflow_contract(
@@ -75,6 +70,7 @@ pub trait SagaWorkflowContract {
     }
 }
 
+#[must_use]
 pub fn required_steps_from_success_criteria(criteria: &SuccessCriteria) -> HashSet<Box<str>> {
     match criteria {
         SuccessCriteria::AllOf(steps) => steps.clone(),
@@ -94,6 +90,7 @@ fn referenced_steps_from_success_criteria(criteria: &SuccessCriteria) -> HashSet
     }
 }
 
+#[must_use = "contract validation errors must be checked"]
 pub fn validate_workflow_contract(
     saga_type: &str,
     first_step: &str,
@@ -165,7 +162,7 @@ pub fn validate_workflow_contract(
     for step in steps {
         if matches!(
             step.depends_on,
-            WorkflowDependencySpec::AnyOf([]) | WorkflowDependencySpec::AllOf([])
+            DependencySpec::AnyOf([]) | DependencySpec::AllOf([])
         ) {
             return Err(SagaContractError::validation(format!(
                 "workflow contract step has empty dependency group: saga_type={} step={}",
@@ -182,14 +179,17 @@ pub fn validate_workflow_contract(
         }
     }
 
-    let terminal_steps = referenced_steps_from_success_criteria(&policy.success_criteria);
-    for required_step in terminal_steps {
-        if !by_step.contains_key(required_step.as_ref()) {
+    let referenced_steps = referenced_steps_from_success_criteria(&policy.success_criteria);
+    for step_name in &referenced_steps {
+        if !by_step.contains_key(step_name.as_ref()) {
             return Err(SagaContractError::validation(format!(
                 "workflow contract terminal required step is not declared: saga_type={} required_step={}",
-                saga_type, required_step
+                saga_type, step_name
             )));
         }
+    }
+
+    for required_step in required_steps_from_success_criteria(&policy.success_criteria) {
         if !policy
             .failure_authority
             .is_authorized(required_step.as_ref())
@@ -199,6 +199,45 @@ pub fn validate_workflow_contract(
                 saga_type, required_step
             )));
         }
+    }
+
+    // For multi-branch AnyOf / partial Quorum criteria, ensure enough terminal branches
+    // carry failure authority (e.g. AnyOf([A, B]) allows DenySteps([A]), not DenySteps([A, B])).
+    match &policy.success_criteria {
+        SuccessCriteria::AnyOf(candidates)
+            if !candidates
+                .iter()
+                .any(|step| policy.failure_authority.is_authorized(step.as_ref())) =>
+        {
+            let sample = candidates
+                .iter()
+                .map(AsRef::as_ref)
+                .min()
+                .unwrap_or_default();
+            return Err(SagaContractError::validation(format!(
+                "workflow contract terminal required step lacks failure authority: saga_type={saga_type} required_step={sample}"
+            )));
+        }
+        SuccessCriteria::Quorum {
+            group_steps,
+            required_count,
+        } if group_steps
+            .iter()
+            .filter(|step| policy.failure_authority.is_authorized(step.as_ref()))
+            .count()
+            < *required_count =>
+        {
+            let sample = group_steps
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|step| !policy.failure_authority.is_authorized(step))
+                .min()
+                .unwrap_or_default();
+            return Err(SagaContractError::validation(format!(
+                "workflow contract terminal required step lacks failure authority: saga_type={saga_type} required_step={sample}"
+            )));
+        }
+        _ => {}
     }
 
     if let crate::FailureAuthority::OnlySteps(auth_steps)
@@ -226,7 +265,7 @@ pub fn validate_workflow_contract(
 
     detect_dependency_cycle(saga_type, &by_step)?;
 
-    if by_step[first_step].depends_on != WorkflowDependencySpec::OnSagaStart {
+    if by_step[first_step].depends_on != DependencySpec::OnSagaStart {
         return Err(SagaContractError::validation(format!(
             "workflow contract first_step must depend on saga start: saga_type={saga_type} first_step={first_step}"
         )));
@@ -235,13 +274,11 @@ pub fn validate_workflow_contract(
     Ok(())
 }
 
-pub(crate) fn dependency_steps(depends_on: WorkflowDependencySpec) -> Vec<&'static str> {
+pub(crate) fn dependency_steps(depends_on: DependencySpec) -> Vec<&'static str> {
     match depends_on {
-        WorkflowDependencySpec::OnSagaStart => Vec::new(),
-        WorkflowDependencySpec::After(step) => vec![step],
-        WorkflowDependencySpec::AnyOf(steps) | WorkflowDependencySpec::AllOf(steps) => {
-            steps.to_vec()
-        }
+        DependencySpec::OnSagaStart => Vec::new(),
+        DependencySpec::After(step) => vec![step],
+        DependencySpec::AnyOf(steps) | DependencySpec::AllOf(steps) => steps.to_vec(),
     }
 }
 
@@ -272,17 +309,15 @@ pub(crate) fn workflow_satisfiable(
         if let Some(result) = memo.get(name) {
             return *result;
         }
-        // Also makes malformed cyclic input fail closed; validated DAGs visit
-        // every vertex and dependency at most once.
         memo.insert(name, false);
         let result = live.contains(name)
             && by_step.get(name).is_some_and(|step| match step.depends_on {
-                WorkflowDependencySpec::OnSagaStart => true,
-                WorkflowDependencySpec::After(dep) => reachable(dep, by_step, live, memo),
-                WorkflowDependencySpec::AllOf(deps) => {
+                DependencySpec::OnSagaStart => true,
+                DependencySpec::After(dep) => reachable(dep, by_step, live, memo),
+                DependencySpec::AllOf(deps) => {
                     !deps.is_empty() && deps.iter().all(|dep| reachable(dep, by_step, live, memo))
                 }
-                WorkflowDependencySpec::AnyOf(deps) => {
+                DependencySpec::AnyOf(deps) => {
                     deps.iter().any(|dep| reachable(dep, by_step, live, memo))
                 }
             });
@@ -326,8 +361,16 @@ fn collect_required_path_step(
     let Some(step) = by_step.get(step_name) else {
         return;
     };
-    for dependency in dependency_steps(step.depends_on) {
-        collect_required_path_step(dependency, by_step, required_path);
+    match step.depends_on {
+        DependencySpec::OnSagaStart => {}
+        DependencySpec::After(dep) => collect_required_path_step(dep, by_step, required_path),
+        DependencySpec::AllOf(deps) => {
+            for dep in deps {
+                collect_required_path_step(dep, by_step, required_path);
+            }
+        }
+        DependencySpec::AnyOf([only]) => collect_required_path_step(only, by_step, required_path),
+        DependencySpec::AnyOf(_) => {}
     }
 }
 
@@ -375,135 +418,106 @@ fn detect_dependency_cycle(
     }
 
     let mut colors: HashMap<&'static str, Color> = HashMap::new();
-    for step_name in by_step.keys() {
+    let mut step_names: Vec<&'static str> = by_step.keys().copied().collect();
+    step_names.sort_unstable();
+    for step_name in step_names {
         visit(saga_type, step_name, by_step, &mut colors)?;
     }
     Ok(())
 }
 
-#[doc(hidden)]
 #[macro_export]
-macro_rules! __saga_contract_check_dependency {
-    ($enum_name:ident, on_start) => {};
-    ($enum_name:ident, on_start ()) => {};
-    ($enum_name:ident, after [$dep:ident $(,)?]) => {
+macro_rules! define_saga_workflow_contract {
+    // Internal helper arms (no root-namespace __saga_contract_* pollution)
+    (@check_dep $enum_name:ident, on_start) => {};
+    (@check_dep $enum_name:ident, on_start ()) => {};
+    (@check_dep $enum_name:ident, after [$dep:ident $(,)?]) => {
         let _ = $enum_name::$dep;
     };
-    ($enum_name:ident, any_of [$($dep:ident),+ $(,)?]) => {
+    (@check_dep $enum_name:ident, any_of [$($dep:ident),+ $(,)?]) => {
         $(let _ = $enum_name::$dep;)+
     };
-    ($enum_name:ident, all_of [$($dep:ident),+ $(,)?]) => {
+    (@check_dep $enum_name:ident, all_of [$($dep:ident),+ $(,)?]) => {
         $(let _ = $enum_name::$dep;)+
     };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_dependency_spec {
-    (on_start) => {
-        $crate::WorkflowDependencySpec::OnSagaStart
+    (@dep_spec on_start) => {
+        $crate::DependencySpec::OnSagaStart
     };
-    (on_start ()) => {
-        $crate::WorkflowDependencySpec::OnSagaStart
+    (@dep_spec on_start ()) => {
+        $crate::DependencySpec::OnSagaStart
     };
-    (after [$dep:ident $(,)?]) => {
-        $crate::WorkflowDependencySpec::After(stringify!($dep))
+    (@dep_spec after [$dep:ident $(,)?]) => {
+        $crate::DependencySpec::After(::core::stringify!($dep))
     };
-    (any_of [$($dep:ident),+ $(,)?]) => {
-        $crate::WorkflowDependencySpec::AnyOf(&[$(stringify!($dep)),+])
+    (@dep_spec any_of [$($dep:ident),+ $(,)?]) => {
+        $crate::DependencySpec::AnyOf(&[$(::core::stringify!($dep)),+])
     };
-    (all_of [$($dep:ident),+ $(,)?]) => {
-        $crate::WorkflowDependencySpec::AllOf(&[$(stringify!($dep)),+])
+    (@dep_spec all_of [$($dep:ident),+ $(,)?]) => {
+        $crate::DependencySpec::AllOf(&[$(::core::stringify!($dep)),+])
     };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_check_failure_authority {
-    ($enum_name:ident, any) => {};
-    ($enum_name:ident, any ()) => {};
-    ($enum_name:ident, only_steps [$($step:ident),+ $(,)?]) => {
+    (@check_auth $enum_name:ident, any) => {};
+    (@check_auth $enum_name:ident, any ()) => {};
+    (@check_auth $enum_name:ident, only_steps [$($step:ident),+ $(,)?]) => {
         $(let _ = $enum_name::$step;)+
     };
-    ($enum_name:ident, deny_steps [$($step:ident),+ $(,)?]) => {
+    (@check_auth $enum_name:ident, deny_steps [$($step:ident),+ $(,)?]) => {
         $(let _ = $enum_name::$step;)+
     };
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_failure_authority {
-    (any) => {
+    (@auth any) => {
         $crate::FailureAuthority::AnyParticipant
     };
-    (any ()) => {
+    (@auth any ()) => {
         $crate::FailureAuthority::AnyParticipant
     };
-    (only_steps [$($step:ident),+ $(,)?]) => {{
-        let mut steps = std::collections::HashSet::new();
-        $(steps.insert(stringify!($step).into());)+
+    (@auth only_steps [$($step:ident),+ $(,)?]) => {{
+        let mut steps = ::std::collections::HashSet::new();
+        $(steps.insert(::core::stringify!($step).into());)+
         $crate::FailureAuthority::OnlySteps(steps)
     }};
-    (deny_steps [$($step:ident),+ $(,)?]) => {{
-        let mut steps = std::collections::HashSet::new();
-        $(steps.insert(stringify!($step).into());)+
+    (@auth deny_steps [$($step:ident),+ $(,)?]) => {{
+        let mut steps = ::std::collections::HashSet::new();
+        $(steps.insert(::core::stringify!($step).into());)+
         $crate::FailureAuthority::DenySteps(steps)
     }};
-}
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_required_steps_allof {
-    ([$($step:ident),+ $(,)?]) => {{
-        let mut steps = std::collections::HashSet::new();
-        $(steps.insert(stringify!($step).into());)+
+    (@check_criteria $enum_name:ident, all_of [$($step:ident),+ $(,)?]) => {
+        $(let _ = $enum_name::$step;)+
+    };
+    (@check_criteria $enum_name:ident, any_of [$($step:ident),+ $(,)?]) => {
+        $(let _ = $enum_name::$step;)+
+    };
+    (@check_criteria $enum_name:ident, quorum ($required_count:expr, [$($step:ident),+ $(,)?])) => {
+        $(let _ = $enum_name::$step;)+
+    };
+
+    (@criteria all_of [$($step:ident),+ $(,)?]) => {{
+        let mut steps = ::std::collections::HashSet::new();
+        $(steps.insert(::core::stringify!($step).into());)+
         $crate::SuccessCriteria::AllOf(steps)
     }};
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_check_success_criteria {
-    ($enum_name:ident, all_of [$($step:ident),+ $(,)?]) => {
-        $(let _ = $enum_name::$step;)+
-    };
-    ($enum_name:ident, any_of [$($step:ident),+ $(,)?]) => {
-        $(let _ = $enum_name::$step;)+
-    };
-    ($enum_name:ident, quorum ($required_count:expr, [$($step:ident),+ $(,)?])) => {
-        $(let _ = $enum_name::$step;)+
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __saga_contract_success_criteria {
-    (all_of [$($step:ident),+ $(,)?]) => {
-        $crate::__saga_contract_required_steps_allof!([$($step),+])
-    };
-    (any_of [$($step:ident),+ $(,)?]) => {{
-        let mut steps = std::collections::HashSet::new();
-        $(steps.insert(stringify!($step).into());)+
+    (@criteria any_of [$($step:ident),+ $(,)?]) => {{
+        let mut steps = ::std::collections::HashSet::new();
+        $(steps.insert(::core::stringify!($step).into());)+
         $crate::SuccessCriteria::AnyOf(steps)
     }};
-    (quorum ($required_count:expr, [$($step:ident),+ $(,)?])) => {{
-        let mut group_steps = std::collections::HashSet::new();
-        $(group_steps.insert(stringify!($step).into());)+
+    (@criteria quorum ($required_count:expr, [$($step:ident),+ $(,)?])) => {{
+        let mut group_steps = ::std::collections::HashSet::new();
+        $(group_steps.insert(::core::stringify!($step).into());)+
         $crate::SuccessCriteria::Quorum {
             group_steps,
             required_count: $required_count,
         }
     }};
-}
 
-#[macro_export]
-macro_rules! define_saga_workflow_contract {
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
             saga_type: $saga_type:literal,
             first_step: $first_step:ident,
-            failure_authority: $failure_authority:ident $failure_arg:tt,
+            failure_authority: $failure_authority:ident $( ( $($fa_parens:tt)* ) )? $( [ $($fa_brackets:tt)* ] )?,
             required_steps: [$($required_step:ident),+ $(,)?],
             overall_timeout_ms: $overall_timeout_ms:expr,
             stalled_timeout_ms: $stalled_timeout_ms:expr,
@@ -511,10 +525,10 @@ macro_rules! define_saga_workflow_contract {
                 $(
                     $step:ident => {
                         participant: $participant_id:expr,
-                        depends_on: $depends_on:ident $depends_arg:tt
+                        depends_on: $depends_on:ident $( ( $($dep_parens:tt)* ) )? $( [ $($dep_brackets:tt)* ] )? $(,)?
                     }
                 ),+ $(,)?
-            }
+            } $(,)?
         }
     ) => {
         $crate::define_saga_workflow_contract! {
@@ -522,7 +536,7 @@ macro_rules! define_saga_workflow_contract {
             $vis struct $name {
                 saga_type: $saga_type,
                 first_step: $first_step,
-                failure_authority: $failure_authority $failure_arg,
+                failure_authority: $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?,
                 success_criteria: all_of [$($required_step),+],
                 overall_timeout_ms: $overall_timeout_ms,
                 stalled_timeout_ms: $stalled_timeout_ms,
@@ -530,7 +544,7 @@ macro_rules! define_saga_workflow_contract {
                     $(
                         $step => {
                             participant: $participant_id,
-                            depends_on: $depends_on $depends_arg
+                            depends_on: $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?
                         }
                     ),+
                 }
@@ -542,7 +556,7 @@ macro_rules! define_saga_workflow_contract {
         $vis:vis struct $name:ident {
             saga_type: $saga_type:literal,
             first_step: $first_step:ident,
-            failure_authority: $failure_authority:ident $failure_arg:tt,
+            failure_authority: $failure_authority:ident $( ( $($fa_parens:tt)* ) )? $( [ $($fa_brackets:tt)* ] )?,
             success_criteria: $criteria_kind:ident $criteria_arg:tt,
             overall_timeout_ms: $overall_timeout_ms:expr,
             stalled_timeout_ms: $stalled_timeout_ms:expr,
@@ -550,10 +564,10 @@ macro_rules! define_saga_workflow_contract {
                 $(
                     $step:ident => {
                         participant: $participant_id:expr,
-                        depends_on: $depends_on:ident $depends_arg:tt
+                        depends_on: $depends_on:ident $( ( $($dep_parens:tt)* ) )? $( [ $($dep_brackets:tt)* ] )? $(,)?
                     }
                 ),+ $(,)?
-            }
+            } $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -565,10 +579,10 @@ macro_rules! define_saga_workflow_contract {
                 $($step),+
             }
             let _ = __ContractStep::$first_step;
-            $crate::__saga_contract_check_success_criteria!(__ContractStep, $criteria_kind $criteria_arg);
-            $crate::__saga_contract_check_failure_authority!(__ContractStep, $failure_authority $failure_arg);
+            $crate::define_saga_workflow_contract!(@check_criteria __ContractStep, $criteria_kind $criteria_arg);
+            $crate::define_saga_workflow_contract!(@check_auth __ContractStep, $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?);
             $(
-                $crate::__saga_contract_check_dependency!(__ContractStep, $depends_on $depends_arg);
+                $crate::define_saga_workflow_contract!(@check_dep __ContractStep, $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?);
             )+
         };
 
@@ -578,16 +592,16 @@ macro_rules! define_saga_workflow_contract {
             }
 
             fn first_step() -> &'static str {
-                stringify!($first_step)
+                ::core::stringify!($first_step)
             }
 
             fn steps() -> &'static [$crate::SagaWorkflowStepContract] {
                 &[
                     $(
                         $crate::SagaWorkflowStepContract {
-                            step_name: stringify!($step),
+                            step_name: ::core::stringify!($step),
                             participant_id: $participant_id,
-                            depends_on: $crate::__saga_contract_dependency_spec!($depends_on $depends_arg),
+                            depends_on: $crate::define_saga_workflow_contract!(@dep_spec $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?),
                         },
                     )+
                 ]
@@ -596,16 +610,16 @@ macro_rules! define_saga_workflow_contract {
             fn terminal_policy() -> $crate::TerminalPolicy {
                 $crate::TerminalPolicy::new(
                     Self::saga_type().into(),
-                    format!("{}/default", Self::saga_type()).into(),
-                    $crate::__saga_contract_failure_authority!($failure_authority $failure_arg),
-                    $crate::__saga_contract_success_criteria!($criteria_kind $criteria_arg),
+                    ::std::format!("{}/default", Self::saga_type()).into(),
+                    $crate::define_saga_workflow_contract!(@auth $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?),
+                    $crate::define_saga_workflow_contract!(@criteria $criteria_kind $criteria_arg),
                     {
                         let ms: u64 = $overall_timeout_ms;
-                        std::time::Duration::from_millis(ms)
+                        ::std::time::Duration::from_millis(ms)
                     },
                     {
                         let ms: u64 = $stalled_timeout_ms;
-                        std::time::Duration::from_millis(ms)
+                        ::std::time::Duration::from_millis(ms)
                     },
                     Self::steps(),
                 )
@@ -619,11 +633,10 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    use crate::{FailureAuthority, SuccessCriteria};
+    use crate::{DependencySpec, FailureAuthority, SuccessCriteria};
 
     use super::{
-        SagaWorkflowStepContract, WorkflowDependencySpec, required_steps_from_success_criteria,
-        validate_workflow_contract,
+        SagaWorkflowStepContract, required_steps_from_success_criteria, validate_workflow_contract,
     };
 
     fn policy_all_of(saga_type: &str, required_steps: &[&str]) -> crate::TerminalPolicy {
@@ -648,17 +661,17 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "a",
                 participant_id: "a",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "b",
                 participant_id: "b",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "end",
                 participant_id: "end",
-                depends_on: WorkflowDependencySpec::AnyOf(&["a", "b"]),
+                depends_on: DependencySpec::AnyOf(&["a", "b"]),
             },
         ];
         let criteria = SuccessCriteria::AllOf(["end".into()].into_iter().collect());
@@ -670,7 +683,7 @@ mod tests {
             &["end".into()].into_iter().collect()
         ));
         let mut all = steps;
-        all[2].depends_on = WorkflowDependencySpec::AllOf(&["a", "b"]);
+        all[2].depends_on = DependencySpec::AllOf(&["a", "b"]);
         assert!(!super::workflow_satisfiable(&all, &criteria, &live));
         let quorum = SuccessCriteria::Quorum {
             group_steps: ["a".into(), "b".into()].into_iter().collect(),
@@ -686,17 +699,17 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "risk_check",
                 participant_id: "risk",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "positions_check",
                 participant_id: "positions",
-                depends_on: WorkflowDependencySpec::After("risk_check"),
+                depends_on: DependencySpec::After("risk_check"),
             },
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::AllOf(&["positions_check"]),
+                depends_on: DependencySpec::AllOf(&["positions_check"]),
             },
         ];
 
@@ -705,18 +718,44 @@ mod tests {
     }
 
     #[test]
+    fn validate_allows_deny_steps_on_optional_anyof_branch_but_rejects_denying_all_branches() {
+        let steps = [
+            SagaWorkflowStepContract {
+                step_name: "a",
+                participant_id: "pa",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+            SagaWorkflowStepContract {
+                step_name: "b",
+                participant_id: "pb",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+        ];
+        let mut policy = policy_all_of("wf", &["a"]);
+        policy.success_criteria =
+            SuccessCriteria::AnyOf(["a".into(), "b".into()].into_iter().collect());
+        policy.failure_authority = FailureAuthority::DenySteps(["a".into()].into_iter().collect());
+        assert!(validate_workflow_contract("wf", "a", &steps, &policy).is_ok());
+
+        policy.failure_authority =
+            FailureAuthority::DenySteps(["a".into(), "b".into()].into_iter().collect());
+        assert!(validate_workflow_contract("wf", "a", &steps, &policy).is_err());
+    }
+
+    #[test]
     fn validate_rejects_policy_saga_type_mismatch() {
         let policy = policy_all_of("close_position", &["create_order"]);
         let steps = [SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
 
         let result = validate_workflow_contract("open_position", "create_order", &steps, &policy);
         let err = result.expect_err("expected saga_type mismatch validation error");
         assert!(
-            err.contains("workflow contract saga_type mismatch"),
+            err.as_str()
+                .contains("workflow contract saga_type mismatch"),
             "unexpected error: {err}"
         );
     }
@@ -727,13 +766,14 @@ mod tests {
         let steps = [SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
 
         let result = validate_workflow_contract("open_position", "", &steps, &policy);
         let err = result.expect_err("expected empty first_step validation error");
         assert!(
-            err.contains("workflow contract first_step cannot be empty"),
+            err.as_str()
+                .contains("workflow contract first_step cannot be empty"),
             "unexpected error: {err}"
         );
     }
@@ -744,7 +784,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &[], &policy);
         let err = result.expect_err("expected empty step set validation error");
         assert!(
-            err.contains("workflow contract must declare at least one step"),
+            err.as_str()
+                .contains("workflow contract must declare at least one step"),
             "unexpected error: {err}"
         );
     }
@@ -756,19 +797,20 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager-a",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager-b",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
         ];
 
         let result = validate_workflow_contract("open_position", "create_order", &steps, &policy);
         let err = result.expect_err("expected duplicate step validation error");
         assert!(
-            err.contains("workflow contract duplicate step_name"),
+            err.as_str()
+                .contains("workflow contract duplicate step_name"),
             "unexpected error: {err}"
         );
     }
@@ -779,13 +821,14 @@ mod tests {
         let steps = [SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
 
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected first_step undeclared validation error");
         assert!(
-            err.contains("workflow contract first_step is not declared"),
+            err.as_str()
+                .contains("workflow contract first_step is not declared"),
             "unexpected error: {err}"
         );
     }
@@ -797,19 +840,20 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "risk_check",
                 participant_id: "risk",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::After("book_snapshot_check"),
+                depends_on: DependencySpec::After("book_snapshot_check"),
             },
         ];
 
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected missing dependency validation error");
         assert!(
-            err.contains("workflow contract dependency references undeclared step"),
+            err.as_str()
+                .contains("workflow contract dependency references undeclared step"),
             "unexpected error: {err}"
         );
     }
@@ -820,13 +864,14 @@ mod tests {
         let steps = [SagaWorkflowStepContract {
             step_name: "risk_check",
             participant_id: "risk",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
 
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected missing terminal step validation error");
         assert!(
-            err.contains("workflow contract terminal required step is not declared"),
+            err.as_str()
+                .contains("workflow contract terminal required step is not declared"),
             "unexpected error: {err}"
         );
     }
@@ -838,22 +883,24 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "risk_check",
                 participant_id: "risk",
-                depends_on: WorkflowDependencySpec::After("create_order"),
+                depends_on: DependencySpec::After("create_order"),
             },
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::After("risk_check"),
+                depends_on: DependencySpec::After("risk_check"),
             },
         ];
 
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected dependency cycle validation error");
         assert!(
-            err.contains("workflow contract dependency cycle detected"),
+            err.as_str()
+                .contains("workflow contract dependency cycle detected"),
             "unexpected error: {err}"
         );
     }
+
     #[test]
     fn required_steps_from_success_criteria_handles_all_variants() {
         let mut all_of = HashSet::new();
@@ -952,13 +999,12 @@ mod tests {
             assert_eq!(policy.validate(), Ok(()));
         }
 
-        // Workflow registration rejects the same policies and empty dependency groups.
         let step = |name: &'static str, depends_on| SagaWorkflowStepContract {
             step_name: name,
             participant_id: "p",
             depends_on,
         };
-        let good_steps = [step("a", WorkflowDependencySpec::OnSagaStart)];
+        let good_steps = [step("a", DependencySpec::OnSagaStart)];
         for (policy, _) in &invalid {
             let mut policy = policy.clone();
             policy.saga_type = "wf".into();
@@ -968,12 +1014,9 @@ mod tests {
             );
         }
         let ok_policy = policy_all_of("wf", &["a"]);
-        for depends_on in [
-            WorkflowDependencySpec::AnyOf(&[]),
-            WorkflowDependencySpec::AllOf(&[]),
-        ] {
+        for depends_on in [DependencySpec::AnyOf(&[]), DependencySpec::AllOf(&[])] {
             let steps = [
-                step("a", WorkflowDependencySpec::OnSagaStart),
+                step("a", DependencySpec::OnSagaStart),
                 step("b", depends_on),
             ];
             assert!(
@@ -989,7 +1032,7 @@ mod tests {
         let steps = [SagaWorkflowStepContract {
             step_name: "a",
             participant_id: "p",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
         let overlong = "a".repeat(super::MAX_SAGA_TYPE_BYTES + 1);
         for topic in ["", "bad topic", "tab\ttopic", "café", overlong.as_str()] {
@@ -997,7 +1040,7 @@ mod tests {
             let err = validate_workflow_contract(topic, "a", &steps, &policy)
                 .expect_err("expected invalid saga_type error");
             assert!(
-                err.contains("workflow contract invalid saga_type"),
+                err.as_str().contains("workflow contract invalid saga_type"),
                 "unexpected error for {topic:?}: {err}"
             );
         }
@@ -1010,19 +1053,20 @@ mod tests {
             SagaWorkflowStepContract {
                 step_name: "risk_check",
                 participant_id: "risk",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             },
             SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::After("risk_check"),
+                depends_on: DependencySpec::After("risk_check"),
             },
         ];
 
         let err = validate_workflow_contract("open_position", "create_order", &steps, &policy)
             .expect_err("expected first_step dependency error");
         assert!(
-            err.contains("workflow contract first_step must depend on saga start"),
+            err.as_str()
+                .contains("workflow contract first_step must depend on saga start"),
             "unexpected error: {err}"
         );
     }
@@ -1032,7 +1076,7 @@ mod tests {
         let steps = [SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
 
         let mut only_policy = policy_all_of("open_position", &["create_order"]);
@@ -1044,8 +1088,9 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &only_policy)
             .expect_err("expected undeclared OnlySteps error");
         assert!(
-            err.contains("workflow contract failure_authority references undeclared step")
-                && err.contains("step=ghost"),
+            err.as_str()
+                .contains("workflow contract failure_authority references undeclared step")
+                && err.as_str().contains("step=ghost"),
             "unexpected error: {err}"
         );
 
@@ -1055,8 +1100,9 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &deny_policy)
             .expect_err("expected undeclared DenySteps error");
         assert!(
-            err.contains("workflow contract failure_authority references undeclared step")
-                && err.contains("step=phantom"),
+            err.as_str()
+                .contains("workflow contract failure_authority references undeclared step")
+                && err.as_str().contains("step=phantom"),
             "unexpected error: {err}"
         );
     }
@@ -1066,12 +1112,12 @@ mod tests {
         static OTHER_STEPS: &[SagaWorkflowStepContract] = &[SagaWorkflowStepContract {
             step_name: "different_step",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
         let steps = [SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         }];
         let mut policy = policy_all_of("open_position", &["create_order"]);
         policy.workflow_steps = std::borrow::Cow::Borrowed(OTHER_STEPS);
@@ -1079,27 +1125,28 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &policy)
             .expect_err("expected mismatched workflow_steps error");
         assert!(
-            err.contains("workflow contract policy.workflow_steps does not match declared steps"),
+            err.as_str()
+                .contains("workflow contract policy.workflow_steps does not match declared steps"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
-    fn macro_supports_all_of_any_of_and_quorum_success_criteria() {
+    fn macro_supports_all_of_any_of_quorum_and_bare_on_start_any() {
         use super::SagaWorkflowContract;
 
         crate::define_saga_workflow_contract! {
             struct AllOfContract {
                 saga_type: "wf_all_of",
                 first_step: a,
-                failure_authority: any (),
+                failure_authority: any,
                 success_criteria: all_of [a, b],
                 overall_timeout_ms: 10_000,
                 stalled_timeout_ms: 5_000,
                 steps: {
-                    a => { participant: "pa", depends_on: on_start () },
-                    b => { participant: "pb", depends_on: on_start () }
-                }
+                    a => { participant: "pa", depends_on: on_start, },
+                    b => { participant: "pb", depends_on: on_start (), },
+                },
             }
         }
         crate::define_saga_workflow_contract! {
@@ -1112,7 +1159,7 @@ mod tests {
                 stalled_timeout_ms: 5_000,
                 steps: {
                     a => { participant: "pa", depends_on: on_start () },
-                    b => { participant: "pb", depends_on: on_start () }
+                    b => { participant: "pb", depends_on: on_start }
                 }
             }
         }
@@ -1120,14 +1167,14 @@ mod tests {
             struct QuorumContract {
                 saga_type: "wf_quorum",
                 first_step: a,
-                failure_authority: any (),
+                failure_authority: any,
                 success_criteria: quorum (2, [a, b, c]),
                 overall_timeout_ms: 10_000,
                 stalled_timeout_ms: 5_000,
                 steps: {
-                    a => { participant: "pa", depends_on: on_start () },
-                    b => { participant: "pb", depends_on: on_start () },
-                    c => { participant: "pc", depends_on: on_start () }
+                    a => { participant: "pa", depends_on: on_start },
+                    b => { participant: "pb", depends_on: on_start },
+                    c => { participant: "pc", depends_on: on_start }
                 }
             }
         }
