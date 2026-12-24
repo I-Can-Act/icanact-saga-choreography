@@ -4617,17 +4617,17 @@ mod streaming_attach_tests {
     }
 
     fn exercise<J: TerminalResolverJournal>(inner: J, ordinary: u64) {
-        for id in 1..=ordinary {
-            let context = context(id);
-            inner
-                .append(SagaChoreographyEvent::SagaStarted {
+        if ordinary > 0 {
+            let mut seeded = Vec::with_capacity((ordinary as usize) * 2);
+            for id in 1..=ordinary {
+                let context = context(id);
+                seeded.push(SagaChoreographyEvent::SagaStarted {
                     context: context.clone(),
                     payload: vec![],
-                })
-                .unwrap();
-            inner
-                .append(SagaChoreographyEvent::SagaCompleted { context })
-                .unwrap();
+                });
+                seeded.push(SagaChoreographyEvent::SagaCompleted { context });
+            }
+            inner.append_batch(&seeded).unwrap();
         }
         let active = context(ordinary + 1);
         let quarantined = context(ordinary + 2);
