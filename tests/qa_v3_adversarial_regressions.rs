@@ -121,7 +121,8 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     .unwrap();
 
     // Forged SagaQuarantined on a pre-activation unknown run must NOT populate terminal outcomes.
-    let pre_act = SagaContext::new_root(SagaId::new(100), TwoStepPb01Contract::saga_type(), "step_a");
+    let pre_act =
+        SagaContext::new_root(SagaId::new(100), TwoStepPb01Contract::saga_type(), "step_a");
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
         context: pre_act.clone().with_step_name(TERMINAL_RESOLVER_STEP),
         reason: "forged pre-activation quarantine".into(),
@@ -137,7 +138,8 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
         .unwrap();
 
     // Forged SagaQuarantined on an unknown post-activation run must also not store terminal outcome.
-    let unknown = SagaContext::new_root(SagaId::new(101), TwoStepPb01Contract::saga_type(), "step_a");
+    let unknown =
+        SagaContext::new_root(SagaId::new(101), TwoStepPb01Contract::saga_type(), "step_a");
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
         context: unknown.clone().with_step_name(TERMINAL_RESOLVER_STEP),
         reason: "forged unknown-run quarantine".into(),
@@ -322,8 +324,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
     let dir = tmp.path();
     let opts = LmdbOpenOptions::new(16 * 1024 * 1024);
 
-    let j_alpha = LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts.clone())
-        .unwrap();
+    let j_alpha =
+        LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts.clone()).unwrap();
     let j_beta =
         LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_beta", opts.clone()).unwrap();
     let c_alpha = SagaContext::new_root(SagaId::new(201), "qa_v3_alpha", "s1");
@@ -344,8 +346,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
     drop(j_beta);
 
     // Reopen cleanly across restarts and verify complete isolation per saga_type.
-    let j_alpha2 = LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts.clone())
-        .unwrap();
+    let j_alpha2 =
+        LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts.clone()).unwrap();
     let j_beta2 =
         LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_beta", opts.clone()).unwrap();
     assert_eq!(j_alpha2.read_all().unwrap().len(), 1);
@@ -375,7 +377,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
             .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
             .unwrap()
             .unwrap();
-        meta.put(&mut wtxn, "resolver:r:next_sequence", "7").unwrap();
+        meta.put(&mut wtxn, "resolver:r:next_sequence", "7")
+            .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -401,8 +404,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
         meta.delete(&mut wtxn, "resolver:r:next_sequence").unwrap();
         wtxn.commit().unwrap();
     }
-    let j_alpha3 = LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts)
-        .unwrap();
+    let j_alpha3 =
+        LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts).unwrap();
     assert_eq!(
         j_alpha3.read_all().unwrap().len(),
         1,
@@ -449,11 +452,7 @@ impl SagaParticipant for PanickingLmdbActor {
     fn saga_types(&self) -> &[&'static str] {
         &["qa_v3_pb03"]
     }
-    fn execute_step(
-        &mut self,
-        _ctx: &SagaContext,
-        _input: &[u8],
-    ) -> Result<StepOutput, StepError> {
+    fn execute_step(&mut self, _ctx: &SagaContext, _input: &[u8]) -> Result<StepOutput, StepError> {
         panic!("boom while bus detached");
     }
     fn compensate_step(
@@ -989,11 +988,8 @@ fn pb05_concurrent_detach_and_reattach_serializes_single_writer_journal_ownershi
                     Arc::clone(&journal_c),
                 );
                 let _ = bus_c.activate_terminal_resolver_recovery_for_contract::<Pb05Contract>();
-                let ctx = SagaContext::new_root(
-                    SagaId::new(500 + t * 100 + i),
-                    "qa_v3_pb05",
-                    "step_a",
-                );
+                let ctx =
+                    SagaContext::new_root(SagaId::new(500 + t * 100 + i), "qa_v3_pb05", "step_a");
                 let _ = bus_c.publish_strict(SagaChoreographyEvent::SagaStarted {
                     context: ctx,
                     payload: vec![],
@@ -1477,7 +1473,7 @@ fn pb07_from_parts_astronomical_token_never_exhausts_process_run_allocator() {
 
 #[test]
 fn pb08_async_cancellation_clears_active_panic_slot_and_evicts_orphans_and_unwind_drop_never_aborts()
-{
+ {
     struct SlotActor {
         saga: SagaParticipantSupport<InMemoryParticipantStore>,
         slot: Option<ActiveSagaExecution>,
@@ -1660,9 +1656,7 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
     bus.register_workflow_contract_provider::<Pb09Contract>()
         .unwrap();
     // Subscribe a rejecting listener so publish_strict fails with RequiredPathDeliveryShortfall.
-    let _reject = bus
-        .subscribe_checked_fn("qa_v3_pb09", |_| false)
-        .unwrap();
+    let _reject = bus.subscribe_checked_fn("qa_v3_pb09", |_| false).unwrap();
     let mut actor = AccActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
@@ -1717,9 +1711,7 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
     let bad_ctx = ctx_at("qa_v3_pb11", 1, "s", 100, 100);
     let good_ctx = ctx_at("qa_v3_pb11", 2, "s", 100, 100);
     for c in [&bad_ctx, &good_ctx] {
-        store
-            .admit_and_record_intent(c, "d1", "trigger")
-            .unwrap();
+        store.admit_and_record_intent(c, "d1", "trigger").unwrap();
     }
 
     let bad_key = {
@@ -1732,16 +1724,17 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
         };
         let mut wtxn = env.write_txn().unwrap();
         let rows = env
-            .open_database::<heed::types::Str, heed::types::Bytes>(&wtxn, Some("participant_events"))
+            .open_database::<heed::types::Str, heed::types::Bytes>(
+                &wtxn,
+                Some("participant_events"),
+            )
             .unwrap()
             .unwrap();
         let key = rows
             .iter(&wtxn)
             .unwrap()
             .map(|r| r.unwrap().0.to_owned())
-            .find(|k| {
-                k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001")
-            })
+            .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
             .expect("low SagaId row must exist");
         rows.put(&mut wtxn, &key, b"corrupt-poison-pill").unwrap();
         wtxn.commit().unwrap();

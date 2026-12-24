@@ -368,10 +368,7 @@ fn renewed_deadlines_survive_lmdb_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::LmdbParticipantStore::open(dir.path(), "renewals").unwrap();
     store
-        .append_batch_for_run(
-            &context,
-            entries.into_iter().map(|row| row.event).collect(),
-        )
+        .append_batch_for_run(&context, entries.into_iter().map(|row| row.event).collect())
         .unwrap();
     drop(store);
     let store = crate::LmdbParticipantStore::open(dir.path(), "renewals").unwrap();
@@ -513,9 +510,9 @@ impl ParticipantStore for FaultStore {
                 "injected atomic batch failure".into(),
             ));
         }
-        let res = self
-            .inner
-            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)?;
+        let res =
+            self.inner
+                .append_batch_for_run_if_unchanged(context, expected_last_seq, events)?;
         if res.is_some() {
             self.commits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2595,7 +2592,11 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
         Some(200)
     );
     assert!(restarted.is_terminal_latched_for_type("alpha_workflow", saga_id));
-    assert!(restarted.accepted_step_for_type("alpha_workflow", saga_id).is_none());
+    assert!(
+        restarted
+            .accepted_step_for_type("alpha_workflow", saga_id)
+            .is_none()
+    );
 }
 
 #[test]
@@ -2924,9 +2925,7 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
                 "alpha_workflow".into(),
                 "pb10".into(),
                 crate::FailureAuthority::AnyParticipant,
-                crate::SuccessCriteria::AllOf(
-                    std::iter::once("alpha_step".into()).collect(),
-                ),
+                crate::SuccessCriteria::AllOf(std::iter::once("alpha_step".into()).collect()),
                 std::time::Duration::from_secs(60),
                 std::time::Duration::from_secs(60),
                 Self::steps(),
@@ -3010,7 +3009,9 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
         "must not wipe accepted_step when forward outcome was already recorded"
     );
     assert!(matches!(
-        actor2.saga.saga_state_for_type("alpha_workflow", ctx2.saga_id),
+        actor2
+            .saga
+            .saga_state_for_type("alpha_workflow", ctx2.saga_id),
         Some(crate::SagaStateEntry::Executing(_))
     ));
 

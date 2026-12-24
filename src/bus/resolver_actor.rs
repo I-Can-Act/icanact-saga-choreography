@@ -532,7 +532,9 @@ impl TerminalResolverActor {
     fn handle_capacity_quarantine(&mut self, context: &SagaContext) {
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
             context: context.next_step(TERMINAL_RESOLVER_STEP),
-            reason: "terminal resolver admission evidence capacity unavailable; reconciliation required".into(),
+            reason:
+                "terminal resolver admission evidence capacity unavailable; reconciliation required"
+                    .into(),
             step: context.step_name.clone(),
             participant_id: "terminal_resolver".into(),
         };
@@ -600,7 +602,8 @@ impl SyncActor for TerminalResolverActor {
                     return;
                 }
                 self.activated = true;
-                self.resolver.clamp_anchors_to_now(SagaContext::now_millis());
+                self.resolver
+                    .clamp_anchors_to_now(SagaContext::now_millis());
                 let settled = self.resolver.settle_restored_unstarted_steps();
                 self.held_events.extend(settled);
                 let expired = self.resolver.poll_timeouts();
@@ -704,8 +707,7 @@ impl TerminalResolverActor {
             let mut filtered_outputs = Vec::with_capacity(outputs.len());
             let mut batch_outputs = Vec::new();
             for output in outputs {
-                let is_quarantine =
-                    matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
+                let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
                 if !is_quarantine && self.gate.is_quarantined(output.context()) {
                     continue;
                 }

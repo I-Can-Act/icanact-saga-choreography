@@ -1,11 +1,11 @@
 //! Self-tests for the deterministic fault fixtures in `tests/support`.
 mod support;
 
+use icanact_saga_choreography::SagaId;
 use icanact_saga_choreography::storage::{
     InMemoryParticipantStore, JournalError, ParticipantEvent, ParticipantStore,
     ParticipantTerminalKind, StoreAdmission,
 };
-use icanact_saga_choreography::SagaId;
 use support::{
     CutPoint, Cuts, EffectError, EffectLedger, FaultStore, FaultTrigger, JournalOp, ManualClock,
 };
@@ -59,7 +59,11 @@ fn fault_store_detects_injected_append_failure() {
     );
     assert_eq!(armed.call_count(JournalOp::Append), 2);
     assert_eq!(
-        armed.inner().read_for_saga_type("t", SagaId(1)).unwrap().len(),
+        armed
+            .inner()
+            .read_for_saga_type("t", SagaId(1))
+            .unwrap()
+            .len(),
         1
     );
 

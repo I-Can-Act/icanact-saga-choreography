@@ -550,8 +550,7 @@ fn all_succeed_saga_completed() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
 
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -628,8 +627,7 @@ fn position_terminal_failure_undoes_the_known_balance_effect() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -707,8 +705,7 @@ fn balance_fails_terminal_after_position_succeeds() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -776,8 +773,7 @@ fn order_fails_terminal_after_both_succeed() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -845,8 +841,7 @@ fn order_fails_require_compensation_triggers_full_compensation() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -908,8 +903,7 @@ fn position_compensation_fails_terminal_causes_quarantine() {
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -969,8 +963,7 @@ fn balance_compensation_fails_ambiguous_causes_quarantine() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1021,8 +1014,7 @@ fn balance_compensation_fails_terminal_causes_quarantine() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1081,8 +1073,7 @@ fn position_panics_emits_quarantined() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1138,8 +1129,7 @@ fn balance_panics_after_position_succeeds() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1202,8 +1192,7 @@ fn order_panics_after_both_succeed() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1278,8 +1267,7 @@ fn duplicate_saga_started_is_deduped() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1387,8 +1375,7 @@ fn terminal_latch_prevents_duplicate_events() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1451,8 +1438,7 @@ fn duplicate_dependency_completion_after_order_executes_is_deduped() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1517,8 +1503,7 @@ fn duplicate_compensation_request_is_deduped() {
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
 
     let (p_ref, p_h) = spawn_and_subscribe(
@@ -1714,8 +1699,7 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1751,18 +1735,10 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     assert_eq!(query_state(&b_ref).executed_count, 1);
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
-    let duplicate_position = SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
-        vec![],
-        vec![42],
-        true,
-    );
-    let duplicate_balance = SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
-        vec![],
-        vec![42],
-        true,
-    );
+    let duplicate_position =
+        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_POSITION), vec![], vec![42], true);
+    let duplicate_balance =
+        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_BALANCE), vec![], vec![42], true);
     let _ = bus.publish_best_effort(duplicate_position.clone());
     let _ = bus.publish_best_effort(duplicate_balance.clone());
     let _ = bus.publish_best_effort(duplicate_position);

@@ -1214,9 +1214,16 @@ mod tests {
             }
         }
 
-        assert!(EmptyStepsPolicyContract::terminal_policy().workflow_steps().is_empty());
+        assert!(
+            EmptyStepsPolicyContract::terminal_policy()
+                .workflow_steps()
+                .is_empty()
+        );
         let effective = EmptyStepsPolicyContract::effective_terminal_policy();
-        assert_eq!(effective.workflow_steps(), EmptyStepsPolicyContract::steps());
+        assert_eq!(
+            effective.workflow_steps(),
+            EmptyStepsPolicyContract::steps()
+        );
         assert!(EmptyStepsPolicyContract::validate().is_ok());
     }
 
@@ -1238,7 +1245,9 @@ mod tests {
             })
             .collect();
         let criteria = SuccessCriteria::AllOf(HashSet::from([names[69].into()]));
-        assert!(super::workflow_satisfiable_with(&steps, &criteria, |_| true));
+        assert!(super::workflow_satisfiable_with(&steps, &criteria, |_| {
+            true
+        }));
         assert!(!super::workflow_satisfiable_with(
             &steps,
             &criteria,

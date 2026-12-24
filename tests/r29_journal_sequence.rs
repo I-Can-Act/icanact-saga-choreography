@@ -124,7 +124,9 @@ fn fresh_empty_journal_starts_at_one() {
     let temp = tempfile::tempdir().expect("tempdir");
     let journal = LmdbParticipantStore::open(&temp.path().join("journal"), "worker").expect("open");
     assert_eq!(
-        journal.append_for_run(&run_ctx(1), event()).expect("append"),
+        journal
+            .append_for_run(&run_ctx(1), event())
+            .expect("append"),
         1
     );
 }

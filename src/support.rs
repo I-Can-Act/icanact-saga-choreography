@@ -392,7 +392,8 @@ where
             .is_some_and(RunVolatileState::has_accepted);
         if has {
             if !self.active_accepted.contains(&lookup as &dyn ScopeKeyRef) {
-                self.active_accepted.insert(ScopeKey::new(saga_type, saga_id));
+                self.active_accepted
+                    .insert(ScopeKey::new(saga_type, saga_id));
             }
         } else {
             self.active_accepted.remove(&lookup as &dyn ScopeKeyRef);
@@ -590,7 +591,8 @@ where
         let threshold = cap.saturating_mul(4).max(16);
         if queue.len() > threshold {
             queue.retain(|(key, generation)| {
-                runs.get(key).is_some_and(|r| gen_of(r) == Some(*generation))
+                runs.get(key)
+                    .is_some_and(|r| gen_of(r) == Some(*generation))
             });
         }
     }
@@ -686,10 +688,9 @@ where
                 if matches!(run.state, Some(SagaStateEntry::Completed(_)))
                     && let Some(entry) = run.state.take()
                 {
-                    run.state = Some(SagaStateEntry::Quarantined(entry.into_quarantined(
-                        "quarantined".into(),
-                        SagaContext::now_millis(),
-                    )));
+                    run.state = Some(SagaStateEntry::Quarantined(
+                        entry.into_quarantined("quarantined".into(), SagaContext::now_millis()),
+                    ));
                 }
                 run.dependency_completions.clear();
                 run.drop_payload_buffers();
@@ -1302,7 +1303,19 @@ mod tests {
         let mut support =
             SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(2);
         let sid = SagaId::new(77);
-        let r1 = SagaContext::from_parts(sid, "wf", "step", 77, 1, 1, 0, 0, PeerId::default(), 100, 100);
+        let r1 = SagaContext::from_parts(
+            sid,
+            "wf",
+            "step",
+            77,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
         let completed = crate::SagaParticipantState::new(
             sid,
             "wf".into(),
@@ -1328,8 +1341,32 @@ mod tests {
 
         // Newer run quarantine while older run state is active transitions coherently.
         let sid2 = SagaId::new(78);
-        let r_old = SagaContext::from_parts(sid2, "wf", "step", 78, 1, 1, 0, 0, PeerId::default(), 100, 100);
-        let r_new = SagaContext::from_parts(sid2, "wf", "step", 78, 1, 1, 0, 0, PeerId::default(), 200, 200);
+        let r_old = SagaContext::from_parts(
+            sid2,
+            "wf",
+            "step",
+            78,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r_new = SagaContext::from_parts(
+            sid2,
+            "wf",
+            "step",
+            78,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
         let executing = crate::SagaParticipantState::new(
             sid2,
             "wf".into(),

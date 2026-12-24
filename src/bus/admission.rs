@@ -417,7 +417,10 @@ impl AdmissionIndex {
             }
         }
         for (&saga_id, starts) in &self.pending_fence_keys.by_id {
-            mirror.entry(saga_id).or_default().extend(starts.iter().copied());
+            mirror
+                .entry(saga_id)
+                .or_default()
+                .extend(starts.iter().copied());
         }
     }
 
@@ -1086,12 +1089,9 @@ impl ResolverGate {
             .ids
             .get(&saga_id)
             .is_some_and(|entry| entry.queued_for_eviction);
-        let (old_runs, old_active, old_fps) = index
-            .ids
-            .get(&saga_id)
-            .map_or((0, 0, 0), |entry| {
-                (entry.runs.len(), entry.active_count(), entry.fingerprints())
-            });
+        let (old_runs, old_active, old_fps) = index.ids.get(&saga_id).map_or((0, 0, 0), |entry| {
+            (entry.runs.len(), entry.active_count(), entry.fingerprints())
+        });
         if let Some(existing) = index.ids.get(&saga_id) {
             let staged_entry = staged.ids.entry(saga_id).or_default();
             for existing_run in &existing.runs {
@@ -1107,7 +1107,10 @@ impl ResolverGate {
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
                     }
-                    if matches!(staged_run.phase, RunPhase::Completed | RunPhase::Quarantined) {
+                    if matches!(
+                        staged_run.phase,
+                        RunPhase::Completed | RunPhase::Quarantined
+                    ) {
                         let cleared = staged_run.clear_fingerprints();
                         staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
                     } else {
@@ -1152,11 +1155,7 @@ impl ResolverGate {
         let needed_fps = new_fps.saturating_sub(old_fps);
         index.make_room_for_needed(Some(saga_id), new_ids_delta, needed_runs, needed_fps);
         let fits = index.ids.len().saturating_add(new_ids_delta) <= index.limits.max_ids
-            && index
-                .runs
-                .saturating_sub(old_runs)
-                .saturating_add(new_runs)
-                <= index.limits.max_ids
+            && index.runs.saturating_sub(old_runs).saturating_add(new_runs) <= index.limits.max_ids
             && index
                 .fingerprints
                 .saturating_sub(old_fps)
@@ -1176,10 +1175,7 @@ impl ResolverGate {
             index.evictable.push_back(saga_id);
         }
         index.mirror_quarantines_for_entry(saga_id, &new_entry);
-        index.runs = index
-            .runs
-            .saturating_sub(old_runs)
-            .saturating_add(new_runs);
+        index.runs = index.runs.saturating_sub(old_runs).saturating_add(new_runs);
         index.active_runs = index
             .active_runs
             .saturating_sub(old_active)
@@ -1228,7 +1224,8 @@ impl ResolverGate {
         if entries.is_empty() {
             return Ok(());
         }
-        let res = Self::merge_entries_transactional(self.saga_type.as_ref(), index, saga_id, &entries);
+        let res =
+            Self::merge_entries_transactional(self.saga_type.as_ref(), index, saga_id, &entries);
         *woke |= self.sync_watchdog_work(index);
         res
     }
@@ -1359,8 +1356,7 @@ impl ResolverGate {
             let mut index = self.index();
             if index.phase(context).is_some() {
                 true
-            } else if let Err(reason) =
-                self.ensure_resident(&mut index, context.saga_id, &mut woke)
+            } else if let Err(reason) = self.ensure_resident(&mut index, context.saga_id, &mut woke)
             {
                 tracing::error!(target: "core::saga", event = "terminal_resolver_known_run_lookup_failed", reason = %reason);
                 false

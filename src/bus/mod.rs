@@ -454,10 +454,8 @@ impl PendingRunWaiters {
         let expires_at = Instant::now() + self.ttl;
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
-        self.entries.insert(
-            key.clone(),
-            PendingRunWaiter { reply, generation },
-        );
+        self.entries
+            .insert(key.clone(), PendingRunWaiter { reply, generation });
         self.order.push_back((expires_at, key, generation));
         self.prune_stale_order();
         Ok((was_empty, expired))
@@ -702,7 +700,10 @@ fn journal_ptr_addr(journal: &Arc<dyn TerminalResolverJournal>) -> usize {
 }
 
 struct StartConfiguration {
-    resolver: Option<(local_sync::SyncActorRef<TerminalResolverActor>, Arc<ResolverGate>)>,
+    resolver: Option<(
+        local_sync::SyncActorRef<TerminalResolverActor>,
+        Arc<ResolverGate>,
+    )>,
     contract: Option<Arc<WorkflowContractState>>,
     detached: bool,
     violation: Option<String>,
@@ -1779,7 +1780,13 @@ impl SagaChoreographyBus {
         depends_on: Option<DependencySpec>,
     ) -> Result<(), SagaBusSetupError> {
         let state = self.read_state();
-        Self::validate_workflow_route_locked(&state, saga_type, step_name, participant_id, depends_on)
+        Self::validate_workflow_route_locked(
+            &state,
+            saga_type,
+            step_name,
+            participant_id,
+            depends_on,
+        )
     }
 
     /// Starts a fluent builder to attach this bus, spawn a sync actor, and bind its routes.
@@ -1793,7 +1800,10 @@ impl SagaChoreographyBus {
     /// Starts a fluent builder to attach this bus, spawn an async actor, and bind its routes.
     pub fn spawn_async<A>(&self, actor: A) -> crate::binding::AsyncSpawnBuilder<'_, A>
     where
-        A: icanact_core::local_async::AsyncActor + crate::HasSagaParticipantSupport + Send + 'static,
+        A: icanact_core::local_async::AsyncActor
+            + crate::HasSagaParticipantSupport
+            + Send
+            + 'static,
     {
         crate::binding::AsyncSpawnBuilder::new(self, actor)
     }
@@ -2067,8 +2077,9 @@ impl SagaChoreographyBus {
             if state.detaching_types.contains(saga_type_topic.as_ref()) {
                 return Err(SagaBusSetupError::ConflictingPolicy {
                     saga_type: saga_type_topic,
-                    detail: "terminal resolver is currently detaching; retry after detach completes"
-                        .into(),
+                    detail:
+                        "terminal resolver is currently detaching; retry after detach completes"
+                            .into(),
                 });
             }
             if let Some(contract) = state
@@ -2304,7 +2315,9 @@ impl SagaChoreographyBus {
             let detaching = state.detaching_types.contains(saga_type_topic.as_ref());
             let unshared =
                 Self::check_journal_unshared(&state, &saga_type_topic, &runtime.gate.journal);
-            if detaching || state.runtimes.contains_key(saga_type_topic.as_ref()) || unshared.is_err()
+            if detaching
+                || state.runtimes.contains_key(saga_type_topic.as_ref())
+                || unshared.is_err()
             {
                 Some((runtime, detaching, unshared))
             } else {
@@ -2327,8 +2340,9 @@ impl SagaChoreographyBus {
             if detaching {
                 return Err(SagaBusSetupError::ConflictingPolicy {
                     saga_type: saga_type_topic,
-                    detail: "terminal resolver is currently detaching; retry after detach completes"
-                        .into(),
+                    detail:
+                        "terminal resolver is currently detaching; retry after detach completes"
+                            .into(),
                 });
             }
             let state = self.read_state();
@@ -2376,8 +2390,9 @@ impl SagaChoreographyBus {
         {
             return Err(SagaBusSetupError::ConflictingPolicy {
                 saga_type: saga_type.into(),
-                detail: "terminal resolver journal is currently detaching; retry after detach completes"
-                    .into(),
+                detail:
+                    "terminal resolver journal is currently detaching; retry after detach completes"
+                        .into(),
             });
         }
         let owner = state.runtimes.iter().find(|(owner, runtime)| {
@@ -2603,7 +2618,10 @@ impl SagaChoreographyBus {
             .runtimes
             .get(saga_type)
             .map(|runtime| (runtime.resolver_ref.clone(), Arc::clone(&runtime.gate)));
-        let contract = state.workflow_contracts_by_saga_type.get(saga_type).cloned();
+        let contract = state
+            .workflow_contracts_by_saga_type
+            .get(saga_type)
+            .cloned();
         let detached = state.detached.contains(saga_type);
         let step_count = contract.as_ref().map_or(1, |contract| contract.steps.len());
         let violation = if !state.terminal_policies_by_saga_type.contains_key(saga_type) {

@@ -7,12 +7,12 @@ use crate::{
     SagaContext, SagaFailureDetails, SagaId, SagaWorkflowStepContract, StepExecutionId,
 };
 
+#[cfg(feature = "lmdb")]
+pub use crate::resolver_journal::lmdb::LmdbTerminalResolverJournal;
 pub use crate::resolver_journal::{
     InMemoryTerminalResolverJournal, TerminalResolverJournal, TerminalResolverJournalEntry,
     TerminalResolverJournalError,
 };
-#[cfg(feature = "lmdb")]
-pub use crate::resolver_journal::lmdb::LmdbTerminalResolverJournal;
 
 pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
 const DEFAULT_TERMINAL_LATCH_RETENTION: usize = 4096;
@@ -1807,8 +1807,10 @@ fn handle_step_completed_during_rollback(
         };
         out.push(SagaChoreographyEvent::SagaQuarantined {
             context: terminal_context(context),
-            reason: format!("step={step_name} completed with an irreversible declared effect {suffix}")
-                .into(),
+            reason: format!(
+                "step={step_name} completed with an irreversible declared effect {suffix}"
+            )
+            .into(),
             step: Box::from(step_name),
             participant_id: participant_for(state, step_name),
         });
@@ -1857,7 +1859,8 @@ fn uncompensated_failed_step(state: &SagaResolutionState) -> Option<&str> {
         .compensable_steps
         .iter()
         .find(|step| {
-            state.failed_steps.contains(*step) && !state.completed_compensation_steps.contains(*step)
+            state.failed_steps.contains(*step)
+                && !state.completed_compensation_steps.contains(*step)
         })
         .map(AsRef::as_ref)
 }

@@ -214,7 +214,8 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             .next
             .checked_add(events.len() as u64)
             .ok_or(TerminalResolverJournalError::SequenceExhausted)?;
-        let mut new_summaries = std::collections::BTreeMap::<crate::journal::RunKey, RunSummary>::new();
+        let mut new_summaries =
+            std::collections::BTreeMap::<crate::journal::RunKey, RunSummary>::new();
         let mut staged = Vec::with_capacity(events.len());
         for event in events {
             let key = context_key(event.context());

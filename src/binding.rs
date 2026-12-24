@@ -1450,7 +1450,10 @@ mod tests {
             let received = actor.0.clone();
             let (actor_ref, handle) = local_sync::spawn(actor);
             let subs = match variant {
-                0 => bus.bind_sync(&actor_ref).channel::<()>("saga", 0).bind_workflow(),
+                0 => bus
+                    .bind_sync(&actor_ref)
+                    .channel::<()>("saga", 0)
+                    .bind_workflow(),
                 1 => bus
                     .bind_sync(&actor_ref)
                     .channel::<()>("saga", 0)
@@ -1546,7 +1549,12 @@ mod tests {
                 true
             }
             async fn handle_ask(&mut self, _: ()) {}
-            async fn handle_channel(&mut self, _channel_id: local_async::ChannelId, _msg: Self::Channel) {}
+            async fn handle_channel(
+                &mut self,
+                _channel_id: local_async::ChannelId,
+                _msg: Self::Channel,
+            ) {
+            }
         }
 
         let bus = SagaChoreographyBus::new();
@@ -2046,7 +2054,11 @@ mod tests {
             saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
             started: Arc::clone(&started),
         };
-        let err = match bus.spawn_sync(actor).channel::<()>("saga", 4).bind_workflow() {
+        let err = match bus
+            .spawn_sync(actor)
+            .channel::<()>("saga", 4)
+            .bind_workflow()
+        {
             Ok(_) => panic!("invalid depends_on must fail before spawn"),
             Err(err) => err,
         };

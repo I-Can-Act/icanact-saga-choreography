@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(feature = "lmdb")]
+use icanact_saga_choreography::durability::AcceptedStepCompletion;
 use icanact_saga_choreography::durability::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
     PANIC_QUARANTINE_PUBLISH_KEY, RecoveryDecision, SagaIngress, classify_recovery,
@@ -8,8 +10,6 @@ use icanact_saga_choreography::durability::{
     recover_and_publish_participant_startup, recover_participant_startup_for_saga_type,
     run_phase_quarantined,
 };
-#[cfg(feature = "lmdb")]
-use icanact_saga_choreography::durability::AcceptedStepCompletion;
 use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
 use icanact_saga_choreography::state::SagaStateEntry;
 use icanact_saga_choreography::storage::{

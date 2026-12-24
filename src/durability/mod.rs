@@ -13,12 +13,12 @@ use crate::{
     SagaStateEntry,
 };
 
+pub use accepted::{AcceptedCompensationHandle, AcceptedStepHandle};
 pub(crate) use accepted::{
     accept_started_workflow_compensation, accept_started_workflow_step, accept_workflow_step_at,
     mark_matching_accepted_step_failed, poll_accepted_compensation_timeouts,
     poll_accepted_step_timeouts,
 };
-pub use accepted::{AcceptedCompensationHandle, AcceptedStepHandle};
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
 pub use ingress::{

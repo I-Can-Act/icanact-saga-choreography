@@ -2775,8 +2775,7 @@ mod admission_tests {
             }
             assert!(journal.compact_terminal_detail(256).unwrap() > 0);
         }
-        let journal =
-            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "adm_chain").unwrap());
+        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "adm_chain").unwrap());
         let (bus, seen) = bus_with::<Chain>(
             Some(Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>),
             limits(2, 1_000),
@@ -4753,10 +4752,10 @@ mod wave3_tests {
         SagaChoreographyBus,
     };
     use crate::{
-        DependencySpec, FailureAuthority, InMemoryTerminalResolverJournal,
-        SagaChoreographyEvent, SagaContext, SagaId, SagaTerminalOutcome, SagaWorkflowContract,
-        SagaWorkflowStepContract, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy,
-        TerminalResolverJournal, TerminalResolverJournalError,
+        DependencySpec, FailureAuthority, InMemoryTerminalResolverJournal, SagaChoreographyEvent,
+        SagaContext, SagaId, SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowStepContract,
+        SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolverJournal,
+        TerminalResolverJournalError,
     };
 
     struct W3Chain;
@@ -4835,17 +4834,15 @@ mod wave3_tests {
 
     fn setup_bus<J: TerminalResolverJournal>(
         journal: Option<Arc<J>>,
-    ) -> (
-        SagaChoreographyBus,
-        Arc<Mutex<Vec<SagaChoreographyEvent>>>,
-    ) {
+    ) -> (SagaChoreographyBus, Arc<Mutex<Vec<SagaChoreographyEvent>>>) {
         let bus = SagaChoreographyBus::with_config(
             SagaBusConfig::default()
                 .with_watchdog_tick_interval(Duration::from_millis(25))
                 .with_resolver_mailbox_capacity(1024)
                 .with_waiter_capacity(64),
         );
-        bus.register_workflow_contract_provider::<W3Chain>().unwrap();
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         bus.subscribe_checked_fn(W3Chain::saga_type(), move |e| {
@@ -4991,9 +4988,7 @@ mod wave3_tests {
         let base = SagaContext::now_millis();
         let old = ctx(204, "a", base);
         let succ = ctx(204, "a", base + 5);
-        let gate = bus.read_state().runtimes[W3Chain::saga_type()]
-            .gate
-            .clone();
+        let gate = bus.read_state().runtimes[W3Chain::saga_type()].gate.clone();
         assert!(gate.index().observe(&started(&old)));
         assert!(gate.index().observe(&started(&succ)));
         let _ = bus.fence_delivery(&old, "older failure".into());
@@ -5014,20 +5009,18 @@ mod wave3_tests {
     #[test]
     fn pb05_detach_guard_blocks_reattach_and_policy_wiring_and_high_water() {
         let bus = SagaChoreographyBus::new();
-        bus.register_workflow_contract_provider::<W3Chain>().unwrap();
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-        let addr = super::super::journal_ptr_addr(&(journal.clone() as Arc<dyn TerminalResolverJournal>));
+        let addr =
+            super::super::journal_ptr_addr(&(journal.clone() as Arc<dyn TerminalResolverJournal>));
         {
             let mut state = bus.write_state();
             state.detaching_types.insert(W3Chain::saga_type().into());
             state.detaching_journals.push(addr);
         }
         let err = bus
-            .attach_durable_terminal_resolver(
-                W3Chain::terminal_policy(),
-                "w3",
-                journal.clone(),
-            )
+            .attach_durable_terminal_resolver(W3Chain::terminal_policy(), "w3", journal.clone())
             .expect_err("attach must fail while detaching");
         assert!(
             matches!(err, SagaBusSetupError::ConflictingPolicy { ref detail, .. } if detail.contains("detaching")),
@@ -5078,7 +5071,8 @@ mod wave3_tests {
     #[test]
     fn pb08_ingress_drop_panic_in_quarantine_subscriber_does_not_abort() {
         let bus = SagaChoreographyBus::new();
-        bus.register_workflow_contract_provider::<W3Chain>().unwrap();
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
         for step in W3_STEPS {
             bus.subscribe_workflow_step_fn(W3Chain::saga_type(), step.step_name, |_| true)
                 .unwrap();
@@ -5098,9 +5092,7 @@ mod wave3_tests {
             let _ = bus.publish_strict(started(&c));
         }));
         assert!(res.is_err());
-        let gate = bus.read_state().runtimes[W3Chain::saga_type()]
-            .gate
-            .clone();
+        let gate = bus.read_state().runtimes[W3Chain::saga_type()].gate.clone();
         assert_eq!(gate.phase(&c), Some(RunPhase::Quarantined));
     }
 
@@ -5443,9 +5435,7 @@ mod wave3_tests {
     fn perf04_quarantine_mirror_never_blocks_on_admission_lock() {
         let (bus, _seen) = setup_bus::<InMemoryTerminalResolverJournal>(None);
         let c = ctx(601, "a", SagaContext::now_millis());
-        let gate = bus.read_state().runtimes[W3Chain::saga_type()]
-            .gate
-            .clone();
+        let gate = bus.read_state().runtimes[W3Chain::saga_type()].gate.clone();
         let _ = gate.raise(&c, RunPhase::Quarantined);
         let held = gate.admission.lock().unwrap();
         let successor = ctx(601, "a", c.saga_started_at_millis + 1);

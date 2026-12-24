@@ -3824,7 +3824,11 @@ fn perf04b_deadline_index_polls_only_due_runs_and_unlatch_skips_stale_generation
     let ids: Vec<u64> = expired.iter().map(|e| e.context().saga_id.get()).collect();
     assert_eq!(ids, vec![1060, 1062]);
     assert_eq!(resolver.deadline_index.len(), 1);
-    assert!(resolver.deadline_index.contains(&(2_100, SagaId::new(1061))));
+    assert!(
+        resolver
+            .deadline_index
+            .contains(&(2_100, SagaId::new(1061)))
+    );
 
     // Upgrade 1060 to Quarantined (stale entry left in terminal_latched_order), then latch 1063 and 1064.
     let _ = resolver.ingest_at(

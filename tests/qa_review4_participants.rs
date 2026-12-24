@@ -645,7 +645,10 @@ fn workflow_failed_completion_append_publishes_no_ack_and_quarantines() {
     let out = deliver(&mut actor, request_event(&wf_ctx(), "accf"));
     assert_eq!(count_acks(&out), 0, "{out:?}");
     assert_eq!(world.count_for("qa_r4p_wf", "CompensationCompleted"), 0);
-    assert_eq!(world.count_for("qa_r4p_wf", "CompensationRequestRecorded"), 1);
+    assert_eq!(
+        world.count_for("qa_r4p_wf", "CompensationRequestRecorded"),
+        1
+    );
     assert_eq!(world.quarantine_hooks(), 1);
     assert_eq!(world.undos(), 0);
 }

@@ -1214,8 +1214,8 @@ where
 {
     const { assert!(core::mem::align_of::<T::Archived>() <= 16) };
     with_aligned_bytes(bytes, scratch, |aligned| {
-        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(aligned)
-            .map_err(|e| e.to_string())?;
+        let archived =
+            rkyv::access::<T::Archived, rkyv::rancor::Error>(aligned).map_err(|e| e.to_string())?;
         f(archived)
     })
 }
@@ -1425,7 +1425,12 @@ impl IndexedStore {
     pub fn register_maintenance(
         &mut self,
         config: &LmdbMaintenanceConfig,
-        keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>
+        keep: impl Fn(
+            &str,
+            &[u8],
+            &RunSummary,
+            &mut rkyv::util::AlignedVec<16>,
+        ) -> Result<RowDisposition, String>
         + Send
         + Sync
         + 'static,
@@ -1613,7 +1618,12 @@ impl IndexedStore {
         &self,
         cutoff: Option<u64>,
         limit: usize,
-        keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>,
+        keep: impl Fn(
+            &str,
+            &[u8],
+            &RunSummary,
+            &mut rkyv::util::AlignedVec<16>,
+        ) -> Result<RowDisposition, String>,
         dedupe: Option<Database<Str, Bytes>>,
     ) -> Result<usize, String> {
         maintain_with_tables(
@@ -1727,7 +1737,12 @@ fn maintain_with_tables(
     namespace: &str,
     cutoff: Option<u64>,
     limit: usize,
-    keep: impl Fn(&str, &[u8], &RunSummary, &mut rkyv::util::AlignedVec<16>) -> Result<RowDisposition, String>,
+    keep: impl Fn(
+        &str,
+        &[u8],
+        &RunSummary,
+        &mut rkyv::util::AlignedVec<16>,
+    ) -> Result<RowDisposition, String>,
     dedupe: Option<Database<Str, Bytes>>,
     mut background: Option<&mut PoisonRunTracker>,
 ) -> Result<usize, String> {
@@ -1744,10 +1759,7 @@ fn maintain_with_tables(
     // Secondary keys inside the runs table avoid scanning active histories
     // or already compacted summaries under the writer lock. Collect only keys
     // here and decode each RunSummary lazily while budget remains.
-    for row in runs
-        .prefix_iter(&txn, &prefix)
-        .map_err(|e| e.to_string())?
-    {
+    for row in runs.prefix_iter(&txn, &prefix).map_err(|e| e.to_string())? {
         let (idx_key, bytes) = row.map_err(|e| e.to_string())?;
         if let Some(c) = cutoff
             && age_key_fence_at(&prefix, idx_key)? >= c
@@ -1858,8 +1870,7 @@ fn maintain_with_tables(
                             .prefix_iter(&txn, &run)
                             .map_err(|e| RunFailure::Fatal(e.to_string()))?
                         {
-                            let (key, _) =
-                                row.map_err(|e| RunFailure::Fatal(e.to_string()))?;
+                            let (key, _) = row.map_err(|e| RunFailure::Fatal(e.to_string()))?;
                             if markers.len() == marker_budget {
                                 markers_remain = true;
                                 break;
@@ -1870,8 +1881,7 @@ fn maintain_with_tables(
                     Ok((markers, markers_remain))
                 },
             )?;
-            let owned_deletes: Vec<String> =
-                plan.deletes.into_iter().map(str::to_owned).collect();
+            let owned_deletes: Vec<String> = plan.deletes.into_iter().map(str::to_owned).collect();
             let owned_plan = crate::journal::RunMaintenancePlan {
                 deletes: owned_deletes,
                 markers: plan.markers,
@@ -2448,13 +2458,20 @@ mod wave1c_tests {
         // Deliberately insert a bogus age index key with fence_at=5 while summary says 500.
         store
             .runs
-            .put(&mut txn, &age_key(&store.namespace, &key, 5).unwrap(), key.as_bytes())
+            .put(
+                &mut txn,
+                &age_key(&store.namespace, &key, 5).unwrap(),
+                key.as_bytes(),
+            )
             .unwrap();
         txn.commit().unwrap();
         let err = store
             .maintain(Some(100), 16, |_, _, _, _| Ok(RowDisposition::Delete), None)
             .unwrap_err();
-        assert!(err.contains("fence_at"), "expected fence_at mismatch error, got: {err}");
+        assert!(
+            err.contains("fence_at"),
+            "expected fence_at mismatch error, got: {err}"
+        );
     }
 
     #[test]
@@ -2491,7 +2508,9 @@ mod wave1c_tests {
                 .iter(&txn)
                 .unwrap()
                 .map(|r| r.unwrap().0.to_owned())
-                .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
+                .find(|k| {
+                    k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001")
+                })
                 .unwrap();
             rows.put(&mut txn, &key, b"corrupt-poison-pill").unwrap();
             txn.commit().unwrap();

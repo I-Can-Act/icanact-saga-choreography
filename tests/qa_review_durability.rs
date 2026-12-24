@@ -462,7 +462,11 @@ impl ParticipantStore for Aged {
         self.0
             .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
-    fn check_and_mark_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
         self.0.check_and_mark_for_run(context, key)
     }
     fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
@@ -841,7 +845,9 @@ fn ordinary_failure_with_accepted_work_escalates_visibly_and_keeps_late_evidence
         "{late:?}"
     );
     assert!(
-        entries(&journal, "wf_acc").iter().any(|e| matches!(&e.event,
+        entries(&journal, "wf_acc")
+            .iter()
+            .any(|e| matches!(&e.event,
             ParticipantEvent::ParticipantReconciliationEvidence { output, compensation_data, .. }
                 if output == b"done" && compensation_data == b"release")),
         "late completion must retain durable output/compensation evidence"
@@ -1044,7 +1050,9 @@ fn failed_accepted_metadata_write_keeps_available_compensation_evidence() {
         "{result:?}"
     );
     assert!(
-        entries(&journal, "wf_acc").iter().any(|e| matches!(&e.event,
+        entries(&journal, "wf_acc")
+            .iter()
+            .any(|e| matches!(&e.event,
             ParticipantEvent::ParticipantReconciliationEvidence { compensation_data, .. }
                 if compensation_data == b"undo-me")),
         "the compensation bytes must survive the failed metadata write"
@@ -1134,7 +1142,9 @@ impl ParticipantStore for LegacyPanicStore {
             .iter()
             .any(|(id, _)| *id == context.saga_id())
         {
-            return Ok(StoreAdmission::Rejected(ParticipantAdmission::LegacyHistory));
+            return Ok(StoreAdmission::Rejected(
+                ParticipantAdmission::LegacyHistory,
+            ));
         }
         self.inner
             .admit_and_record_intent(context, dedupe_key, triggering_event)
@@ -1192,7 +1202,11 @@ impl ParticipantStore for LegacyPanicStore {
         self.legacy.lock().unwrap().retain(|(id, _)| *id != saga_id);
         self.inner.prune_for_saga_type(saga_type, saga_id)
     }
-    fn check_and_mark_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
         self.inner.check_and_mark_for_run(context, key)
     }
     fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {

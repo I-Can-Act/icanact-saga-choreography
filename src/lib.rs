@@ -145,9 +145,9 @@ pub mod prelude {
         TerminalResolverJournal,
     };
     pub use crate::state_ext::SagaStateExt;
+    pub use crate::storage::{InMemoryParticipantStore, ParticipantStore};
     #[cfg(feature = "lmdb")]
     pub use crate::storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
-    pub use crate::storage::{InMemoryParticipantStore, ParticipantStore};
     pub use crate::support::{
         HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
     };
@@ -161,7 +161,7 @@ pub mod prelude {
 // === Curated Crate-Root Re-exports ===
 pub use binding::{ChannelMode, SagaBindError, SagaParticipantChannel};
 pub use bus::{
-    SagaBusConfig, SagaBusPublishError, SagaBusSetupError, SagaBusReleaseWaiter,
+    SagaBusConfig, SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError,
     SagaChoreographyBus,
 };
 pub use context::{PeerId, SagaContext, SagaContextError, SagaId};
@@ -183,12 +183,10 @@ pub use resolver::{
     TerminalResolverJournal,
 };
 pub use state_ext::SagaStateExt;
+pub use storage::{InMemoryParticipantStore, ParticipantStore};
 #[cfg(feature = "lmdb")]
 pub use storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
-pub use storage::{InMemoryParticipantStore, ParticipantStore};
-pub use support::{
-    HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
-};
+pub use support::{HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt};
 pub use traits::{
     AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
     HasAsyncSagaWorkflowParticipants, HasSagaWorkflowParticipants, SagaBoxFuture, SagaParticipant,

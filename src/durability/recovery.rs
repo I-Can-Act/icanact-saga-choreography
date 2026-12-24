@@ -743,9 +743,9 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
     }
     let run = current_run(entries);
     let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, None);
-    let older_quarantined = run
-        .identity
-        .and_then(|(saga_type, _)| older_quarantined_run_for_type(entries, saga_type, run.identity));
+    let older_quarantined = run.identity.and_then(|(saga_type, _)| {
+        older_quarantined_run_for_type(entries, saga_type, run.identity)
+    });
     if snap.panic_quarantine_reason.is_some()
         || run.terminal == Some(ParticipantTerminalKind::Quarantined)
         || snap.has_quarantined
@@ -822,20 +822,19 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         hydrate_run_fence(support, saga_type, saga_id, run_started, run.terminal);
     }
     let older_quarantined = older_quarantined_run_for_type(all_entries, saga_type, run.identity);
-    let clear_accepted_and_quarantine =
-        |support: &mut SagaParticipantSupport<S>, reason: &str| {
-            let _ = support.clear_accepted_step(saga_type, saga_id);
-            let _ = support.clear_accepted_compensation(saga_type, saga_id);
-            if let Some(run_state) = support.run_state_mut(saga_type, saga_id) {
-                run_state.in_flight_effect = None;
-                if let Some(entry) = run_state.state.take() {
-                    run_state.state = Some(SagaStateEntry::Quarantined(
-                        entry.into_quarantined(reason.into(), now_millis),
-                    ));
-                }
+    let clear_accepted_and_quarantine = |support: &mut SagaParticipantSupport<S>, reason: &str| {
+        let _ = support.clear_accepted_step(saga_type, saga_id);
+        let _ = support.clear_accepted_compensation(saga_type, saga_id);
+        if let Some(run_state) = support.run_state_mut(saga_type, saga_id) {
+            run_state.in_flight_effect = None;
+            if let Some(entry) = run_state.state.take() {
+                run_state.state = Some(SagaStateEntry::Quarantined(
+                    entry.into_quarantined(reason.into(), now_millis),
+                ));
             }
-            support.latch_terminal_scope(saga_type, saga_id, true);
-        };
+        }
+        support.latch_terminal_scope(saga_type, saga_id, true);
+    };
     if let Some((_, old_reason)) = older_quarantined {
         clear_accepted_and_quarantine(support, old_reason);
         return Ok(());
@@ -991,10 +990,12 @@ fn compensation_request_targets_step(request: &SagaChoreographyEvent, step_name:
 }
 
 fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
-    entries
-        .iter()
-        .rev()
-        .find_map(|entry| entry.event.explicit_run_identity().map(|(saga_type, _)| saga_type))
+    entries.iter().rev().find_map(|entry| {
+        entry
+            .event
+            .explicit_run_identity()
+            .map(|(saga_type, _)| saga_type)
+    })
 }
 
 fn infer_timeout_code(reason: &str) -> Option<Box<str>> {

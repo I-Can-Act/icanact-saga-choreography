@@ -10,7 +10,9 @@ use super::{
     step_accepted_event,
 };
 use crate::state_ext::{SagaStateStoreError, analyze_entries};
-use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep, QuarantinePersistOptions};
+use crate::support::{
+    AcceptedWorkflowCompensation, AcceptedWorkflowStep, QuarantinePersistOptions,
+};
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepError, AcceptedStepFailure, AcceptedStepPolicy, AcceptedStepTimeoutOutcome,
@@ -128,9 +130,14 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         self,
         completion: AcceptedStepCompletion,
     ) -> Result<PublishStats, AcceptedStepError> {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            complete_accepted_step(actor, self.saga_type, self.saga_id, exec, completion)
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_step(actor, self.saga_type, self.saga_id, exec, completion)
+            },
+        )
     }
 
     #[must_use = "accepted step failure event must be published or handled"]
@@ -152,9 +159,12 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         self,
         failure: AcceptedStepFailure,
     ) -> Result<PublishStats, AcceptedStepError> {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            fail_accepted_step(actor, self.saga_type, self.saga_id, exec, failure)
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| fail_accepted_step(actor, self.saga_type, self.saga_id, exec, failure),
+        )
     }
 
     #[must_use = "accepted step progress event must be published or handled"]
@@ -170,9 +180,14 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
 
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            record_accepted_step_progress(actor, self.saga_type, self.saga_id, exec, now_millis)
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                record_accepted_step_progress(actor, self.saga_type, self.saga_id, exec, now_millis)
+            },
+        )
     }
 }
 
@@ -310,15 +325,20 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
     where
         A: HasSagaWorkflowParticipants,
     {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            complete_accepted_workflow_compensation(
-                actor,
-                self.saga_type,
-                self.saga_id,
-                exec,
-                completion,
-            )
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_workflow_compensation(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    completion,
+                )
+            },
+        )
     }
 
     #[must_use = "accepted compensation completion event must be published or handled"]
@@ -346,15 +366,20 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
     where
         A: HasAsyncSagaWorkflowParticipants,
     {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            complete_accepted_async_workflow_compensation(
-                actor,
-                self.saga_type,
-                self.saga_id,
-                exec,
-                completion,
-            )
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_async_workflow_compensation(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    completion,
+                )
+            },
+        )
     }
 
     #[must_use = "accepted compensation failure event must be published or handled"]
@@ -376,9 +401,14 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         self,
         failure: AcceptedCompensationFailure,
     ) -> Result<PublishStats, AcceptedStepError> {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            fail_accepted_compensation(actor, self.saga_type, self.saga_id, exec, failure)
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                fail_accepted_compensation(actor, self.saga_type, self.saga_id, exec, failure)
+            },
+        )
     }
 
     #[must_use = "accepted compensation progress event must be published or handled"]
@@ -394,15 +424,20 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
 
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
-        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
-            record_accepted_compensation_progress(
-                actor,
-                self.saga_type,
-                self.saga_id,
-                exec,
-                now_millis,
-            )
-        })
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                record_accepted_compensation_progress(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    now_millis,
+                )
+            },
+        )
     }
 }
 
@@ -1005,9 +1040,7 @@ fn record_accepted_step_failure<A: SagaStateExt>(
         let _ = support.clear_accepted_step(saga_type, saga_id);
     }
     let run = support.ensure_run_state(saga_type, saga_id);
-    if !requires_compensation
-        && let Some(SagaStateEntry::Executing(state)) = run.state.take()
-    {
+    if !requires_compensation && let Some(SagaStateEntry::Executing(state)) = run.state.take() {
         run.state = Some(SagaStateEntry::Failed(state.fail(
             reason.clone(),
             false,
@@ -1196,8 +1229,7 @@ where
     A: SagaStateExt + HasSagaWorkflowParticipants,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted =
-        accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
     let workflow = find_workflow_for_accepted(
         A::saga_workflows(),
         saga_id,
@@ -1226,8 +1258,7 @@ where
     A: SagaStateExt + HasAsyncSagaWorkflowParticipants,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted =
-        accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
     let workflow = find_workflow_for_accepted(
         A::async_saga_workflows(),
         saga_id,
@@ -1313,8 +1344,7 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted =
-        accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
     read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
         ensure_compensation_pending(&accepted.context, &execution_id, analysis)
     })?;
@@ -1353,8 +1383,7 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted =
-        accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
     let entries =
         read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
             ensure_compensation_pending(&accepted.context, &execution_id, analysis)
@@ -1713,7 +1742,10 @@ where
     }
 }
 
-pub(crate) fn poll_accepted_step_timeouts<A>(actor: &mut A, now_millis: u64) -> Vec<SagaChoreographyEvent>
+pub(crate) fn poll_accepted_step_timeouts<A>(
+    actor: &mut A,
+    now_millis: u64,
+) -> Vec<SagaChoreographyEvent>
 where
     A: SagaStateExt,
 {

@@ -201,7 +201,11 @@ fn lmdb_journal_and_dedupe_drop_preserves_other_same_path_owners() {
             .len(),
         1
     );
-    assert!(!reopened_dedupe.check_and_mark_for_run(&ctx, "probe").unwrap());
+    assert!(
+        !reopened_dedupe
+            .check_and_mark_for_run(&ctx, "probe")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -1233,7 +1237,8 @@ mod workflow_reopen {
         let run = ctx(SagaContext::now_millis());
         {
             let mut actor = Actor::open(&participant_path);
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(&resolver_path, "wf_pay").unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(&resolver_path, "wf_pay").unwrap());
             let bus = SagaChoreographyBus::new();
             bus.register_workflow_contract_provider::<ReopenContract>()
                 .unwrap();
@@ -1273,7 +1278,8 @@ mod workflow_reopen {
         }
         // Both LMDB environments and their owning actors/bus are really reopened.
         let mut actor = Actor::open(&participant_path);
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(&resolver_path, "wf_pay").unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(&resolver_path, "wf_pay").unwrap());
         let bus = SagaChoreographyBus::new();
         bus.register_workflow_contract_provider::<ReopenContract>()
             .unwrap();

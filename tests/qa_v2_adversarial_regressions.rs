@@ -791,7 +791,9 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
     };
 
     let ((_ref_a, handle_a), _sub_a) = bus
-        .spawn_sync(ActorA(make_inner(Arc::new(InMemoryParticipantStore::new()))))
+        .spawn_sync(ActorA(make_inner(
+            Arc::new(InMemoryParticipantStore::new()),
+        )))
         .channel::<()>("step_a_ch", 64)
         .bind_workflow()
         .unwrap();
@@ -801,7 +803,9 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
         .bind_workflow()
         .unwrap();
     let ((_ref_c, handle_c), _sub_c) = bus
-        .spawn_sync(ActorC(make_inner(Arc::new(InMemoryParticipantStore::new()))))
+        .spawn_sync(ActorC(make_inner(
+            Arc::new(InMemoryParticipantStore::new()),
+        )))
         .channel::<()>("step_c_ch", 64)
         .bind_workflow()
         .unwrap();
@@ -1922,7 +1926,8 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
             .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
             .unwrap()
             .unwrap();
-        meta.put(&mut wtxn, "resolver:r:next_sequence", "1").unwrap();
+        meta.put(&mut wtxn, "resolver:r:next_sequence", "1")
+            .unwrap();
         wtxn.commit().unwrap();
     }
     let scoped_err = LmdbTerminalResolverJournal::open(&mix_dir, "mix_alpha");

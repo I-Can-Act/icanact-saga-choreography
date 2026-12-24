@@ -74,7 +74,11 @@ impl ParticipantStore for Journal {
             .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
 
-    fn check_and_mark_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
         self.inner.check_and_mark_for_run(context, key)
     }
 

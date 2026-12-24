@@ -142,10 +142,7 @@ impl<'a> BorrowedRunEvidence<'a> {
             || self.quarantined
             || self.needs_reconciliation
             || (!self.compensation_data.is_empty() && !self.undo_completed)
-            || (self
-                .forward_outcome
-                .is_some_and(|o| o.effect.is_some())
-                && !self.undo_completed)
+            || (self.forward_outcome.is_some_and(|o| o.effect.is_some()) && !self.undo_completed)
             || (self.forward_result_recorded
                 && self.forward_outcome.is_none()
                 && !self.undo_completed)
@@ -1148,7 +1145,9 @@ pub(crate) fn analyze_entries<'a>(
                 reason,
                 ..
             } => {
-                if (active.is_none() && segment_has_implicit && (!segment_identified || segment_mixed_owners))
+                if (active.is_none()
+                    && segment_has_implicit
+                    && (!segment_identified || segment_mixed_owners))
                     || (active_closed && segment_has_start_orphan && !segment_identified)
                 {
                     has_legacy = true;
@@ -1420,7 +1419,10 @@ mod tests {
         assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
         assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
         assert_eq!(actor.saga.terminal_live_count, 1);
-        assert_eq!(actor.saga.terminal_saga_order.back().unwrap().0.saga_id(), s2);
+        assert_eq!(
+            actor.saga.terminal_saga_order.back().unwrap().0.saga_id(),
+            s2
+        );
         assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
         assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
         actor.clear_in_memory_saga_run_tracking_for_type(wf, s2);

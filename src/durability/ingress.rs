@@ -51,14 +51,7 @@ pub struct SagaIngress<'a, A, K, FT, FE, FI> {
 }
 
 impl<'a, A>
-    SagaIngress<
-        'a,
-        A,
-        SyncParticipantIngress,
-        NoopActorHook<A>,
-        NoopActorHook<A>,
-        NoopEventHook,
-    >
+    SagaIngress<'a, A, SyncParticipantIngress, NoopActorHook<A>, NoopActorHook<A>, NoopEventHook>
 where
     A: SagaParticipant + SagaStateExt,
 {
@@ -96,14 +89,7 @@ where
 }
 
 impl<'a, A>
-    SagaIngress<
-        'a,
-        A,
-        AsyncParticipantIngress,
-        NoopActorHook<A>,
-        NoopActorHook<A>,
-        NoopEventHook,
-    >
+    SagaIngress<'a, A, AsyncParticipantIngress, NoopActorHook<A>, NoopActorHook<A>, NoopEventHook>
 where
     A: AsyncSagaParticipant + SagaStateExt,
 {

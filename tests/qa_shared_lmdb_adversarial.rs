@@ -146,11 +146,9 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                         LmdbParticipantStore::open(&path, &format!("churn-{churn_idx}-{round}"))
                             .unwrap();
                     assert!(p.unresolved_saga_ids().unwrap().is_empty());
-                    let r = LmdbTerminalResolverJournal::open(
-                        &path,
-                        &format!("churn_wf_{churn_idx}"),
-                    )
-                    .unwrap();
+                    let r =
+                        LmdbTerminalResolverJournal::open(&path, &format!("churn_wf_{churn_idx}"))
+                            .unwrap();
                     let mut visited = 0usize;
                     r.visit_unresolved_runs_for_saga_type(
                         &format!("churn_wf_{churn_idx}"),
@@ -344,12 +342,8 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&entry).unwrap();
         runs.put(&mut txn, &legacy_run, &[]).unwrap();
         events.put(&mut txn, &legacy_event, &bytes).unwrap();
-        meta.put(
-            &mut txn,
-            &format!("participant:{p_hex}:next_sequence"),
-            "2",
-        )
-        .unwrap();
+        meta.put(&mut txn, &format!("participant:{p_hex}:next_sequence"), "2")
+            .unwrap();
         meta.delete(&mut txn, &format!("participant:{p_hex}:has_legacy_untyped"))
             .unwrap();
         txn.commit().unwrap();
@@ -876,7 +870,10 @@ fn assert_multibatch_compaction_holds_back_run_identity<S: ParticipantStore>(sto
         recorded_at_millis: ctx.saga_started_at_millis() + 300,
     });
     store.append_batch_for_run(&ctx, events).unwrap();
-    assert_eq!(store.read_for_saga_type("orders_lmdb", id).unwrap().len(), 262);
+    assert_eq!(
+        store.read_for_saga_type("orders_lmdb", id).unwrap().len(),
+        262
+    );
 
     // Batch 1 deletes 256 rows (returns 1 compacted run), leaving ParticipantRunRecorded + 4 started + 1 terminal fence.
     assert_eq!(store.compact_terminal_detail(256).unwrap(), 1);

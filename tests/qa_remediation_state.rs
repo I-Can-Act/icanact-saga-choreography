@@ -482,7 +482,9 @@ impl ParticipantStore for LegacyStore {
             .iter()
             .any(|(id, _)| *id == context.saga_id())
         {
-            return Ok(StoreAdmission::Rejected(ParticipantAdmission::LegacyHistory));
+            return Ok(StoreAdmission::Rejected(
+                ParticipantAdmission::LegacyHistory,
+            ));
         }
         self.inner
             .admit_and_record_intent(context, dedupe_key, triggering_event)

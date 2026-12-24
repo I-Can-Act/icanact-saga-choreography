@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use icanact_core::{local_async, local_sync};
-use icanact_saga_choreography::contracts::{define_saga_workflow_contract, validate_workflow_contract};
+use icanact_saga_choreography::contracts::{
+    define_saga_workflow_contract, validate_workflow_contract,
+};
 use icanact_saga_choreography::durability::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure,
     recover_and_publish_participant_startup, recover_participants_startup,
@@ -1861,15 +1863,13 @@ fn fix12_resolver_retains_compensation_for_secondary_step_failed_and_accepted_ti
     )));
     // Under QA v3 unwinnable-DAG semantics, branch_c's timeout immediately begins rollback
     // with branch_c recorded as compensable.
-    let initial_comp = timeout_out
-        .iter()
-        .find_map(|e| match e {
-            SagaChoreographyEvent::CompensationRequested {
-                steps_to_compensate,
-                ..
-            } => Some(steps_to_compensate.clone()),
-            _ => None,
-        });
+    let initial_comp = timeout_out.iter().find_map(|e| match e {
+        SagaChoreographyEvent::CompensationRequested {
+            steps_to_compensate,
+            ..
+        } => Some(steps_to_compensate.clone()),
+        _ => None,
+    });
 
     // branch_a (authorized) fails first; branch_b (authorized secondary!) fails with requires_compensation=true.
     let _ = resolver.ingest(&SagaChoreographyEvent::StepStarted {

@@ -99,7 +99,10 @@ mod wave1c_tests {
         });
         assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
-            store.read_for_saga_type(&c.saga_type, c.saga_id).unwrap().len(),
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
             3
         );
     }
@@ -160,10 +163,7 @@ mod wave1c_tests {
             StoreAdmission::Admitted
         );
         assert_eq!(
-            store
-                .read_for_saga_type(&c.saga_type, c.saga_id)
-                .unwrap()[0]
-                .sequence,
+            store.read_for_saga_type(&c.saga_type, c.saga_id).unwrap()[0].sequence,
             1
         );
     }
@@ -185,10 +185,7 @@ mod wave1c_tests {
             )
             .unwrap();
         store
-            .append_for_run(
-                &pinned,
-                terminal(&pinned, ParticipantTerminalKind::Failed),
-            )
+            .append_for_run(&pinned, terminal(&pinned, ParticipantTerminalKind::Failed))
             .unwrap();
         for id in 0..4098 {
             let c = context(id);
@@ -941,7 +938,10 @@ mod wave1c_tests {
         let rtxn = owner.env().read_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("participant_events"))
+            .open_database::<heed::types::Str, heed::types::Bytes>(
+                &rtxn,
+                Some("participant_events"),
+            )
             .unwrap()
             .unwrap();
         assert!(rows.get(&rtxn, &target_key).unwrap().is_some());
@@ -2202,8 +2202,12 @@ pub mod lmdb {
             let events = vec![event];
             let ev_keys = validate_batch_events(saga_id, None, &events)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let (sequences, saw_legacy) =
-                self.batch(&mut txn, ((saga_id.get(), "".into(), 0), None), events, ev_keys)?;
+            let (sequences, saw_legacy) = self.batch(
+                &mut txn,
+                ((saga_id.get(), "".into(), 0), None),
+                events,
+                ev_keys,
+            )?;
             txn.commit().map_err(storage)?;
             self.mark_legacy_committed(saw_legacy);
             Ok(sequences[0])
@@ -2395,7 +2399,12 @@ pub mod lmdb {
             let encoded_run = run_key(&self.db.namespace, &expected).map_err(storage)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let mut actual_last_seq = None;
-            for row in self.db.rows.prefix_iter(&txn, &encoded_run).map_err(storage)? {
+            for row in self
+                .db
+                .rows
+                .prefix_iter(&txn, &encoded_run)
+                .map_err(storage)?
+            {
                 let (key, _) = row.map_err(storage)?;
                 let (_, seq) = parse_row_key(key).map_err(storage)?;
                 actual_last_seq = Some(seq);
@@ -2496,12 +2505,8 @@ pub mod lmdb {
             self.dedupe.put(&mut txn, &marker, &[]).map_err(storage)?;
             let intent_events = intent(c, triggering_event, needs_run_header);
             let ev_keys = validate_batch_events(c.saga_id, Some(&run_id), &intent_events)?;
-            let (_, saw_legacy) = self.batch(
-                &mut txn,
-                (run_id, existing_summary),
-                intent_events,
-                ev_keys,
-            )?;
+            let (_, saw_legacy) =
+                self.batch(&mut txn, (run_id, existing_summary), intent_events, ev_keys)?;
             txn.commit().map_err(storage)?;
             self.mark_legacy_committed(saw_legacy);
             Ok(StoreAdmission::Admitted)

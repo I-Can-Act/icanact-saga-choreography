@@ -1934,7 +1934,12 @@ fn accepted_step_late_completion_completes_saga_once() {
 
     let completed = actor
         .accepted_step("order_lifecycle", ctx.saga_id(), execution_id.clone())
-        .complete(completion(1_700_000_000_050, b"created", b"input", Vec::new()))
+        .complete(completion(
+            1_700_000_000_050,
+            b"created",
+            b"input",
+            Vec::new(),
+        ))
         .expect("late completion should resolve accepted step");
     let terminal = resolver.ingest(&completed);
 
@@ -1979,7 +1984,12 @@ fn accepted_step_completion_records_actual_completion_time() {
 
     let completed = actor
         .accepted_step("order_lifecycle", ctx.saga_id(), execution_id)
-        .complete(completion(completed_at_millis, b"created", b"input", Vec::new()))
+        .complete(completion(
+            completed_at_millis,
+            b"created",
+            b"input",
+            Vec::new(),
+        ))
         .expect("late completion should resolve accepted step");
     assert!(matches!(
     completed,
@@ -2026,7 +2036,12 @@ fn prune_clears_accepted_and_resolved_workflow_step_state() {
     .expect("step should be accepted");
     actor
         .accepted_step("order_lifecycle", ctx.saga_id(), execution_id.clone())
-        .complete(completion(1_700_000_000_050, b"created", b"input", Vec::new()))
+        .complete(completion(
+            1_700_000_000_050,
+            b"created",
+            b"input",
+            Vec::new(),
+        ))
         .expect("accepted step should complete");
 
     actor
@@ -2242,7 +2257,12 @@ fn accepted_step_progress_extends_idle_deadline_but_not_hard_deadline() {
     assert!(matches!(
         actor
             .accepted_step("order_lifecycle", ctx.saga_id(), execution_id)
-            .complete(completion(1_700_000_000_260, b"too-late", Vec::new(), Vec::new())),
+            .complete(completion(
+                1_700_000_000_260,
+                b"too-late",
+                Vec::new(),
+                Vec::new()
+            )),
         Ok(SagaChoreographyEvent::SagaQuarantined { .. })
     ));
 }
@@ -2283,7 +2303,12 @@ fn resolver_timeout_step_failure_blocks_late_accepted_completion() {
     assert!(matches!(
         actor
             .accepted_step("order_lifecycle", ctx.saga_id(), execution_id)
-            .complete(completion(1_700_000_000_260, b"too-late", Vec::new(), Vec::new())),
+            .complete(completion(
+                1_700_000_000_260,
+                b"too-late",
+                Vec::new(),
+                Vec::new()
+            )),
         Ok(SagaChoreographyEvent::SagaQuarantined { .. })
     ));
 }

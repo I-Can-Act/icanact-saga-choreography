@@ -491,8 +491,7 @@ mod lmdb {
                 .unwrap();
             assert!(journal.compact_terminal_detail(256).unwrap() > 0);
         }
-        let journal =
-            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_any").unwrap());
+        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_any").unwrap());
         let (bus, seen) = durable::<AnyOfContract, _>(journal);
         // The exact confirmed completion resent after the participant restart.
         bus.publish_strict(step_completed(&ctx, "a", true)).unwrap();
@@ -512,8 +511,7 @@ mod lmdb {
         // The very event a participant would redeliver (same trace identity).
         let known = step_completed(&ctx, "a", true);
         {
-            let journal =
-                LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_owner_one").unwrap();
+            let journal = LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_owner_one").unwrap();
             failed_history(&journal, &ctx, &known);
             journal.compact_terminal_detail(256).unwrap();
         }

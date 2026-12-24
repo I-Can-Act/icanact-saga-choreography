@@ -592,7 +592,10 @@ fn plain_completion_is_a_single_proof_append_with_no_raw_result() {
     let mut actor = Actor::new(&journal);
     let out = deliver(&mut actor, started(&c));
 
-    assert_eq!(count_rows(&journal, "wf_plain", "StepExecutionCompleted"), 0);
+    assert_eq!(
+        count_rows(&journal, "wf_plain", "StepExecutionCompleted"),
+        0
+    );
     assert_eq!(
         count_rows(&journal, "wf_plain", "ParticipantForwardOutcomeRecorded"),
         1
@@ -758,14 +761,16 @@ fn accepted_completion_append_failure_keeps_typed_bytes_and_quarantines() {
         .accepted_step(c.saga_type(), c.saga_id(), StepExecutionId::new("ext-1"))
         .complete(completion());
     assert!(result.is_err(), "{result:?}");
-    let evidence = rows(&journal, "wf_accf").into_iter().find_map(|e| match e.event {
-        ParticipantEvent::ParticipantReconciliationEvidence {
-            output,
-            compensation_data,
-            ..
-        } => Some((output, compensation_data)),
-        _ => None,
-    });
+    let evidence = rows(&journal, "wf_accf")
+        .into_iter()
+        .find_map(|e| match e.event {
+            ParticipantEvent::ParticipantReconciliationEvidence {
+                output,
+                compensation_data,
+                ..
+            } => Some((output, compensation_data)),
+            _ => None,
+        });
     assert_eq!(
         evidence,
         Some((b"done".to_vec(), b"release".to_vec())),
