@@ -1406,11 +1406,9 @@ impl TerminalResolver {
     /// live fences until reconciled.
     fn latch_terminal(&mut self, saga_id: SagaId) {
         self.active_ids.remove(&saga_id);
-        if self
-            .states
-            .get(&saga_id)
-            .is_some_and(|state| state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined))
-        {
+        if self.states.get(&saga_id).is_some_and(|state| {
+            state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
+        }) {
             self.unlatch_terminal(saga_id);
             return;
         }
@@ -1424,13 +1422,9 @@ impl TerminalResolver {
                 break;
             };
             self.terminal_latched_set.remove(&evicted);
-            if self
-                .states
-                .get(&evicted)
-                .is_some_and(|state| {
-                    state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
-                })
-            {
+            if self.states.get(&evicted).is_some_and(|state| {
+                state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
+            }) {
                 continue;
             }
             self.active_ids.remove(&evicted);
@@ -1896,7 +1890,10 @@ fn accepted_compensation_timeout_event(
 ) -> Option<SagaChoreographyEvent> {
     let (_, step_name, accepted, hard_timeout) =
         collect_expired_accepted(&state.accepted_compensations, now_millis, |accepted| {
-            Some((accepted.deadline_at_millis, accepted.hard_deadline_at_millis))
+            Some((
+                accepted.deadline_at_millis,
+                accepted.hard_deadline_at_millis,
+            ))
         })
         .into_iter()
         .next()?;
@@ -1923,9 +1920,10 @@ fn accepted_step_timeout_events(
     now_millis: u64,
 ) -> Option<Vec<SagaChoreographyEvent>> {
     let expired = collect_expired_accepted(&state.accepted_steps, now_millis, |accepted| {
-        accepted
-            .timeouts_enabled
-            .then_some((accepted.deadline_at_millis, accepted.hard_deadline_at_millis))
+        accepted.timeouts_enabled.then_some((
+            accepted.deadline_at_millis,
+            accepted.hard_deadline_at_millis,
+        ))
     });
     if expired.is_empty() {
         return None;

@@ -730,7 +730,9 @@ where
                         output: &result.output,
                         compensation_data: &result.compensation_data,
                     };
-                    catch_unwind(AssertUnwindSafe(|| adapter.dispatch_effect(actor, &request)))
+                    catch_unwind(AssertUnwindSafe(|| {
+                        adapter.dispatch_effect(actor, &request)
+                    }))
                 };
                 let dispatched = match dispatched {
                     Ok(dispatched) => dispatched,
@@ -1301,7 +1303,15 @@ where
     };
     let reason: Box<str> =
         format!("saga failed ({reason}) with unresolved participant intent/effect/undo").into();
-    quarantine_run(actor, who, context, Some(entries), reason.clone(), now, emit);
+    quarantine_run(
+        actor,
+        who,
+        context,
+        Some(entries),
+        reason.clone(),
+        now,
+        emit,
+    );
     FailedResolution::Escalated(reason)
 }
 
@@ -1743,8 +1753,13 @@ pub(crate) fn quarantine_run<A, F>(
             let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
             let q = analysis.evidence.quarantined
                 || tombstone == Some(ParticipantTerminalKind::Quarantined);
+            let is_latest_open_run = analysis.runs.last().is_some_and(|r| {
+                r.saga_type == context.saga_type.as_ref()
+                    && r.started_at == context.saga_started_at_millis
+                    && r.terminal_tombstone.is_none()
+            });
             (
-                analysis.target_has_run_record,
+                analysis.target_has_run_record && is_latest_open_run,
                 q,
                 tombstone == Some(ParticipantTerminalKind::Quarantined),
             )
@@ -2100,6 +2115,39 @@ where
         return CompensationStart::Skip;
     }
 
+    let has_volatile_cache = matches!(
+        volatile_state,
+        Some(SagaStateEntry::Completed(_) | SagaStateEntry::Executing(_))
+    );
+    if matches!(
+        classify_undo_evidence(evidence),
+        UndoClassification::AlreadyUndone
+    ) {
+        let state = SagaParticipantState::new(
+            context.saga_id,
+            context.saga_type.clone(),
+            who.step.clone(),
+            context.correlation_id,
+            context.trace_id,
+            context.initiator_peer_id,
+            context.saga_started_at_millis,
+        )
+        .trigger("undo_recovered", now)
+        .start_execution(now)
+        .complete(
+            evidence.output.clone(),
+            evidence.compensation_data.clone(),
+            now,
+        )
+        .start_compensation(now)
+        .complete_compensation(now);
+        actor
+            .saga_support_mut()
+            .ensure_run_state(&context.saga_type, context.saga_id)
+            .state = Some(SagaStateEntry::Compensated(state));
+        return CompensationStart::Acknowledge;
+    }
+
     let duplicate_open_request =
         evidence.undo_intent_open && analysis.latest_target_comp_request_head == Some(&*who.step);
     let request_event = ParticipantEvent::CompensationRequestRecorded {
@@ -2111,14 +2159,53 @@ where
         requested_at_millis: now,
     };
 
+    // Volatile Completed/Executing cache is never authority over durable rejection or
+    // concurrent durable state changes: persist the owned request first, then re-read
+    // strict exact-run evidence before trusting any volatile cache.
+    let mut request_already_recorded = duplicate_open_request;
+    let post_entries;
+    let post_analysis;
+    let effective_evidence = if has_volatile_cache {
+        if !request_already_recorded {
+            if let Err(error) = actor.record_event_for_run_strict(context, request_event.clone()) {
+                let reason: Box<str> =
+                    format!("compensation request persistence failed: {error:?}").into();
+                quarantine_run(actor, who, exec_context, None, reason.clone(), now, emit);
+                return CompensationStart::Quarantined(reason);
+            }
+            request_already_recorded = true;
+        }
+        post_entries = match actor
+            .saga_store()
+            .read_for_saga_type(&context.saga_type, context.saga_id)
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                let reason: Box<str> =
+                    format!("undo evidence unavailable before local cache use: {error}").into();
+                quarantine_run(actor, who, exec_context, None, reason.clone(), now, emit);
+                return CompensationStart::Quarantined(reason);
+            }
+        };
+        post_analysis = analyze_entries(&post_entries, Some(context));
+        &post_analysis.evidence
+    } else {
+        evidence
+    };
+
+    let volatile_state = actor
+        .saga_support()
+        .saga_state_for_type(&context.saga_type, context.saga_id);
+
     // Check compensatable accepted step before general classification only when no
     // uncertain/reconciliation/result/intent state exists.
-    let accepted_compensatable = if !evidence.quarantined
-        && !evidence.needs_reconciliation
-        && !evidence.undo_intent_open
-        && !evidence.forward_intent_open
-        && !(evidence.forward_result_recorded && evidence.forward_outcome.is_none())
-        && evidence.accepted_forward_pending
+    let accepted_compensatable = if !effective_evidence.quarantined
+        && !effective_evidence.needs_reconciliation
+        && !effective_evidence.undo_intent_open
+        && !effective_evidence.forward_intent_open
+        && !(effective_evidence.forward_result_recorded
+            && effective_evidence.forward_outcome.is_none())
+        && effective_evidence.accepted_forward_pending
         && matches!(volatile_state, Some(SagaStateEntry::Executing(_)))
     {
         actor
@@ -2138,7 +2225,7 @@ where
     let (saga_input, compensation_data) = if let Some(pair) = accepted_compensatable {
         pair
     } else {
-        match classify_undo_evidence(evidence) {
+        match classify_undo_evidence(effective_evidence) {
             UndoClassification::Quarantined => return CompensationStart::Skip,
             UndoClassification::AlreadyUndone => {
                 let state = SagaParticipantState::new(
@@ -2153,8 +2240,8 @@ where
                 .trigger("undo_recovered", now)
                 .start_execution(now)
                 .complete(
-                    evidence.output.clone(),
-                    evidence.compensation_data.clone(),
+                    effective_evidence.output.clone(),
+                    effective_evidence.compensation_data.clone(),
                     now,
                 )
                 .start_compensation(now)
@@ -2166,7 +2253,7 @@ where
                 return CompensationStart::Acknowledge;
             }
             UndoClassification::NoEffect => {
-                if !duplicate_open_request
+                if !request_already_recorded
                     && let Err(error) = actor.record_event_for_run_strict(context, request_event)
                 {
                     let reason: Box<str> =
@@ -2184,7 +2271,7 @@ where
                 return CompensationStart::NoEffect;
             }
             UndoClassification::Unsafe(msg) => {
-                if !duplicate_open_request
+                if !request_already_recorded
                     && let Err(error) = actor.record_event_for_run_strict(context, request_event)
                 {
                     let reason: Box<str> =
@@ -2219,18 +2306,21 @@ where
                 if run.state.is_none() {
                     run.state = Some(SagaStateEntry::Completed(completed));
                 }
-                (outcome.saga_input.clone(), outcome.compensation_data.clone())
+                (
+                    outcome.saga_input.clone(),
+                    outcome.compensation_data.clone(),
+                )
             }
             UndoClassification::Nothing => return CompensationStart::Skip,
         }
     };
 
-    // Batch CompensationRequestRecorded + CompensationStarted into a single durable commit.
+    // Batch CompensationRequestRecorded + CompensationStarted when not already recorded.
     let started_event = ParticipantEvent::CompensationStarted {
         attempt: 1,
         started_at_millis: now,
     };
-    let persist_res = if !duplicate_open_request {
+    let persist_res = if !request_already_recorded {
         actor.record_batch_for_run_strict(context, vec![request_event, started_event])
     } else {
         actor.record_event_for_run_strict(context, started_event)
@@ -2336,7 +2426,9 @@ where
         .run_state_mut(&exec_context.saga_type, exec_context.saga_id)
         && let Some(SagaStateEntry::Compensating(state)) = run.state.take()
     {
-        run.state = Some(SagaStateEntry::Compensated(state.complete_compensation(now)));
+        run.state = Some(SagaStateEntry::Compensated(
+            state.complete_compensation(now),
+        ));
     }
     let mut ctx = exec_context.clone();
     ctx.event_timestamp_millis = now;

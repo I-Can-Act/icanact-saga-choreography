@@ -505,7 +505,11 @@ mod wave1c_tests {
             assert!(store.check_and_mark_for_run(&c, m2).unwrap());
         }
         let too_long = "z".repeat(MAX_DEDUPE_KEY_BYTES + 1);
-        assert!(store.admit_and_record_intent(&c, &too_long, "start").is_err());
+        assert!(
+            store
+                .admit_and_record_intent(&c, &too_long, "start")
+                .is_err()
+        );
         assert!(store.check_and_mark_for_run(&c, &too_long).is_err());
         store.remove_processed_for_run(&c, &too_long).unwrap();
     }
@@ -544,7 +548,9 @@ mod wave1c_tests {
         );
         // A second distinct trigger on the same run must not duplicate ParticipantRunRecorded.
         assert_eq!(
-            store.admit_and_record_intent(&c, "trigger-2", "SagaStarted").unwrap(),
+            store
+                .admit_and_record_intent(&c, "trigger-2", "SagaStarted")
+                .unwrap(),
             StoreAdmission::Admitted
         );
         let rows = store.read_for_saga_type("wf_dep", c.saga_id).unwrap();
@@ -656,7 +662,10 @@ mod wave1c_tests {
         )
         .unwrap();
         assert!(b.legacy_flag_is_set_for_test());
-        assert_eq!(a.read_for_saga_type("wf_typed", untyped_id).unwrap().len(), 1);
+        assert_eq!(
+            a.read_for_saga_type("wf_typed", untyped_id).unwrap().len(),
+            1
+        );
         assert!(a.legacy_flag_is_set_for_test());
         // Typed-only legacy check: duplicate check_and_mark_for_run stays false cleanly.
         assert!(a.check_and_mark_for_run(&c, "once").unwrap());
@@ -1631,11 +1640,11 @@ impl ParticipantStore for InMemoryParticipantStore {
 #[cfg(feature = "lmdb")]
 pub mod lmdb {
     use super::*;
-    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use crate::lmdb_owner::{
-        IndexedStore, LmdbEnvOwner, dedupe_key, decode_rkyv, decode_summary, has_empty_saga_type,
+        IndexedStore, LmdbEnvOwner, decode_rkyv, decode_summary, dedupe_key, has_empty_saga_type,
         hex, parse_row_key, parse_run, parse_saga_id, run_key,
     };
+    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use heed::{
         Database,
         types::{Bytes, Str},
@@ -1681,8 +1690,8 @@ pub mod lmdb {
             options: LmdbOpenOptions,
         ) -> Result<Self, JournalError> {
             Self::validate_participant_key(participant_key)?;
-            let owner = LmdbEnvOwner::acquire_schema_with_options(path, &options)
-                .map_err(storage)?;
+            let owner =
+                LmdbEnvOwner::acquire_schema_with_options(path, &options).map_err(storage)?;
             Self::with_owner(participant_key, owner, options.maintenance)
         }
         fn with_owner(
@@ -1714,11 +1723,7 @@ pub mod lmdb {
                         Some(_) => true,
                         None => {
                             let mut found = false;
-                            for row in db
-                                .runs
-                                .prefix_iter(&txn, &db.namespace)
-                                .map_err(storage)?
-                            {
+                            for row in db.runs.prefix_iter(&txn, &db.namespace).map_err(storage)? {
                                 let (key, _) = row.map_err(storage)?;
                                 if has_empty_saga_type(&db.namespace, key).map_err(storage)? {
                                     found = true;
@@ -1758,13 +1763,7 @@ pub mod lmdb {
             if self.has_legacy_untyped.load(Ordering::Acquire) {
                 return Ok(true);
             }
-            if self
-                .db
-                .meta
-                .get(txn, &self.legacy_flag)
-                .map_err(storage)?
-                == Some("1")
-            {
+            if self.db.meta.get(txn, &self.legacy_flag).map_err(storage)? == Some("1") {
                 self.has_legacy_untyped.store(true, Ordering::Release);
                 return Ok(true);
             }
@@ -2176,7 +2175,10 @@ pub mod lmdb {
             for row in self
                 .db
                 .runs
-                .prefix_iter(&txn, &self.db.saga_type_prefix(&c.saga_type, c.saga_id.get()))
+                .prefix_iter(
+                    &txn,
+                    &self.db.saga_type_prefix(&c.saga_type, c.saga_id.get()),
+                )
                 .map_err(storage)?
             {
                 let (k, bytes) = row.map_err(storage)?;

@@ -943,7 +943,9 @@ impl SagaChoreographyBus {
         let detached_runtime = {
             let mut state = self.write_state();
             if let Some(spec) = state.step_subscriptions.remove(&sub)
-                && let Some(counts) = state.step_subscription_counts.get_mut(spec.saga_type.as_ref())
+                && let Some(counts) = state
+                    .step_subscription_counts
+                    .get_mut(spec.saga_type.as_ref())
             {
                 if let Some(count) = counts.get_mut(spec.step_name.as_ref()) {
                     *count = count.saturating_sub(1);
@@ -952,7 +954,9 @@ impl SagaChoreographyBus {
                     }
                 }
                 if counts.is_empty() {
-                    state.step_subscription_counts.remove(spec.saga_type.as_ref());
+                    state
+                        .step_subscription_counts
+                        .remove(spec.saga_type.as_ref());
                 }
             }
             let runtime_key = state.runtimes.iter().find_map(|(saga_type, runtime)| {
@@ -1589,7 +1593,8 @@ impl SagaChoreographyBus {
     ) -> bool {
         let (reply, waiter) = {
             let mut state = self.write_state();
-            let Some(reply) = self.store_terminal_reply_locked(&mut state, RunKey::of(context), reply)
+            let Some(reply) =
+                self.store_terminal_reply_locked(&mut state, RunKey::of(context), reply)
             else {
                 return false;
             };

@@ -824,8 +824,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 fn push_base64url(out: &mut String, bytes: &[u8; 32]) {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as usize;
         let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
@@ -882,7 +881,10 @@ pub(crate) fn parse_u64_fixed_20(raw: &str, label: &str) -> Result<u64, String> 
     raw.parse::<u64>().map_err(|e| e.to_string())
 }
 
-fn validate_and_split_run<'a>(namespace: &str, key: &'a str) -> Result<(u64, &'a str, u64), String> {
+fn validate_and_split_run<'a>(
+    namespace: &str,
+    key: &'a str,
+) -> Result<(u64, &'a str, u64), String> {
     let mut parts = key
         .strip_prefix(namespace)
         .ok_or("foreign run namespace")?
@@ -978,6 +980,18 @@ pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
         start,
     ))
 }
+pub(crate) fn validate_rkyv<T>(bytes: &[u8]) -> Result<(), String>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+{
+    let mut aligned = rkyv::util::AlignedVec::<16>::new();
+    aligned.extend_from_slice(bytes);
+    rkyv::access::<T::Archived, rkyv::rancor::Error>(&aligned)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn decode_rkyv<T>(bytes: &[u8]) -> Result<T, String>
 where
     T: rkyv::Archive,
@@ -1140,7 +1154,10 @@ impl IndexedStore {
     pub fn register_maintenance(
         &mut self,
         config: &LmdbMaintenanceConfig,
-        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String> + Send + Sync + 'static,
+        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>
+        + Send
+        + Sync
+        + 'static,
         include_dedupe: bool,
     ) -> Result<(), String> {
         let rows = self.rows;
@@ -1272,7 +1289,15 @@ impl IndexedStore {
         self.runs
             .put(txn, key, &encoded)
             .map_err(|e| e.to_string())?;
-        put_summary_indexes(txn, self.runs, self.unresolved, &self.namespace, key, previous, summary)
+        put_summary_indexes(
+            txn,
+            self.runs,
+            self.unresolved,
+            &self.namespace,
+            key,
+            previous,
+            summary,
+        )
     }
     #[cfg(test)]
     pub fn put_summary(
@@ -1341,9 +1366,7 @@ impl IndexedStore {
 }
 
 fn age_key(namespace: &str, run: &str, at: u64) -> Result<String, String> {
-    let identity = run
-        .strip_prefix(namespace)
-        .ok_or("foreign run namespace")?;
+    let identity = run.strip_prefix(namespace).ok_or("foreign run namespace")?;
     Ok(format!("~age:{namespace}{at:020}:{identity}"))
 }
 
@@ -1395,8 +1418,12 @@ fn put_summary_indexes(
                 runs.delete(txn, &age_key(namespace, key, prev.fence_at)?)
                     .map_err(|e| e.to_string())?;
             }
-            runs.put(txn, &age_key(namespace, key, summary.fence_at)?, key.as_bytes())
-                .map_err(|e| e.to_string())?;
+            runs.put(
+                txn,
+                &age_key(namespace, key, summary.fence_at)?,
+                key.as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
         }
         let prev_has_detail = prev_ordinary && previous.is_some_and(|p| !p.compacted);
         let next_has_detail = !summary.compacted;
@@ -1923,10 +1950,10 @@ mod wave1c_tests {
         drop((first, same, default_join));
 
         // Fresh open without explicit max_readers rejects conflicting explicit override.
-        let fresh = LmdbEnvOwner::acquire_schema_with_map_size(dir.path(), 16 * 1024 * 1024)
-            .unwrap();
-        let conflict_default = LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts)
-            .unwrap_err();
+        let fresh =
+            LmdbEnvOwner::acquire_schema_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
+        let conflict_default =
+            LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts).unwrap_err();
         assert!(conflict_default.contains("already open with max_readers="));
         drop(fresh);
     }
@@ -1964,7 +1991,10 @@ mod wave1c_tests {
         let uuid_key = dedupe_key(&max_run, uuid).unwrap();
         assert!(uuid_key.len() <= 511);
         assert!(uuid_key.starts_with(&format!("{max_run}h:")));
-        assert_ne!(uuid_key, dedupe_key(&max_run, "550e8400-e29b-41d4-a716-446655440001").unwrap());
+        assert_ne!(
+            uuid_key,
+            dedupe_key(&max_run, "550e8400-e29b-41d4-a716-446655440001").unwrap()
+        );
         let max_marker = "k".repeat(MAX_DEDUPE_KEY_BYTES);
         assert!(dedupe_key(&max_run, &max_marker).unwrap().len() <= 511);
         assert!(dedupe_key(&max_run, &"k".repeat(MAX_DEDUPE_KEY_BYTES + 1)).is_err());

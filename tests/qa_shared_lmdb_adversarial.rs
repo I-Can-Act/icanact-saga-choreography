@@ -4,7 +4,9 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use icanact_saga_choreography::durability::{RecoveryCollectionError, recover_participants_startup};
+use icanact_saga_choreography::durability::{
+    RecoveryCollectionError, recover_participants_startup,
+};
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {

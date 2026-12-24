@@ -23,8 +23,7 @@ use icanact_saga_choreography::{
     ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId, RecoveryDecision,
     SagaBoxFuture, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
     SagaParticipant, SagaParticipantSupport, SagaParticipantSupportExt, SagaStateEntry,
-    SagaStateExt, SagaWorkflowParticipant, StepError,
-    StepExecutionId, StepOutput,
+    SagaStateExt, SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput,
 };
 use std::time::Duration;
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -650,9 +649,8 @@ fn confirmed_forward_proof_resends_the_original_completion_without_effects() {
     assert_eq!(format!("{:?}", events[0]), format!("{original:?}"));
 
     let mut restarted = Actor::new(&journal);
-    let _ =
-        recover_participant_startup_for_saga_type(&mut restarted.saga, "notify", "wf_notify")
-            .unwrap();
+    let _ = recover_participant_startup_for_saga_type(&mut restarted.saga, "notify", "wf_notify")
+        .unwrap();
     assert!(matches!(
         restarted.saga.saga_state_for_type("wf_notify", c.saga_id()),
         Some(SagaStateEntry::Completed(_))
@@ -1630,9 +1628,7 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
             .has_resolved_workflow_step_for_type("wf_acc", new.saga_id(), &execution)
     );
     assert_eq!(
-        actor
-            .saga
-            .run_started_at_for_type("wf_acc", new.saga_id()),
+        actor.saga.run_started_at_for_type("wf_acc", new.saga_id()),
         Some(200)
     );
     assert_eq!(

@@ -31,7 +31,9 @@ fn a_journal_in_use_by_another_saga_type_is_refused_at_attach() {
         .attach_durable_terminal_resolver_for_contract::<Refunds, _>("r", shared)
         .unwrap_err();
     assert!(
-        error.to_string().contains("already used by saga_type=orders"),
+        error
+            .to_string()
+            .contains("already used by saga_type=orders"),
         "{error}"
     );
 

@@ -332,7 +332,8 @@ mod lmdb {
         assert!(wait_until(Duration::from_secs(2), || {
             seen.lock().unwrap().iter().any(|event| {
                 is_quarantined(event)
-                    && event.context().saga_started_at_millis() == successor.saga_started_at_millis()
+                    && event.context().saga_started_at_millis()
+                        == successor.saga_started_at_millis()
             })
         }));
         assert_eq!(count(&seen, is_completed), 0);

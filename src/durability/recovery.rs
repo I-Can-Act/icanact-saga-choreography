@@ -41,14 +41,17 @@ pub fn panic_message_from_payload(payload: &(dyn std::any::Any + Send)) -> Box<s
 /// followed by `ParticipantTerminalRecorded { outcome: Quarantined }`.
 pub fn panic_quarantine_reason_from_entries(entries: &[JournalEntry]) -> Option<Box<str>> {
     let run = current_run(entries);
-    run.entries.iter().rev().find_map(|entry| match &entry.event {
-        ParticipantEvent::Quarantined { reason, .. }
-            if is_panic_quarantine_reason(reason.as_ref()) =>
-        {
-            Some(reason.clone())
-        }
-        _ => None,
-    })
+    run.entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.event {
+            ParticipantEvent::Quarantined { reason, .. }
+                if is_panic_quarantine_reason(reason.as_ref()) =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
 }
 
 /// The latest participant run recorded in a saga journal.
@@ -370,9 +373,7 @@ impl<'a> RunSnapshot<'a> {
                             snap.rejected_without_effect = true;
                         }
                         rej_accepted = false;
-                        if !rej_step_dirty
-                            && let Some(acc) = rej_step_pending.take()
-                        {
+                        if !rej_step_dirty && let Some(acc) = rej_step_pending.take() {
                             snap.rejected_accepted_step =
                                 Some((acc, error.clone(), *failed_at_millis));
                         }
@@ -534,6 +535,7 @@ impl<'a> RunSnapshot<'a> {
                     if is_panic_quarantine_reason(reason.as_ref()) {
                         snap.panic_quarantine_reason = Some(reason.as_ref());
                     }
+                    snap.confirmed = None;
                     snap.unstarted_comp_request = None;
                     snap.completed_effect_at_request = None;
                     snap.accepted_step = None;
@@ -792,7 +794,11 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         let mut context = request.context().clone();
         context.step_name = step_name.into();
         let state = executing_state_from_context(&context, "step_recovered", *completed_at_millis)
-            .complete(output.clone(), compensation_data.clone(), *completed_at_millis);
+            .complete(
+                output.clone(),
+                compensation_data.clone(),
+                *completed_at_millis,
+            );
         support.ensure_run_state(saga_type, saga_id).state = Some(SagaStateEntry::Completed(state));
     }
     if let AcceptedCompensationScan::Pending(accepted) = &snap.accepted_comp {
@@ -988,8 +994,14 @@ pub fn recover_participants_startup<S: ParticipantStore>(
             {
                 return Err(unidentified_run_error(saga_id, "startup history"));
             }
-            let (recovered, wrote_event) =
-                collect_recovered_run(&support.store, saga_id, &entries, step_name, saga_type, now)?;
+            let (recovered, wrote_event) = collect_recovered_run(
+                &support.store,
+                saga_id,
+                &entries,
+                step_name,
+                saga_type,
+                now,
+            )?;
             out.extend(recovered);
             if let Some(written) = wrote_event {
                 entries.push(written);
@@ -997,14 +1009,7 @@ pub fn recover_participants_startup<S: ParticipantStore>(
             let run = current_run(&entries);
             let snap = RunSnapshot::scan(run.entries, run.identity, Some(step_name));
             match hydrate_recovered_run(
-                support,
-                saga_id,
-                &entries,
-                &run,
-                &snap,
-                step_name,
-                saga_type,
-                now,
+                support, saga_id, &entries, &run, &snap, step_name, saga_type, now,
             ) {
                 Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
                 other => other?,

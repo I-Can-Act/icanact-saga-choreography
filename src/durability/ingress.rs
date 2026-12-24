@@ -418,9 +418,10 @@ fn publish_emitted<A>(
 {
     let saga_bus = actor.saga_support().bus.clone();
     for next_event in emitted {
-        let state = actor
-            .saga_support()
-            .saga_state_for_type(&next_event.context().saga_type, next_event.context().saga_id);
+        let state = actor.saga_support().saga_state_for_type(
+            &next_event.context().saga_type,
+            next_event.context().saga_id,
+        );
         if !is_valid_emitted_transition(state, &next_event) {
             on_invalid_transition(&next_event);
             continue;

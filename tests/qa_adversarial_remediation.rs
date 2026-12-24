@@ -14,12 +14,12 @@ use icanact_saga_choreography::{
     ParticipantStore, SagaBoxFuture, SagaChoreographyBus, SagaChoreographyEvent, SagaContext,
     SagaId, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport,
     SagaParticipantSupportExt, SagaStateEntry, SagaStateExt, SagaTerminalOutcome,
-    SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput, TerminalResolverJournal,
-    apply_async_workflow_participant_saga_ingress, apply_sync_participant_saga_ingress_with_hooks,
-    apply_sync_workflow_participant_saga_ingress, define_saga_workflow_contract,
-    poll_accepted_step_timeouts, recover_and_publish_participant_startup,
-    recover_participants_startup, spawn_and_bind_async_workflow_channel_strict,
-    TERMINAL_RESOLVER_STEP,
+    SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput, TERMINAL_RESOLVER_STEP,
+    TerminalResolverJournal, apply_async_workflow_participant_saga_ingress,
+    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
+    define_saga_workflow_contract, poll_accepted_step_timeouts,
+    recover_and_publish_participant_startup, recover_participants_startup,
+    spawn_and_bind_async_workflow_channel_strict,
 };
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
@@ -743,17 +743,21 @@ fn pb05_quarantined_participant_blocks_inflight_completed_and_replays_unpublishe
         .unwrap();
     let mut recovery_support = SagaParticipantSupport::new(Arc::clone(&store));
     recovery_support.attach_bus(recovery_bus);
-    let recovered_first =
-        recover_and_publish_participant_startup(&mut recovery_support, &[("probe_step", "probe_wf")])
-            .unwrap();
+    let recovered_first = recover_and_publish_participant_startup(
+        &mut recovery_support,
+        &[("probe_step", "probe_wf")],
+    )
+    .unwrap();
     assert_eq!(recovered_first, 1);
     assert!(matches!(
         seen.lock().unwrap().as_slice(),
         [SagaChoreographyEvent::SagaQuarantined { .. }]
     ));
-    let recovered_second =
-        recover_and_publish_participant_startup(&mut recovery_support, &[("probe_step", "probe_wf")])
-            .unwrap();
+    let recovered_second = recover_and_publish_participant_startup(
+        &mut recovery_support,
+        &[("probe_step", "probe_wf")],
+    )
+    .unwrap();
     assert_eq!(recovered_second, 0);
 
     // Probe 7b: An in-flight SagaCompleted must NEVER fire on_saga_completed on the quarantined actor!
@@ -1449,8 +1453,8 @@ fn fix09_hydrate_recovered_run_retains_expired_quarantine_policy_step_after_comp
         .unwrap();
 
     let mut support = SagaParticipantSupport::new(Arc::clone(&store));
-    let _recovered = recover_participants_startup(&mut support, &[("probe_step", "probe_wf")])
-        .unwrap();
+    let _recovered =
+        recover_participants_startup(&mut support, &[("probe_step", "probe_wf")]).unwrap();
     assert!(
         support.has_accepted_workflow_step_for_type("probe_wf", root.saga_id()),
         "expired QuarantineSaga accepted step with StepExecutionFailed(requires_compensation=true) must be retained for compensation"
@@ -1794,8 +1798,8 @@ fn fix11_start_compensation_rechecks_durable_state_before_volatile_cache() {
 
 use icanact_saga_choreography::{
     DependencySpec, FailureAuthority, ParticipantTerminalKind, SagaWorkflowContract,
-    SagaWorkflowStepContract, SuccessCriteria, TerminalPolicy,
-    TerminalResolver, bind_sync_participant_channel, validate_workflow_contract,
+    SagaWorkflowStepContract, SuccessCriteria, TerminalPolicy, TerminalResolver,
+    bind_sync_participant_channel, validate_workflow_contract,
 };
 
 struct AcceptBranchCParticipant {

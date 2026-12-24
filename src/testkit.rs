@@ -372,8 +372,7 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event =
-            complete_accepted_step(actor, saga_type, saga_id, execution_id, completion)?;
+        let event = complete_accepted_step(actor, saga_type, saga_id, execution_id, completion)?;
         Ok(self.publish(event))
     }
 
@@ -519,8 +518,7 @@ impl SagaTestWorld {
     where
         A: SagaStateExt,
     {
-        let event =
-            fail_accepted_compensation(actor, saga_type, saga_id, execution_id, failure)?;
+        let event = fail_accepted_compensation(actor, saga_type, saga_id, execution_id, failure)?;
         Ok(self.publish(event))
     }
 

@@ -330,12 +330,7 @@ fn restore_observes_retained_run_identity_floor() {
     // accidentally satisfy this assertion without observing the floor.
     let token = SagaContext::next_run_start_millis() + 1_000_000;
     let events = [SagaChoreographyEvent::SagaCompleted {
-        context: ctx_at(
-            TERMINAL_RESOLVER_STEP,
-            86,
-            token,
-            SagaContext::now_millis(),
-        ),
+        context: ctx_at(TERMINAL_RESOLVER_STEP, 86, token, SagaContext::now_millis()),
     }];
     let (_, out) = TerminalResolver::restore_from_events(
         open_position_policy(Duration::from_secs(5)),
@@ -2048,7 +2043,10 @@ fn irreversible_effect_succeeds_normally_on_happy_path_and_after_completed() {
 
     // Late irreversible effect arriving after Completed is kept without quarantining.
     let late = resolver.ingest_at(&completed_irreversible_effect(&base, "audit"), 1_003);
-    assert!(late.is_empty(), "post-success effect must not quarantine: {late:?}");
+    assert!(
+        late.is_empty(),
+        "post-success effect must not quarantine: {late:?}"
+    );
     assert_eq!(
         resolver.states[&SagaId::new(200)].terminal_kind(),
         Some(ParticipantTerminalKind::Completed)
@@ -2060,7 +2058,10 @@ fn irreversible_effect_undoes_reversible_siblings_first_then_quarantines() {
     let mut resolver = TerminalResolver::new(TerminalPolicy::order_lifecycle_default());
     let base = ctx_at("reserve", 201, 1_000, 1_000);
     let _ = resolver.ingest_at(&completed_effect(&base, "reserve"), 1_001);
-    let _ = resolver.ingest_at(&completed_irreversible_effect(&base, "wire_transfer"), 1_002);
+    let _ = resolver.ingest_at(
+        &completed_irreversible_effect(&base, "wire_transfer"),
+        1_002,
+    );
     let _ = resolver.ingest_at(&completed_effect(&base, "lock_quote"), 1_003);
 
     // Failure triggers reverse-order undo of reversible siblings first.
@@ -2070,7 +2071,10 @@ fn irreversible_effect_undoes_reversible_siblings_first_then_quarantines() {
     // Duplicate of the pre-rollback irreversible completion must not interrupt undo.
     assert!(
         resolver
-            .ingest_at(&completed_irreversible_effect(&base, "wire_transfer"), 1_011)
+            .ingest_at(
+                &completed_irreversible_effect(&base, "wire_transfer"),
+                1_011
+            )
             .is_empty()
     );
 
@@ -2093,8 +2097,7 @@ fn irreversible_effect_undoes_reversible_siblings_first_then_quarantines() {
 
 #[test]
 fn irreversible_effect_without_reversible_siblings_quarantines_on_failure_and_timeout() {
-    let mut resolver =
-        TerminalResolver::new(open_position_policy(Duration::from_millis(100)));
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_millis(100)));
     let base1 = ctx_at("wire", 202, 1_000, 1_000);
     let _ = resolver.ingest_at(&completed_irreversible_effect(&base1, "wire"), 1_001);
     let failed = resolver.ingest_at(&safe_rejection(&base1, "create_order"), 1_002);
@@ -2600,7 +2603,10 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
         1_000
     );
     assert_eq!(
-        resolver.states[&SagaId::new(280)].last_context.step_name.as_ref(),
+        resolver.states[&SagaId::new(280)]
+            .last_context
+            .step_name
+            .as_ref(),
         "risk_check"
     );
 

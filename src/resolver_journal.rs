@@ -199,8 +199,7 @@ fn keep_effect(entry: &TerminalResolverJournalEntry, summary: &RunSummary) -> bo
                 ..
             } if compensation_available || has_declared_effect
         )
-        || (summary.phase == 2
-            && matches!(entry.event, SagaChoreographyEvent::StepAccepted { .. }))
+        || (summary.phase == 2 && matches!(entry.event, SagaChoreographyEvent::StepAccepted { .. }))
 }
 fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
     TerminalResolverJournalError::Storage(error.to_string().into())
@@ -380,11 +379,11 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
 #[cfg(feature = "lmdb")]
 pub mod lmdb {
     use super::*;
-    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use crate::lmdb_owner::{
         IndexedStore, LmdbEnvOwner, decode_rkyv, hex, parse_row_key, parse_saga_id, run_key,
         run_key_matches, saga_type_matches,
     };
+    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use std::path::Path;
 
     fn saga_type_namespace(saga_type: &str) -> Result<String, TerminalResolverJournalError> {
@@ -416,8 +415,8 @@ pub mod lmdb {
             path: &Path,
             options: LmdbOpenOptions,
         ) -> Result<Self, TerminalResolverJournalError> {
-            let owner = LmdbEnvOwner::acquire_schema_with_options(path, &options)
-                .map_err(storage)?;
+            let owner =
+                LmdbEnvOwner::acquire_schema_with_options(path, &options).map_err(storage)?;
             Self::with_owner(owner, "r:".into(), None, options.maintenance)
         }
         pub fn open_for_saga_type(
@@ -444,9 +443,14 @@ pub mod lmdb {
             options: LmdbOpenOptions,
         ) -> Result<Self, TerminalResolverJournalError> {
             let namespace = saga_type_namespace(saga_type)?;
-            let owner = LmdbEnvOwner::acquire_schema_with_options(path, &options)
-                .map_err(storage)?;
-            Self::with_owner(owner, namespace, Some(saga_type.into()), options.maintenance)
+            let owner =
+                LmdbEnvOwner::acquire_schema_with_options(path, &options).map_err(storage)?;
+            Self::with_owner(
+                owner,
+                namespace,
+                Some(saga_type.into()),
+                options.maintenance,
+            )
         }
         fn with_owner(
             mut owner: LmdbEnvOwner,
@@ -689,6 +693,12 @@ pub mod lmdb {
                     batch_limit,
                     |key, bytes, summary| {
                         if summary.phase != 2 {
+                            let (run_prefix, _) = crate::lmdb_owner::parse_row_key(key)?;
+                            let _ =
+                                crate::lmdb_owner::parse_saga_id(&self.db.namespace, run_prefix)?;
+                            crate::lmdb_owner::validate_rkyv::<TerminalResolverJournalEntry>(
+                                bytes,
+                            )?;
                             return Ok(RowDisposition::Delete);
                         }
                         Ok(
@@ -1293,13 +1303,14 @@ mod wave1c_tests {
                 compact_interval: Duration::from_millis(15),
                 runs_per_batch: 16,
             });
-        let journal =
-            Arc::new(lmdb::LmdbTerminalResolverJournal::open_for_saga_type_with_options(
+        let journal = Arc::new(
+            lmdb::LmdbTerminalResolverJournal::open_for_saga_type_with_options(
                 dir.path(),
                 "wf_opts",
                 opts,
             )
-            .unwrap());
+            .unwrap(),
+        );
         let e = start_typed("wf_opts", 10, 50);
         let ctx = e.context().clone();
         assert_eq!(journal.append(e).unwrap(), 1);

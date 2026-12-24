@@ -928,9 +928,7 @@ impl ResolverGate {
     pub(super) fn raise(&self, context: &SagaContext, phase: RunPhase) -> bool {
         let mut index = self.index();
         let raised = index.raise(context.saga_id, context.saga_started_at_millis, phase);
-        if phase == RunPhase::Quarantined
-            && !index.ephemeral
-            && (!raised || self.journal.is_some())
+        if phase == RunPhase::Quarantined && !index.ephemeral && (!raised || self.journal.is_some())
         {
             // Keep unpersisted quarantines in `pending_durable_quarantine`
             // so they survive even when `saga_id` is already in `ids` at

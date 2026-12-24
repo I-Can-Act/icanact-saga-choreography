@@ -921,12 +921,20 @@ fn startup_recovers_a_rejected_undo_interrupted_before_its_completion_was_saved(
             FaultTrigger::EventKind("ParticipantTerminalRecorded"),
         );
         world.journal.fail_always(
+            JournalOp::AppendBatch,
+            FaultTrigger::EventKind("ParticipantTerminalRecorded"),
+        );
+        world.journal.fail_always(
             JournalOp::Append,
             FaultTrigger::EventKind("ParticipantReconciliationEvidence"),
         );
         world
             .journal
             .fail_always(JournalOp::Append, FaultTrigger::EventKind("Quarantined"));
+        world.journal.fail_always(
+            JournalOp::AppendBatch,
+            FaultTrigger::EventKind("Quarantined"),
+        );
         drive(mode, &mut actor, request_event(&run_ctx(), "a"));
         drop(actor);
         world.journal.disarm();
@@ -980,8 +988,7 @@ fn missing_undo_state_quarantines_only_its_own_run() {
     let healthy = seed_healthy_run(&world);
 
     let mut cold = world.restarted_actor();
-    let events =
-        durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]).unwrap();
+    let events = durability::recover_participants_startup(&mut cold.saga, &[("a", TYPE)]).unwrap();
     assert!(events.iter().any(|e| e.context().saga_id() == c.saga_id()
         && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })));
     assert!(events.iter().any(|e| e.context().saga_id() == healthy

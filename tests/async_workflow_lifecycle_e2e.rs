@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use icanact_saga_choreography::durability::{
     apply_sync_participant_saga_ingress_with_hooks,
-    apply_sync_workflow_participant_saga_ingress_with_hooks, complete_accepted_workflow_compensation,
-    fail_accepted_compensation, recover_participant_startup_for_saga_type,
+    apply_sync_workflow_participant_saga_ingress_with_hooks,
+    complete_accepted_workflow_compensation, fail_accepted_compensation,
+    recover_participant_startup_for_saga_type,
 };
 use icanact_saga_choreography::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
@@ -917,7 +918,9 @@ fn accepted_step_metadata_persistence_failure_quarantines_external_effect() {
             && participant_id.as_ref() == "create_order"
     ));
     assert!(matches!(
-        actor.saga.saga_state_for_type("order_lifecycle", ctx.saga_id()),
+        actor
+            .saga
+            .saga_state_for_type("order_lifecycle", ctx.saga_id()),
         Some(SagaStateEntry::Quarantined(_))
     ));
     let journal = actor
@@ -1609,12 +1612,9 @@ fn unstarted_compensation_request_replays_without_erasing_its_ingress_marker() {
         .store()
         .mark_processed(ctx.saga_id(), &dedupe_key)
         .expect("started request should remain deduped");
-    let after_start = recover_participant_startup_for_saga_type(
-        &mut support,
-        "create_order",
-        "order_lifecycle",
-    )
-    .expect("started compensation recovery should classify");
+    let after_start =
+        recover_participant_startup_for_saga_type(&mut support, "create_order", "order_lifecycle")
+            .expect("started compensation recovery should classify");
     assert!(
         matches!(after_start.as_slice(), [SagaChoreographyEvent::SagaQuarantined { context, .. }]
         if context.saga_started_at_millis() == ctx.saga_started_at_millis()),
@@ -1780,12 +1780,16 @@ fn accepted_compensation_failure_leaves_no_compensating_state() {
         ));
         if is_ambiguous {
             assert!(matches!(
-                actor.saga.saga_state_for_type("order_lifecycle", ctx.saga_id()),
+                actor
+                    .saga
+                    .saga_state_for_type("order_lifecycle", ctx.saga_id()),
                 Some(SagaStateEntry::Quarantined(_))
             ));
         } else {
             assert!(matches!(
-                actor.saga.saga_state_for_type("order_lifecycle", ctx.saga_id()),
+                actor
+                    .saga
+                    .saga_state_for_type("order_lifecycle", ctx.saga_id()),
                 Some(SagaStateEntry::Failed(_))
             ));
         }

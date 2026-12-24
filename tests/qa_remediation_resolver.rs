@@ -64,12 +64,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(
-        ctx.next_step(step.into()),
-        vec![1],
-        vec![9],
-        compensable,
-    )
+    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], compensable)
 }
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {

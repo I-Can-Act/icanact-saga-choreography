@@ -925,7 +925,8 @@ mod workflow_reopen {
             deliver(
                 &mut actor,
                 SagaChoreographyEvent::SagaCompleted {
-                    context: run.next_step(icanact_saga_choreography::TERMINAL_RESOLVER_STEP.into()),
+                    context: run
+                        .next_step(icanact_saga_choreography::TERMINAL_RESOLVER_STEP.into()),
                 },
             );
             assert_eq!(actor.pay_calls, 1);
@@ -1479,12 +1480,11 @@ fn open_lmdb_participant_support_for_saga_types(
         .iter()
         .map(|kind| (participant_key, *kind))
         .collect();
-    let events =
-        icanact_saga_choreography::durability::recover_participants_startup(
-            &mut support,
-            &registrations,
-        )
-        .map_err(|err| format!("{err:?}"))?;
+    let events = icanact_saga_choreography::durability::recover_participants_startup(
+        &mut support,
+        &registrations,
+    )
+    .map_err(|err| format!("{err:?}"))?;
     Ok(support.with_startup_recovery_events(events))
 }
 
@@ -1761,9 +1761,7 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
     }
     let mut support =
         SagaParticipantSupport::new(LmdbParticipantStore::open(temp.path(), "work").unwrap());
-    let replay =
-        recover_participants_startup(&mut support, &[("work", "renewals")])
-            .unwrap();
+    let replay = recover_participants_startup(&mut support, &[("work", "renewals")]).unwrap();
     assert!(replay.iter().any(|event| matches!(event, SagaChoreographyEvent::StepAccepted { execution_id, deadline_at_millis, .. }
         if execution_id == &forward_id && *deadline_at_millis == forward_deadline)));
     assert!(replay.iter().any(|event| matches!(event, SagaChoreographyEvent::CompensationAccepted { execution_id, deadline_at_millis, .. }
@@ -1773,11 +1771,15 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
             .iter()
             .any(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
     );
-    let forward = support.accepted_step_for_type("renewals", step.saga_id()).unwrap();
+    let forward = support
+        .accepted_step_for_type("renewals", step.saga_id())
+        .unwrap();
     assert_eq!(forward.deadline_at_millis, forward_deadline);
     assert_eq!(forward.saga_input, payload);
     assert_eq!(forward.compensation_data, compensation);
-    let recovered_undo = support.accepted_compensation_for_type("renewals", undo.saga_id()).unwrap();
+    let recovered_undo = support
+        .accepted_compensation_for_type("renewals", undo.saga_id())
+        .unwrap();
     assert_eq!(recovered_undo.deadline_at_millis, undo_deadline);
     assert_eq!(recovered_undo.hard_deadline_at_millis, now + 180_000);
     assert_eq!(recovered_undo.saga_input, payload);

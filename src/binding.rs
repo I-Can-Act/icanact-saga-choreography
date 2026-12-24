@@ -305,27 +305,33 @@ fn sync_workflow_routes<A: HasSagaWorkflowParticipants>() -> impl Iterator<Item 
         let step_name = workflow.step_name();
         let participant_id = workflow.participant_id();
         let depends_on = workflow.depends_on();
-        workflow.saga_types().iter().map(move |saga_type| WorkflowRoute {
-            saga_type,
-            step_name,
-            participant_id,
-            depends_on,
-        })
+        workflow
+            .saga_types()
+            .iter()
+            .map(move |saga_type| WorkflowRoute {
+                saga_type,
+                step_name,
+                participant_id,
+                depends_on,
+            })
     })
 }
 
-fn async_workflow_routes<A: HasAsyncSagaWorkflowParticipants>() -> impl Iterator<Item = WorkflowRoute>
-{
+fn async_workflow_routes<A: HasAsyncSagaWorkflowParticipants>()
+-> impl Iterator<Item = WorkflowRoute> {
     A::async_saga_workflows().iter().flat_map(|workflow| {
         let step_name = workflow.step_name();
         let participant_id = workflow.participant_id();
         let depends_on = workflow.depends_on();
-        workflow.saga_types().iter().map(move |saga_type| WorkflowRoute {
-            saga_type,
-            step_name,
-            participant_id,
-            depends_on,
-        })
+        workflow
+            .saga_types()
+            .iter()
+            .map(move |saga_type| WorkflowRoute {
+                saga_type,
+                step_name,
+                participant_id,
+                depends_on,
+            })
     })
 }
 
@@ -1892,18 +1898,16 @@ mod tests {
         let actor = ParticipantActor {
             saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         };
-        let (actor_ref, handle, subs) = super::spawn_and_bind_sync_participant_channel::<
-            ParticipantActor,
-            (),
-        >(
-            &bus,
-            actor,
-            &["binding_test"],
-            "saga",
-            4,
-            super::ChannelMode::Eager,
-        )
-        .expect("spawn_and_bind_sync_participant_channel should succeed");
+        let (actor_ref, handle, subs) =
+            super::spawn_and_bind_sync_participant_channel::<ParticipantActor, ()>(
+                &bus,
+                actor,
+                &["binding_test"],
+                "saga",
+                4,
+                super::ChannelMode::Eager,
+            )
+            .expect("spawn_and_bind_sync_participant_channel should succeed");
         assert!(actor_ref.ask(true).expect("bus should be attached"));
         assert_eq!(subs.len(), 1);
         for sub in subs {
@@ -1951,19 +1955,17 @@ mod tests {
         let actor = AsyncParticipantActor {
             saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         };
-        let (actor_ref, handle, subs) = super::spawn_and_bind_async_participant_channel::<
-            AsyncParticipantActor,
-            (),
-        >(
-            &bus,
-            actor,
-            &["binding_test"],
-            "saga",
-            4,
-            super::ChannelMode::Eager,
-        )
-        .await
-        .expect("spawn_and_bind_async_participant_channel should succeed");
+        let (actor_ref, handle, subs) =
+            super::spawn_and_bind_async_participant_channel::<AsyncParticipantActor, ()>(
+                &bus,
+                actor,
+                &["binding_test"],
+                "saga",
+                4,
+                super::ChannelMode::Eager,
+            )
+            .await
+            .expect("spawn_and_bind_async_participant_channel should succeed");
         assert!(actor_ref.ask(true).await.expect("bus should be attached"));
         assert_eq!(subs.len(), 1);
         for sub in subs {

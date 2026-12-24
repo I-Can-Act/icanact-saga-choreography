@@ -122,12 +122,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(
-        ctx.next_step(step.into()),
-        vec![1],
-        vec![9],
-        compensable,
-    )
+    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], compensable)
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {

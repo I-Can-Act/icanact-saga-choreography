@@ -666,9 +666,11 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         .unwrap();
     let mut support = SagaParticipantSupport::new(journal);
     support.attach_bus(bus);
-    let first =
-        recover_and_publish_participant_startup(&mut support, &[("risk_gate", "mature_pool_refresh")])
-            .expect("startup recovery should publish");
+    let first = recover_and_publish_participant_startup(
+        &mut support,
+        &[("risk_gate", "mature_pool_refresh")],
+    )
+    .expect("startup recovery should publish");
     assert_eq!(first, 1);
     let captured = seen.lock().unwrap().clone();
     assert_eq!(captured.len(), 1);
@@ -679,13 +681,12 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
                 && context.saga_started_at_millis() == 4_242
     ));
 
-    let second =
-        recover_and_publish_participant_startup(&mut support, &[("risk_gate", "mature_pool_refresh")])
-            .expect("startup recovery should collect");
-    assert_eq!(
-        second, 0,
-        "dedupe should prevent duplicate replay events"
-    );
+    let second = recover_and_publish_participant_startup(
+        &mut support,
+        &[("risk_gate", "mature_pool_refresh")],
+    )
+    .expect("startup recovery should collect");
+    assert_eq!(second, 0, "dedupe should prevent duplicate replay events");
 
     let stale_entries = vec![JournalEntry {
         sequence: 1,
@@ -1265,12 +1266,11 @@ fn open_lmdb_participant_support_for_saga_types(
         .iter()
         .map(|kind| (participant_key, *kind))
         .collect();
-    let events =
-        icanact_saga_choreography::durability::recover_participants_startup(
-            &mut support,
-            &registrations,
-        )
-        .map_err(|err| format!("{err:?}"))?;
+    let events = icanact_saga_choreography::durability::recover_participants_startup(
+        &mut support,
+        &registrations,
+    )
+    .map_err(|err| format!("{err:?}"))?;
     Ok(support.with_startup_recovery_events(events))
 }
 

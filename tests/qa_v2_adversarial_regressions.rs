@@ -14,18 +14,18 @@ use icanact_saga_choreography::{
     AcceptedCompensationCompletion, AcceptedStepCompletion, AcceptedStepPolicy,
     AcceptedStepTimeoutOutcome, AsyncSagaParticipant, AsyncSagaWorkflowParticipant,
     CompensationError, CompensationOutput, DependencySpec, EffectDispatchError,
-    EffectDispatchOutcome, EffectDispatchRequest, FailureAuthority, HasAsyncSagaWorkflowParticipants,
-    HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
-    InMemoryTerminalResolverJournal, LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore,
-    LmdbTerminalResolverJournal, ParticipantEvent, ParticipantStore, ParticipantTerminalKind,
-    RecoveryDecision, SagaBindError, SagaBoxFuture, SagaBusConfig, SagaBusPublishError,
-    SagaBusSetupError, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
-    SagaParticipant, SagaParticipantChannel, SagaParticipantSupport, SagaParticipantSupportExt,
-    SagaReplyToHandle, SagaReplyToResult, SagaStateEntry, SagaStateExt, SagaTerminalOutcome,
-    SagaWorkflowContract, SagaWorkflowParticipant, SagaWorkflowStepContract, StepError,
-    StepExecutionId, StepOutput, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy,
-    TerminalResolver, TerminalResolverJournal, TerminalResolverJournalEntry,
-    TerminalResolverJournalError,
+    EffectDispatchOutcome, EffectDispatchRequest, FailureAuthority,
+    HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
+    InMemoryParticipantStore, InMemoryTerminalResolverJournal, LmdbMaintenanceConfig,
+    LmdbOpenOptions, LmdbParticipantStore, LmdbTerminalResolverJournal, ParticipantEvent,
+    ParticipantStore, ParticipantTerminalKind, RecoveryDecision, SagaBindError, SagaBoxFuture,
+    SagaBusConfig, SagaBusPublishError, SagaBusSetupError, SagaChoreographyBus,
+    SagaChoreographyEvent, SagaContext, SagaId, SagaParticipant, SagaParticipantChannel,
+    SagaParticipantSupport, SagaParticipantSupportExt, SagaReplyToHandle, SagaReplyToResult,
+    SagaStateEntry, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
+    SagaWorkflowParticipant, SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput,
+    SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolver,
+    TerminalResolverJournal, TerminalResolverJournalEntry, TerminalResolverJournalError,
     accept_workflow_step, apply_async_participant_saga_ingress,
     apply_async_workflow_participant_saga_ingress, apply_sync_participant_saga_ingress,
     apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
@@ -55,7 +55,13 @@ fn new_ctx(saga_type: &str, saga_id: u64, step_name: &str) -> SagaContext {
     SagaContext::new_root(SagaId::new(saga_id), saga_type, step_name)
 }
 
-fn ctx_at(saga_type: &str, saga_id: u64, step_name: &str, started_at: u64, now: u64) -> SagaContext {
+fn ctx_at(
+    saga_type: &str,
+    saga_id: u64,
+    step_name: &str,
+    started_at: u64,
+    now: u64,
+) -> SagaContext {
     SagaContext::from_parts(
         SagaId::new(saga_id),
         saga_type,
@@ -391,7 +397,8 @@ fn pb02_watchdog_does_not_spin_per_published_event_and_bus_config_works() {
     assert!(
         !seen.lock().unwrap().iter().any(|ev| matches!(
             ev,
-            SagaChoreographyEvent::SagaFailed { .. } | SagaChoreographyEvent::SagaQuarantined { .. }
+            SagaChoreographyEvent::SagaFailed { .. }
+                | SagaChoreographyEvent::SagaQuarantined { .. }
         )),
         "burst of active progress events must not emit premature failure/quarantine"
     );
@@ -446,7 +453,10 @@ fn pb03_panicked_saga_started_subscriber_fences_run_and_does_not_wedge() {
             payload: vec![1],
         })
     }));
-    assert!(result.is_err(), "subscriber panic must unwind publish_strict");
+    assert!(
+        result.is_err(),
+        "subscriber panic must unwind publish_strict"
+    );
 
     // IngressTicket::drop must fence the run as Quarantined (live and durable).
     assert!(
@@ -488,7 +498,7 @@ fn pb03_panicked_saga_started_subscriber_fences_run_and_does_not_wedge() {
 
 #[test]
 fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_resolves_waiter_quarantined()
-{
+ {
     struct IrrevContract;
     const IRREV_STEPS: [SagaWorkflowStepContract; 3] = [
         SagaWorkflowStepContract {
@@ -636,7 +646,12 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
             ctx: &SagaContext,
             _input: &[u8],
         ) -> Result<StepOutput, StepError> {
-            if actor.fail_c_for.lock().unwrap().contains(&ctx.saga_id().get()) {
+            if actor
+                .fail_c_for
+                .lock()
+                .unwrap()
+                .contains(&ctx.saga_id().get())
+            {
                 Err(StepError::RequireCompensation {
                     reason: "step_c_boom".into(),
                 })
@@ -733,7 +748,12 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
                         ) -> Result<CompensationOutput, CompensationError> {
                             $wf.compensate_step(&mut actor.0, ctx, data)
                         }
-                        fn on_quarantined(&self, actor: &mut $wrap, ctx: &SagaContext, reason: &str) {
+                        fn on_quarantined(
+                            &self,
+                            actor: &mut $wrap,
+                            ctx: &SagaContext,
+                            reason: &str,
+                        ) {
                             $wf.on_quarantined(&mut actor.0, ctx, reason);
                         }
                     }
@@ -1126,7 +1146,7 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
 
 #[test]
 fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradictory_or_spoofed_completions()
-{
+ {
     const DIAMOND_STEPS: [SagaWorkflowStepContract; 4] = [
         SagaWorkflowStepContract {
             step_name: "a",
@@ -1295,7 +1315,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
 
 #[test]
 fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_starts_successor_and_late_waiter_resolves()
-{
+ {
     // --- (a) Duplicate SagaStarted preserves active waiter ---
     let bus = SagaChoreographyBus::with_config(
         SagaBusConfig::default().with_waiter_ttl(Duration::from_secs(30)),
@@ -1339,7 +1359,10 @@ fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_s
         .expect("live waiter must not be cancelled by duplicate SagaStarted")
         .expect("ask must succeed")
         .expect("terminal reply must be Ok");
-    assert!(matches!(reply.outcome, SagaTerminalOutcome::Completed { .. }));
+    assert!(matches!(
+        reply.outcome,
+        SagaTerminalOutcome::Completed { .. }
+    ));
 
     // --- (b) Activation callback immediately starts successor run ---
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
@@ -1429,7 +1452,7 @@ fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_s
 
 #[test]
 fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalation_and_atomic_recovery()
-{
+ {
     struct DummyActor {
         saga: SagaParticipantSupport<Arc<InMemoryParticipantStore>>,
         store: Arc<InMemoryParticipantStore>,
@@ -1483,7 +1506,12 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         completed_hooks: 0,
     };
     let r1 = ctx_at("qa_v2_p8", 8001, "worker_step", 1_000, 1_000);
-    assert!(actor_a.admit_participant_event_strict(&r1).unwrap().is_admitted());
+    assert!(
+        actor_a
+            .admit_participant_event_strict(&r1)
+            .unwrap()
+            .is_admitted()
+    );
     actor_a
         .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "done")
         .unwrap();
@@ -1517,12 +1545,9 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             |_| {},
         );
     }
-    let recovered = recover_participant_startup_for_saga_type(
-        &mut actor_a.saga,
-        "worker_step",
-        "qa_v2_p8",
-    )
-    .expect("pre-admission quarantine must not trip LegacyHistory");
+    let recovered =
+        recover_participant_startup_for_saga_type(&mut actor_a.saga, "worker_step", "qa_v2_p8")
+            .expect("pre-admission quarantine must not trip LegacyHistory");
     let _ = recovered;
     let fresh_entries = actor_a
         .store
@@ -1540,7 +1565,10 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             )
         })
         .count();
-    assert_eq!(quar_rows, 1, "replayed pre-admission quarantine must not duplicate tombstones");
+    assert_eq!(
+        quar_rows, 1,
+        "replayed pre-admission quarantine must not duplicate tombstones"
+    );
 
     // --- (b) Under AnyOf, SagaCompleted with open work escalates tombstone to Quarantined ---
     let store_b = Arc::new(InMemoryParticipantStore::new());
@@ -1551,7 +1579,12 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         completed_hooks: 0,
     };
     let any_ctx = new_ctx("qa_v2_p8", 8003, "worker_step");
-    assert!(actor_b.admit_participant_event_strict(&any_ctx).unwrap().is_admitted());
+    assert!(
+        actor_b
+            .admit_participant_event_strict(&any_ctx)
+            .unwrap()
+            .is_admitted()
+    );
     actor_b
         .record_event_for_run_strict(
             &any_ctx,
@@ -1603,12 +1636,8 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(15));
-    let _ = recover_participant_startup_for_saga_type(
-        &mut actor_c.saga,
-        "worker_step",
-        "qa_v2_p8",
-    )
-    .unwrap();
+    let _ = recover_participant_startup_for_saga_type(&mut actor_c.saga, "worker_step", "qa_v2_p8")
+        .unwrap();
     let c_entries = actor_c
         .store
         .read_for_saga_type("qa_v2_p8", acc_ctx.saga_id())
@@ -2086,9 +2115,15 @@ fn pb09_detached_bus_ingress_fails_closed_and_mismatched_depends_on_is_rejected_
         |_, _| {},
         |ev| invalid.push(ev.clone()),
     );
-    assert_eq!(detached.exec_calls, 0, "detached ingress must NOT execute side effects");
+    assert_eq!(
+        detached.exec_calls, 0,
+        "detached ingress must NOT execute side effects"
+    );
     assert!(
-        matches!(invalid.as_slice(), [SagaChoreographyEvent::SagaQuarantined { .. }]),
+        matches!(
+            invalid.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
         "detached ingress must invoke on_invalid_transition with SagaQuarantined, got {invalid:?}"
     );
     assert_eq!(

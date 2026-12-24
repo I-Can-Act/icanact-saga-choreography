@@ -622,6 +622,10 @@ fn failed_undo_intent_write_runs_no_undo_and_quarantines() {
         let mut actor = world.actor();
         drive(mode, &mut actor, start(100));
         world.journal.fail_always(
+            JournalOp::Append,
+            FaultTrigger::EventKind("CompensationStarted"),
+        );
+        world.journal.fail_always(
             JournalOp::AppendBatch,
             FaultTrigger::EventKind("CompensationStarted"),
         );

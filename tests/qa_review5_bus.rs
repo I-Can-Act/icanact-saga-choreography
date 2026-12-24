@@ -740,7 +740,9 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
             .read_all()
             .unwrap()
             .iter()
-            .any(|row| quarantined_run(new.saga_started_at_millis())(&row.event))),
+            .any(|row| quarantined_run(new.saga_started_at_millis())(
+                &row.event
+            ))),
         "successor quarantine must be durable after resolver cache/history detail loss"
     );
     assert_eq!(

@@ -665,6 +665,7 @@ impl EvidenceFold {
             ParticipantEvent::AcceptedStepRecorded {
                 compensation_data, ..
             } => {
+                self.evidence.forward_intent_open = false;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.accepted_forward_pending = true;
                 self.evidence.compensation_data = compensation_data.clone();
@@ -1031,9 +1032,7 @@ pub(crate) fn analyze_entries<'a>(
             ParticipantEvent::Quarantined { reason, .. } => {
                 // Respect active_closed so a Quarantined event written after Run 1 closed
                 // never poisons Run 1 from Completed to Quarantined.
-                if !active_closed
-                    && let Some(idx) = active_idx.filter(|&idx| idx < runs.len())
-                {
+                if !active_closed && let Some(idx) = active_idx.filter(|&idx| idx < runs.len()) {
                     runs[idx].quarantined_event.get_or_insert(reason);
                 }
                 if active.is_none() {
@@ -1130,7 +1129,8 @@ pub(crate) fn analyze_entries<'a>(
             Some(true) => fold.apply(entry),
             Some(false) => {}
             None => {
-                if !active_closed && active.is_some_and(matches_target_run) {
+                let allow_after_close = !matches!(event, ParticipantEvent::Quarantined { .. });
+                if (!active_closed || allow_after_close) && active.is_some_and(matches_target_run) {
                     fold.apply(entry);
                 } else if !saw_run_record && active.is_none() {
                     pre_run_implicit_indices.push(index);
@@ -1255,19 +1255,21 @@ mod tests {
             actor.record_saga_run_start_for_type(wf, id, 100);
             actor.latch_terminal_for_type(wf, id, false);
             let run = actor.saga.ensure_run_state(wf, id);
-            run.resolved_steps.insert(crate::StepExecutionId::new("one"));
-            run.resolved_steps.insert(crate::StepExecutionId::new("two"));
+            run.resolved_steps
+                .insert(crate::StepExecutionId::new("one"));
+            run.resolved_steps
+                .insert(crate::StepExecutionId::new("two"));
             run.dependency_fired = true;
             run.dependency_completions.insert("upstream".into());
         }
         assert_eq!(actor.saga.resolved_workflow_step_count(), 4);
         actor.prune_saga_for_type_strict(wf, s1).unwrap();
         assert_eq!(actor.saga.resolved_workflow_step_count(), 2);
-        assert!(
-            !actor
-                .saga
-                .has_resolved_workflow_step_for_type(wf, s1, &crate::StepExecutionId::new("one"))
-        );
+        assert!(!actor.saga.has_resolved_workflow_step_for_type(
+            wf,
+            s1,
+            &crate::StepExecutionId::new("one")
+        ));
         assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
         assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
         assert_eq!(actor.saga.terminal_saga_order.len(), 1);

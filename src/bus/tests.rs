@@ -94,11 +94,11 @@ mod tests {
     use icanact_core::local_sync;
 
     use crate::{
-        AcceptedStepTimeoutOutcome, FailureAuthority, InMemoryTerminalResolverJournal,
-        SagaChoreographyEvent, SagaContext, SagaId, SagaReplyToResult, SagaTerminalOutcome,
-        SagaWorkflowContract, SagaWorkflowStepContract, StepExecutionId, SuccessCriteria,
-        TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolverJournal,
-        TerminalResolverJournalError, DependencySpec,
+        AcceptedStepTimeoutOutcome, DependencySpec, FailureAuthority,
+        InMemoryTerminalResolverJournal, SagaChoreographyEvent, SagaContext, SagaId,
+        SagaReplyToResult, SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowStepContract,
+        StepExecutionId, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy,
+        TerminalResolverJournal, TerminalResolverJournalError,
     };
 
     use super::super::{DEFAULT_TERMINAL_RETENTION_LIMIT, SagaBusConfig, SagaChoreographyBus};
@@ -2107,11 +2107,11 @@ mod admission_tests {
     use std::time::{Duration, Instant};
 
     use crate::{
-        AcceptedStepTimeoutOutcome, FailureAuthority, InMemoryTerminalResolverJournal,
-        SagaChoreographyEvent, SagaContext, SagaId, SagaTerminalOutcome, SagaWorkflowContract,
-        SagaWorkflowStepContract, StepExecutionId, SuccessCriteria, TERMINAL_RESOLVER_STEP,
-        TerminalPolicy, TerminalResolverJournal, TerminalResolverJournalEntry,
-        TerminalResolverJournalError, DependencySpec,
+        AcceptedStepTimeoutOutcome, DependencySpec, FailureAuthority,
+        InMemoryTerminalResolverJournal, SagaChoreographyEvent, SagaContext, SagaId,
+        SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowStepContract, StepExecutionId,
+        SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolverJournal,
+        TerminalResolverJournalEntry, TerminalResolverJournalError,
     };
 
     use super::super::admission::{AdmissionIndex, AdmissionLimits, ResolverGate, RunPhase};
@@ -3510,7 +3510,11 @@ mod admission_tests {
     }
     #[test]
     fn active_run_inflight_budget_refuses_start_when_mailbox_headroom_exhausted() {
-        let reserve_per_run = Chain::steps().len().saturating_mul(3).saturating_add(1).max(4);
+        let reserve_per_run = Chain::steps()
+            .len()
+            .saturating_mul(3)
+            .saturating_add(1)
+            .max(4);
         let limit = super::super::RESOLVER_MAILBOX_CAPACITY.div_ceil(reserve_per_run);
         let (bus, _seen) = bus_with::<Chain>(None, AdmissionLimits::with_capacity(limit + 8));
 
@@ -3620,10 +3624,18 @@ mod admission_tests {
         let failed = ctx("adm_chain", 9301, "a", 1_000);
         assert!(index.observe(&started(&failed)));
         assert!(index.observe(&completed(&failed, "a", 1, true)));
-        assert!(index.raise(failed.saga_id, failed.saga_started_at_millis, RunPhase::Failed));
+        assert!(index.raise(
+            failed.saga_id,
+            failed.saga_started_at_millis,
+            RunPhase::Failed
+        ));
         let other = ctx("adm_chain", 9302, "a", 1_000);
         assert!(index.observe(&started(&other)));
-        assert!(index.raise(other.saga_id, other.saga_started_at_millis, RunPhase::Failed));
+        assert!(index.raise(
+            other.saga_id,
+            other.saga_started_at_millis,
+            RunPhase::Failed
+        ));
         index.make_room_for(Some(failed.saga_id));
         assert!(
             index.run(&failed).is_some(),
@@ -4317,7 +4329,11 @@ mod wave1b_tests {
                 .unwrap()
                 .admit_start(&start, &first, 1)
                 .unwrap_or_else(|_| panic!("first admitted"));
-            let target = if duplicate { first.clone() } else { context(22) };
+            let target = if duplicate {
+                first.clone()
+            } else {
+                context(22)
+            };
             let (pending, result, handle) = waiter(&bus, &target);
             assert!(result.is_ok());
             assert!(

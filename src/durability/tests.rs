@@ -1345,7 +1345,7 @@ fn classify_recovery_continues_after_accepted_deadline_renewed() {
 
 #[test]
 fn classify_recovery_continues_after_accepted_compensation_renewal_and_detects_panic_behind_tombstone()
-{
+ {
     let (mut actor, context, _) = accepted_actor();
     let exec = crate::StepExecutionId::new("comp_renew");
     super::accept_started_workflow_compensation(
@@ -1393,10 +1393,8 @@ fn classify_recovery_continues_after_accepted_compensation_renewal_and_detects_p
         .with_saga_id(91)
         .with_saga_type("alpha_workflow")
         .build();
-    let reason = super::panic_quarantine_reason(
-        super::ActiveSagaExecutionPhase::StepExecution,
-        "boom",
-    );
+    let reason =
+        super::panic_quarantine_reason(super::ActiveSagaExecutionPhase::StepExecution, "boom");
     let panic_entries = vec![
         crate::JournalEntry {
             sequence: 1,
@@ -1725,11 +1723,7 @@ fn async_pre_future_panic_and_dispatch_panic_quarantine_durably() {
         ))
     }));
     assert!(res.is_err());
-    let entries0 = a0
-        .saga
-        .store
-        .read_for_saga_type("wf", c0.saga_id)
-        .unwrap();
+    let entries0 = a0.saga.store.read_for_saga_type("wf", c0.saga_id).unwrap();
     assert!(super::panic_quarantine_reason_from_entries(&entries0).is_some());
 
     // dispatch_effect pre-future panic retains effect reconciliation evidence
@@ -1754,11 +1748,7 @@ fn async_pre_future_panic_and_dispatch_panic_quarantine_durably() {
         ))
     }));
     assert!(res.is_err());
-    let entries1 = a1
-        .saga
-        .store
-        .read_for_saga_type("wf", c1.saga_id)
-        .unwrap();
+    let entries1 = a1.saga.store.read_for_saga_type("wf", c1.saga_id).unwrap();
     assert!(entries1.iter().any(|e| matches!(
         &e.event,
         crate::ParticipantEvent::ParticipantEffectReconciliationEvidence { effect, .. }
@@ -1861,14 +1851,15 @@ fn mid_dispatch_drop_does_not_compensate_on_live_compensation_requested() {
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
         // Dropping `fut` cancels mid-dispatch_effect.
     }
-    assert!(actor.saga.saga_state_for_type("pay_wf", ctx.saga_id).is_none());
-    let mut emitted = Vec::new();
-    let comp_req = crate::compensation_requested(
-        ctx.clone(),
-        "downstream",
-        "failed",
-        vec!["charge".into()],
+    assert!(
+        actor
+            .saga
+            .saga_state_for_type("pay_wf", ctx.saga_id)
+            .is_none()
     );
+    let mut emitted = Vec::new();
+    let comp_req =
+        crate::compensation_requested(ctx.clone(), "downstream", "failed", vec!["charge".into()]);
     {
         let mut fut = Box::pin(super::apply_async_participant_saga_ingress_with_hooks(
             &mut actor,
@@ -1880,10 +1871,11 @@ fn mid_dispatch_drop_does_not_compensate_on_live_compensation_requested() {
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
     }
     assert_eq!(comp_calls.load(Ordering::Relaxed), 0);
-    assert!(emitted.iter().any(|e| matches!(
-        e,
-        crate::SagaChoreographyEvent::SagaQuarantined { .. }
-    )));
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, crate::SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
 }
 
 #[test]
@@ -1940,11 +1932,7 @@ fn complete_accepted_async_workflow_compensation_fires_hook_and_poll_comp_timeou
         {
             Box::pin(async move { Ok(crate::CompensationOutput::Completed) })
         }
-        fn on_compensation_completed(
-            &self,
-            actor: &mut AsyncCompActor,
-            _: &crate::SagaContext,
-        ) {
+        fn on_compensation_completed(&self, actor: &mut AsyncCompActor, _: &crate::SagaContext) {
             actor.comp_hooks += 1;
         }
     }

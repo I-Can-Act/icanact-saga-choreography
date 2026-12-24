@@ -734,8 +734,7 @@ mod tests {
         let mut policy = policy_all_of("wf", &["a"]);
         policy.success_criteria =
             SuccessCriteria::AnyOf(["a".into(), "b".into()].into_iter().collect());
-        policy.failure_authority =
-            FailureAuthority::DenySteps(["a".into()].into_iter().collect());
+        policy.failure_authority = FailureAuthority::DenySteps(["a".into()].into_iter().collect());
         assert!(validate_workflow_contract("wf", "a", &steps, &policy).is_ok());
 
         policy.failure_authority =
@@ -755,7 +754,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "create_order", &steps, &policy);
         let err = result.expect_err("expected saga_type mismatch validation error");
         assert!(
-            err.as_str().contains("workflow contract saga_type mismatch"),
+            err.as_str()
+                .contains("workflow contract saga_type mismatch"),
             "unexpected error: {err}"
         );
     }
@@ -772,7 +772,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "", &steps, &policy);
         let err = result.expect_err("expected empty first_step validation error");
         assert!(
-            err.as_str().contains("workflow contract first_step cannot be empty"),
+            err.as_str()
+                .contains("workflow contract first_step cannot be empty"),
             "unexpected error: {err}"
         );
     }
@@ -783,7 +784,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &[], &policy);
         let err = result.expect_err("expected empty step set validation error");
         assert!(
-            err.as_str().contains("workflow contract must declare at least one step"),
+            err.as_str()
+                .contains("workflow contract must declare at least one step"),
             "unexpected error: {err}"
         );
     }
@@ -807,7 +809,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "create_order", &steps, &policy);
         let err = result.expect_err("expected duplicate step validation error");
         assert!(
-            err.as_str().contains("workflow contract duplicate step_name"),
+            err.as_str()
+                .contains("workflow contract duplicate step_name"),
             "unexpected error: {err}"
         );
     }
@@ -824,7 +827,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected first_step undeclared validation error");
         assert!(
-            err.as_str().contains("workflow contract first_step is not declared"),
+            err.as_str()
+                .contains("workflow contract first_step is not declared"),
             "unexpected error: {err}"
         );
     }
@@ -848,7 +852,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected missing dependency validation error");
         assert!(
-            err.as_str().contains("workflow contract dependency references undeclared step"),
+            err.as_str()
+                .contains("workflow contract dependency references undeclared step"),
             "unexpected error: {err}"
         );
     }
@@ -865,7 +870,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected missing terminal step validation error");
         assert!(
-            err.as_str().contains("workflow contract terminal required step is not declared"),
+            err.as_str()
+                .contains("workflow contract terminal required step is not declared"),
             "unexpected error: {err}"
         );
     }
@@ -889,7 +895,8 @@ mod tests {
         let result = validate_workflow_contract("open_position", "risk_check", &steps, &policy);
         let err = result.expect_err("expected dependency cycle validation error");
         assert!(
-            err.as_str().contains("workflow contract dependency cycle detected"),
+            err.as_str()
+                .contains("workflow contract dependency cycle detected"),
             "unexpected error: {err}"
         );
     }
@@ -1058,7 +1065,8 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &policy)
             .expect_err("expected first_step dependency error");
         assert!(
-            err.as_str().contains("workflow contract first_step must depend on saga start"),
+            err.as_str()
+                .contains("workflow contract first_step must depend on saga start"),
             "unexpected error: {err}"
         );
     }
@@ -1080,7 +1088,8 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &only_policy)
             .expect_err("expected undeclared OnlySteps error");
         assert!(
-            err.as_str().contains("workflow contract failure_authority references undeclared step")
+            err.as_str()
+                .contains("workflow contract failure_authority references undeclared step")
                 && err.as_str().contains("step=ghost"),
             "unexpected error: {err}"
         );
@@ -1091,7 +1100,8 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &deny_policy)
             .expect_err("expected undeclared DenySteps error");
         assert!(
-            err.as_str().contains("workflow contract failure_authority references undeclared step")
+            err.as_str()
+                .contains("workflow contract failure_authority references undeclared step")
                 && err.as_str().contains("step=phantom"),
             "unexpected error: {err}"
         );
@@ -1115,7 +1125,8 @@ mod tests {
         let err = validate_workflow_contract("open_position", "create_order", &steps, &policy)
             .expect_err("expected mismatched workflow_steps error");
         assert!(
-            err.as_str().contains("workflow contract policy.workflow_steps does not match declared steps"),
+            err.as_str()
+                .contains("workflow contract policy.workflow_steps does not match declared steps"),
             "unexpected error: {err}"
         );
     }
