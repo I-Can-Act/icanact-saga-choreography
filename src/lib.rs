@@ -113,7 +113,7 @@ mod workflow_contract;
 
 // Types & Bindings
 pub use binding::{
-    SagaBindError, SagaParticipantChannel, async_workflow_saga_types,
+    SagaBindError, SagaParticipantChannel,
     bind_async_participant_channel, bind_async_participant_channel_lazy,
     bind_async_participant_tell, bind_async_workflow_participant_channel_lazy_strict,
     bind_async_workflow_participant_channel_strict, bind_async_workflow_participant_tell_strict,
@@ -122,11 +122,9 @@ pub use binding::{
     bind_sync_workflow_participant_channel_strict, bind_sync_workflow_participant_tell_strict,
     checked_async_workflow_saga_types, checked_workflow_saga_types,
     spawn_and_bind_async_workflow_channel_strict, spawn_and_bind_sync_workflow_channel_strict,
-    workflow_saga_types,
 };
 pub use bus::{
     SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError, SagaChoreographyBus,
-    global_saga_choreography_bus,
 };
 pub use context::{PeerId, SagaContext, SagaId};
 pub use durability::{
@@ -213,7 +211,7 @@ pub use testkit::{
 #[cfg(any(test, feature = "test-harness"))]
 pub use testkit::{SagaTestWorld, SyncSagaParticipantHandle};
 pub use workflow_contract::{
-    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract, WorkflowDependencySpec,
+    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract,
     required_steps_from_success_criteria, validate_workflow_contract,
 };
 

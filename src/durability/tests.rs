@@ -919,6 +919,7 @@ async fn protocol_modes_preserve_original_input_and_commit_boundaries() {
                                         output: vec![55],
                                         saga_input: vec![7],
                                         compensation_available: false,
+                                        has_declared_effect: false,
                                     },
                                 )
                                 .await,
@@ -954,6 +955,7 @@ async fn protocol_modes_preserve_original_input_and_commit_boundaries() {
                                 output: vec![55],
                                 saga_input: vec![7],
                                 compensation_available: false,
+                                has_declared_effect: false,
                             }
                         };
                         assert!(drive_mode(&mut actor, mode, replay).await.is_empty());
@@ -1410,6 +1412,7 @@ mod property_tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             2 => SagaChoreographyEvent::StepFailed {
                 context: c,

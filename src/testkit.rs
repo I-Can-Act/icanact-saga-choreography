@@ -82,12 +82,7 @@ pub fn step_completed(
     saga_input: Vec<u8>,
     compensation_available: bool,
 ) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::StepCompleted {
-        context,
-        output,
-        saga_input,
-        compensation_available,
-    }
+    SagaChoreographyEvent::step_completed(context, output, saga_input, compensation_available)
 }
 
 pub fn step_failed(
@@ -284,7 +279,7 @@ impl SagaTestWorld {
 
     pub fn publish(&self, event: SagaChoreographyEvent) -> PublishStats {
         self.ensure_capture_saga_type(event.context().saga_type.as_ref());
-        self.bus.publish(event)
+        self.bus.publish_strict(event).unwrap_or_default()
     }
 
     pub fn start_saga(&self, context: SagaContext, payload: Vec<u8>) -> PublishStats {
@@ -610,7 +605,9 @@ impl SagaTestWorld {
                         .is_ok()
                 };
                 if step_name.is_empty() {
-                    self.bus.subscribe_saga_type_fn(saga_type, forward)
+                    self.bus
+                        .subscribe_checked_fn(saga_type, forward)
+                        .expect("valid saga_type topic")
                 } else {
                     self.bus
                         .subscribe_workflow_step_fn(saga_type, &step_name, forward)
@@ -776,7 +773,9 @@ impl SagaTestWorld {
                         .is_ok()
                 };
                 if step_name.is_empty() {
-                    self.bus.subscribe_saga_type_fn(saga_type, forward)
+                    self.bus
+                        .subscribe_checked_fn(saga_type, forward)
+                        .expect("valid saga_type topic")
                 } else {
                     self.bus
                         .subscribe_workflow_step_fn(saga_type, &step_name, forward)
@@ -878,10 +877,13 @@ impl SagaTestWorld {
             return;
         }
         let transcript_ref = self.transcript_ref.clone();
-        let sub = self.bus.subscribe_saga_type_fn(saga_type, move |event| {
-            transcript_ref.tell(TranscriptTell::Record(event.clone()));
-            true
-        });
+        let sub = self
+            .bus
+            .subscribe_checked_fn(saga_type, move |event| {
+                transcript_ref.tell(TranscriptTell::Record(event.clone()));
+                true
+            })
+            .expect("valid saga_type topic");
         self.capture_subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -909,7 +911,9 @@ impl SagaTestWorld {
             let forward =
                 move |event: &SagaChoreographyEvent| actor_ref.tell(map_event(event.clone()));
             let sub = if step_name.is_empty() {
-                self.bus.subscribe_saga_type_fn(saga_type, forward)
+                self.bus
+                    .subscribe_checked_fn(saga_type, forward)
+                    .expect("valid saga_type topic")
             } else {
                 self.bus
                     .subscribe_workflow_step_fn(saga_type, step_name, forward)
@@ -941,7 +945,9 @@ impl SagaTestWorld {
             let forward =
                 move |event: &SagaChoreographyEvent| actor_ref.tell(map_event(event.clone()));
             let sub = if step_name.is_empty() {
-                self.bus.subscribe_saga_type_fn(saga_type, forward)
+                self.bus
+                    .subscribe_checked_fn(saga_type, forward)
+                    .expect("valid saga_type topic")
             } else {
                 self.bus
                     .subscribe_workflow_step_fn(saga_type, step_name, forward)

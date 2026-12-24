@@ -37,6 +37,7 @@ pub struct AcceptedStepPolicy {
 }
 
 impl AcceptedStepPolicy {
+    #[must_use = "policy validation errors must be checked before accepting step work"]
     pub fn validate(&self) -> Result<(), AcceptedStepPolicyError> {
         if self.idle_timeout < Duration::from_millis(1) {
             return Err(AcceptedStepPolicyError::ZeroIdleTimeout);

@@ -125,10 +125,13 @@ fn keep_effect(entry: &TerminalResolverJournalEntry, summary: &RunSummary) -> bo
         && matches!(
             entry.event,
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } | SagaChoreographyEvent::StepAccepted { .. }
+            } if compensation_available || has_declared_effect
         )
+        || (summary.phase == 2
+            && matches!(entry.event, SagaChoreographyEvent::StepAccepted { .. }))
 }
 fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
     TerminalResolverJournalError::Storage(error.to_string().into())
@@ -810,6 +813,7 @@ mod wave1c_tests {
                     output: vec![1],
                     saga_input: vec![2],
                     compensation_available: true,
+                    has_declared_effect: false,
                 })
                 .unwrap();
             if id == 0 {

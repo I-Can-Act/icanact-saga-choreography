@@ -514,9 +514,10 @@ impl AdmissionIndex {
         }
         let new_fingerprint = match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } => !run
+            } if *compensation_available || *has_declared_effect => !run
                 .completed
                 .contains(&(context.step_name.clone(), context.trace_id)),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => !run
@@ -537,9 +538,10 @@ impl AdmissionIndex {
         };
         let inserted = match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available: true,
+                compensation_available,
+                has_declared_effect,
                 ..
-            } => run
+            } if *compensation_available || *has_declared_effect => run
                 .completed
                 .insert((context.step_name.clone(), context.trace_id)),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => run
@@ -669,11 +671,13 @@ impl AdmissionIndex {
             RunPhase::Completed => Fence::Drop,
             RunPhase::Failed => match event {
                 SagaChoreographyEvent::StepCompleted {
-                    compensation_available: true,
+                    compensation_available,
+                    has_declared_effect,
                     ..
-                } if !run
-                    .completed
-                    .contains(&(context.step_name.clone(), context.trace_id)) =>
+                } if (*compensation_available || *has_declared_effect)
+                    && !run
+                        .completed
+                        .contains(&(context.step_name.clone(), context.trace_id)) =>
                 {
                     Fence::Escalate
                 }

@@ -578,10 +578,12 @@ mod tests {
         let bus = SagaChoreographyBus::new();
         let delivered = Arc::new(AtomicUsize::new(0));
         let delivered_clone = Arc::clone(&delivered);
-        let _sub = bus.subscribe_saga_type_fn("order_lifecycle", move |_event| {
-            delivered_clone.fetch_add(1, Ordering::Relaxed);
-            true
-        });
+        let _sub = bus
+            .subscribe_checked_fn("order_lifecycle", move |_event| {
+                delivered_clone.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+            .expect("valid topic");
 
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
         support.attach_bus(bus);

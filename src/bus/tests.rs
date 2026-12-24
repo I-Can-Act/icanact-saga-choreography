@@ -98,7 +98,7 @@ mod tests {
         SagaChoreographyEvent, SagaContext, SagaId, SagaReplyToResult, SagaTerminalOutcome,
         SagaWorkflowContract, SagaWorkflowStepContract, StepExecutionId, SuccessCriteria,
         TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolverJournal,
-        TerminalResolverJournalError, WorkflowDependencySpec,
+        TerminalResolverJournalError, DependencySpec,
     };
 
     use super::super::{DEFAULT_TERMINAL_RETENTION_LIMIT, SagaChoreographyBus};
@@ -223,6 +223,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             });
             publishes.push((SagaId::new(id), stats));
         }
@@ -262,6 +263,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             })
         };
         publish_step(9001);
@@ -475,6 +477,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: false,
+            has_declared_effect: false,
         };
         let _ = bus.publish(step.clone());
         let _ = bus.publish(step);
@@ -553,6 +556,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: true,
+                has_declared_effect: false,
             })
             .expect("first effect completion should publish");
             bus.publish_strict(SagaChoreographyEvent::StepAccepted {
@@ -649,6 +653,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             })
             .expect("terminal step should be journaled without its resolver output");
 
@@ -773,6 +778,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: false,
+            has_declared_effect: false,
         };
         let stats = bus
             .publish_strict(step)
@@ -835,6 +841,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: false,
+            has_declared_effect: false,
         };
         let _ = bus.publish(step);
 
@@ -945,7 +952,7 @@ mod tests {
             &[SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             }]
         }
 
@@ -970,17 +977,17 @@ mod tests {
                 SagaWorkflowStepContract {
                     step_name: "first_effect",
                     participant_id: "first-participant",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
                 SagaWorkflowStepContract {
                     step_name: "second_effect",
                     participant_id: "second-participant",
-                    depends_on: WorkflowDependencySpec::After("first_effect"),
+                    depends_on: DependencySpec::After("first_effect"),
                 },
                 SagaWorkflowStepContract {
                     step_name: "finalize",
                     participant_id: "finalizer",
-                    depends_on: WorkflowDependencySpec::After("second_effect"),
+                    depends_on: DependencySpec::After("second_effect"),
                 },
             ]
         }
@@ -1016,12 +1023,12 @@ mod tests {
                 SagaWorkflowStepContract {
                     step_name: "risk_check",
                     participant_id: "risk-engine",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
                 SagaWorkflowStepContract {
                     step_name: "create_order",
                     participant_id: "order-manager",
-                    depends_on: WorkflowDependencySpec::After("risk_check"),
+                    depends_on: DependencySpec::After("risk_check"),
                 },
             ]
         }
@@ -1047,12 +1054,12 @@ mod tests {
                 SagaWorkflowStepContract {
                     step_name: "risk_check",
                     participant_id: "risk-engine",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
                 SagaWorkflowStepContract {
                     step_name: "manual_review",
                     participant_id: "risk-human",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
             ]
         }
@@ -1088,7 +1095,7 @@ mod tests {
             &[SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             }]
         }
 
@@ -1398,6 +1405,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: false,
+            has_declared_effect: false,
         });
 
         // Earlier steps may already have effects, so route loss quarantines
@@ -1492,6 +1500,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             })
             .expect_err("strict publish should report required path shortfall");
         let super::super::SagaBusPublishError::RequiredPathDeliveryShortfall {
@@ -1526,7 +1535,7 @@ mod tests {
             &[SagaWorkflowStepContract {
                 step_name: "create_order",
                 participant_id: "order-manager",
-                depends_on: WorkflowDependencySpec::OnSagaStart,
+                depends_on: DependencySpec::OnSagaStart,
             }]
         }
 
@@ -1744,6 +1753,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: true,
+            has_declared_effect: false,
         })
         .unwrap();
 
@@ -1992,7 +2002,7 @@ mod admission_tests {
         SagaChoreographyEvent, SagaContext, SagaId, SagaTerminalOutcome, SagaWorkflowContract,
         SagaWorkflowStepContract, StepExecutionId, SuccessCriteria, TERMINAL_RESOLVER_STEP,
         TerminalPolicy, TerminalResolverJournal, TerminalResolverJournalEntry,
-        TerminalResolverJournalError, WorkflowDependencySpec,
+        TerminalResolverJournalError, DependencySpec,
     };
 
     use super::super::admission::{AdmissionIndex, AdmissionLimits, ResolverGate, RunPhase};
@@ -2035,12 +2045,12 @@ mod admission_tests {
                 SagaWorkflowStepContract {
                     step_name: "a",
                     participant_id: "a",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
                 SagaWorkflowStepContract {
                     step_name: "b",
                     participant_id: "b",
-                    depends_on: WorkflowDependencySpec::After("a"),
+                    depends_on: DependencySpec::After("a"),
                 },
             ]
         }
@@ -2072,12 +2082,12 @@ mod admission_tests {
                 SagaWorkflowStepContract {
                     step_name: "a",
                     participant_id: "a",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
                 SagaWorkflowStepContract {
                     step_name: "b",
                     participant_id: "b",
-                    depends_on: WorkflowDependencySpec::OnSagaStart,
+                    depends_on: DependencySpec::OnSagaStart,
                 },
             ]
         }
@@ -2224,6 +2234,7 @@ mod admission_tests {
             output: vec![1],
             saga_input: vec![1],
             compensation_available: compensable,
+            has_declared_effect: false,
         }
     }
 
@@ -3753,6 +3764,7 @@ mod wave1b_tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: true,
+            has_declared_effect: false,
         };
         assert!(index.observe(&event));
         index.raise(
@@ -4047,6 +4059,7 @@ mod streaming_attach_tests {
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
+            has_declared_effect: false,
         })
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);

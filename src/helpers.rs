@@ -2519,6 +2519,7 @@ mod tests {
                 output: vec![42],
                 saga_input: vec![7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |event| emitted.push(event),
         );
@@ -2722,6 +2723,7 @@ mod tests {
                 output: vec![9],
                 saga_input: vec![7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |_| {},
         );
@@ -2747,6 +2749,7 @@ mod tests {
                 output: vec![8],
                 saga_input: vec![7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |event| emitted.push(event),
         );
@@ -2771,6 +2774,7 @@ mod tests {
                 output: vec![9],
                 saga_input: vec![7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |event| emitted.push(event),
         );
@@ -2781,6 +2785,7 @@ mod tests {
                 output: vec![8],
                 saga_input: vec![7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |event| emitted.push(event),
         );
@@ -2803,6 +2808,7 @@ mod tests {
                 output: vec![9],
                 saga_input: vec![7, 7, 7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |_| {},
         );
@@ -2813,6 +2819,7 @@ mod tests {
                 output: vec![8],
                 saga_input: vec![7, 7, 7],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |_| {},
         );
@@ -2989,6 +2996,7 @@ mod tests {
                 output: vec![1],
                 saga_input: vec![1],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             |_| {},
         );

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::{
     AcceptedStepTimeoutOutcome, ParticipantTerminalKind, SagaChoreographyEvent, SagaContext,
-    SagaFailureDetails, SagaId, SagaWorkflowStepContract, StepExecutionId, WorkflowDependencySpec,
+    SagaFailureDetails, SagaId, SagaWorkflowStepContract, StepExecutionId, DependencySpec,
 };
 
 pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
@@ -1847,26 +1847,26 @@ fn step_label(step: &SagaWorkflowStepContract) -> String {
 }
 
 fn missing_dependencies(
-    depends_on: WorkflowDependencySpec,
+    depends_on: DependencySpec,
     completed_steps: &HashSet<Box<str>>,
 ) -> Vec<&'static str> {
     match depends_on {
-        WorkflowDependencySpec::OnSagaStart => Vec::new(),
-        WorkflowDependencySpec::After(step) => {
+        DependencySpec::OnSagaStart => Vec::new(),
+        DependencySpec::After(step) => {
             if completed_steps.contains(step) {
                 Vec::new()
             } else {
                 vec![step]
             }
         }
-        WorkflowDependencySpec::AnyOf(steps) => {
+        DependencySpec::AnyOf(steps) => {
             if steps.iter().any(|step| completed_steps.contains(*step)) {
                 Vec::new()
             } else {
                 steps.to_vec()
             }
         }
-        WorkflowDependencySpec::AllOf(steps) => steps
+        DependencySpec::AllOf(steps) => steps
             .iter()
             .filter(|step| !completed_steps.contains(**step))
             .copied()
@@ -2116,7 +2116,7 @@ mod tests {
 
     use crate::{
         AcceptedStepTimeoutOutcome, SagaChoreographyEvent, SagaContext, SagaId,
-        SagaWorkflowStepContract, StepExecutionId, WorkflowDependencySpec,
+        SagaWorkflowStepContract, StepExecutionId, DependencySpec,
     };
 
     use super::{FailureAuthority, SuccessCriteria, TerminalPolicy, TerminalResolver};
@@ -2125,22 +2125,22 @@ mod tests {
         SagaWorkflowStepContract {
             step_name: "risk_check",
             participant_id: "account-balance",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         },
         SagaWorkflowStepContract {
             step_name: "positions_check",
             participant_id: "positions",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         },
         SagaWorkflowStepContract {
             step_name: "universe_filter_hold",
             participant_id: "options-universe",
-            depends_on: WorkflowDependencySpec::OnSagaStart,
+            depends_on: DependencySpec::OnSagaStart,
         },
         SagaWorkflowStepContract {
             step_name: "book_snapshot_check",
             participant_id: "options-books",
-            depends_on: WorkflowDependencySpec::AllOf(&[
+            depends_on: DependencySpec::AllOf(&[
                 "risk_check",
                 "positions_check",
                 "universe_filter_hold",
@@ -2149,7 +2149,7 @@ mod tests {
         SagaWorkflowStepContract {
             step_name: "create_order",
             participant_id: "order-manager",
-            depends_on: WorkflowDependencySpec::After("book_snapshot_check"),
+            depends_on: DependencySpec::After("book_snapshot_check"),
         },
     ];
 
@@ -2241,6 +2241,7 @@ mod tests {
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: true,
+                    has_declared_effect: false,
                 },
                 SagaChoreographyEvent::StepAccepted {
                     context: ctx_at("create_order", id, past, past + 2),
@@ -2260,6 +2261,7 @@ mod tests {
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: true,
+                    has_declared_effect: false,
                 },
                 SagaChoreographyEvent::SagaCompleted {
                     context: ctx_at("saga_terminal_resolver", id, past, past + 202),
@@ -2301,6 +2303,7 @@ mod tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: true,
+                has_declared_effect: false,
             },
             SagaChoreographyEvent::StepFailed {
                 context: ctx_at("create_order", 84, past, past + 2),
@@ -2334,6 +2337,7 @@ mod tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             SagaChoreographyEvent::CompensationCompleted {
                 context: ctx_at("risk_check", 84, past, past + 201),
@@ -2433,6 +2437,7 @@ mod tests {
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
+            has_declared_effect: false,
         });
         assert!(out1.is_empty());
 
@@ -2441,6 +2446,7 @@ mod tests {
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
+            has_declared_effect: false,
         });
         assert!(matches!(
             out2.first(),
@@ -2516,6 +2522,7 @@ mod tests {
             output: vec![],
             saga_input: vec![],
             compensation_available: false,
+            has_declared_effect: false,
         };
 
         let mut resolver = TerminalResolver::new(policy.clone());
@@ -2706,6 +2713,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: true,
+                has_declared_effect: false,
             },
             1_010,
         );
@@ -2844,6 +2852,7 @@ mod tests {
                     output: Vec::new(),
                     saga_input: Vec::new(),
                     compensation_available: false,
+                    has_declared_effect: false,
                 },
                 started + 10,
             );
@@ -2867,6 +2876,7 @@ mod tests {
                         output: Vec::new(),
                         saga_input: Vec::new(),
                         compensation_available: false,
+                        has_declared_effect: false,
                     },
                     4_000,
                 )
@@ -2880,6 +2890,7 @@ mod tests {
             output: Vec::new(),
             saga_input: Vec::new(),
             compensation_available: true,
+            has_declared_effect: false,
         }
     }
 
@@ -3262,6 +3273,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             },
             1_010,
         );
@@ -3271,6 +3283,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
+                has_declared_effect: false,
             },
             1_020,
         );
@@ -3358,6 +3371,7 @@ mod tests {
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: true,
+                has_declared_effect: false,
             },
             SagaChoreographyEvent::StepAccepted {
                 context: ctx_at("second_effect", 41, now, now.saturating_add(2)),
@@ -3472,6 +3486,7 @@ mod tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: true,
+                has_declared_effect: false,
             },
             now + 2,
         );
@@ -3732,6 +3747,7 @@ mod tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             1_001,
         );
@@ -3836,6 +3852,7 @@ mod tests {
                 output: vec![],
                 saga_input: vec![],
                 compensation_available: false,
+                has_declared_effect: false,
             },
             1_002,
         );
@@ -3892,6 +3909,7 @@ mod tests {
                         output: vec![],
                         saga_input: vec![],
                         compensation_available: false,
+                        has_declared_effect: false,
                     },
                     1_010
                 )
@@ -3916,6 +3934,7 @@ mod tests {
                         output: vec![],
                         saga_input: vec![],
                         compensation_available: false,
+                        has_declared_effect: false,
                     },
                     1_090
                 )
@@ -3981,6 +4000,7 @@ mod tests {
                     output: vec![],
                     saga_input: vec![],
                     compensation_available: false,
+                    has_declared_effect: false,
                 },
                 ts,
             );
