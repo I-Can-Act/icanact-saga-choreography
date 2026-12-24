@@ -57,6 +57,34 @@ fn allocate_run_start(counter: &AtomicU64, now_millis: u64) -> u64 {
     }
 }
 
+fn try_allocate_run_start(counter: &AtomicU64, now_millis: u64) -> Result<u64, SagaContextError> {
+    let mut next_token = 0u64;
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            if previous >= MAX_OBSERVABLE_RUN_START_MILLIS {
+                return None;
+            }
+            let next = now_millis.max(previous.saturating_add(1));
+            if next > MAX_OBSERVABLE_RUN_START_MILLIS {
+                return None;
+            }
+            next_token = next;
+            Some(next)
+        })
+        .map(|_| next_token)
+        .map_err(|_| SagaContextError::ExhaustedRunStart)
+}
+
+fn validate_non_reserved_step_name(step_name: Box<str>) -> Result<Box<str>, SagaContextError> {
+    if step_name.is_empty() {
+        return Err(SagaContextError::EmptyStepName);
+    }
+    if step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+        return Err(SagaContextError::ReservedStepName { step_name });
+    }
+    Ok(step_name)
+}
+
 /// Unique identifier for a saga execution
 #[derive(
     Clone,
@@ -157,8 +185,14 @@ impl SagaContext {
     /// Allocate a process-unique, increasing run identity. Not an elapsed-time clock.
     ///
     /// Panics on exhaustion rather than wrapping or reusing an identity.
+    /// Production callers should prefer [`Self::try_next_run_start_millis`].
     pub fn next_run_start_millis() -> u64 {
         allocate_run_start(&LAST_RUN_START, Self::now_millis())
+    }
+
+    /// Allocate a process-unique, increasing run identity without panicking on exhaustion.
+    pub fn try_next_run_start_millis() -> Result<u64, SagaContextError> {
+        try_allocate_run_start(&LAST_RUN_START, Self::now_millis())
     }
 
     /// Read the latest observed/allocated run-start token without advancing it.
@@ -189,28 +223,20 @@ impl SagaContext {
         }
     }
 
-    /// Construct a validated root context for a new saga run.
+    /// Construct a validated root context for a new saga run without panicking.
     pub fn try_new_root(
         saga_id: SagaId,
         saga_type: impl Into<Box<str>>,
         first_step: impl Into<Box<str>>,
     ) -> Result<Self, SagaContextError> {
         let saga_type = saga_type.into();
-        let first_step = first_step.into();
+        let first_step = validate_non_reserved_step_name(first_step.into())?;
         crate::workflow_contract::validate_saga_topic(&saga_type).map_err(|reason| {
             SagaContextError::InvalidSagaType {
                 reason: reason.into(),
             }
         })?;
-        if first_step.is_empty() {
-            return Err(SagaContextError::EmptyStepName);
-        }
-        if first_step.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-            return Err(SagaContextError::ReservedStepName {
-                step_name: first_step,
-            });
-        }
-        let started_at = Self::next_run_start_millis();
+        let started_at = Self::try_next_run_start_millis()?;
         let now = Self::now_millis();
         let trace_id = Self::next_trace_id();
         Ok(Self {
@@ -229,6 +255,9 @@ impl SagaContext {
     }
 
     /// Construct a root context for a new saga run with a fresh run identity and trace ID.
+    ///
+    /// Retained for deterministic tests and existing callers; production callers should prefer
+    /// [`Self::try_new_root`].
     #[must_use]
     pub fn new_root(
         saga_id: SagaId,
@@ -304,7 +333,8 @@ impl SagaContext {
     /// Construct an explicit saga context with caller-specified fields (for deterministic replay/recovery).
     ///
     /// Does not advance the process-global run-start token counter; crate-owned durable store
-    /// loaders advance high-water tokens during store initialization.
+    /// loaders advance high-water tokens during store initialization. Production callers should
+    /// prefer [`Self::try_from_parts`].
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -401,7 +431,21 @@ impl SagaContext {
         self.event_timestamp_millis
     }
 
+    /// Returns a copy of this context with a validated `step_name`.
+    ///
+    /// Rejects empty step names and the reserved terminal resolver step name.
+    pub fn try_with_step_name(
+        mut self,
+        step_name: impl Into<Box<str>>,
+    ) -> Result<Self, SagaContextError> {
+        self.step_name = validate_non_reserved_step_name(step_name.into())?;
+        Ok(self)
+    }
+
     /// Returns a copy of this context with an updated `step_name`.
+    ///
+    /// Retained for deterministic replay and adversarial forged-context tests; production callers
+    /// should prefer [`Self::try_with_step_name`].
     #[must_use]
     pub fn with_step_name(mut self, step_name: impl Into<Box<str>>) -> Self {
         self.step_name = step_name.into();
@@ -457,7 +501,26 @@ impl SagaContext {
         self
     }
 
-    /// Create a context for the next step in sequence
+    /// Creates a validated context for the next step in sequence.
+    ///
+    /// Rejects empty step names and the reserved terminal resolver step name.
+    pub fn try_next_step(&self, step_name: impl Into<Box<str>>) -> Result<Self, SagaContextError> {
+        let step_name = validate_non_reserved_step_name(step_name.into())?;
+        Ok(Self {
+            step_name,
+            causation_id: self.trace_id,
+            trace_id: Self::next_trace_id(),
+            step_index: self.step_index.saturating_add(1),
+            attempt: 0,
+            event_timestamp_millis: Self::now_millis(),
+            ..self.clone()
+        })
+    }
+
+    /// Create a context for the next step in sequence.
+    ///
+    /// Retained for deterministic replay and adversarial forged-context tests; production callers
+    /// should prefer [`Self::try_next_step`].
     #[must_use]
     pub fn next_step(&self, step_name: impl Into<Box<str>>) -> Self {
         Self {
@@ -754,5 +817,67 @@ mod tests {
         );
         // Parallel tests may advance LAST_RUN_START slightly; verify try_from_parts never jumped it to the ceiling.
         assert!(SagaContext::current_run_start_millis() < MAX_OBSERVABLE_RUN_START_MILLIS);
+    }
+
+    #[test]
+    fn try_allocate_run_start_fails_closed_at_ceiling_without_panicking() {
+        let counter = AtomicU64::new(MAX_OBSERVABLE_RUN_START_MILLIS - 1);
+        assert_eq!(
+            try_allocate_run_start(&counter, 0),
+            Ok(MAX_OBSERVABLE_RUN_START_MILLIS)
+        );
+        assert_eq!(
+            try_allocate_run_start(&counter, 0),
+            Err(SagaContextError::ExhaustedRunStart)
+        );
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_OBSERVABLE_RUN_START_MILLIS
+        );
+
+        let maxed = AtomicU64::new(u64::MAX);
+        assert_eq!(
+            try_allocate_run_start(&maxed, 0),
+            Err(SagaContextError::ExhaustedRunStart)
+        );
+
+        let low = AtomicU64::new(10);
+        assert_eq!(
+            try_allocate_run_start(&low, MAX_OBSERVABLE_RUN_START_MILLIS + 1),
+            Err(SagaContextError::ExhaustedRunStart)
+        );
+        assert_eq!(low.load(Ordering::Acquire), 10);
+    }
+
+    #[test]
+    fn try_with_step_name_and_try_next_step_reject_empty_and_reserved_names() {
+        let root = SagaContext::try_new_root(SagaId::new(11), "wf", "reserve").unwrap();
+
+        assert_eq!(
+            root.clone().try_with_step_name(""),
+            Err(SagaContextError::EmptyStepName)
+        );
+        assert_eq!(
+            root.clone()
+                .try_with_step_name(crate::TERMINAL_RESOLVER_STEP),
+            Err(SagaContextError::ReservedStepName {
+                step_name: crate::TERMINAL_RESOLVER_STEP.into(),
+            })
+        );
+        let renamed = root.clone().try_with_step_name("charge").unwrap();
+        assert_eq!(renamed.step_name(), "charge");
+
+        assert_eq!(root.try_next_step(""), Err(SagaContextError::EmptyStepName));
+        assert_eq!(
+            root.try_next_step(crate::TERMINAL_RESOLVER_STEP),
+            Err(SagaContextError::ReservedStepName {
+                step_name: crate::TERMINAL_RESOLVER_STEP.into(),
+            })
+        );
+        let next = root.try_next_step("capture").unwrap();
+        assert_eq!(next.step_name(), "capture");
+        assert_eq!(next.step_index(), 1);
+        assert_eq!(next.causation_id(), root.trace_id());
+        assert_eq!(next.attempt(), 0);
     }
 }

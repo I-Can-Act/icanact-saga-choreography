@@ -1,10 +1,12 @@
 //! Test helpers for participant choreography tests.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use icanact_core::local::{FirehoseSubscription, PublishStats};
+use icanact_core::local_async::{self, AsyncActor, AsyncActorRef};
+use icanact_core::local_sync::{self, SyncActor, SyncActorRef};
 
 use crate::bus::{SagaBusConfig, SagaBusPublishError, SagaBusSetupError};
 use crate::durability::{
@@ -212,81 +214,112 @@ pub fn drive_workflow_scenario<A>(
     }
 }
 
-#[derive(Clone, Debug)]
-enum TranscriptTell {
-    Record(SagaChoreographyEvent),
+#[derive(Default)]
+struct TranscriptBuffer {
+    events: Mutex<Vec<SagaChoreographyEvent>>,
+    condvar: Condvar,
+    notify: tokio::sync::Notify,
 }
 
-impl icanact_core::TellAskTell for TranscriptTell {}
-
-#[derive(Clone, Debug)]
-enum TranscriptAsk {
-    Snapshot,
-    SnapshotSince(usize),
-    EnsureCapture(Box<str>),
-}
-
-#[derive(Clone, Debug)]
-enum TranscriptReply {
-    Snapshot(Vec<SagaChoreographyEvent>),
-    CaptureWasNew(bool),
-}
-
-struct TranscriptActor {
-    events: Vec<SagaChoreographyEvent>,
-    captured_saga_types: HashSet<Box<str>>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl TranscriptActor {
-    fn new(notify: Arc<tokio::sync::Notify>) -> Self {
-        Self {
-            events: Vec::new(),
-            captured_saga_types: HashSet::new(),
-            notify,
-        }
+impl TranscriptBuffer {
+    fn lock_events(&self) -> std::sync::MutexGuard<'_, Vec<SagaChoreographyEvent>> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-impl icanact_core::local_sync::SyncActor for TranscriptActor {
-    type Contract = icanact_core::local_sync::contract::TellAsk;
-    type Tell = TranscriptTell;
-    type Ask = TranscriptAsk;
-    type Reply = TranscriptReply;
-    type Channel = ();
-    type PubSub = ();
-    type Broadcast = ();
+    fn record(&self, event: SagaChoreographyEvent) {
+        self.lock_events().push(event);
+        self.condvar.notify_all();
+        self.notify.notify_waiters();
+    }
 
-    fn handle_tell(&mut self, msg: Self::Tell) {
-        match msg {
-            TranscriptTell::Record(event) => {
-                self.events.push(event);
-                self.notify.notify_waiters();
+    fn snapshot(&self) -> Vec<SagaChoreographyEvent> {
+        self.lock_events().clone()
+    }
+
+    fn wait_sync<P>(&self, predicate: P, timeout: Duration) -> SagaChoreographyEvent
+    where
+        P: Fn(&SagaChoreographyEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut next_index = 0usize;
+        let mut guard = self.lock_events();
+        loop {
+            if let Some(found) = guard
+                .get(next_index..)
+                .unwrap_or(&[])
+                .iter()
+                .find(|event| predicate(event))
+            {
+                return found.clone();
+            }
+            next_index = guard.len();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for saga testkit event"
+            );
+            let (next_guard, wait_result) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            if wait_result.timed_out() {
+                if let Some(found) = guard
+                    .get(next_index..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|event| predicate(event))
+                {
+                    return found.clone();
+                }
+                panic!("timed out waiting for saga testkit event");
             }
         }
     }
 
-    fn handle_ask(&mut self, msg: Self::Ask) -> Self::Reply {
-        match msg {
-            TranscriptAsk::Snapshot => TranscriptReply::Snapshot(self.events.clone()),
-            TranscriptAsk::SnapshotSince(start) => {
-                let slice = self.events.get(start..).unwrap_or(&[]);
-                TranscriptReply::Snapshot(slice.to_vec())
+    async fn wait_async<P>(&self, predicate: P, timeout: Duration) -> SagaChoreographyEvent
+    where
+        P: Fn(&SagaChoreographyEvent) -> bool + Send + 'static,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut next_index = 0usize;
+        loop {
+            // Enable the waiter before inspecting the buffer so a record + notify
+            // between the scan and the await cannot lose a wakeup.
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+
+            {
+                let guard = self.lock_events();
+                if let Some(found) = guard
+                    .get(next_index..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|event| predicate(event))
+                {
+                    return found.clone();
+                }
+                next_index = guard.len();
             }
-            TranscriptAsk::EnsureCapture(saga_type) => {
-                TranscriptReply::CaptureWasNew(self.captured_saga_types.insert(saga_type))
-            }
+
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("timed out waiting for saga testkit event");
         }
     }
+}
+
+#[derive(Default)]
+struct CaptureRegistry {
+    saga_types: HashSet<Box<str>>,
+    subscriptions: Vec<FirehoseSubscription>,
 }
 
 /// Actor-ref-centric harness for exercising real saga participants over the real runtime path.
 pub struct SagaTestWorld {
     bus: SagaChoreographyBus,
-    transcript_ref: icanact_core::local_sync::SyncActorRef<TranscriptActor>,
-    transcript_notify: Arc<tokio::sync::Notify>,
-    transcript_handle: Option<icanact_core::local_sync::ActorHandle>,
-    capture_subscriptions: Mutex<Vec<FirehoseSubscription>>,
+    transcript: Arc<TranscriptBuffer>,
+    captures: Mutex<CaptureRegistry>,
 }
 
 impl SagaTestWorld {
@@ -297,15 +330,10 @@ impl SagaTestWorld {
 
     /// Creates a test world using the provided bus configuration.
     pub fn with_config(config: SagaBusConfig) -> Self {
-        let transcript_notify = Arc::new(tokio::sync::Notify::new());
-        let (transcript_ref, transcript_handle) =
-            icanact_core::local_sync::spawn(TranscriptActor::new(Arc::clone(&transcript_notify)));
         Self {
             bus: SagaChoreographyBus::with_config(config),
-            transcript_ref,
-            transcript_notify,
-            transcript_handle: Some(transcript_handle),
-            capture_subscriptions: Mutex::new(Vec::new()),
+            transcript: Arc::new(TranscriptBuffer::default()),
+            captures: Mutex::new(CaptureRegistry::default()),
         }
     }
 
@@ -330,7 +358,14 @@ impl SagaTestWorld {
         &self,
         event: SagaChoreographyEvent,
     ) -> Result<PublishStats, SagaBusPublishError> {
-        self.ensure_capture_saga_type(event.context().saga_type.as_ref());
+        if let Err(err) = self.ensure_capture_saga_type(event.context().saga_type.as_ref()) {
+            let context = event.context();
+            return Err(SagaBusPublishError::AdmissionRejected {
+                saga_id: context.saga_id,
+                saga_type: context.saga_type.clone(),
+                reason: err.to_string().into(),
+            });
+        }
         self.bus.publish_strict(event)
     }
 
@@ -366,20 +401,13 @@ impl SagaTestWorld {
         policy: TerminalPolicy,
         responder: &'static str,
     ) -> Result<(), SagaBusSetupError> {
-        self.ensure_capture_saga_type(policy.saga_type());
+        self.ensure_capture_saga_type(policy.saga_type())?;
         self.bus.attach_terminal_resolver(policy, responder)
     }
 
     /// Returns a snapshot of all captured choreography events.
     pub fn transcript(&self) -> Vec<SagaChoreographyEvent> {
-        match self
-            .transcript_ref
-            .ask(TranscriptAsk::Snapshot)
-            .expect("saga transcript actor should reply")
-        {
-            TranscriptReply::Snapshot(events) => events,
-            TranscriptReply::CaptureWasNew(_) => unreachable!("snapshot ask must return events"),
-        }
+        self.transcript.snapshot()
     }
 
     /// Returns captured choreography events filtered to `saga_id`.
@@ -390,31 +418,52 @@ impl SagaTestWorld {
             .collect()
     }
 
+    /// Returns captured choreography events filtered to both `saga_type` and `saga_id`.
+    pub fn transcript_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Vec<SagaChoreographyEvent> {
+        self.transcript()
+            .into_iter()
+            .filter(|event| {
+                event.context().saga_type.as_ref() == saga_type
+                    && event.context().saga_id == saga_id
+            })
+            .collect()
+    }
+
     /// Blocks until a captured event matches `predicate`, panicking after `timeout`.
     pub fn wait_for_event<P>(&self, predicate: P, timeout: Duration) -> SagaChoreographyEvent
     where
         P: Fn(&SagaChoreographyEvent) -> bool,
     {
-        let deadline = Instant::now() + timeout;
-        let mut next_index = 0usize;
-        loop {
-            let batch = self.transcript_since(next_index);
-            next_index = next_index.saturating_add(batch.len());
-            if let Some(found) = batch.into_iter().find(|event| predicate(event)) {
-                return found;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for saga testkit event"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.transcript.wait_sync(predicate, timeout)
     }
 
     /// Blocks until `saga_id` emits a terminal event and returns its outcome.
     pub fn wait_for_terminal(&self, saga_id: SagaId, timeout: Duration) -> SagaTerminalOutcome {
         self.wait_for_event(
             |event| event.context().saga_id == saga_id && event.terminal_outcome().is_some(),
+            timeout,
+        )
+        .terminal_outcome()
+        .expect("terminal wait predicate must only match terminal events")
+    }
+
+    /// Blocks until `(saga_type, saga_id)` emits a terminal event and returns its outcome.
+    pub fn wait_for_terminal_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        timeout: Duration,
+    ) -> SagaTerminalOutcome {
+        self.wait_for_event(
+            |event| {
+                event.context().saga_type.as_ref() == saga_type
+                    && event.context().saga_id == saga_id
+                    && event.terminal_outcome().is_some()
+            },
             timeout,
         )
         .terminal_outcome()
@@ -429,18 +478,64 @@ impl SagaTestWorld {
         timeout: Duration,
     ) -> SagaChoreographyEvent {
         self.wait_for_event(
-            {
-                let step_name = step_name.to_string();
-                move |event| {
-                    matches!(
-                        event,
-                        SagaChoreographyEvent::StepAccepted { context, .. }
-                            if context.saga_id == saga_id && context.step_name.as_ref() == step_name
-                    )
-                }
+            |event| {
+                matches!(
+                    event,
+                    SagaChoreographyEvent::StepAccepted { context, .. }
+                        if context.saga_id == saga_id && context.step_name.as_ref() == step_name
+                )
             },
             timeout,
         )
+    }
+
+    /// Blocks until `(saga_type, saga_id)` emits `StepAccepted` for `step_name`.
+    pub fn wait_for_step_accepted_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        step_name: &str,
+        timeout: Duration,
+    ) -> SagaChoreographyEvent {
+        self.wait_for_event(
+            |event| {
+                matches!(
+                    event,
+                    SagaChoreographyEvent::StepAccepted { context, .. }
+                        if context.saga_type.as_ref() == saga_type
+                            && context.saga_id == saga_id
+                            && context.step_name.as_ref() == step_name
+                )
+            },
+            timeout,
+        )
+    }
+
+    /// Asynchronously waits until a captured event matches `predicate`, panicking after `timeout`.
+    pub async fn wait_for_event_async<P>(
+        &self,
+        predicate: P,
+        timeout: Duration,
+    ) -> SagaChoreographyEvent
+    where
+        P: Fn(&SagaChoreographyEvent) -> bool + Send + 'static,
+    {
+        self.transcript.wait_async(predicate, timeout).await
+    }
+
+    /// Asynchronously waits until `saga_id` emits a terminal event and returns its outcome.
+    pub async fn wait_for_terminal_async(
+        &self,
+        saga_id: SagaId,
+        timeout: Duration,
+    ) -> SagaTerminalOutcome {
+        self.wait_for_event_async(
+            move |event| event.context().saga_id == saga_id && event.terminal_outcome().is_some(),
+            timeout,
+        )
+        .await
+        .terminal_outcome()
+        .expect("terminal wait predicate must only match terminal events")
     }
 
     /// Completes an accepted step on `actor` and publishes the resulting event.
@@ -651,61 +746,6 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
-    fn transcript_since(&self, start: usize) -> Vec<SagaChoreographyEvent> {
-        match self
-            .transcript_ref
-            .ask(TranscriptAsk::SnapshotSince(start))
-            .expect("saga transcript actor should reply")
-        {
-            TranscriptReply::Snapshot(events) => events,
-            TranscriptReply::CaptureWasNew(_) => unreachable!("snapshot ask must return events"),
-        }
-    }
-
-    /// Asynchronously waits until a captured event matches `predicate`, panicking after `timeout`.
-    pub async fn wait_for_event_async<P>(
-        &self,
-        predicate: P,
-        timeout: Duration,
-    ) -> SagaChoreographyEvent
-    where
-        P: Fn(&SagaChoreographyEvent) -> bool + Send + 'static,
-    {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut next_index = 0usize;
-        loop {
-            // Register before reading so a Record + notify_waiters between the
-            // snapshot check and awaiting cannot lose a wakeup.
-            let mut notified = std::pin::pin!(self.transcript_notify.notified());
-            notified.as_mut().enable();
-
-            let batch = self.transcript_since(next_index);
-            next_index = next_index.saturating_add(batch.len());
-            if let Some(found) = batch.into_iter().find(|event| predicate(event)) {
-                return found;
-            }
-
-            tokio::time::timeout_at(deadline, notified)
-                .await
-                .expect("timed out waiting for saga testkit event");
-        }
-    }
-
-    /// Asynchronously waits until `saga_id` emits a terminal event and returns its outcome.
-    pub async fn wait_for_terminal_async(
-        &self,
-        saga_id: SagaId,
-        timeout: Duration,
-    ) -> SagaTerminalOutcome {
-        self.wait_for_event_async(
-            move |event| event.context().saga_id == saga_id && event.terminal_outcome().is_some(),
-            timeout,
-        )
-        .await
-        .terminal_outcome()
-        .expect("terminal wait predicate must only match terminal events")
-    }
-
     /// Spawns and binds a synchronous participant using tell ingress and default spawn options.
     pub fn spawn_sync_participant<A, F>(
         &self,
@@ -713,51 +753,34 @@ impl SagaTestWorld {
         map_event: F,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + SagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
-        A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+        A: SyncActor + SagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
+        A::Contract: local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
-        self.spawn_sync_participant_with_opts(
-            actor,
-            icanact_core::local_sync::SpawnOpts::default(),
-            map_event,
-        )
+        self.spawn_sync_participant_with_opts(actor, local_sync::SpawnOpts::default(), map_event)
     }
 
     /// Spawns and binds a synchronous participant using tell ingress and explicit spawn options.
     pub fn spawn_sync_participant_with_opts<A, F>(
         &self,
         actor: A,
-        opts: icanact_core::local_sync::SpawnOpts,
+        opts: local_sync::SpawnOpts,
         map_event: F,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + SagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
-        A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+        A: SyncActor + SagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
+        A::Contract: local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
-        for saga_type in actor.saga_types() {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(actor.saga_types());
+        let bound = self
             .bus
             .spawn_sync(actor)
             .spawn_opts(opts)
             .tell(map_event)
             .bind_participant()
             .expect("sync participant saga tell binding should succeed");
-        SyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_sync_handle(bound)
     }
 
     /// Spawns and binds a synchronous participant using channel ingress.
@@ -768,27 +791,19 @@ impl SagaTestWorld {
         channel_capacity: usize,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor + SagaParticipant + HasSagaParticipantSupport,
-        <A as icanact_core::local_sync::SyncActor>::Contract:
-            icanact_core::local_sync::contract::SupportsTell<A>,
-        <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: SyncActor + SagaParticipant + HasSagaParticipantSupport,
+        A::Contract: local_sync::contract::SupportsTell<A>,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
-        for saga_type in actor.saga_types() {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(actor.saga_types());
+        let bound = self
             .bus
             .spawn_sync(actor)
             .channel::<C>(channel_name, channel_capacity)
             .bind_participant()
             .expect("sync participant saga channel binding should succeed");
-        SyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_sync_handle(bound)
     }
 
     /// Spawns and binds a synchronous workflow actor using channel ingress and default spawn options.
@@ -799,17 +814,14 @@ impl SagaTestWorld {
         channel_capacity: usize,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + HasSagaParticipantSupport
-            + HasSagaWorkflowParticipants,
-        <A as icanact_core::local_sync::SyncActor>::Contract:
-            icanact_core::local_sync::contract::SupportsTell<A>,
-        <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: SyncActor + HasSagaParticipantSupport + HasSagaWorkflowParticipants,
+        A::Contract: local_sync::contract::SupportsTell<A>,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
         self.spawn_sync_workflow_channel_participant_with_opts(
             actor,
-            icanact_core::local_sync::SpawnOpts::default(),
+            local_sync::SpawnOpts::default(),
             channel_name,
             channel_capacity,
         )
@@ -819,37 +831,27 @@ impl SagaTestWorld {
     pub fn spawn_sync_workflow_channel_participant_with_opts<A, C>(
         &self,
         actor: A,
-        opts: icanact_core::local_sync::SpawnOpts,
+        opts: local_sync::SpawnOpts,
         channel_name: &str,
         channel_capacity: usize,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + HasSagaParticipantSupport
-            + HasSagaWorkflowParticipants,
-        <A as icanact_core::local_sync::SyncActor>::Contract:
-            icanact_core::local_sync::contract::SupportsTell<A>,
-        <A as icanact_core::local_sync::SyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: SyncActor + HasSagaParticipantSupport + HasSagaWorkflowParticipants,
+        A::Contract: local_sync::contract::SupportsTell<A>,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
         let saga_types = A::checked_saga_types()
             .expect("workflow participant saga type registration should be valid");
-        for saga_type in &saga_types {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(&saga_types);
+        let bound = self
             .bus
             .spawn_sync(actor)
             .spawn_opts(opts)
             .channel::<C>(channel_name, channel_capacity)
             .bind_workflow()
             .expect("sync workflow participant saga channel binding should succeed");
-        SyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_sync_handle(bound)
     }
 
     /// Constructs, spawns, and binds a synchronous participant using tell ingress and default spawn options.
@@ -860,12 +862,9 @@ impl SagaTestWorld {
         map_event: F,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + SagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
+        A: SyncActor + SagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
         FMake: FnOnce(Args) -> A,
-        A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+        A::Contract: local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
         self.spawn_sync_participant_with_opts(make(args), Default::default(), map_event)
@@ -876,16 +875,13 @@ impl SagaTestWorld {
         &self,
         args: Args,
         make: FMake,
-        opts: icanact_core::local_sync::SpawnOpts,
+        opts: local_sync::SpawnOpts,
         map_event: F,
     ) -> SyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_sync::SyncActor
-            + SagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
+        A: SyncActor + SagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
         FMake: FnOnce(Args) -> A,
-        A::Contract: icanact_core::local_sync::contract::SupportsTell<A>,
+        A::Contract: local_sync::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
         self.spawn_sync_participant_with_opts(make(args), opts, map_event)
@@ -898,40 +894,28 @@ impl SagaTestWorld {
         map_event: F,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + AsyncSagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
-        A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
+        A: AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
+        A::Contract: local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
-        self.spawn_async_participant_with_opts(
-            actor,
-            icanact_core::local_async::SpawnOpts::default(),
-            map_event,
-        )
-        .await
+        self.spawn_async_participant_with_opts(actor, local_async::SpawnOpts::default(), map_event)
+            .await
     }
 
     /// Spawns and binds an asynchronous participant using tell ingress and explicit spawn options.
     pub async fn spawn_async_participant_with_opts<A, F>(
         &self,
         actor: A,
-        opts: icanact_core::local_async::SpawnOpts,
+        opts: local_async::SpawnOpts,
         map_event: F,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + AsyncSagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
-        A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
+        A: AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
+        A::Contract: local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
-        for saga_type in actor.saga_types() {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(actor.saga_types());
+        let bound = self
             .bus
             .spawn_async(actor)
             .spawn_opts(opts)
@@ -939,12 +923,7 @@ impl SagaTestWorld {
             .bind_participant()
             .await
             .expect("async participant saga tell binding should succeed");
-        AsyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_async_handle(bound)
     }
 
     /// Spawns and binds an asynchronous participant using channel ingress.
@@ -955,26 +934,19 @@ impl SagaTestWorld {
         channel_capacity: usize,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport,
-        <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
-        for saga_type in actor.saga_types() {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(actor.saga_types());
+        let bound = self
             .bus
             .spawn_async(actor)
             .channel::<C>(channel_name, channel_capacity)
             .bind_participant()
             .await
             .expect("async participant saga channel binding should succeed");
-        AsyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_async_handle(bound)
     }
 
     /// Spawns and binds an asynchronous workflow actor using channel ingress and default spawn options.
@@ -985,15 +957,13 @@ impl SagaTestWorld {
         channel_capacity: usize,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + HasSagaParticipantSupport
-            + HasAsyncSagaWorkflowParticipants,
-        <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: AsyncActor + HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
         self.spawn_async_workflow_channel_participant_with_opts(
             actor,
-            icanact_core::local_async::SpawnOpts::default(),
+            local_async::SpawnOpts::default(),
             channel_name,
             channel_capacity,
         )
@@ -1004,23 +974,19 @@ impl SagaTestWorld {
     pub async fn spawn_async_workflow_channel_participant_with_opts<A, C>(
         &self,
         actor: A,
-        opts: icanact_core::local_async::SpawnOpts,
+        opts: local_async::SpawnOpts,
         channel_name: &str,
         channel_capacity: usize,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + HasSagaParticipantSupport
-            + HasAsyncSagaWorkflowParticipants,
-        <A as icanact_core::local_async::AsyncActor>::Channel: From<SagaParticipantChannel<C>>,
+        A: AsyncActor + HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants,
+        A::Channel: From<SagaParticipantChannel<C>>,
         C: Send + 'static,
     {
         let saga_types = A::checked_saga_types()
             .expect("async workflow participant saga type registration should be valid");
-        for saga_type in &saga_types {
-            self.ensure_capture_saga_type(saga_type);
-        }
-        let ((actor_ref, handle), subscriptions) = self
+        self.ensure_capture_all(&saga_types);
+        let bound = self
             .bus
             .spawn_async(actor)
             .spawn_opts(opts)
@@ -1028,12 +994,7 @@ impl SagaTestWorld {
             .bind_workflow()
             .await
             .expect("async workflow participant saga channel binding should succeed");
-        AsyncSagaParticipantHandle {
-            actor_ref,
-            handle: Some(handle),
-            bus: self.bus.clone(),
-            subscriptions,
-        }
+        self.wrap_async_handle(bound)
     }
 
     /// Constructs, spawns, and binds an asynchronous participant using tell ingress and default spawn options.
@@ -1044,12 +1005,9 @@ impl SagaTestWorld {
         map_event: F,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + AsyncSagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
+        A: AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
         FMake: FnOnce(Args) -> A,
-        A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
+        A::Contract: local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
         self.spawn_async_participant_with_opts(make(args), Default::default(), map_event)
@@ -1061,63 +1019,81 @@ impl SagaTestWorld {
         &self,
         args: Args,
         make: FMake,
-        opts: icanact_core::local_async::SpawnOpts,
+        opts: local_async::SpawnOpts,
         map_event: F,
     ) -> AsyncSagaParticipantHandle<A>
     where
-        A: icanact_core::local_async::AsyncActor
-            + AsyncSagaParticipant
-            + HasSagaParticipantSupport
-            + AllowsSagaTellIngress,
+        A: AsyncActor + AsyncSagaParticipant + HasSagaParticipantSupport + AllowsSagaTellIngress,
         FMake: FnOnce(Args) -> A,
-        A::Contract: icanact_core::local_async::contract::SupportsTell<A>,
+        A::Contract: local_async::contract::SupportsTell<A>,
         F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
     {
         self.spawn_async_participant_with_opts(make(args), opts, map_event)
             .await
     }
 
-    fn ensure_capture_saga_type(&self, saga_type: &str) {
-        let capture_was_new = match self
-            .transcript_ref
-            .ask(TranscriptAsk::EnsureCapture(saga_type.into()))
-            .expect("saga transcript actor should reply")
-        {
-            TranscriptReply::CaptureWasNew(was_new) => was_new,
-            TranscriptReply::Snapshot(_) => unreachable!("capture ask must return capture state"),
-        };
-        if !capture_was_new {
-            return;
+    fn wrap_sync_handle<A: SyncActor>(
+        &self,
+        ((actor_ref, handle), subscriptions): (
+            (SyncActorRef<A>, local_sync::ActorHandle),
+            Vec<FirehoseSubscription>,
+        ),
+    ) -> SyncSagaParticipantHandle<A> {
+        SyncSagaParticipantHandle {
+            actor_ref,
+            handle: Some(handle),
+            bus: self.bus.clone(),
+            subscriptions,
         }
-        let transcript_ref = self.transcript_ref.clone();
-        let sub = self
-            .bus
-            .subscribe_checked_fn(saga_type, move |event| {
-                transcript_ref.tell(TranscriptTell::Record(event.clone()));
-                true
-            })
-            .expect("valid saga_type topic");
-        self.capture_subscriptions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(sub);
+    }
+
+    fn wrap_async_handle<A: AsyncActor>(
+        &self,
+        ((actor_ref, handle), subscriptions): (
+            (AsyncActorRef<A>, local_async::ActorHandle),
+            Vec<FirehoseSubscription>,
+        ),
+    ) -> AsyncSagaParticipantHandle<A> {
+        AsyncSagaParticipantHandle {
+            actor_ref,
+            handle: Some(handle),
+            bus: self.bus.clone(),
+            subscriptions,
+        }
+    }
+
+    fn ensure_capture_all(&self, saga_types: &[&str]) {
+        for saga_type in saga_types {
+            self.ensure_capture_saga_type(saga_type)
+                .expect("valid saga_type topic");
+        }
+    }
+
+    fn ensure_capture_saga_type(&self, saga_type: &str) -> Result<(), SagaBusSetupError> {
+        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        if captures.saga_types.contains(saga_type) {
+            return Ok(());
+        }
+        let transcript = Arc::clone(&self.transcript);
+        let sub = self.bus.subscribe_checked_fn(saga_type, move |event| {
+            transcript.record(event.clone());
+            true
+        })?;
+        captures.saga_types.insert(saga_type.into());
+        captures.subscriptions.push(sub);
+        Ok(())
     }
 }
 
 impl Drop for SagaTestWorld {
     fn drop(&mut self) {
         let subs = {
-            let mut guard = self
-                .capture_subscriptions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
+            let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+            captures.saga_types.clear();
+            std::mem::take(&mut captures.subscriptions)
         };
         for sub in subs {
             self.bus.unsubscribe(sub);
-        }
-        if let Some(handle) = self.transcript_handle.take() {
-            handle.shutdown();
         }
     }
 }
@@ -1131,20 +1107,20 @@ impl Default for SagaTestWorld {
 /// Handle owning a spawned synchronous participant actor and its bus subscriptions.
 pub struct SyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_sync::SyncActor,
+    A: SyncActor,
 {
-    actor_ref: icanact_core::local_sync::SyncActorRef<A>,
-    handle: Option<icanact_core::local_sync::ActorHandle>,
+    actor_ref: SyncActorRef<A>,
+    handle: Option<local_sync::ActorHandle>,
     bus: SagaChoreographyBus,
     subscriptions: Vec<FirehoseSubscription>,
 }
 
 impl<A> SyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_sync::SyncActor,
+    A: SyncActor,
 {
     /// Returns a clone of the actor reference.
-    pub fn actor_ref(&self) -> icanact_core::local_sync::SyncActorRef<A> {
+    pub fn actor_ref(&self) -> SyncActorRef<A> {
         self.actor_ref.clone()
     }
 
@@ -1161,7 +1137,7 @@ where
 
 impl<A> Drop for SyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_sync::SyncActor,
+    A: SyncActor,
 {
     fn drop(&mut self) {
         for subscription in self.subscriptions.drain(..) {
@@ -1176,20 +1152,20 @@ where
 /// Handle owning a spawned asynchronous participant actor and its bus subscriptions.
 pub struct AsyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_async::AsyncActor,
+    A: AsyncActor,
 {
-    actor_ref: icanact_core::local_async::AsyncActorRef<A>,
-    handle: Option<icanact_core::local_async::ActorHandle>,
+    actor_ref: AsyncActorRef<A>,
+    handle: Option<local_async::ActorHandle>,
     bus: SagaChoreographyBus,
     subscriptions: Vec<FirehoseSubscription>,
 }
 
 impl<A> AsyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_async::AsyncActor,
+    A: AsyncActor,
 {
     /// Returns a clone of the actor reference.
-    pub fn actor_ref(&self) -> icanact_core::local_async::AsyncActorRef<A> {
+    pub fn actor_ref(&self) -> AsyncActorRef<A> {
         self.actor_ref.clone()
     }
 
@@ -1206,11 +1182,14 @@ where
 
 impl<A> Drop for AsyncSagaParticipantHandle<A>
 where
-    A: icanact_core::local_async::AsyncActor,
+    A: AsyncActor,
 {
     fn drop(&mut self) {
         for subscription in self.subscriptions.drain(..) {
             self.bus.unsubscribe(subscription);
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }
@@ -1349,5 +1328,131 @@ mod tests {
         assert_eq!(ctx.event_timestamp_millis, 1235);
         drive_workflow_scenario(&mut participant, [saga_started(ctx, vec![1, 2, 3])]);
         assert!(participant.called);
+    }
+
+    #[test]
+    fn try_publish_rejects_invalid_saga_type_without_panicking() {
+        let world = SagaTestWorld::new();
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_type("bad topic")
+            .build();
+        let err = world
+            .try_publish(saga_started(ctx, vec![]))
+            .expect_err("invalid topic must return AdmissionRejected instead of panicking");
+        assert!(matches!(
+            err,
+            SagaBusPublishError::AdmissionRejected { saga_type, .. }
+                if saga_type.as_ref() == "bad topic"
+        ));
+    }
+
+    #[test]
+    fn type_scoped_transcript_and_wait_helpers_isolate_same_saga_id() {
+        let world = SagaTestWorld::new();
+        let saga_id = SagaId::new(77);
+        let ctx_a = DeterministicContextBuilder::default()
+            .with_saga_id(saga_id.get())
+            .with_saga_type("workflow_a")
+            .with_step_name("reserve")
+            .build();
+        let ctx_b = DeterministicContextBuilder::default()
+            .with_saga_id(saga_id.get())
+            .with_saga_type("workflow_b")
+            .with_step_name("charge")
+            .build();
+
+        world.publish(SagaChoreographyEvent::StepAccepted {
+            context: ctx_a.clone(),
+            participant_id: "p_a".into(),
+            execution_id: StepExecutionId::new("exec-a"),
+            deadline_at_millis: 50,
+            hard_deadline_at_millis: 500,
+            timeouts_enabled: true,
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: false,
+        });
+        world.publish(SagaChoreographyEvent::SagaFailed {
+            context: ctx_a.clone(),
+            reason: "nope".into(),
+            failure: Some(crate::SagaFailureDetails {
+                step_name: "reserve".into(),
+                participant_id: "p_a".into(),
+                error_code: None,
+                error_message: "nope".into(),
+                at_millis: 0,
+            }),
+        });
+        world.publish(SagaChoreographyEvent::SagaCompleted {
+            context: ctx_b.clone(),
+        });
+
+        assert_eq!(
+            world.transcript_for_saga_type("workflow_a", saga_id).len(),
+            2
+        );
+        assert_eq!(
+            world.transcript_for_saga_type("workflow_b", saga_id).len(),
+            1
+        );
+        let accepted = world.wait_for_step_accepted_for_type(
+            "workflow_a",
+            saga_id,
+            "reserve",
+            Duration::from_secs(1),
+        );
+        assert_eq!(accepted.context().saga_type(), "workflow_a");
+        assert!(matches!(
+            world.wait_for_terminal_for_type("workflow_b", saga_id, Duration::from_secs(1)),
+            SagaTerminalOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            world.wait_for_terminal_for_type("workflow_a", saga_id, Duration::from_secs(1)),
+            SagaTerminalOutcome::Failed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_event_async_and_drop_abort_work_cleanly() {
+        let world = Arc::new(SagaTestWorld::new());
+        let world_pub = Arc::clone(&world);
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(88)
+            .with_saga_type("async_wait_wf")
+            .build();
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            world_pub.publish(SagaChoreographyEvent::SagaCompleted { context: ctx });
+        });
+        let outcome = world
+            .wait_for_terminal_async(SagaId::new(88), Duration::from_secs(2))
+            .await;
+        assert!(matches!(outcome, SagaTerminalOutcome::Completed { .. }));
+        publisher.await.unwrap();
+
+        struct IdleAsyncActor;
+        impl AsyncActor for IdleAsyncActor {
+            type Contract = local_async::contract::TellOnly;
+            type Tell = ();
+            type Ask = ();
+            type Reply = ();
+            type Channel = ();
+            type PubSub = ();
+            type Broadcast = ();
+        }
+        let (actor_ref, handle) = local_async::spawn(IdleAsyncActor).await;
+        let wrapper = AsyncSagaParticipantHandle {
+            actor_ref: actor_ref.clone(),
+            handle: Some(handle),
+            bus: world.bus(),
+            subscriptions: Vec::new(),
+        };
+        drop(wrapper);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while actor_ref.try_tell(()).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping AsyncSagaParticipantHandle must abort background actor task");
     }
 }
