@@ -10,10 +10,6 @@ use crate::{
 
 use icanact_core::{ActorId, ActorIdError};
 
-fn format_participant_id(raw: &str) -> Box<str> {
-    Box::from(raw)
-}
-
 /// Trait for actors that participate in choreography-based sagas.
 ///
 /// Actors implementing this trait handle saga events alongside their
@@ -80,7 +76,7 @@ pub trait SagaParticipant {
     /// Framework internals should prefer this when constructing events that
     /// carry participant identity to avoid repeating ad-hoc conversion logic.
     fn participant_id_owned(&self) -> Box<str> {
-        format_participant_id(self.participant_id())
+        Box::from(self.participant_id())
     }
 
     /// Which saga types this participant joins
@@ -161,7 +157,7 @@ pub trait SagaWorkflowParticipant<A>: Send + Sync + 'static {
 
     /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
-        format_participant_id(self.participant_id())
+        Box::from(self.participant_id())
     }
 
     /// Which saga types this workflow participant joins.
@@ -260,7 +256,7 @@ pub trait AsyncSagaParticipant {
 
     /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
-        format_participant_id(self.participant_id())
+        Box::from(self.participant_id())
     }
 
     /// Which saga types this participant joins.
@@ -329,7 +325,7 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
 
     /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
-        format_participant_id(self.participant_id())
+        Box::from(self.participant_id())
     }
 
     /// Which saga types this workflow participant joins.

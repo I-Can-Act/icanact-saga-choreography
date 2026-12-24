@@ -8,8 +8,8 @@ pub struct StepExecutionId(Box<str>);
 
 impl StepExecutionId {
     /// Creates a new step execution identifier from the given string value.
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into().into_boxed_str())
+    pub fn new(value: impl Into<Box<str>>) -> Self {
+        Self(value.into())
     }
 }
 
@@ -40,15 +40,45 @@ pub enum AcceptedStepTimeoutOutcome {
 /// Timeout policy governing an accepted step or compensation execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedStepPolicy {
-    /// Resettable idle timeout duration; must be at least 1 ms and no greater than `hard_timeout`.
-    pub idle_timeout: Duration,
-    /// Non-resettable maximum lifetime duration; must be at least 1 ms.
-    pub hard_timeout: Duration,
-    /// Outcome applied when either timeout deadline expires.
-    pub timeout_outcome: AcceptedStepTimeoutOutcome,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) hard_timeout: Duration,
+    pub(crate) timeout_outcome: AcceptedStepTimeoutOutcome,
 }
 
 impl AcceptedStepPolicy {
+    /// Constructs and validates an [`AcceptedStepPolicy`].
+    pub fn try_new(
+        idle_timeout: Duration,
+        hard_timeout: Duration,
+        timeout_outcome: AcceptedStepTimeoutOutcome,
+    ) -> Result<Self, AcceptedStepPolicyError> {
+        let policy = Self {
+            idle_timeout,
+            hard_timeout,
+            timeout_outcome,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Returns the resettable idle timeout duration.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Returns the non-resettable maximum lifetime duration.
+    #[must_use]
+    pub fn hard_timeout(&self) -> Duration {
+        self.hard_timeout
+    }
+
+    /// Returns the outcome applied when either timeout deadline expires.
+    #[must_use]
+    pub fn timeout_outcome(&self) -> &AcceptedStepTimeoutOutcome {
+        &self.timeout_outcome
+    }
+
     /// Validates that timeout durations are at least 1 ms and `idle_timeout` does not exceed `hard_timeout`.
     #[must_use = "policy validation errors must be checked before accepting step work"]
     pub fn validate(&self) -> Result<(), AcceptedStepPolicyError> {
@@ -366,5 +396,64 @@ impl CompensationError {
     /// Check if state is ambiguous
     pub fn is_ambiguous(&self) -> bool {
         matches!(self, Self::Ambiguous { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_execution_id_accepts_str_string_and_boxed_str() {
+        let a = StepExecutionId::new("exec-1");
+        let b = StepExecutionId::new(String::from("exec-1"));
+        let c = StepExecutionId::new(Box::<str>::from("exec-1"));
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(a.as_ref(), "exec-1");
+    }
+
+    #[test]
+    fn accepted_step_policy_try_new_validates_and_exposes_getters() {
+        let outcome = AcceptedStepTimeoutOutcome::FailStep {
+            requires_compensation: true,
+        };
+        let policy = AcceptedStepPolicy::try_new(
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+            outcome.clone(),
+        )
+        .expect("valid policy must succeed");
+        assert_eq!(policy.idle_timeout(), Duration::from_millis(50));
+        assert_eq!(policy.hard_timeout(), Duration::from_millis(500));
+        assert_eq!(policy.timeout_outcome(), &outcome);
+
+        assert_eq!(
+            AcceptedStepPolicy::try_new(
+                Duration::ZERO,
+                Duration::from_millis(500),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            ),
+            Err(AcceptedStepPolicyError::ZeroIdleTimeout)
+        );
+        assert_eq!(
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(50),
+                Duration::from_micros(999),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            ),
+            Err(AcceptedStepPolicyError::ZeroHardTimeout)
+        );
+        assert_eq!(
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(600),
+                Duration::from_millis(500),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            ),
+            Err(AcceptedStepPolicyError::IdleTimeoutExceedsHardTimeout {
+                idle_timeout: Duration::from_millis(600),
+                hard_timeout: Duration::from_millis(500),
+            })
+        );
     }
 }
