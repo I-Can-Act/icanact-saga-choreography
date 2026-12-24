@@ -577,6 +577,7 @@ impl TerminalResolver {
         unpublished.into_iter().flatten().collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_from_events(
         policy: TerminalPolicy,
         events: &[SagaChoreographyEvent],

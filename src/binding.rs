@@ -662,7 +662,6 @@ where
 }
 
 /// Spawns a sync participant actor with `bus` attached and binds its channel route.
-#[allow(dead_code)] // Re-exported from src/lib.rs during Wave 2 merge.
 pub fn spawn_and_bind_sync_participant_channel<A, C>(
     bus: &SagaChoreographyBus,
     mut actor: A,
@@ -705,7 +704,6 @@ where
 }
 
 /// Spawns an async participant actor with `bus` attached and binds its channel route.
-#[allow(dead_code)] // Re-exported from src/lib.rs during Wave 2 merge.
 pub async fn spawn_and_bind_async_participant_channel<A, C>(
     bus: &SagaChoreographyBus,
     mut actor: A,

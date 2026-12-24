@@ -14,9 +14,11 @@ use crate::{
     SagaStateEntry,
 };
 
+#[cfg(any(test, feature = "test-harness"))]
+pub(crate) use accepted::complete_accepted_compensation_for_type;
 pub(crate) use accepted::{
     accept_started_workflow_compensation, accept_started_workflow_step,
-    complete_accepted_compensation_for_type, mark_matching_accepted_step_failed,
+    mark_matching_accepted_step_failed,
 };
 pub use accepted::{
     accept_workflow_step, complete_accepted_async_participant_compensation,

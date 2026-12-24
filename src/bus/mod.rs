@@ -1807,12 +1807,18 @@ impl SagaChoreographyBus {
                         _ => true,
                     }
                 });
-                let (resolver, recovery_events) =
-                    TerminalResolver::restore_from_events(policy.clone(), &events);
+                let mut resolver = TerminalResolver::with_latch_retention(
+                    policy.clone(),
+                    self.inner.config.terminal_latch_retention,
+                );
+                let recovery_events = resolver.restore_for_recovery(&events);
                 (resolver, recovery_events, admission, events)
             }
             None => (
-                TerminalResolver::new(policy.clone()),
+                TerminalResolver::with_latch_retention(
+                    policy.clone(),
+                    self.inner.config.terminal_latch_retention,
+                ),
                 Vec::new(),
                 AdmissionIndex::ephemeral(limits),
                 Vec::new(),

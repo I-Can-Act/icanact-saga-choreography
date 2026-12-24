@@ -542,6 +542,8 @@ impl SyncActor for TerminalResolverActor {
                 self.activated = true;
                 let settled = self.resolver.settle_restored_unstarted_steps();
                 self.held_events.extend(settled);
+                let expired = self.resolver.poll_timeouts();
+                self.held_events.extend(expired);
                 let mut pending = std::mem::take(&mut self.recovery_events);
                 pending.append(&mut self.held_events);
                 // Exact quarantine outputs now own persistence through publish_terminal_events.
@@ -583,9 +585,10 @@ impl SyncActor for TerminalResolverActor {
                 return;
             }
             TerminalResolverTell::PollTimeouts => {
-                if self.activated && self.gate.activated.load(Ordering::Acquire) {
-                    self.retry_pending_fences();
+                if !self.activated || !self.gate.activated.load(Ordering::Acquire) {
+                    return;
                 }
+                self.retry_pending_fences();
                 self.resolver.poll_timeouts()
             }
         };
