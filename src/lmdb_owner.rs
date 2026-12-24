@@ -2,9 +2,97 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
-use heed::{Env, EnvOpenOptions};
+use crate::journal::{MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary};
+use heed::types::{Bytes, Str};
+use heed::{Database, Env, EnvOpenOptions};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LmdbMaintenanceConfig {
+    pub compact_interval: Duration,
+    pub runs_per_batch: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LmdbOpenOptions {
+    pub map_size_bytes: usize,
+    pub max_readers: Option<u32>,
+    pub maintenance: Option<LmdbMaintenanceConfig>,
+}
+
+const DEFAULT_LMDB_MAP_SIZE_BYTES: usize = 1024 * 1024 * 1024;
+const MIN_LMDB_MAP_SIZE_BYTES: usize = 8192;
+const MIN_LMDB_MAX_READERS: u32 = 8;
+
+impl Default for LmdbOpenOptions {
+    fn default() -> Self {
+        Self {
+            map_size_bytes: DEFAULT_LMDB_MAP_SIZE_BYTES,
+            max_readers: None,
+            maintenance: None,
+        }
+    }
+}
+
+impl LmdbOpenOptions {
+    pub fn with_map_size_bytes(mut self, map_size_bytes: usize) -> Self {
+        self.map_size_bytes = map_size_bytes;
+        self
+    }
+
+    pub fn with_max_readers(mut self, max_readers: u32) -> Self {
+        self.max_readers = Some(max_readers);
+        self
+    }
+
+    pub fn with_maintenance(mut self, maintenance: LmdbMaintenanceConfig) -> Self {
+        self.maintenance = Some(maintenance);
+        self
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let map_size = validate_map_size(map_size_bytes().map_err(|e| e.to_string())?)?;
+        let max_readers = max_readers_override().map_err(|e| e.to_string())?;
+        Ok(Self {
+            map_size_bytes: map_size,
+            max_readers,
+            maintenance: None,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        validate_map_size(self.map_size_bytes)?;
+        if let Some(readers) = self.max_readers {
+            validate_max_readers(readers)?;
+        }
+        if let Some(maint) = &self.maintenance {
+            if maint.compact_interval.is_zero() {
+                return Err("LMDB maintenance compact_interval must be > 0".into());
+            }
+            if maint.runs_per_batch == 0 {
+                return Err("LMDB maintenance runs_per_batch must be > 0".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn os_page_size() -> usize {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getpagesize() -> core::ffi::c_int;
+        }
+        let size = unsafe { getpagesize() };
+        if size > 0 { size as usize } else { 4096 }
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
 
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -39,23 +127,102 @@ pub(crate) struct SchemaTables {
     pub resolver_unresolved: Database<Str, Bytes>,
 }
 
-struct ActiveEnv {
-    env: Env,
-    canonical_path: PathBuf,
-    map_size: usize,
-    count: usize,
-    tables: Option<SchemaTables>,
+type MaintenanceTask = Arc<dyn Fn(&Env) + Send + Sync + 'static>;
+
+struct RegisteredJob {
+    alive: Weak<()>,
+    task: MaintenanceTask,
 }
 
-static OWNERS: LazyLock<Mutex<HashMap<EnvKey, ActiveEnv>>> =
+struct MaintenanceState {
+    stop: bool,
+    interval: Duration,
+    jobs: Vec<RegisteredJob>,
+}
+
+struct MaintenanceCoordinator {
+    shared: Arc<(Mutex<MaintenanceState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn maintenance_loop(weak_env: Weak<Env>, shared: Arc<(Mutex<MaintenanceState>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let stopped = {
+            let state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.stop {
+                return;
+            }
+            let interval = state.interval;
+            let (state, _) = cvar
+                .wait_timeout(state, interval)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.stop
+        };
+        if stopped {
+            return;
+        }
+        let Some(env) = weak_env.upgrade() else {
+            return;
+        };
+        let tasks: Vec<MaintenanceTask> = {
+            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.stop {
+                return;
+            }
+            state.jobs.retain(|job| job.alive.strong_count() > 0);
+            state.jobs.iter().map(|job| Arc::clone(&job.task)).collect()
+        };
+        for task in tasks {
+            task(&env);
+        }
+        drop(env);
+    }
+}
+
+struct ActiveEnv {
+    env: Arc<Env>,
+    canonical_path: PathBuf,
+    map_size: usize,
+    max_readers: Option<u32>,
+    count: usize,
+    tables: Option<SchemaTables>,
+    maintenance: Option<MaintenanceCoordinator>,
+}
+
+enum EnvSlot {
+    Opening,
+    Active(Box<ActiveEnv>),
+    Closing,
+}
+
+static OWNERS: LazyLock<Mutex<HashMap<EnvKey, EnvSlot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static OWNERS_CVAR: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+
+struct OpeningGuard {
+    id: EnvKey,
+    armed: bool,
+}
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+            if matches!(owners.get(&self.id), Some(EnvSlot::Opening)) {
+                owners.remove(&self.id);
+                OWNERS_CVAR.notify_all();
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct LmdbEnvOwner {
     id: EnvKey,
     #[allow(dead_code)]
     key: PathBuf,
-    env: Option<Env>,
+    env: Option<Arc<Env>>,
     tables: Option<SchemaTables>,
 }
 
@@ -65,18 +232,32 @@ impl std::fmt::Debug for SchemaTables {
     }
 }
 
-const MIN_LMDB_MAP_SIZE_BYTES: usize = 8192;
-
 fn validate_map_size(size: usize) -> Result<usize, String> {
     if size == 0 {
         return Err("LMDB map_size_bytes must be > 0".into());
     }
-    if size < MIN_LMDB_MAP_SIZE_BYTES {
+    let page_size = os_page_size();
+    let min_size = MIN_LMDB_MAP_SIZE_BYTES.max(page_size);
+    if size < min_size {
         return Err(format!(
-            "LMDB map_size_bytes must be at least {MIN_LMDB_MAP_SIZE_BYTES} bytes (got {size})"
+            "LMDB map_size_bytes must be at least {min_size} bytes (OS page size {page_size}, got {size})"
+        ));
+    }
+    if !size.is_multiple_of(page_size) {
+        return Err(format!(
+            "LMDB map_size_bytes must be a multiple of OS page size {page_size} bytes (got {size})"
         ));
     }
     Ok(size)
+}
+
+fn validate_max_readers(readers: u32) -> Result<u32, String> {
+    if readers < MIN_LMDB_MAX_READERS {
+        return Err(format!(
+            "LMDB max_readers must be at least {MIN_LMDB_MAX_READERS} (got {readers})"
+        ));
+    }
+    Ok(readers)
 }
 
 fn close_env_safely(env: Env) {
@@ -92,43 +273,63 @@ fn close_env_safely(env: Env) {
 impl LmdbEnvOwner {
     #[cfg(test)]
     pub(crate) fn acquire(path: &Path) -> heed::Result<Self> {
-        Self::acquire_inner(path, None, false)
+        Self::acquire_inner(path, None, None, true, false)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
     }
 
     #[cfg(test)]
     pub(crate) fn acquire_with_map_size(path: &Path, map_size_bytes: usize) -> heed::Result<Self> {
-        if map_size_bytes == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "LMDB map_size_bytes must be > 0",
-            )
-            .into());
-        }
-        Self::acquire_inner(path, Some(map_size_bytes), false)
+        Self::acquire_inner(path, Some(map_size_bytes), None, true, false)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
     }
 
     pub(crate) fn acquire_schema(path: &Path) -> Result<Self, String> {
-        Self::acquire_inner(path, None, true)
+        Self::acquire_inner(path, None, None, true, true)
     }
 
     pub(crate) fn acquire_schema_with_map_size(
         path: &Path,
         map_size_bytes: usize,
     ) -> Result<Self, String> {
-        if map_size_bytes == 0 {
-            return Err("LMDB map_size_bytes must be > 0".into());
-        }
-        Self::acquire_inner(path, Some(map_size_bytes), true)
+        Self::acquire_inner(path, Some(map_size_bytes), None, true, true)
+    }
+
+    pub(crate) fn acquire_schema_with_options(
+        path: &Path,
+        options: &LmdbOpenOptions,
+    ) -> Result<Self, String> {
+        options.validate()?;
+        Self::acquire_inner(
+            path,
+            Some(options.map_size_bytes),
+            options.max_readers,
+            false,
+            true,
+        )
     }
 
     fn acquire_inner(
         path: &Path,
         explicit_map_size: Option<usize>,
+        explicit_max_readers: Option<u32>,
+        read_env_max_readers: bool,
         init_schema: bool,
     ) -> Result<Self, String> {
         let validated_explicit_map_size = explicit_map_size.map(validate_map_size).transpose()?;
+        let validated_explicit_max_readers =
+            explicit_max_readers.map(validate_max_readers).transpose()?;
+        let env_map_size = if validated_explicit_map_size.is_none() {
+            Some(validate_map_size(
+                map_size_bytes().map_err(|e| e.to_string())?,
+            )?)
+        } else {
+            None
+        };
+        let env_max_readers = if read_env_max_readers && validated_explicit_max_readers.is_none() {
+            Some(max_readers_override().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         for legacy in ["journal", "dedupe"] {
             if path
                 .join(legacy)
@@ -139,64 +340,71 @@ impl LmdbEnvOwner {
                 return Err(format!("incompatible split LMDB layout: {legacy}"));
             }
         }
-        let path_missing = !path.try_exists().map_err(|e| e.to_string())?;
-        let pre_validated_default_size = if path_missing && validated_explicit_map_size.is_none() {
-            Some(validate_map_size(
-                map_size_bytes().map_err(|e| e.to_string())?,
-            )?)
-        } else {
-            None
-        };
-        let pre_validated_max_readers = if path_missing {
-            Some(max_readers_override().map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let key = path.canonicalize().map_err(|e| e.to_string())?;
         let id = env_key_for_canonical(&key).map_err(|e| e.to_string())?;
-        // Serialize open + schema/DBI initialization + registration with
-        // last-owner release + prepare, so no opener can acquire an env between
-        // its last release and closing, and no mdb_dbi_open runs concurrently
-        // with active transactions on shared environments.
+
+        // Only serialize conflicting opens/closes for the same canonical path;
+        // different paths execute `opts.open()` and schema initialization in parallel.
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(active) = owners.get_mut(&id) {
-            if let Some(req) = validated_explicit_map_size
-                && req != active.map_size
-            {
-                return Err(format!(
-                    "shared LMDB path already open with map_size={} (requested {req})",
-                    active.map_size
-                ));
+        loop {
+            match owners.get_mut(&id) {
+                Some(EnvSlot::Opening | EnvSlot::Closing) => {
+                    owners = OWNERS_CVAR
+                        .wait(owners)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                }
+                Some(EnvSlot::Active(active)) => {
+                    if let Some(req) = validated_explicit_map_size
+                        && req != active.map_size
+                    {
+                        return Err(format!(
+                            "shared LMDB path already open with map_size={} (requested {req})",
+                            active.map_size
+                        ));
+                    }
+                    if let Some(req) = validated_explicit_max_readers
+                        && active.max_readers != Some(req)
+                    {
+                        return Err(format!(
+                            "shared LMDB path already open with max_readers={:?} (requested {req})",
+                            active.max_readers
+                        ));
+                    }
+                    if init_schema && active.tables.is_none() {
+                        active.tables = Some(initialize_schema_tables(&active.env)?);
+                    }
+                    active.count += 1;
+                    return Ok(Self {
+                        id,
+                        key: active.canonical_path.clone(),
+                        env: Some(Arc::clone(&active.env)),
+                        tables: active.tables,
+                    });
+                }
+                None => {
+                    owners.insert(id.clone(), EnvSlot::Opening);
+                    break;
+                }
             }
-            if init_schema && active.tables.is_none() {
-                active.tables = Some(initialize_schema_tables(&active.env)?);
-            }
-            active.count += 1;
-            return Ok(Self {
-                id,
-                key: active.canonical_path.clone(),
-                env: Some(active.env.clone()),
-                tables: active.tables,
-            });
         }
-        let map_size = match validated_explicit_map_size {
-            Some(size) => size,
-            None => match pre_validated_default_size {
-                Some(size) => size,
-                None => validate_map_size(map_size_bytes().map_err(|e| e.to_string())?)?,
-            },
+        drop(owners);
+
+        let mut guard = OpeningGuard {
+            id: id.clone(),
+            armed: true,
         };
-        let max_readers = match pre_validated_max_readers {
-            Some(readers) => readers,
-            None => max_readers_override().map_err(|e| e.to_string())?,
-        };
+        let map_size = validated_explicit_map_size
+            .or(env_map_size)
+            .expect("map_size validated above");
+        let max_readers = validated_explicit_max_readers.or_else(|| env_max_readers.flatten());
         let mut opts = EnvOpenOptions::new();
         opts.max_dbs(16).map_size(map_size);
         if let Some(readers) = max_readers {
             opts.max_readers(readers);
         }
         let env = unsafe { opts.open(&key) }.map_err(|e| e.to_string())?;
+        let _ = env.clear_stale_readers();
         let tables = if init_schema {
             match initialize_schema_tables(&env) {
                 Ok(tables) => Some(tables),
@@ -208,26 +416,32 @@ impl LmdbEnvOwner {
         } else {
             None
         };
+        let env_arc = Arc::new(env);
+        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.armed = false;
         owners.insert(
             id.clone(),
-            ActiveEnv {
-                env: env.clone(),
+            EnvSlot::Active(Box::new(ActiveEnv {
+                env: Arc::clone(&env_arc),
                 canonical_path: key.clone(),
                 map_size,
+                max_readers,
                 count: 1,
                 tables,
-            },
+                maintenance: None,
+            })),
         );
+        OWNERS_CVAR.notify_all();
         Ok(Self {
             id,
             key,
-            env: Some(env),
+            env: Some(env_arc),
             tables,
         })
     }
 
     pub(crate) fn env(&self) -> &Env {
-        self.env.as_ref().expect("live LMDB owner has an env")
+        self.env.as_deref().expect("live LMDB owner has an env")
     }
 
     pub(crate) fn identity_token(&self) -> String {
@@ -246,9 +460,9 @@ impl LmdbEnvOwner {
             return Ok(tables);
         }
         let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
-        let active = owners
-            .get_mut(&self.id)
-            .ok_or_else(|| "LMDB environment owner is no longer active".to_string())?;
+        let Some(EnvSlot::Active(active)) = owners.get_mut(&self.id) else {
+            return Err("LMDB environment owner is no longer active".to_string());
+        };
         if active.tables.is_none() {
             active.tables = Some(initialize_schema_tables(&active.env)?);
         }
@@ -256,35 +470,109 @@ impl LmdbEnvOwner {
         self.tables = Some(tables);
         Ok(tables)
     }
-}
 
-fn release(owners: &mut HashMap<EnvKey, ActiveEnv>, id: &EnvKey) -> bool {
-    let Some(active) = owners.get_mut(id) else {
-        return false;
-    };
-    if active.count > 1 {
-        active.count -= 1;
-        false
-    } else {
-        owners.remove(id);
-        true
+    pub(crate) fn register_maintenance(
+        &self,
+        config: &LmdbMaintenanceConfig,
+        task: MaintenanceTask,
+    ) -> Result<Arc<()>, String> {
+        let token = Arc::new(());
+        let alive = Arc::downgrade(&token);
+        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(EnvSlot::Active(active)) = owners.get_mut(&self.id) else {
+            return Err("LMDB environment owner is no longer active".to_string());
+        };
+        if let Some(maint) = &mut active.maintenance {
+            let mut state = maint
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.jobs.retain(|job| job.alive.strong_count() > 0);
+            state.interval = state.interval.min(config.compact_interval);
+            state.jobs.push(RegisteredJob { alive, task });
+            drop(state);
+            maint.shared.1.notify_all();
+        } else {
+            let shared = Arc::new((
+                Mutex::new(MaintenanceState {
+                    stop: false,
+                    interval: config.compact_interval,
+                    jobs: vec![RegisteredJob { alive, task }],
+                }),
+                Condvar::new(),
+            ));
+            let weak_env = Arc::downgrade(&active.env);
+            let shared_for_thread = Arc::clone(&shared);
+            let thread = std::thread::Builder::new()
+                .name("saga-lmdb-maint".into())
+                .spawn(move || maintenance_loop(weak_env, shared_for_thread))
+                .map_err(|e| format!("failed to spawn LMDB maintenance thread: {e}"))?;
+            active.maintenance = Some(MaintenanceCoordinator {
+                shared,
+                thread: Some(thread),
+            });
+        }
+        Ok(token)
     }
 }
 
 impl Drop for LmdbEnvOwner {
     fn drop(&mut self) {
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
         let env = self.env.take();
-        if release(&mut owners, &self.id) {
-            // The owner must outlive all other env handles in its struct. Keep
-            // the lock until prepare drops the final env; never wait here.
+        let (is_last, maintenance) = {
+            let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+            match owners.get_mut(&self.id) {
+                Some(EnvSlot::Active(active)) if active.count > 1 => {
+                    active.count -= 1;
+                    (false, None)
+                }
+                Some(EnvSlot::Active(_)) => {
+                    let Some(EnvSlot::Active(mut active)) =
+                        owners.insert(self.id.clone(), EnvSlot::Closing)
+                    else {
+                        unreachable!();
+                    };
+                    let maintenance = active.maintenance.take();
+                    drop(active);
+                    (true, maintenance)
+                }
+                _ => (false, None),
+            }
+        };
+        if !is_last {
+            drop(env);
+            return;
+        }
+        if let Some(mut maint) = maintenance {
+            {
+                let mut state = maint
+                    .shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state.stop = true;
+            }
+            maint.shared.1.notify_all();
+            if let Some(thread) = maint.thread.take()
+                && thread.thread().id() != std::thread::current().id()
+            {
+                let _ = thread.join();
+            }
+        }
+        if let Some(env_arc) = env {
+            // The owner must outlive all other env handles in its struct.
             // External heed users can have prepared this path already, so Drop
             // must absorb prepare_for_closing's panic in that case.
-            if let Some(env) = env {
-                close_env_safely(env);
+            match Arc::try_unwrap(env_arc) {
+                Ok(raw_env) => close_env_safely(raw_env),
+                Err(shared) => drop(shared),
             }
-        } else {
-            drop(env);
+        }
+        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        if matches!(owners.get(&self.id), Some(EnvSlot::Closing)) {
+            owners.remove(&self.id);
+            OWNERS_CVAR.notify_all();
         }
     }
 }
@@ -292,7 +580,7 @@ impl Drop for LmdbEnvOwner {
 /// Every production opener uses the same options; malformed overrides fail closed.
 fn parse_map_size(raw: Option<&str>) -> std::io::Result<usize> {
     match raw {
-        None => Ok(1024 * 1024 * 1024),
+        None => Ok(DEFAULT_LMDB_MAP_SIZE_BYTES),
         Some(raw) => raw
             .parse::<usize>()
             .ok()
@@ -316,17 +604,17 @@ pub(crate) fn map_size_bytes() -> std::io::Result<usize> {
 fn parse_max_readers(raw: Option<&str>) -> std::io::Result<Option<u32>> {
     match raw {
         None => Ok(None),
-        Some(raw) => raw
-            .parse::<u32>()
-            .ok()
-            .filter(|readers| *readers > 0)
-            .map(Some)
-            .ok_or_else(|| {
+        Some(raw) => {
+            let readers = raw.parse::<u32>().map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "SAGA_LMDB_MAX_READERS must be a positive u32",
                 )
-            }),
+            })?;
+            validate_max_readers(readers)
+                .map(Some)
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        }
     }
 }
 
@@ -448,18 +736,138 @@ fn initialize_schema_tables(env: &Env) -> Result<SchemaTables, String> {
     Ok(tables)
 }
 
-use crate::journal::{RunKey, RunSummary};
-use heed::Database;
-use heed::types::{Bytes, Str};
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex(out: &mut String, value: &str) {
+    for &byte in value.as_bytes() {
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+    }
+}
 
 pub(crate) fn hex(value: &str) -> String {
-    use std::fmt::Write;
     let mut out = String::with_capacity(value.len() * 2);
-    for byte in value.as_bytes() {
-        write!(out, "{byte:02x}").unwrap();
+    push_hex(&mut out, value);
+    out
+}
+
+/// FIPS 180-4 SHA-256 without external dependencies.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = word.to_be_bytes();
     }
     out
 }
+
+fn push_base64url(out: &mut String, bytes: &[u8; 32]) {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(ALPHABET[b0 >> 2] as char);
+        out.push(ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[b2 & 0x3f] as char);
+        }
+    }
+}
+
+/// Encodes a run-scoped dedupe marker within LMDB's 511-byte key limit.
+/// Short markers stay hex-encoded for wire compatibility; longer markers (up to
+/// `MAX_DEDUPE_KEY_BYTES`, e.g. UUIDs) use a disjoint `"h:"` + SHA-256 base64url suffix.
+pub(crate) fn dedupe_key(run: &str, marker: &str) -> Result<String, String> {
+    if marker.len() > MAX_DEDUPE_KEY_BYTES {
+        return Err(format!(
+            "dedupe key exceeds maximum length of {MAX_DEDUPE_KEY_BYTES} bytes"
+        ));
+    }
+    let hex_len = marker.len() * 2;
+    if run.len() + hex_len <= 511 {
+        let mut out = String::with_capacity(run.len() + hex_len);
+        out.push_str(run);
+        push_hex(&mut out, marker);
+        return Ok(out);
+    }
+    let digest = sha256(marker.as_bytes());
+    let mut out = String::with_capacity(run.len() + 2 + 43);
+    out.push_str(run);
+    out.push_str("h:");
+    push_base64url(&mut out, &digest);
+    if out.len() > 511 {
+        return Err("dedupe key exceeds LMDB key capacity".into());
+    }
+    Ok(out)
+}
+
 pub(crate) fn run_key(namespace: &str, key: &RunKey) -> Result<String, String> {
     let out = format!("{namespace}{:020}:{}:{:020}:", key.0, hex(&key.1), key.2);
     if out.len() + 64 > 511 {
@@ -467,14 +875,14 @@ pub(crate) fn run_key(namespace: &str, key: &RunKey) -> Result<String, String> {
     }
     Ok(out)
 }
-fn parse_u64_fixed_20(raw: &str, label: &str) -> Result<u64, String> {
+pub(crate) fn parse_u64_fixed_20(raw: &str, label: &str) -> Result<u64, String> {
     if raw.len() != 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid 20-digit {label}"));
     }
     raw.parse::<u64>().map_err(|e| e.to_string())
 }
 
-pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
+fn validate_and_split_run<'a>(namespace: &str, key: &'a str) -> Result<(u64, &'a str, u64), String> {
     let mut parts = key
         .strip_prefix(namespace)
         .ok_or("foreign run namespace")?
@@ -494,6 +902,66 @@ pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
     {
         return Err("invalid run identity".into());
     }
+    Ok((id, encoded, start))
+}
+
+fn hex_matches_str(encoded: &str, plain: &str) -> bool {
+    let plain_bytes = plain.as_bytes();
+    let enc_bytes = encoded.as_bytes();
+    if enc_bytes.len() != plain_bytes.len() * 2 {
+        return false;
+    }
+    enc_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(plain_bytes)
+        .all(|(&pair, &b)| {
+            pair[0] == HEX_LOWER[(b >> 4) as usize] && pair[1] == HEX_LOWER[(b & 0x0f) as usize]
+        })
+}
+
+pub(crate) fn parse_saga_id(namespace: &str, key: &str) -> Result<u64, String> {
+    validate_and_split_run(namespace, key).map(|(id, _, _)| id)
+}
+
+pub(crate) fn saga_type_matches(
+    namespace: &str,
+    key: &str,
+    saga_type: &str,
+) -> Result<bool, String> {
+    let (_, encoded, _) = validate_and_split_run(namespace, key)?;
+    Ok(hex_matches_str(encoded, saga_type))
+}
+
+pub(crate) fn has_empty_saga_type(namespace: &str, key: &str) -> Result<bool, String> {
+    saga_type_matches(namespace, key, "")
+}
+
+pub(crate) fn run_key_matches(
+    namespace: &str,
+    key: &str,
+    expected: &RunKey,
+) -> Result<bool, String> {
+    let (id, encoded, start) = validate_and_split_run(namespace, key)?;
+    Ok(id == expected.0 && start == expected.2 && hex_matches_str(encoded, expected.1.as_ref()))
+}
+
+pub(crate) fn parse_row_key(key: &str) -> Result<(&str, u64), String> {
+    if key.len() <= 20 {
+        return Err("index row key truncated".into());
+    }
+    let split = key.len() - 20;
+    if !key.is_char_boundary(split) {
+        return Err("index row key malformed".into());
+    }
+    let (run_prefix, seq_suffix) = key.split_at(split);
+    let seq = parse_u64_fixed_20(seq_suffix, "sequence")?;
+    Ok((run_prefix, seq))
+}
+
+pub(crate) fn parse_run(namespace: &str, key: &str) -> Result<RunKey, String> {
+    let (id, encoded, start) = validate_and_split_run(namespace, key)?;
     let bytes = encoded
         .as_bytes()
         .as_chunks::<2>()
@@ -540,6 +1008,8 @@ pub(crate) struct IndexedStore {
     pub meta: Database<Str, Str>,
     pub namespace: String,
     pub counter: String,
+    // Dropped before `_owner` so the maintenance thread prunes this job before env close.
+    _maintenance_token: Option<Arc<()>>,
     _owner: LmdbEnvOwner,
 }
 impl std::fmt::Debug for IndexedStore {
@@ -663,8 +1133,44 @@ impl IndexedStore {
             meta,
             namespace,
             counter,
+            _maintenance_token: None,
             _owner: owner,
         })
+    }
+    pub fn register_maintenance(
+        &mut self,
+        config: &LmdbMaintenanceConfig,
+        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String> + Send + Sync + 'static,
+        include_dedupe: bool,
+    ) -> Result<(), String> {
+        let rows = self.rows;
+        let runs = self.runs;
+        let unresolved = self.unresolved;
+        let dedupe = include_dedupe.then_some(self.dedupe);
+        let namespace = self.namespace.clone();
+        let runs_per_batch = config.runs_per_batch;
+        let task: MaintenanceTask = Arc::new(move |env: &Env| {
+            let _ = maintain_with_tables(
+                env,
+                rows,
+                runs,
+                unresolved,
+                &namespace,
+                None,
+                runs_per_batch,
+                &keep,
+                dedupe,
+            );
+        });
+        let token = self._owner.register_maintenance(config, task)?;
+        self._maintenance_token = Some(token);
+        Ok(())
+    }
+    pub fn saga_prefix(&self, saga_id: u64) -> String {
+        format!("{}{saga_id:020}:", self.namespace)
+    }
+    pub fn saga_type_prefix(&self, saga_type: &str, saga_id: u64) -> String {
+        format!("{}{saga_id:020}:{}:", self.namespace, hex(saga_type))
     }
     pub fn env_identity_token(&self) -> String {
         self._owner.identity_token()
@@ -711,51 +1217,22 @@ impl IndexedStore {
             .map_err(|e| e.to_string())?;
         Ok(start)
     }
-    pub fn summary(&self, txn: &heed::RoTxn<'_>, key: &str) -> Result<RunSummary, String> {
+    pub fn existing_summary(
+        &self,
+        txn: &heed::RoTxn<'_>,
+        key: &str,
+    ) -> Result<Option<RunSummary>, String> {
         self.runs
             .get(txn, key)
             .map_err(|e| e.to_string())?
             .map(decode_summary)
             .transpose()
-            .map(|s| s.unwrap_or_default())
     }
-    fn age_key(&self, run: &str, at: u64) -> Result<String, String> {
-        let identity = run
-            .strip_prefix(&self.namespace)
-            .ok_or("foreign run namespace")?;
-        Ok(format!("~age:{}{at:020}:{identity}", self.namespace))
-    }
-    fn remove_indexes(
+    pub fn update_max_run_start_millis(
         &self,
         txn: &mut heed::RwTxn<'_>,
-        run: &str,
-        summary: &RunSummary,
+        token: u64,
     ) -> Result<(), String> {
-        if summary.ordinary() {
-            self.runs
-                .delete(txn, &self.age_key(run, summary.fence_at)?)
-                .map_err(|e| e.to_string())?;
-            self.runs
-                .delete(txn, &format!("~detail:{run}"))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-    pub fn remove_summary(&self, txn: &mut heed::RwTxn<'_>, run: &str) -> Result<(), String> {
-        self.remove_indexes(txn, run, &self.summary(txn, run)?)?;
-        self.runs.delete(txn, run).map_err(|e| e.to_string())?;
-        self.unresolved
-            .delete(txn, run)
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    pub fn put_summary(
-        &self,
-        txn: &mut heed::RwTxn<'_>,
-        key: &str,
-        summary: &RunSummary,
-    ) -> Result<(), String> {
-        let token = run_start_millis(key)?;
         let previous = self
             .meta
             .get(txn, "max_run_start_millis")
@@ -768,38 +1245,51 @@ impl IndexedStore {
                 .put(txn, "max_run_start_millis", &token.to_string())
                 .map_err(|e| e.to_string())?;
         }
-        self.remove_indexes(txn, key, &self.summary(txn, key)?)?;
+        Ok(())
+    }
+    pub fn remove_summary(&self, txn: &mut heed::RwTxn<'_>, run: &str) -> Result<(), String> {
+        if let Some(prev) = self.existing_summary(txn, run)? {
+            remove_indexes(txn, self.runs, &self.namespace, run, &prev)?;
+        }
+        self.runs.delete(txn, run).map_err(|e| e.to_string())?;
+        self.unresolved
+            .delete(txn, run)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn put_summary_with_previous(
+        &self,
+        txn: &mut heed::RwTxn<'_>,
+        key: &str,
+        previous: Option<&RunSummary>,
+        summary: &RunSummary,
+        update_high_water: bool,
+    ) -> Result<(), String> {
+        if update_high_water {
+            self.update_max_run_start_millis(txn, run_start_millis(key)?)?;
+        }
         let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(summary).map_err(|e| e.to_string())?;
         self.runs
             .put(txn, key, &encoded)
             .map_err(|e| e.to_string())?;
-        if summary.ordinary() {
-            self.unresolved
-                .delete(txn, key)
-                .map_err(|e| e.to_string())?;
-            self.runs
-                .put(txn, &self.age_key(key, summary.fence_at)?, key.as_bytes())
-                .map_err(|e| e.to_string())?;
-            if !summary.compacted {
-                self.runs
-                    .put(txn, &format!("~detail:{key}"), key.as_bytes())
-                    .map_err(|e| e.to_string())?;
-            }
-        } else {
-            self.unresolved
-                .put(txn, key, &[])
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        put_summary_indexes(txn, self.runs, self.unresolved, &self.namespace, key, previous, summary)
     }
-    pub fn put_row(
+    #[cfg(test)]
+    pub fn put_summary(
+        &self,
+        txn: &mut heed::RwTxn<'_>,
+        key: &str,
+        summary: &RunSummary,
+    ) -> Result<(), String> {
+        let previous = self.existing_summary(txn, key)?;
+        self.put_summary_with_previous(txn, key, previous.as_ref(), summary, true)
+    }
+    pub fn put_row_bytes(
         &self,
         txn: &mut heed::RwTxn<'_>,
         run: &str,
         sequence: u64,
         bytes: &[u8],
-        phase: u8,
-        at: u64,
     ) -> Result<(), String> {
         let key = format!("{run}{sequence:020}");
         // The transactional allocation guard prevents cross-run sequence reuse;
@@ -812,154 +1302,296 @@ impl IndexedStore {
         {
             return Err("row already exists".into());
         }
-        self.rows.put(txn, &key, bytes).map_err(|e| e.to_string())?;
-        let mut summary = self.summary(txn, run)?;
+        self.rows.put(txn, &key, bytes).map_err(|e| e.to_string())
+    }
+    pub fn put_row(
+        &self,
+        txn: &mut heed::RwTxn<'_>,
+        run: &str,
+        sequence: u64,
+        bytes: &[u8],
+        phase: u8,
+        at: u64,
+    ) -> Result<(), String> {
+        self.put_row_bytes(txn, run, sequence, bytes)?;
+        let previous = self.existing_summary(txn, run)?;
+        let mut summary = previous.clone().unwrap_or_default();
         summary.observe(phase, sequence, at);
-        self.put_summary(txn, run, &summary)
+        self.put_summary_with_previous(txn, run, previous.as_ref(), &summary, true)
     }
     pub fn maintain(
         &self,
         cutoff: Option<u64>,
         limit: usize,
-        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<bool, String>,
+        keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>,
         dedupe: Option<Database<Str, Bytes>>,
     ) -> Result<usize, String> {
-        if limit == 0 {
-            return Ok(0);
-        }
-        let mut txn = self.env.write_txn().map_err(|e| e.to_string())?;
-        let mut selected = Vec::new();
-        let prefix = format!(
-            "~{}:{}",
-            if cutoff.is_some() { "age" } else { "detail" },
-            self.namespace
-        );
-        // Secondary keys inside the runs table avoid scanning active histories
-        // or already compacted summaries under the writer lock.
-        for row in self
-            .runs
-            .prefix_iter(&txn, &prefix)
-            .map_err(|e| e.to_string())?
-            .take(limit.min(256))
-        {
-            let (_, bytes) = row.map_err(|e| e.to_string())?;
-            let run = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-            if !run.starts_with(&self.namespace) {
-                return Err("foreign maintenance index".into());
-            }
-            let summary = self.summary(&txn, run)?;
-            if !summary.ordinary()
-                || self
-                    .unresolved
-                    .get(&txn, run)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-            {
-                return Err("maintenance index references protected run".into());
-            }
-            if cutoff.is_some_and(|c| summary.fence_at >= c) {
-                break;
-            }
-            selected.push((run.to_owned(), summary));
-        }
-        let mut changed = 0;
-        let mut budget = 256;
-        for (run, mut summary) in selected {
-            if budget == 0 {
-                break;
-            }
-            let fence_key = format!(
-                "{run}{:020}",
-                summary.fence.ok_or("ordinary run missing fence")?
-            );
-            if self
-                .rows
-                .get(&txn, &fence_key)
-                .map_err(|e| e.to_string())?
-                .is_none()
-            {
-                return Err("ordinary run terminal fence is missing".into());
-            }
-            // Hold back the first deletable row during detail compaction until the
-            // final batch so multi-batch compaction never orphans later execution
-            // rows without the leading ParticipantRunRecorded header.
-            let mut first_deletable = None;
-            let mut deletes = Vec::new();
-            let mut remaining = false;
-            for row in self
-                .rows
-                .prefix_iter(&txn, &run)
-                .map_err(|e| e.to_string())?
-            {
-                let (key, bytes) = row.map_err(|e| e.to_string())?;
-                if key == fence_key || (cutoff.is_none() && keep(key, bytes, &summary)?) {
-                    continue;
-                }
-                if cutoff.is_none() && first_deletable.is_none() {
-                    first_deletable = Some(key.to_owned());
-                    continue;
-                }
-                if deletes.len() == budget {
-                    remaining = true;
-                    break;
-                }
-                deletes.push(key.to_owned());
-            }
-            if !remaining && let Some(first) = first_deletable {
-                if deletes.len() < budget {
-                    deletes.push(first);
-                } else {
-                    remaining = true;
-                }
-            }
-            for key in &deletes {
-                self.rows.delete(&mut txn, key).map_err(|e| e.to_string())?;
-            }
-            budget -= deletes.len();
-            let mut marker_progress = false;
-            if cutoff.is_some() && !remaining && budget > 0 {
-                // Delete run-scoped markers in the same bounded transaction.
-                // If marker count exhausts the budget, retain the fence until
-                // a later call has removed the remaining markers.
-                let mut markers = Vec::new();
-                let mut markers_remain = false;
-                if let Some(db) = dedupe {
-                    for row in db.prefix_iter(&txn, &run).map_err(|e| e.to_string())? {
-                        let (key, _) = row.map_err(|e| e.to_string())?;
-                        if markers.len() == budget {
-                            markers_remain = true;
-                            break;
-                        }
-                        markers.push(key.to_owned());
-                    }
-                    for key in &markers {
-                        db.delete(&mut txn, key).map_err(|e| e.to_string())?;
-                    }
-                }
-                budget -= markers.len();
-                if !markers_remain && budget > 0 {
-                    self.rows
-                        .delete(&mut txn, &fence_key)
-                        .map_err(|e| e.to_string())?;
-                    self.remove_summary(&mut txn, &run)?;
-                    budget -= 1;
-                    changed += 1;
-                    continue;
-                }
-                marker_progress = !markers.is_empty();
-            }
-            let summary_changed = !remaining && !summary.compacted;
-            if !remaining {
-                summary.compacted = true;
-            }
-            self.put_summary(&mut txn, &run, &summary)?;
-            if !deletes.is_empty() || summary_changed || marker_progress {
-                changed += 1;
-            }
-        }
-        txn.commit().map_err(|e| e.to_string())?;
-        Ok(changed)
+        maintain_with_tables(
+            &self.env,
+            self.rows,
+            self.runs,
+            self.unresolved,
+            &self.namespace,
+            cutoff,
+            limit,
+            keep,
+            dedupe,
+        )
     }
+}
+
+fn age_key(namespace: &str, run: &str, at: u64) -> Result<String, String> {
+    let identity = run
+        .strip_prefix(namespace)
+        .ok_or("foreign run namespace")?;
+    Ok(format!("~age:{namespace}{at:020}:{identity}"))
+}
+
+fn age_key_fence_at(prefix: &str, key: &str) -> Result<u64, String> {
+    let rest = key.strip_prefix(prefix).ok_or("foreign age index")?;
+    let (at_raw, _) = rest.split_once(':').ok_or("invalid age index")?;
+    parse_u64_fixed_20(at_raw, "age fence timestamp")
+}
+
+fn remove_indexes(
+    txn: &mut heed::RwTxn<'_>,
+    runs: Database<Str, Bytes>,
+    namespace: &str,
+    run: &str,
+    summary: &RunSummary,
+) -> Result<(), String> {
+    if summary.ordinary() {
+        runs.delete(txn, &age_key(namespace, run, summary.fence_at)?)
+            .map_err(|e| e.to_string())?;
+        runs.delete(txn, &format!("~detail:{run}"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn put_summary_indexes(
+    txn: &mut heed::RwTxn<'_>,
+    runs: Database<Str, Bytes>,
+    unresolved: Database<Str, Bytes>,
+    namespace: &str,
+    key: &str,
+    previous: Option<&RunSummary>,
+    summary: &RunSummary,
+) -> Result<(), String> {
+    let prev_ordinary = previous.is_some_and(RunSummary::ordinary);
+    let next_ordinary = summary.ordinary();
+    if next_ordinary {
+        if !prev_ordinary {
+            unresolved.delete(txn, key).map_err(|e| e.to_string())?;
+        }
+        let age_changed = match previous {
+            Some(prev) if prev.ordinary() => prev.fence_at != summary.fence_at,
+            _ => true,
+        };
+        if age_changed {
+            if let Some(prev) = previous
+                && prev.ordinary()
+            {
+                runs.delete(txn, &age_key(namespace, key, prev.fence_at)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            runs.put(txn, &age_key(namespace, key, summary.fence_at)?, key.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let prev_has_detail = prev_ordinary && previous.is_some_and(|p| !p.compacted);
+        let next_has_detail = !summary.compacted;
+        if prev_has_detail && !next_has_detail {
+            runs.delete(txn, &format!("~detail:{key}"))
+                .map_err(|e| e.to_string())?;
+        } else if !prev_has_detail && next_has_detail {
+            runs.put(txn, &format!("~detail:{key}"), key.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        if let Some(prev) = previous
+            && prev.ordinary()
+        {
+            remove_indexes(txn, runs, namespace, key, prev)?;
+        }
+        if previous.is_none() || prev_ordinary {
+            unresolved.put(txn, key, &[]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maintain_with_tables(
+    env: &Env,
+    rows: Database<Str, Bytes>,
+    runs: Database<Str, Bytes>,
+    unresolved: Database<Str, Bytes>,
+    namespace: &str,
+    cutoff: Option<u64>,
+    limit: usize,
+    keep: impl Fn(&str, &[u8], &RunSummary) -> Result<RowDisposition, String>,
+    dedupe: Option<Database<Str, Bytes>>,
+) -> Result<usize, String> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut txn = env.write_txn().map_err(|e| e.to_string())?;
+    let mut candidates = Vec::new();
+    let prefix = format!(
+        "~{}:{namespace}",
+        if cutoff.is_some() { "age" } else { "detail" },
+    );
+    // Secondary keys inside the runs table avoid scanning active histories
+    // or already compacted summaries under the writer lock. Collect only keys
+    // here and decode each RunSummary lazily while budget remains.
+    for row in runs
+        .prefix_iter(&txn, &prefix)
+        .map_err(|e| e.to_string())?
+        .take(limit.min(256))
+    {
+        let (idx_key, bytes) = row.map_err(|e| e.to_string())?;
+        if let Some(c) = cutoff
+            && age_key_fence_at(&prefix, idx_key)? >= c
+        {
+            break;
+        }
+        let run = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        if !run.starts_with(namespace) {
+            return Err("foreign maintenance index".into());
+        }
+        candidates.push(run.to_owned());
+    }
+    let mut changed = 0;
+    let mut budget = 256;
+    for run in candidates {
+        if budget == 0 {
+            break;
+        }
+        let original = runs
+            .get(&txn, &run)
+            .map_err(|e| e.to_string())?
+            .map(decode_summary)
+            .transpose()?
+            .unwrap_or_default();
+        if !original.ordinary()
+            || unresolved
+                .get(&txn, &run)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("maintenance index references protected run".into());
+        }
+        if cutoff.is_some_and(|c| original.fence_at >= c) {
+            break;
+        }
+        let mut summary = original.clone();
+        let fence_key = format!(
+            "{run}{:020}",
+            summary.fence.ok_or("ordinary run missing fence")?
+        );
+        if rows
+            .get(&txn, &fence_key)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("ordinary run terminal fence is missing".into());
+        }
+        // Hold back the first explicit header row (`ParticipantRunRecorded`)
+        // during multi-batch detail compaction until the final batch so later
+        // execution rows are never orphaned without their run header.
+        let mut held_header = None;
+        let mut deletes = Vec::new();
+        let mut remaining = false;
+        for row in rows.prefix_iter(&txn, &run).map_err(|e| e.to_string())? {
+            let (key, bytes) = row.map_err(|e| e.to_string())?;
+            if key == fence_key {
+                continue;
+            }
+            if cutoff.is_none() {
+                match keep(key, bytes, &summary)? {
+                    RowDisposition::Keep => continue,
+                    RowDisposition::HoldUntilFinal if held_header.is_none() => {
+                        held_header = Some(key.to_owned());
+                        continue;
+                    }
+                    RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
+                }
+            }
+            if deletes.len() == budget {
+                remaining = true;
+                break;
+            }
+            deletes.push(key.to_owned());
+        }
+        if !remaining && let Some(header) = held_header {
+            if deletes.len() < budget {
+                deletes.push(header);
+            } else {
+                remaining = true;
+            }
+        }
+        for key in &deletes {
+            rows.delete(&mut txn, key).map_err(|e| e.to_string())?;
+        }
+        budget -= deletes.len();
+        let mut marker_progress = false;
+        if cutoff.is_some() && !remaining && budget > 0 {
+            // Delete run-scoped markers in the same bounded transaction.
+            // If marker count exhausts the budget, retain the fence until
+            // a later call has removed the remaining markers.
+            let mut markers = Vec::new();
+            let mut markers_remain = false;
+            if let Some(db) = dedupe {
+                for row in db.prefix_iter(&txn, &run).map_err(|e| e.to_string())? {
+                    let (key, _) = row.map_err(|e| e.to_string())?;
+                    if markers.len() == budget {
+                        markers_remain = true;
+                        break;
+                    }
+                    markers.push(key.to_owned());
+                }
+                for key in &markers {
+                    db.delete(&mut txn, key).map_err(|e| e.to_string())?;
+                }
+            }
+            budget -= markers.len();
+            if !markers_remain && budget > 0 {
+                rows.delete(&mut txn, &fence_key)
+                    .map_err(|e| e.to_string())?;
+                remove_indexes(&mut txn, runs, namespace, &run, &original)?;
+                runs.delete(&mut txn, &run).map_err(|e| e.to_string())?;
+                unresolved
+                    .delete(&mut txn, &run)
+                    .map_err(|e| e.to_string())?;
+                budget -= 1;
+                changed += 1;
+                continue;
+            }
+            marker_progress = !markers.is_empty();
+        }
+        let summary_changed = !remaining && !summary.compacted;
+        if summary_changed {
+            summary.compacted = true;
+            let encoded =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&summary).map_err(|e| e.to_string())?;
+            runs.put(&mut txn, &run, &encoded)
+                .map_err(|e| e.to_string())?;
+            put_summary_indexes(
+                &mut txn,
+                runs,
+                unresolved,
+                namespace,
+                &run,
+                Some(&original),
+                &summary,
+            )?;
+        }
+        if !deletes.is_empty() || summary_changed || marker_progress {
+            changed += 1;
+        }
+    }
+    txn.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -1228,5 +1860,184 @@ mod wave1c_tests {
             .unwrap_err();
             assert!(err.contains("next_sequence is missing"));
         }
+    }
+
+    #[test]
+    fn validate_map_size_enforces_page_alignment_and_no_stray_dir() {
+        let page = os_page_size();
+        assert!(page >= 4096 && page.is_power_of_two());
+        assert!(validate_map_size(0).is_err());
+        assert!(validate_map_size(page - 1).is_err());
+        assert!(validate_map_size(MIN_LMDB_MAP_SIZE_BYTES.max(page) + 1).is_err());
+        assert!(validate_map_size(MIN_LMDB_MAP_SIZE_BYTES.max(page) * 2).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let unaligned_dir = dir.path().join("must-not-exist-unaligned");
+        assert!(
+            LmdbEnvOwner::acquire_schema_with_map_size(
+                &unaligned_dir,
+                MIN_LMDB_MAP_SIZE_BYTES.max(page) + 1
+            )
+            .is_err()
+        );
+        assert!(!unaligned_dir.exists());
+
+        let tiny_dir = dir.path().join("must-not-exist-tiny");
+        assert!(LmdbEnvOwner::acquire_schema_with_map_size(&tiny_dir, page - 1).is_err());
+        assert!(!tiny_dir.exists());
+    }
+
+    #[test]
+    fn max_readers_validation_and_conflict_rejection() {
+        for bad in ["0", "1", "7", "bad"] {
+            assert!(parse_max_readers(Some(bad)).is_err());
+        }
+        assert_eq!(parse_max_readers(None).unwrap(), None);
+        assert_eq!(parse_max_readers(Some("8")).unwrap(), Some(8));
+        assert_eq!(parse_max_readers(Some("64")).unwrap(), Some(64));
+
+        let dir = tempfile::tempdir().unwrap();
+        let stray = dir.path().join("must-not-exist-readers");
+        let bad_opts = LmdbOpenOptions::default()
+            .with_map_size_bytes(16 * 1024 * 1024)
+            .with_max_readers(1);
+        assert!(LmdbEnvOwner::acquire_schema_with_options(&stray, &bad_opts).is_err());
+        assert!(!stray.exists());
+
+        let opts = LmdbOpenOptions::default()
+            .with_map_size_bytes(16 * 1024 * 1024)
+            .with_max_readers(32);
+        let first = LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts).unwrap();
+        // Matching max_readers and unspecified max_readers both join cleanly.
+        let same = LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts).unwrap();
+        let default_join = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+        // Conflicting explicit max_readers fails closed.
+        let conflict = LmdbEnvOwner::acquire_schema_with_options(
+            dir.path(),
+            &LmdbOpenOptions::default()
+                .with_map_size_bytes(16 * 1024 * 1024)
+                .with_max_readers(64),
+        )
+        .unwrap_err();
+        assert!(conflict.contains("already open with max_readers="));
+        drop((first, same, default_join));
+
+        // Fresh open without explicit max_readers rejects conflicting explicit override.
+        let fresh = LmdbEnvOwner::acquire_schema_with_map_size(dir.path(), 16 * 1024 * 1024)
+            .unwrap();
+        let conflict_default = LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts)
+            .unwrap_err();
+        assert!(conflict_default.contains("already open with max_readers="));
+        drop(fresh);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_dedupe_key_stays_within_lmdb_limit() {
+        let digest_hex = |s: &str| {
+            let d = sha256(s.as_bytes());
+            let mut out = String::with_capacity(64);
+            for b in d {
+                out.push(HEX_LOWER[(b >> 4) as usize] as char);
+                out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+            }
+            out
+        };
+        assert_eq!(
+            digest_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            digest_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            digest_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let max_ns = format!("{}:", hex(&"p".repeat(100)));
+        let max_run = run_key(&max_ns, &(u64::MAX, "t".repeat(100).into(), u64::MAX)).unwrap();
+        assert_eq!(max_run.len(), 444);
+        let short = dedupe_key(&max_run, "short").unwrap();
+        assert_eq!(short, format!("{max_run}{}", hex("short")));
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let uuid_key = dedupe_key(&max_run, uuid).unwrap();
+        assert!(uuid_key.len() <= 511);
+        assert!(uuid_key.starts_with(&format!("{max_run}h:")));
+        assert_ne!(uuid_key, dedupe_key(&max_run, "550e8400-e29b-41d4-a716-446655440001").unwrap());
+        let max_marker = "k".repeat(MAX_DEDUPE_KEY_BYTES);
+        assert!(dedupe_key(&max_run, &max_marker).unwrap().len() <= 511);
+        assert!(dedupe_key(&max_run, &"k".repeat(MAX_DEDUPE_KEY_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn zero_alloc_run_key_helpers_match_parse_run() {
+        let key: RunKey = (42, "wf_alpha".into(), 987654);
+        let encoded = run_key("ns:", &key).unwrap();
+        assert_eq!(parse_saga_id("ns:", &encoded).unwrap(), 42);
+        assert!(saga_type_matches("ns:", &encoded, "wf_alpha").unwrap());
+        assert!(!saga_type_matches("ns:", &encoded, "wf_beta").unwrap());
+        assert!(!has_empty_saga_type("ns:", &encoded).unwrap());
+        assert!(run_key_matches("ns:", &encoded, &key).unwrap());
+        assert!(!run_key_matches("ns:", &encoded, &(42, "wf_beta".into(), 987654)).unwrap());
+
+        let empty_key = run_key("ns:", &(7, "".into(), 1)).unwrap();
+        assert!(has_empty_saga_type("ns:", &empty_key).unwrap());
+
+        let row_key = format!("{encoded}{:020}", 123);
+        let (prefix, seq) = parse_row_key(&row_key).unwrap();
+        assert_eq!(prefix, encoded);
+        assert_eq!(seq, 123);
+        let age = age_key("ns:", &encoded, 555).unwrap();
+        assert_eq!(age_key_fence_at("~age:ns:", &age).unwrap(), 555);
+    }
+
+    #[test]
+    fn lmdb_open_options_validation_and_background_maintenance_compacts_and_stops() {
+        use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
+        use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
+        let dir = tempfile::tempdir().unwrap();
+        let bad_interval = LmdbOpenOptions::default().with_maintenance(LmdbMaintenanceConfig {
+            compact_interval: Duration::ZERO,
+            runs_per_batch: 16,
+        });
+        assert!(bad_interval.validate().is_err());
+        let bad_batch = LmdbOpenOptions::default().with_maintenance(LmdbMaintenanceConfig {
+            compact_interval: Duration::from_millis(10),
+            runs_per_batch: 0,
+        });
+        assert!(bad_batch.validate().is_err());
+
+        let opts = LmdbOpenOptions::default()
+            .with_map_size_bytes(16 * 1024 * 1024)
+            .with_max_readers(32)
+            .with_maintenance(LmdbMaintenanceConfig {
+                compact_interval: Duration::from_millis(15),
+                runs_per_batch: 16,
+            });
+        let store = LmdbParticipantStore::open_with_options(dir.path(), "worker", opts).unwrap();
+        let c = DeterministicContextBuilder::default()
+            .with_saga_id(1)
+            .build();
+        store.admit_and_record_intent(&c, "d1", "trigger").unwrap();
+        store
+            .append(
+                c.saga_id,
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: c.saga_type,
+                    saga_started_at_millis: c.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "ok".into(),
+                    recorded_at_millis: 10,
+                },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while store.read(c.saga_id).unwrap().len() > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(store.read(c.saga_id).unwrap().len(), 1);
+        drop(store);
+        assert!(heed::env_closing_event(dir.path().canonicalize().unwrap()).is_none());
     }
 }

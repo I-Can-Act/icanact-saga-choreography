@@ -480,6 +480,188 @@ mod wave1c_tests {
         assert!(store.read(SagaId::new(3)).unwrap().is_empty());
         assert_eq!(store.read(SagaId::new(1)).unwrap().len(), 1);
     }
+
+    fn exercise_long_dedupe_keys(store: &impl ParticipantStore) {
+        let mut c = typed_context(&"t".repeat(100), 501, 1000);
+        c.saga_id = SagaId::new(501);
+        for marker in [
+            "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            "x".repeat(256),
+            "y".repeat(MAX_DEDUPE_KEY_BYTES),
+        ] {
+            assert_eq!(
+                store.admit_and_record_intent(&c, &marker, "start").unwrap(),
+                StoreAdmission::Admitted
+            );
+            assert_eq!(
+                store.admit_and_record_intent(&c, &marker, "start").unwrap(),
+                StoreAdmission::Duplicate
+            );
+            let m2 = format!("m-{marker}");
+            let m2 = &m2[..marker.len()];
+            assert!(store.check_and_mark_for_run(&c, m2).unwrap());
+            assert!(!store.check_and_mark_for_run(&c, m2).unwrap());
+            store.remove_processed_for_run(&c, m2).unwrap();
+            assert!(store.check_and_mark_for_run(&c, m2).unwrap());
+        }
+        let too_long = "z".repeat(MAX_DEDUPE_KEY_BYTES + 1);
+        assert!(store.admit_and_record_intent(&c, &too_long, "start").is_err());
+        assert!(store.check_and_mark_for_run(&c, &too_long).is_err());
+        store.remove_processed_for_run(&c, &too_long).unwrap();
+    }
+
+    #[test]
+    fn memory_supports_uuid_and_long_dedupe_keys() {
+        exercise_long_dedupe_keys(&InMemoryParticipantStore::new());
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_supports_uuid_and_long_dedupe_keys_at_max_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), &"p".repeat(100)).unwrap();
+        exercise_long_dedupe_keys(&store);
+    }
+
+    fn exercise_admit_after_dependency_completed(store: &impl ParticipantStore) {
+        let c = typed_context("wf_dep", 601, 200);
+        store
+            .append_for_run(
+                &c,
+                ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                    context: c.clone(),
+                    recorded_at_millis: 201,
+                },
+            )
+            .unwrap();
+        assert_eq!(admit(store, &c), StoreAdmission::Admitted);
+        let rows = store.read_for_saga_type("wf_dep", c.saga_id).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+                .count(),
+            1
+        );
+        // A second distinct trigger on the same run must not duplicate ParticipantRunRecorded.
+        assert_eq!(
+            store.admit_and_record_intent(&c, "trigger-2", "SagaStarted").unwrap(),
+            StoreAdmission::Admitted
+        );
+        let rows = store.read_for_saga_type("wf_dep", c.saga_id).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn memory_admit_after_dependency_records_run_header() {
+        exercise_admit_after_dependency_completed(&InMemoryParticipantStore::new());
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_admit_after_dependency_records_run_header() {
+        let dir = tempfile::tempdir().unwrap();
+        exercise_admit_after_dependency_completed(
+            &lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap(),
+        );
+    }
+
+    fn exercise_multibatch_compaction_holds_run_header(store: &impl ParticipantStore) {
+        let c = typed_context("wf_compact", 701, 300);
+        // Sequence 1 is ParticipantDependencyCompletedRecorded, BEFORE ParticipantRunRecorded!
+        store
+            .append_for_run(
+                &c,
+                ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                    context: c.clone(),
+                    recorded_at_millis: 301,
+                },
+            )
+            .unwrap();
+        assert_eq!(admit(store, &c), StoreAdmission::Admitted);
+        for _ in 0..600 {
+            store
+                .append_for_run(
+                    &c,
+                    ParticipantEvent::StepExecutionStarted {
+                        attempt: 1,
+                        started_at_millis: 302,
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Completed))
+            .unwrap();
+
+        assert_eq!(store.compact_terminal_detail(1).unwrap(), 1);
+        let mid = store.read_for_saga_type("wf_compact", c.saga_id).unwrap();
+        assert!(
+            !mid.iter().any(|e| matches!(
+                e.event,
+                ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
+            )),
+            "dependency row must not be mistaken for the run header"
+        );
+        assert!(
+            mid.iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. })),
+            "ParticipantRunRecorded must be held back until the final compaction batch"
+        );
+        while store.compact_terminal_detail(1).unwrap() != 0 {}
+        let done = store.read_for_saga_type("wf_compact", c.saga_id).unwrap();
+        assert_eq!(done.len(), 1);
+        assert!(matches!(
+            done[0].event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        ));
+    }
+
+    #[test]
+    fn memory_multibatch_compaction_holds_run_header_not_dependency() {
+        exercise_multibatch_compaction_holds_run_header(&InMemoryParticipantStore::new());
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_multibatch_compaction_holds_run_header_not_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        exercise_multibatch_compaction_holds_run_header(
+            &lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap(),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_legacy_flag_skips_until_untyped_row_exists_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap();
+        let b = lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap();
+        let c = typed_context("wf_typed", 801, 400);
+        assert_eq!(admit(&a, &c), StoreAdmission::Admitted);
+        assert!(!a.legacy_flag_is_set_for_test());
+        assert_eq!(a.list_sagas().unwrap(), vec![c.saga_id]);
+        // Append an untyped row on a fresh saga_id through handle `b`; handle `a` must observe it via meta.
+        let untyped_id = SagaId::new(802);
+        b.append(
+            untyped_id,
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 1,
+            },
+        )
+        .unwrap();
+        assert!(b.legacy_flag_is_set_for_test());
+        assert_eq!(a.read_for_saga_type("wf_typed", untyped_id).unwrap().len(), 1);
+        assert!(a.legacy_flag_is_set_for_test());
+        // Typed-only legacy check: duplicate check_and_mark_for_run stays false cleanly.
+        assert!(a.check_and_mark_for_run(&c, "once").unwrap());
+        assert!(!a.check_and_mark_for_run(&c, "once").unwrap());
+    }
 }
 
 use crate::{ParticipantAdmission, ParticipantTerminalKind, SagaContext};
@@ -720,6 +902,24 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
     }
 }
 
+pub(crate) const MAX_DEDUPE_KEY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowDisposition {
+    Delete,
+    HoldUntilFinal,
+    Keep,
+}
+
+fn validate_dedupe_key_len(marker: &str) -> Result<(), JournalError> {
+    if marker.len() > MAX_DEDUPE_KEY_BYTES {
+        return Err(storage(format!(
+            "dedupe key exceeds maximum length of {MAX_DEDUPE_KEY_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) type RunKey = (u64, Box<str>, u64);
 
 #[derive(Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -852,7 +1052,7 @@ impl<E> MemoryRuns<E> {
         &mut self,
         cutoff: Option<u64>,
         limit: usize,
-        keep: impl Fn(&E, &RunSummary) -> bool,
+        keep: impl Fn(&E, &RunSummary) -> RowDisposition,
     ) -> usize {
         let mut changed = 0;
         let mut rows_left = 256;
@@ -877,19 +1077,25 @@ impl<E> MemoryRuns<E> {
                 break;
             }
             let run = self.runs.get_mut(&key).unwrap();
-            // Hold back the first deletable row during detail compaction until the
-            // final batch so multi-batch compaction never orphans later execution
-            // rows without the leading ParticipantRunRecorded header.
-            let mut first_deletable = None;
+            // Hold back the first explicit header row (`ParticipantRunRecorded`)
+            // during multi-batch detail compaction until the final batch so later
+            // execution rows are never orphaned without their run header.
+            let mut held_header = None;
             let mut deletes = Vec::new();
             let mut remaining = false;
             for (&seq, e) in &run.rows {
-                if Some(seq) == run.summary.fence || (cutoff.is_none() && keep(e, &run.summary)) {
+                if Some(seq) == run.summary.fence {
                     continue;
                 }
-                if cutoff.is_none() && first_deletable.is_none() {
-                    first_deletable = Some(seq);
-                    continue;
+                if cutoff.is_none() {
+                    match keep(e, &run.summary) {
+                        RowDisposition::Keep => continue,
+                        RowDisposition::HoldUntilFinal if held_header.is_none() => {
+                            held_header = Some(seq);
+                            continue;
+                        }
+                        RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
+                    }
                 }
                 if deletes.len() == rows_left {
                     remaining = true;
@@ -897,9 +1103,9 @@ impl<E> MemoryRuns<E> {
                 }
                 deletes.push(seq);
             }
-            if !remaining && let Some(first) = first_deletable {
+            if !remaining && let Some(header) = held_header {
                 if deletes.len() < rows_left {
-                    deletes.push(first);
+                    deletes.push(header);
                 } else {
                     remaining = true;
                 }
@@ -926,8 +1132,16 @@ impl<E> MemoryRuns<E> {
     }
 }
 
-fn keep_participant_proof(entry: &JournalEntry, summary: &RunSummary) -> bool {
-    summary.phase == 2 && matches!(entry.event, ParticipantEvent::CompensationCompleted { .. })
+fn keep_participant_proof(entry: &JournalEntry, summary: &RunSummary) -> RowDisposition {
+    if matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }) {
+        RowDisposition::HoldUntilFinal
+    } else if summary.phase == 2
+        && matches!(entry.event, ParticipantEvent::CompensationCompleted { .. })
+    {
+        RowDisposition::Keep
+    } else {
+        RowDisposition::Delete
+    }
 }
 
 pub(crate) fn storage(error: impl std::fmt::Display) -> JournalError {
@@ -1239,6 +1453,7 @@ impl ParticipantStore for InMemoryParticipantStore {
     }
 
     fn check_and_mark(&self, saga_id: SagaId, marker: &str) -> Result<bool, JournalError> {
+        validate_dedupe_key_len(marker)?;
         let mut state = self.state()?;
         let key = state
             .by_saga
@@ -1261,6 +1476,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         if context.saga_type.is_empty() {
             return Err(storage("empty saga type"));
         }
+        validate_dedupe_key_len(marker)?;
         let mut state = self.state()?;
         let key = context_key(context);
         let run = state
@@ -1270,6 +1486,9 @@ impl ParticipantStore for InMemoryParticipantStore {
         Ok(run.dedupe.insert(marker.into()))
     }
     fn remove_processed(&self, saga_id: SagaId, marker: &str) -> Result<(), JournalError> {
+        if marker.len() > MAX_DEDUPE_KEY_BYTES {
+            return Ok(());
+        }
         let mut state = self.state()?;
         let keys = state
             .by_saga
@@ -1288,6 +1507,9 @@ impl ParticipantStore for InMemoryParticipantStore {
     ) -> Result<(), JournalError> {
         if context.saga_type.is_empty() {
             return Err(storage("empty saga type"));
+        }
+        if marker.len() > MAX_DEDUPE_KEY_BYTES {
+            return Ok(());
         }
         let mut state = self.state()?;
         if let Some(run) = state.runs.get_mut(&context_key(context)) {
@@ -1326,6 +1548,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         if c.saga_type.is_empty() {
             return Err(storage("empty saga type"));
         }
+        validate_dedupe_key_len(dedupe_key)?;
         let mut state = self.state()?;
         if state
             .by_saga
@@ -1356,12 +1579,16 @@ impl ParticipantStore for InMemoryParticipantStore {
         {
             return Ok(StoreAdmission::Duplicate);
         }
-        let new_run = !state.runs.contains_key(&key);
+        let needs_run_header = state.runs.get(&key).is_none_or(|run| {
+            !run.rows
+                .values()
+                .any(|entry| matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        });
         Self::batch(
             &mut state,
             c.saga_id,
             Some(key.clone()),
-            intent(c, triggering_event, new_run),
+            intent(c, triggering_event, needs_run_header),
         )?;
         state
             .runs
@@ -1395,26 +1622,33 @@ impl ParticipantStore for InMemoryParticipantStore {
     ) -> Result<usize, JournalError> {
         Ok(self
             .state()?
-            .maintain(Some(cutoff_millis), batch_limit, |_e, _s| false))
+            .maintain(Some(cutoff_millis), batch_limit, |_e, _s| {
+                RowDisposition::Delete
+            }))
     }
 }
 
 #[cfg(feature = "lmdb")]
 pub mod lmdb {
     use super::*;
+    pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use crate::lmdb_owner::{
-        IndexedStore, LmdbEnvOwner, decode_rkyv, decode_summary, hex, parse_run, run_key,
+        IndexedStore, LmdbEnvOwner, dedupe_key, decode_rkyv, decode_summary, has_empty_saga_type,
+        hex, parse_row_key, parse_run, parse_saga_id, run_key,
     };
     use heed::{
         Database,
         types::{Bytes, Str},
     };
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Debug)]
     pub struct LmdbParticipantStore {
         db: IndexedStore,
         dedupe: Database<Str, Bytes>,
+        legacy_flag: String,
+        has_legacy_untyped: AtomicBool,
     }
     impl LmdbParticipantStore {
         fn validate_participant_key(participant_key: &str) -> Result<(), JournalError> {
@@ -1428,6 +1662,7 @@ pub mod lmdb {
             Self::with_owner(
                 participant_key,
                 LmdbEnvOwner::acquire_schema(path).map_err(storage)?,
+                None,
             )
         }
         pub fn open_with_map_size(
@@ -1438,25 +1673,107 @@ pub mod lmdb {
             Self::validate_participant_key(participant_key)?;
             let owner = LmdbEnvOwner::acquire_schema_with_map_size(path, map_size_bytes)
                 .map_err(storage)?;
-            Self::with_owner(participant_key, owner)
+            Self::with_owner(participant_key, owner, None)
         }
-        fn with_owner(participant_key: &str, owner: LmdbEnvOwner) -> Result<Self, JournalError> {
+        pub fn open_with_options(
+            path: &Path,
+            participant_key: &str,
+            options: LmdbOpenOptions,
+        ) -> Result<Self, JournalError> {
             Self::validate_participant_key(participant_key)?;
-            let db = IndexedStore::open(owner, "participant", format!("{}:", hex(participant_key)))
+            let owner = LmdbEnvOwner::acquire_schema_with_options(path, &options)
                 .map_err(storage)?;
+            Self::with_owner(participant_key, owner, options.maintenance)
+        }
+        fn with_owner(
+            participant_key: &str,
+            owner: LmdbEnvOwner,
+            maintenance: Option<LmdbMaintenanceConfig>,
+        ) -> Result<Self, JournalError> {
+            Self::validate_participant_key(participant_key)?;
+            let mut db =
+                IndexedStore::open(owner, "participant", format!("{}:", hex(participant_key)))
+                    .map_err(storage)?;
+            let legacy_flag = format!("participant:{}has_legacy_untyped", db.namespace);
+            let cached_flag = {
+                let rtxn = db.env.read_txn().map_err(storage)?;
+                match db.meta.get(&rtxn, &legacy_flag).map_err(storage)? {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    Some(_) => Some(true),
+                    None => None,
+                }
+            };
+            let has_legacy = match cached_flag {
+                Some(val) => val,
+                None => {
+                    let mut txn = db.env.write_txn().map_err(storage)?;
+                    let val = match db.meta.get(&txn, &legacy_flag).map_err(storage)? {
+                        Some("1") => true,
+                        Some("0") => false,
+                        Some(_) => true,
+                        None => {
+                            let mut found = false;
+                            for row in db
+                                .runs
+                                .prefix_iter(&txn, &db.namespace)
+                                .map_err(storage)?
+                            {
+                                let (key, _) = row.map_err(storage)?;
+                                if has_empty_saga_type(&db.namespace, key).map_err(storage)? {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            db.meta
+                                .put(&mut txn, &legacy_flag, if found { "1" } else { "0" })
+                                .map_err(storage)?;
+                            found
+                        }
+                    };
+                    txn.commit().map_err(storage)?;
+                    val
+                }
+            };
+            if let Some(config) = maintenance {
+                db.register_maintenance(
+                    &config,
+                    |_, bytes, summary| {
+                        let entry: JournalEntry = decode_rkyv(bytes)?;
+                        Ok(keep_participant_proof(&entry, summary))
+                    },
+                    true,
+                )
+                .map_err(storage)?;
+            }
             let dedupe = db.dedupe;
-            Ok(Self { db, dedupe })
+            Ok(Self {
+                db,
+                dedupe,
+                legacy_flag,
+                has_legacy_untyped: AtomicBool::new(has_legacy),
+            })
         }
-        fn saga_prefix(&self, saga_id: SagaId) -> String {
-            format!("{}{:020}:", self.db.namespace, saga_id.get())
+        fn has_legacy_untyped(&self, txn: &heed::RoTxn<'_>) -> Result<bool, JournalError> {
+            if self.has_legacy_untyped.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if self
+                .db
+                .meta
+                .get(txn, &self.legacy_flag)
+                .map_err(storage)?
+                == Some("1")
+            {
+                self.has_legacy_untyped.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            Ok(false)
         }
-        fn saga_type_prefix(&self, saga_type: &str, saga_id: SagaId) -> String {
-            format!(
-                "{}{:020}:{}:",
-                self.db.namespace,
-                saga_id.get(),
-                hex(saga_type)
-            )
+        fn mark_legacy_committed(&self, saw_legacy: bool) {
+            if saw_legacy {
+                self.has_legacy_untyped.store(true, Ordering::Release);
+            }
         }
         fn latest_run_for_saga(
             &self,
@@ -1467,7 +1784,7 @@ pub mod lmdb {
             for row in self
                 .db
                 .runs
-                .prefix_iter(txn, &self.saga_prefix(saga_id))
+                .prefix_iter(txn, &self.db.saga_prefix(saga_id.get()))
                 .map_err(storage)?
             {
                 let (key, _) = row.map_err(storage)?;
@@ -1486,7 +1803,7 @@ pub mod lmdb {
             saga_id: SagaId,
         ) -> Result<Vec<JournalEntry>, JournalError> {
             let txn = self.db.env.read_txn().map_err(storage)?;
-            let prefix = self.saga_prefix(saga_id);
+            let prefix = self.db.saga_prefix(saga_id.get());
             let mut groups: BTreeMap<RunKey, Vec<JournalEntry>> = BTreeMap::new();
             for row in self.db.rows.prefix_iter(&txn, &prefix).map_err(storage)? {
                 let (key, bytes) = row.map_err(storage)?;
@@ -1538,27 +1855,58 @@ pub mod lmdb {
             &self,
             txn: &mut heed::RwTxn<'_>,
             saga_id: SagaId,
-            initial_key: Option<RunKey>,
+            initial_key: Option<(RunKey, Option<RunSummary>)>,
             events: Vec<ParticipantEvent>,
-        ) -> Result<Vec<u64>, JournalError> {
+        ) -> Result<(Vec<u64>, bool), JournalError> {
             let first = self.db.next(txn, events.len()).map_err(storage)?;
-            let mut current = match initial_key {
-                Some(key) => key,
-                None => self
-                    .latest_run_for_saga(txn, saga_id)?
-                    .map(|(key, _)| key)
-                    .unwrap_or_else(|| (saga_id.get(), "".into(), 0)),
+            let (mut current, mut known_initial) = match initial_key {
+                Some((key, summary)) => {
+                    let known = summary.map(|s| (run_key(&self.db.namespace, &key), s));
+                    (key, known)
+                }
+                None => (
+                    self.latest_run_for_saga(txn, saga_id)?
+                        .map(|(key, _)| key)
+                        .unwrap_or_else(|| (saga_id.get(), "".into(), 0)),
+                    None,
+                ),
             };
-            let mut sequences = Vec::new();
+            let mut sequences = Vec::with_capacity(events.len());
+            // Accumulate per-run summary updates and high-water token once per transaction.
+            let mut pending: Vec<(String, Option<RunSummary>, RunSummary)> = Vec::new();
+            let mut max_token = 0u64;
+            let mut saw_legacy = false;
             for (offset, event) in events.into_iter().enumerate() {
                 if let Some(key) = event_key(saga_id, &event) {
                     current = key;
                 }
-                let key = run_key(&self.db.namespace, &current).map_err(storage)?;
+                let encoded_run = run_key(&self.db.namespace, &current).map_err(storage)?;
+                let idx = if let Some(idx) = pending.iter().position(|(k, _, _)| k == &encoded_run)
+                {
+                    idx
+                } else {
+                    let prev = if let Some((Ok(ref known_key), ref known_summary)) = known_initial
+                        && known_key == &encoded_run
+                    {
+                        let s = known_summary.clone();
+                        known_initial = None;
+                        Some(s)
+                    } else {
+                        self.db
+                            .existing_summary(txn, &encoded_run)
+                            .map_err(storage)?
+                    };
+                    let cur = prev.clone().unwrap_or_default();
+                    pending.push((encoded_run, prev, cur));
+                    pending.len() - 1
+                };
                 let sequence = first + offset as u64;
                 let (mut phase, at) = participant_phase(&event);
-                if current.1.is_empty() && phase != 3 {
-                    phase = 0;
+                if current.1.is_empty() {
+                    saw_legacy = true;
+                    if phase != 3 {
+                        phase = 0;
+                    }
                 }
                 let entry = JournalEntry {
                     sequence,
@@ -1567,11 +1915,29 @@ pub mod lmdb {
                 };
                 let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&entry).map_err(storage)?;
                 self.db
-                    .put_row(txn, &key, sequence, &encoded, phase, at)
+                    .put_row_bytes(txn, &pending[idx].0, sequence, &encoded)
                     .map_err(storage)?;
+                pending[idx].2.observe(phase, sequence, at);
+                max_token = max_token.max(current.2);
                 sequences.push(sequence);
             }
-            Ok(sequences)
+            if !pending.is_empty() {
+                self.db
+                    .update_max_run_start_millis(txn, max_token)
+                    .map_err(storage)?;
+            }
+            if saw_legacy && !self.has_legacy_untyped.load(Ordering::Acquire) {
+                self.db
+                    .meta
+                    .put(txn, &self.legacy_flag, "1")
+                    .map_err(storage)?;
+            }
+            for (key, prev, summary) in pending {
+                self.db
+                    .put_summary_with_previous(txn, &key, prev.as_ref(), &summary, false)
+                    .map_err(storage)?;
+            }
+            Ok((sequences, saw_legacy))
         }
         #[cfg(test)]
         pub(super) fn seed_next_sequence_for_test(&self, value: u64) {
@@ -1581,6 +1947,10 @@ pub mod lmdb {
                 .put(&mut txn, &self.db.counter, &value.to_string())
                 .unwrap();
             txn.commit().unwrap();
+        }
+        #[cfg(test)]
+        pub(super) fn legacy_flag_is_set_for_test(&self) -> bool {
+            self.has_legacy_untyped.load(Ordering::Acquire)
         }
     }
     impl ParticipantStore for LmdbParticipantStore {
@@ -1608,14 +1978,14 @@ pub mod lmdb {
         ) -> Result<Vec<JournalEntry>, JournalError> {
             let txn = self.db.env.read_txn().map_err(storage)?;
             let mut rows = Vec::new();
-            let primary = self.saga_type_prefix(saga_type, saga_id);
+            let primary = self.db.saga_type_prefix(saga_type, saga_id.get());
             for row in self.db.rows.prefix_iter(&txn, &primary).map_err(storage)? {
                 let (key, bytes) = row.map_err(storage)?;
                 let (_, entry) = decode_indexed_entry(&self.db.namespace, saga_id, key, bytes)?;
                 rows.push(entry);
             }
-            if !saga_type.is_empty() {
-                let legacy = self.saga_type_prefix("", saga_id);
+            if !saga_type.is_empty() && self.has_legacy_untyped(&txn)? {
+                let legacy = self.db.saga_type_prefix("", saga_id.get());
                 for row in self.db.rows.prefix_iter(&txn, &legacy).map_err(storage)? {
                     let (key, bytes) = row.map_err(storage)?;
                     let (_, entry) = decode_indexed_entry(&self.db.namespace, saga_id, key, bytes)?;
@@ -1627,7 +1997,7 @@ pub mod lmdb {
         }
         fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
             let txn = self.db.env.read_txn().map_err(storage)?;
-            let mut ids = BTreeSet::new();
+            let mut ids = Vec::new();
             for row in self
                 .db
                 .runs
@@ -1635,30 +2005,41 @@ pub mod lmdb {
                 .map_err(storage)?
             {
                 let (key, _) = row.map_err(storage)?;
-                ids.insert(parse_run(&self.db.namespace, key).map_err(storage)?.0);
+                let id = SagaId::new(parse_saga_id(&self.db.namespace, key).map_err(storage)?);
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
             }
-            Ok(ids.into_iter().map(SagaId::new).collect())
+            Ok(ids)
         }
         fn prune(&self, saga_id: SagaId) -> Result<(), JournalError> {
-            self.prune_prefix(&self.saga_prefix(saga_id))
+            self.prune_prefix(&self.db.saga_prefix(saga_id.get()))
         }
         fn prune_for_saga_type(
             &self,
             saga_type: &str,
             saga_id: SagaId,
         ) -> Result<(), JournalError> {
-            self.prune_prefix(&self.saga_type_prefix(saga_type, saga_id))
+            self.prune_prefix(&self.db.saga_type_prefix(saga_type, saga_id.get()))
         }
 
         fn check_and_mark(&self, saga_id: SagaId, marker: &str) -> Result<bool, JournalError> {
+            validate_dedupe_key_len(marker)?;
+            {
+                let rtxn = self.db.env.read_txn().map_err(storage)?;
+                let (_, run) = self
+                    .latest_run_for_saga(&rtxn, saga_id)?
+                    .ok_or_else(|| storage("marker requires durable run evidence"))?;
+                let key = dedupe_key(&run, marker).map_err(storage)?;
+                if self.dedupe.get(&rtxn, &key).map_err(storage)?.is_some() {
+                    return Ok(false);
+                }
+            }
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let (_, run) = self
                 .latest_run_for_saga(&txn, saga_id)?
                 .ok_or_else(|| storage("marker requires durable run evidence"))?;
-            let key = format!("{run}{}", hex(marker));
-            if key.len() > 511 {
-                return Err(storage("dedupe key exceeds LMDB key capacity"));
-            }
+            let key = dedupe_key(&run, marker).map_err(storage)?;
             if self.dedupe.get(&txn, &key).map_err(storage)?.is_some() {
                 return Ok(false);
             }
@@ -1674,14 +2055,22 @@ pub mod lmdb {
             if context.saga_type.is_empty() {
                 return Err(storage("empty saga type"));
             }
-            let mut txn = self.db.env.write_txn().map_err(storage)?;
             let run = run_key(&self.db.namespace, &context_key(context)).map_err(storage)?;
+            let key = dedupe_key(&run, marker).map_err(storage)?;
+            // Fast path: avoid acquiring an exclusive write transaction / fsync
+            // when the marker already exists or run evidence is absent.
+            {
+                let rtxn = self.db.env.read_txn().map_err(storage)?;
+                if self.db.runs.get(&rtxn, &run).map_err(storage)?.is_none() {
+                    return Err(storage("marker requires durable run evidence"));
+                }
+                if self.dedupe.get(&rtxn, &key).map_err(storage)?.is_some() {
+                    return Ok(false);
+                }
+            }
+            let mut txn = self.db.env.write_txn().map_err(storage)?;
             if self.db.runs.get(&txn, &run).map_err(storage)?.is_none() {
                 return Err(storage("marker requires durable run evidence"));
-            }
-            let key = format!("{run}{}", hex(marker));
-            if key.len() > 511 {
-                return Err(storage("dedupe key exceeds LMDB key capacity"));
             }
             if self.dedupe.get(&txn, &key).map_err(storage)?.is_some() {
                 return Ok(false);
@@ -1691,22 +2080,20 @@ pub mod lmdb {
             Ok(true)
         }
         fn remove_processed(&self, saga_id: SagaId, marker: &str) -> Result<(), JournalError> {
+            if marker.len() > MAX_DEDUPE_KEY_BYTES {
+                return Ok(());
+            }
             let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let encoded_marker = hex(marker);
             let runs = self
                 .db
                 .runs
-                .prefix_iter(&txn, &self.saga_prefix(saga_id))
+                .prefix_iter(&txn, &self.db.saga_prefix(saga_id.get()))
                 .map_err(storage)?
                 .map(|row| row.map(|(key, _)| key.to_owned()))
                 .collect::<heed::Result<Vec<_>>>()
                 .map_err(storage)?;
             for run in runs {
-                let key = format!("{run}{encoded_marker}");
-                if key.len() > 511 {
-                    // Overlong marker keys can never be inserted into participant_dedupe.
-                    continue;
-                }
+                let key = dedupe_key(&run, marker).map_err(storage)?;
                 self.dedupe.delete(&mut txn, &key).map_err(storage)?;
             }
             txn.commit().map_err(storage)
@@ -1719,11 +2106,11 @@ pub mod lmdb {
             if context.saga_type.is_empty() {
                 return Err(storage("empty saga type"));
             }
-            let run = run_key(&self.db.namespace, &context_key(context)).map_err(storage)?;
-            let key = format!("{run}{}", hex(marker));
-            if key.len() > 511 {
+            if marker.len() > MAX_DEDUPE_KEY_BYTES {
                 return Ok(());
             }
+            let run = run_key(&self.db.namespace, &context_key(context)).map_err(storage)?;
+            let key = dedupe_key(&run, marker).map_err(storage)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             self.dedupe.delete(&mut txn, &key).map_err(storage)?;
             txn.commit().map_err(storage)
@@ -1734,8 +2121,9 @@ pub mod lmdb {
             events: Vec<ParticipantEvent>,
         ) -> Result<Vec<u64>, JournalError> {
             let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let sequences = self.batch(&mut txn, saga_id, None, events)?;
+            let (sequences, saw_legacy) = self.batch(&mut txn, saga_id, None, events)?;
             txn.commit().map_err(storage)?;
+            self.mark_legacy_committed(saw_legacy);
             Ok(sequences)
         }
         fn append_batch_for_run(
@@ -1747,19 +2135,20 @@ pub mod lmdb {
                 return Err(storage("empty saga type"));
             }
             let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let sequences = self.batch(
+            let (sequences, saw_legacy) = self.batch(
                 &mut txn,
                 context.saga_id,
-                Some(context_key(context)),
+                Some((context_key(context), None)),
                 events,
             )?;
             txn.commit().map_err(storage)?;
+            self.mark_legacy_committed(saw_legacy);
             Ok(sequences)
         }
         fn admit_and_record_intent(
             &self,
             c: &SagaContext,
-            dedupe_key: &str,
+            marker_key: &str,
             triggering_event: &str,
         ) -> Result<StoreAdmission, JournalError> {
             if c.saga_type.is_empty() {
@@ -1768,11 +2157,8 @@ pub mod lmdb {
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let run_id = context_key(c);
             let key = run_key(&self.db.namespace, &run_id).map_err(storage)?;
-            let marker = format!("{key}{}", hex(dedupe_key));
-            if marker.len() > 511 {
-                return Err(storage("dedupe key exceeds LMDB key capacity"));
-            }
-            let legacy_prefix = format!("{}{:020}::", self.db.namespace, c.saga_id.get());
+            let marker = dedupe_key(&key, marker_key).map_err(storage)?;
+            let legacy_prefix = self.db.saga_type_prefix("", c.saga_id.get());
             if self
                 .db
                 .runs
@@ -1790,7 +2176,7 @@ pub mod lmdb {
             for row in self
                 .db
                 .runs
-                .prefix_iter(&txn, &self.saga_type_prefix(&c.saga_type, c.saga_id))
+                .prefix_iter(&txn, &self.db.saga_type_prefix(&c.saga_type, c.saga_id.get()))
                 .map_err(storage)?
             {
                 let (k, bytes) = row.map_err(storage)?;
@@ -1805,17 +2191,36 @@ pub mod lmdb {
             if self.dedupe.get(&txn, &marker).map_err(storage)?.is_some() {
                 return Ok(StoreAdmission::Duplicate);
             }
-            let new_run = self.db.runs.get(&txn, &key).map_err(storage)?.is_none();
+            let existing_summary = summaries
+                .into_iter()
+                .find(|(k, _)| k == &run_id)
+                .map(|(_, s)| s);
+            let needs_run_header = match existing_summary {
+                None => true,
+                Some(_) => {
+                    let mut found_header = false;
+                    for row in self.db.rows.prefix_iter(&txn, &key).map_err(storage)? {
+                        let (_, bytes) = row.map_err(storage)?;
+                        let entry: JournalEntry = decode_rkyv(bytes).map_err(storage)?;
+                        if matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }) {
+                            found_header = true;
+                            break;
+                        }
+                    }
+                    !found_header
+                }
+            };
             // Stage marker first: any later serialization/map-full/sequence error
             // aborts it along with rows, summaries, indexes and the sequence.
             self.dedupe.put(&mut txn, &marker, &[]).map_err(storage)?;
-            self.batch(
+            let (_, saw_legacy) = self.batch(
                 &mut txn,
                 c.saga_id,
-                Some(run_id),
-                intent(c, triggering_event, new_run),
+                Some((run_id, existing_summary)),
+                intent(c, triggering_event, needs_run_header),
             )?;
             txn.commit().map_err(storage)?;
+            self.mark_legacy_committed(saw_legacy);
             Ok(StoreAdmission::Admitted)
         }
         fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
@@ -1828,7 +2233,7 @@ pub mod lmdb {
                 .map_err(storage)?
             {
                 let (key, _) = row.map_err(storage)?;
-                let id = SagaId::new(parse_run(&self.db.namespace, key).map_err(storage)?.0);
+                let id = SagaId::new(parse_saga_id(&self.db.namespace, key).map_err(storage)?);
                 if ids.last() != Some(&id) {
                     ids.push(id);
                 }
@@ -1841,9 +2246,6 @@ pub mod lmdb {
                     None,
                     batch_limit,
                     |_, bytes, summary| {
-                        if summary.phase != 2 {
-                            return Ok(false);
-                        }
                         let entry: JournalEntry = decode_rkyv(bytes)?;
                         Ok(keep_participant_proof(&entry, summary))
                     },
@@ -1860,7 +2262,7 @@ pub mod lmdb {
                 .maintain(
                     Some(cutoff_millis),
                     batch_limit,
-                    |_, _, _| Ok(false),
+                    |_, _, _| Ok(RowDisposition::Delete),
                     Some(self.dedupe),
                 )
                 .map_err(storage)
@@ -1873,15 +2275,8 @@ pub mod lmdb {
         bytes: &[u8],
     ) -> Result<(RunKey, JournalEntry), JournalError> {
         let entry: JournalEntry = decode_rkyv(bytes).map_err(storage)?;
-        if key.len() <= 20 {
-            return Err(storage("participant index row key truncated"));
-        }
-        let split = key.len() - 20;
-        if !key.is_char_boundary(split) {
-            return Err(storage("participant index row key malformed"));
-        }
-        let (run_prefix, seq_suffix) = key.split_at(split);
-        if seq_suffix != format!("{:020}", entry.sequence) {
+        let (run_prefix, seq) = parse_row_key(key).map_err(storage)?;
+        if seq != entry.sequence {
             return Err(storage("participant index row sequence mismatch"));
         }
         let parsed_run = parse_run(namespace, run_prefix).map_err(storage)?;
