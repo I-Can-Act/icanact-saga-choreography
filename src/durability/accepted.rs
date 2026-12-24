@@ -9,16 +9,17 @@ use super::{
     compensation_accepted_event, duration_to_millis_saturating, executing_state_from_context,
     step_accepted_event,
 };
-use crate::helpers::build_quarantine_batch_from_entries;
 use crate::state_ext::{SagaStateStoreError, analyze_entries};
-use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
+use crate::support::{
+    AcceptedWorkflowCompensation, AcceptedWorkflowStep, QuarantinePersistOptions,
+};
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepError, AcceptedStepFailure, AcceptedStepPolicy, AcceptedStepTimeoutOutcome,
     AsyncSagaParticipant, HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport,
-    HasSagaWorkflowParticipants, ParticipantAdmission, ParticipantEvent, ParticipantForwardOutcome,
-    ParticipantStore, ParticipantTerminalKind, SagaChoreographyEvent, SagaContext, SagaId,
-    SagaParticipant, SagaStateEntry, SagaStateExt, StepExecutionId,
+    HasSagaWorkflowParticipants, JournalEntry, ParticipantAdmission, ParticipantEvent,
+    ParticipantForwardOutcome, ParticipantStore, ParticipantTerminalKind, SagaChoreographyEvent,
+    SagaContext, SagaId, SagaParticipant, SagaStateEntry, SagaStateExt, StepExecutionId,
 };
 
 fn accepted_durability_error(
@@ -61,16 +62,15 @@ fn accepted_deadlines(
     )
 }
 
-fn build_accepted_step<A: SagaStateExt>(
-    actor: &A,
+fn build_accepted_step(
     context: SagaContext,
     participant_id: Box<str>,
     execution_id: StepExecutionId,
     policy: AcceptedStepPolicy,
     saga_input: Vec<u8>,
     compensation_data: Vec<u8>,
+    accepted_at_millis: u64,
 ) -> AcceptedWorkflowStep {
-    let accepted_at_millis = actor.now_millis();
     let mut accepted_context = context;
     accepted_context.event_timestamp_millis = accepted_at_millis;
     let (_, _, deadline_at_millis, hard_deadline_at_millis) =
@@ -88,23 +88,433 @@ fn build_accepted_step<A: SagaStateExt>(
     }
 }
 
+/// Scoped handle for resolving or heartbeating one accepted forward step.
+pub struct AcceptedStepHandle<'a, A: SagaStateExt> {
+    actor: &'a mut A,
+    saga_type: &'a str,
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+}
+
+impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
+    pub(crate) fn new(
+        actor: &'a mut A,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+    ) -> Self {
+        Self {
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+        }
+    }
+
+    /// Durably resolves the accepted step as completed and returns the event to publish.
+    #[must_use = "accepted step completion event must be published or handled"]
+    pub fn complete(
+        self,
+        completion: AcceptedStepCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        complete_accepted_step(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably resolves the accepted step as completed and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_and_publish(
+        self,
+        completion: AcceptedStepCompletion,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_step(actor, self.saga_type, self.saga_id, exec, completion)
+            },
+        )
+    }
+
+    /// Durably resolves the accepted step as failed and returns the event to publish.
+    #[must_use = "accepted step failure event must be published or handled"]
+    pub fn fail(
+        self,
+        failure: AcceptedStepFailure,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        fail_accepted_step(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            failure,
+        )
+    }
+
+    /// Durably resolves the accepted step as failed and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn fail_and_publish(
+        self,
+        failure: AcceptedStepFailure,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| fail_accepted_step(actor, self.saga_type, self.saga_id, exec, failure),
+        )
+    }
+
+    /// Records a heartbeat for the accepted step at `now_millis` and returns the renewal event.
+    #[must_use = "accepted step progress event must be published or handled"]
+    pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        record_accepted_step_progress(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            now_millis,
+        )
+    }
+
+    /// Records a heartbeat for the accepted step at `now_millis` and strictly publishes the renewal event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                record_accepted_step_progress(actor, self.saga_type, self.saga_id, exec, now_millis)
+            },
+        )
+    }
+}
+
+/// Scoped handle for resolving or heartbeating one accepted compensation.
+pub struct AcceptedCompensationHandle<'a, A: SagaStateExt> {
+    actor: &'a mut A,
+    saga_type: &'a str,
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+}
+
+impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
+    pub(crate) fn new(
+        actor: &'a mut A,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+    ) -> Self {
+        Self {
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(crate) fn complete_raw(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        complete_accepted_compensation_for_type(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably completes an accepted compensation for a single sync participant and returns the event to publish.
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_participant(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: SagaParticipant,
+    {
+        complete_accepted_participant_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably completes an accepted compensation for a single sync participant and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_participant_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: SagaParticipant,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |p, exec| {
+            complete_accepted_participant_compensation(
+                p,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    /// Durably completes an accepted compensation for a single async participant and returns the event to publish.
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_async_participant(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: AsyncSagaParticipant,
+    {
+        complete_accepted_async_participant_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably completes an accepted compensation for a single async participant and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_async_participant_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: AsyncSagaParticipant,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |p, exec| {
+            complete_accepted_async_participant_compensation(
+                p,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    /// Durably completes an accepted compensation for a sync workflow actor and returns the event to publish.
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_workflow(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: HasSagaWorkflowParticipants,
+    {
+        complete_accepted_workflow_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably completes an accepted compensation for a sync workflow actor and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_workflow_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: HasSagaWorkflowParticipants,
+    {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_workflow_compensation(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    completion,
+                )
+            },
+        )
+    }
+
+    /// Durably completes an accepted compensation for an async workflow actor and returns the event to publish.
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_async_workflow(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: HasAsyncSagaWorkflowParticipants,
+    {
+        complete_accepted_async_workflow_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    /// Durably completes an accepted compensation for an async workflow actor and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_async_workflow_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: HasAsyncSagaWorkflowParticipants,
+    {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                complete_accepted_async_workflow_compensation(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    completion,
+                )
+            },
+        )
+    }
+
+    /// Durably fails the accepted compensation and returns the event to publish.
+    #[must_use = "accepted compensation failure event must be published or handled"]
+    pub fn fail(
+        self,
+        failure: AcceptedCompensationFailure,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        fail_accepted_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            failure,
+        )
+    }
+
+    /// Durably fails the accepted compensation and strictly publishes the event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn fail_and_publish(
+        self,
+        failure: AcceptedCompensationFailure,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                fail_accepted_compensation(actor, self.saga_type, self.saga_id, exec, failure)
+            },
+        )
+    }
+
+    /// Records a heartbeat for the accepted compensation at `now_millis` and returns the renewal event.
+    #[must_use = "accepted compensation progress event must be published or handled"]
+    pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        record_accepted_compensation_progress(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            now_millis,
+        )
+    }
+
+    /// Records a heartbeat for the accepted compensation at `now_millis` and strictly publishes the renewal event.
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(
+            self.actor,
+            self.saga_id,
+            self.execution_id,
+            |actor, exec| {
+                record_accepted_compensation_progress(
+                    actor,
+                    self.saga_type,
+                    self.saga_id,
+                    exec,
+                    now_millis,
+                )
+            },
+        )
+    }
+}
+
+fn read_and_check_accepted_run<A: SagaStateExt>(
+    actor: &A,
+    context: &SagaContext,
+    execution_id: &StepExecutionId,
+    check: impl FnOnce(&crate::state_ext::JournalAnalysis<'_>) -> Result<(), AcceptedStepError>,
+) -> Result<Vec<JournalEntry>, AcceptedStepError> {
+    let entries = actor
+        .saga_store()
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .map_err(|source| {
+            accepted_durability_error(
+                context.saga_id,
+                execution_id.clone(),
+                format!("{source:?}").into(),
+            )
+        })?;
+    let analysis = analyze_entries(&entries, Some(context));
+    check(&analysis)?;
+    Ok(entries)
+}
+
+fn ensure_run_open_for_accepted(
+    context: &SagaContext,
+    execution_id: &StepExecutionId,
+    analysis: &crate::state_ext::JournalAnalysis<'_>,
+) -> Result<(), AcceptedStepError> {
+    if analysis.terminal_of(context).is_some()
+        || analysis.evidence.quarantined
+        || matches!(
+            analysis.inspect_admission(context),
+            ParticipantAdmission::QuarantinedReuse { .. }
+        )
+    {
+        return Err(AcceptedStepError::AlreadyTerminal {
+            saga_id: context.saga_id,
+            execution_id: execution_id.clone(),
+        });
+    }
+    if analysis.evidence.needs_reconciliation {
+        return Err(AcceptedStepError::AlreadyResolved {
+            saga_id: context.saga_id,
+            execution_id: execution_id.clone(),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_run_non_terminal<A: SagaStateExt>(
     actor: &A,
     context: &SagaContext,
     execution_id: &StepExecutionId,
 ) -> Result<(), AcceptedStepError> {
-    match actor.terminal_run_outcome_strict(context) {
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(AcceptedStepError::AlreadyTerminal {
-            saga_id: context.saga_id,
-            execution_id: execution_id.clone(),
-        }),
-        Err(source) => Err(accepted_durability_error(
-            context.saga_id,
-            execution_id.clone(),
-            format!("{source:?}").into(),
-        )),
-    }
+    read_and_check_accepted_run(actor, context, execution_id, |analysis| {
+        ensure_run_open_for_accepted(context, execution_id, analysis)
+    })
+    .map(|_| ())
 }
 
 fn is_late_completion_error(error: &AcceptedStepError) -> bool {
@@ -117,16 +527,56 @@ fn is_late_completion_error(error: &AcceptedStepError) -> bool {
     )
 }
 
+fn ensure_bus_attached_for_accepted<A: HasSagaParticipantSupport>(
+    actor: &A,
+    saga_id: SagaId,
+    execution_id: &StepExecutionId,
+) -> Result<(), AcceptedStepError> {
+    if actor.saga_support().bus().is_none() {
+        return Err(accepted_durability_error(
+            saga_id,
+            execution_id.clone(),
+            crate::SagaSupportPublishError::BusNotAttached
+                .to_string()
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn publish_accepted_event<A: HasSagaParticipantSupport>(
     actor: &A,
     saga_id: SagaId,
     execution_id: StepExecutionId,
     event: SagaChoreographyEvent,
 ) -> Result<PublishStats, AcceptedStepError> {
-    actor
-        .saga_support()
-        .publish(event)
-        .map_err(|err| accepted_durability_error(saga_id, execution_id, err.to_string().into()))
+    match actor.saga_support().publish(event.clone()) {
+        Ok(stats) => {
+            if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                actor
+                    .saga_support()
+                    .mark_quarantine_published_if_delivered(event.context(), stats.delivered);
+            }
+            Ok(stats)
+        }
+        Err(source) => Err(AcceptedStepError::PublishFailed {
+            saga_id,
+            execution_id,
+            event: Box::new(event),
+            source,
+        }),
+    }
+}
+
+fn run_and_publish<A: HasSagaParticipantSupport>(
+    actor: &mut A,
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+    op: impl FnOnce(&mut A, StepExecutionId) -> Result<SagaChoreographyEvent, AcceptedStepError>,
+) -> Result<PublishStats, AcceptedStepError> {
+    ensure_bus_attached_for_accepted(actor, saga_id, &execution_id)?;
+    let event = op(actor, execution_id.clone())?;
+    publish_accepted_event(actor, saga_id, execution_id, event)
 }
 
 fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
@@ -160,60 +610,23 @@ fn persist_quarantine_batch<A: SagaStateExt>(
     reason: &str,
     at_millis: u64,
 ) {
-    let existing_started = actor
-        .saga_support()
-        .run_state(&context.saga_type, context.saga_id)
-        .and_then(|run| run.run_started_at_millis);
-    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
-        && let Some(run) = actor
-            .saga_support_mut()
-            .run_state_mut(&context.saga_type, context.saga_id)
-        && let Some(entry) = run.state.take()
-    {
-        run.state = Some(SagaStateEntry::Quarantined(
-            entry.into_quarantined(reason.into(), at_millis),
-        ));
-    }
-    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
-        actor.record_saga_run_start_for_type(
-            &context.saga_type,
-            context.saga_id,
-            context.saga_started_at_millis,
-        );
-        actor.latch_terminal_for_type(&context.saga_type, context.saga_id, true);
-    }
-
-    let entries = match actor
-        .saga_store()
-        .read_for_saga_type(&context.saga_type, context.saga_id)
-    {
-        Ok(entries) => Some(entries),
-        Err(error) => {
-            tracing::error!(
-                target: "core::saga",
-                event = "accepted_quarantine_read_failed",
-                saga_id = context.saga_id.get(),
-                error = %error
-            );
-            None
-        }
-    };
-    let batch =
-        build_quarantine_batch_from_entries(entries.as_deref(), context, reason, at_millis, true);
-    if !batch.is_empty()
-        && let Err(error) = actor.record_batch_for_run_strict(context, batch)
-    {
-        tracing::error!(
-            target: "core::saga",
-            event = "accepted_quarantine_persistence_failed",
-            saga_id = context.saga_id.get(),
-            error = %error
-        );
-    }
+    let _ = actor.saga_support_mut().quarantine_support_run(
+        context,
+        reason,
+        at_millis,
+        QuarantinePersistOptions {
+            loaded_entries: None,
+            loaded_analysis: None,
+            include_terminal_tombstone: true,
+            resolved_execution_id: None,
+            strict_persistence: false,
+            log_event_prefix: "accepted_quarantine",
+        },
+    );
 }
 
-#[must_use = "accepted step event must be published or handled"]
-pub fn accept_workflow_step<A>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_workflow_step_at<A>(
     actor: &mut A,
     context: SagaContext,
     participant_id: Box<str>,
@@ -221,7 +634,8 @@ pub fn accept_workflow_step<A>(
     policy: AcceptedStepPolicy,
     saga_input: Vec<u8>,
     compensation_data: Vec<u8>,
-) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    now_millis: u64,
+) -> Result<AcceptedWorkflowStep, AcceptedStepError>
 where
     A: SagaStateExt,
 {
@@ -230,7 +644,7 @@ where
     let saga_type = context.saga_type.clone();
     validate_accepted_policy(&policy, &execution_id)?;
 
-    admit_low_level_accept(actor, &context, &execution_id)?;
+    let has_run_record = admit_low_level_accept(actor, &context, &execution_id)?;
     if actor
         .saga_support()
         .is_terminal_latched_for_type(&saga_type, saga_id)
@@ -259,31 +673,20 @@ where
         });
     }
     let accepted_step = build_accepted_step(
-        actor,
         context,
         participant_id,
         execution_id.clone(),
         policy,
         saga_input,
         compensation_data,
+        now_millis,
     );
     let state = executing_state_from_context(
         &accepted_step.context,
         "step_accepted",
         accepted_step.accepted_at_millis,
     );
-    actor
-        .record_event_for_run_strict(
-            &accepted_step.context,
-            ParticipantEvent::StepExecutionStarted {
-                attempt: 1,
-                started_at_millis: accepted_step.accepted_at_millis,
-            },
-        )
-        .map_err(|source| {
-            accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
-        })?;
-    if let Err(source) = record_accepted_step_metadata(actor, &accepted_step) {
+    if let Err(source) = record_accepted_step_batch(actor, &accepted_step, true, !has_run_record) {
         quarantine_accepted_metadata_failure(actor, &accepted_step, &source);
         return Err(accepted_durability_error(
             saga_id,
@@ -292,50 +695,51 @@ where
         ));
     }
 
-    let event = step_accepted_event(&accepted_step, accepted_step.context.clone(), true);
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(&saga_type, saga_id);
-    run.state = Some(SagaStateEntry::Executing(state));
-    run.accepted_step = Some(accepted_step);
+    let support = actor.saga_support_mut();
+    support.ensure_run_state(&saga_type, saga_id).state = Some(SagaStateEntry::Executing(state));
+    support.set_accepted_step(&saga_type, saga_id, accepted_step.clone());
 
-    Ok(event)
+    Ok(accepted_step)
 }
 
-/// Durable admission for the public low-level accept. Consults the journal for run
-/// identity and any existing forward execution evidence for this run.
+/// Single-read durable admission for the public low-level accept. Consults the journal
+/// for run identity and any existing forward execution evidence for this run.
 fn admit_low_level_accept<A>(
     actor: &mut A,
     context: &SagaContext,
     execution_id: &StepExecutionId,
-) -> Result<(), AcceptedStepError>
+) -> Result<bool, AcceptedStepError>
 where
     A: SagaStateExt,
 {
     let saga_id = context.saga_id;
     let durability =
         |error: String| accepted_durability_error(saga_id, execution_id.clone(), error.into());
-    match actor.admit_participant_event_strict(context) {
-        Ok(ParticipantAdmission::Admitted) => {}
-        Ok(ParticipantAdmission::TerminalReplay { .. } | ParticipantAdmission::StaleRun { .. }) => {
+    crate::state_ext::check_high_water_healthy(actor)
+        .map_err(|source| durability(format!("{source:?}")))?;
+    let entries = actor
+        .saga_store()
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .map_err(|source| durability(format!("{source:?}")))?;
+    let analysis = analyze_entries(&entries, Some(context));
+    match analysis.inspect_admission(context) {
+        ParticipantAdmission::Admitted => {}
+        ParticipantAdmission::TerminalReplay { .. } | ParticipantAdmission::StaleRun { .. } => {
             return Err(AcceptedStepError::AlreadyTerminal {
                 saga_id,
                 execution_id: execution_id.clone(),
             });
         }
-        Ok(rejected) => return Err(durability(format!("admission rejected: {rejected:?}"))),
-        Err(source) => return Err(durability(format!("{source:?}"))),
+        rejected => return Err(durability(format!("admission rejected: {rejected:?}"))),
     }
-    match actor.forward_execution_recorded_strict(context) {
-        Ok(false) => {
-            crate::helpers::reset_in_memory_run_if_changed(actor, context);
-            Ok(())
-        }
-        Ok(true) => Err(durability(
+    if analysis.target_forward_execution_recorded {
+        return Err(durability(
             "forward execution already has durable intent/evidence; reconciliation required".into(),
-        )),
-        Err(source) => Err(durability(format!("{source:?}"))),
+        ));
     }
+    let has_run_record = analysis.target_has_run_record;
+    crate::helpers::reset_in_memory_run_if_changed(actor, context);
+    Ok(has_run_record)
 }
 
 pub(crate) fn accept_started_workflow_step<A>(
@@ -375,16 +779,17 @@ where
     // fence (never the bounded cache alone) may refuse the acceptance.
     ensure_run_non_terminal(actor, &context, &execution_id)?;
 
+    let now_millis = actor.now_millis();
     let accepted_step = build_accepted_step(
-        actor,
         context,
         participant_id,
         execution_id.clone(),
         policy,
         saga_input,
         compensation_data,
+        now_millis,
     );
-    if let Err(source) = record_accepted_step_metadata(actor, &accepted_step) {
+    if let Err(source) = record_accepted_step_batch(actor, &accepted_step, false, false) {
         quarantine_accepted_metadata_failure(actor, &accepted_step, &source);
         return Err(accepted_durability_error(
             saga_id,
@@ -395,14 +800,12 @@ where
     let event = step_accepted_event(&accepted_step, accepted_step.context.clone(), true);
     actor
         .saga_support_mut()
-        .ensure_run_state(&saga_type, saga_id)
-        .accepted_step = Some(accepted_step);
+        .set_accepted_step(&saga_type, saga_id, accepted_step);
 
     Ok(event)
 }
 
-#[must_use = "accepted step completion event must be published or handled"]
-pub fn complete_accepted_step<A>(
+fn complete_accepted_step<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -413,7 +816,7 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = match accepted_step_for_resolution(actor, saga_type, saga_id, &execution_id) {
+    let accepted = match accepted_step_from_volatile(actor, saga_type, saga_id, &execution_id) {
         Ok(accepted) => accepted,
         Err(error) if is_late_completion_error(&error) => {
             return retain_late_accepted_completion(
@@ -428,8 +831,8 @@ where
         Err(error) => return Err(error),
     };
 
-    // Guard against completing an accepted step that was already rejected or
-    // moved into reconciliation/quarantine durably.
+    // Single read guarding against terminal, older-run quarantine (PB-04.2),
+    // prior rejection (retaining late bytes), or reconciliation/quarantine.
     let entries = actor
         .saga_store()
         .read_for_saga_type(saga_type, saga_id)
@@ -454,14 +857,29 @@ where
             err,
         );
     }
-    let evidence = &analysis.evidence;
-    if evidence.forward_definitively_rejected {
-        return Err(AcceptedStepError::AlreadyResolved {
+    if matches!(
+        analysis.inspect_admission(&accepted.context),
+        ParticipantAdmission::QuarantinedReuse { .. }
+    ) {
+        let err = AcceptedStepError::AlreadyTerminal {
+            saga_id,
+            execution_id: execution_id.clone(),
+        };
+        return retain_late_accepted_completion(
+            actor,
+            saga_type,
             saga_id,
             execution_id,
-        });
+            &completion,
+            err,
+        );
     }
-    if !evidence.accepted_forward_pending || evidence.quarantined || evidence.needs_reconciliation {
+    let evidence = &analysis.evidence;
+    if evidence.forward_definitively_rejected
+        || !evidence.accepted_forward_pending
+        || evidence.quarantined
+        || evidence.needs_reconciliation
+    {
         let err = AcceptedStepError::AlreadyResolved {
             saga_id,
             execution_id: execution_id.clone(),
@@ -495,10 +913,9 @@ where
             format!("{source:?}").into(),
         ));
     }
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(saga_type, saga_id);
-    run.accepted_step = None;
+    let support = actor.saga_support_mut();
+    let _ = support.clear_accepted_step(saga_type, saga_id);
+    let run = support.ensure_run_state(saga_type, saga_id);
     if let Some(SagaStateEntry::Executing(state)) = run.state.take() {
         run.state = Some(SagaStateEntry::Completed(state.complete(
             completion.output,
@@ -509,22 +926,6 @@ where
     run.resolved_steps.insert(execution_id);
 
     Ok(outcome.completion_event())
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_step_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedStepCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    let event =
-        complete_accepted_step(actor, saga_type, saga_id, execution_id.clone(), completion)?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
 }
 
 /// Failed result persistence retains every available byte and a durable quarantine.
@@ -652,18 +1053,17 @@ fn record_accepted_step_failure<A: SagaStateExt>(
         .map_err(|source| {
             accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
         })?;
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(saga_type, saga_id);
+    let support = actor.saga_support_mut();
     if !requires_compensation {
-        run.accepted_step = None;
-        if let Some(SagaStateEntry::Executing(state)) = run.state.take() {
-            run.state = Some(SagaStateEntry::Failed(state.fail(
-                reason.clone(),
-                false,
-                failed_at_millis,
-            )));
-        }
+        let _ = support.clear_accepted_step(saga_type, saga_id);
+    }
+    let run = support.ensure_run_state(saga_type, saga_id);
+    if !requires_compensation && let Some(SagaStateEntry::Executing(state)) = run.state.take() {
+        run.state = Some(SagaStateEntry::Failed(state.fail(
+            reason.clone(),
+            false,
+            failed_at_millis,
+        )));
     }
     run.resolved_steps.insert(execution_id);
 
@@ -678,8 +1078,7 @@ fn record_accepted_step_failure<A: SagaStateExt>(
     })
 }
 
-#[must_use = "accepted step failure event must be published or handled"]
-pub fn fail_accepted_step<A>(
+fn fail_accepted_step<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -690,7 +1089,20 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = accepted_step_for_resolution(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_step_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
+        ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)?;
+        if !analysis.evidence.accepted_forward_pending
+            || analysis.evidence.forward_result_recorded
+            || analysis.evidence.forward_outcome.is_some()
+        {
+            return Err(AcceptedStepError::AlreadyResolved {
+                saga_id,
+                execution_id: execution_id.clone(),
+            });
+        }
+        Ok(())
+    })?;
     record_accepted_step_failure(
         actor,
         saga_type,
@@ -701,21 +1113,6 @@ where
         failure.requires_compensation,
         failure.failed_at_millis,
     )
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn fail_accepted_step_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    failure: AcceptedStepFailure,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    let event = fail_accepted_step(actor, saga_type, saga_id, execution_id.clone(), failure)?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
 }
 
 pub(crate) fn accept_started_workflow_compensation<A>(
@@ -742,6 +1139,7 @@ where
             execution_id,
         });
     }
+    ensure_run_non_terminal(actor, &context, &execution_id)?;
     let accepted_at_millis = actor.now_millis();
     let mut accepted_context = context;
     accepted_context.event_timestamp_millis = accepted_at_millis;
@@ -780,10 +1178,30 @@ where
     let event = compensation_accepted_event(&accepted, accepted_context);
     actor
         .saga_support_mut()
-        .ensure_run_state(&saga_type, saga_id)
-        .accepted_compensation = Some(accepted);
+        .set_accepted_compensation(&saga_type, saga_id, accepted);
 
     Ok(event)
+}
+
+fn find_workflow_for_accepted<W: ?Sized>(
+    workflows: &'static [&'static W],
+    saga_id: SagaId,
+    accepted: &AcceptedWorkflowCompensation,
+    step_name: impl Fn(&W) -> &str,
+    saga_types: impl Fn(&W) -> &[&'static str],
+) -> Result<&'static W, AcceptedStepError> {
+    workflows
+        .iter()
+        .copied()
+        .find(|workflow| {
+            step_name(workflow) == accepted.context.step_name.as_ref()
+                && saga_types(workflow).contains(&accepted.context.saga_type.as_ref())
+        })
+        .ok_or_else(|| AcceptedStepError::WorkflowNotFound {
+            saga_id,
+            saga_type: accepted.context.saga_type.clone(),
+            step_name: accepted.context.step_name.clone(),
+        })
 }
 
 fn complete_accepted_compensation_with_hook<A, FHook>(
@@ -818,8 +1236,7 @@ where
     Ok(event)
 }
 
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_workflow_compensation<A>(
+fn complete_accepted_workflow_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -830,20 +1247,14 @@ where
     A: SagaStateExt + HasSagaWorkflowParticipants,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = accepted_compensation_for_resolution(actor, saga_type, saga_id, &execution_id)?;
-    let workflow = A::saga_workflows().iter().copied().find(|workflow| {
-        workflow.step_name() == accepted.context.step_name.as_ref()
-            && workflow
-                .saga_types()
-                .contains(&accepted.context.saga_type.as_ref())
-    });
-    let Some(workflow) = workflow else {
-        return Err(AcceptedStepError::WorkflowNotFound {
-            saga_id,
-            saga_type: accepted.context.saga_type,
-            step_name: accepted.context.step_name,
-        });
-    };
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let workflow = find_workflow_for_accepted(
+        A::saga_workflows(),
+        saga_id,
+        &accepted,
+        |w| w.step_name(),
+        |w| w.saga_types(),
+    )?;
     complete_accepted_compensation_with_hook(
         actor,
         saga_type,
@@ -854,29 +1265,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_workflow_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt + HasSagaWorkflowParticipants,
-{
-    let event = complete_accepted_workflow_compensation(
-        actor,
-        saga_type,
-        saga_id,
-        execution_id.clone(),
-        completion,
-    )?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_async_workflow_compensation<A>(
+fn complete_accepted_async_workflow_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -887,20 +1276,14 @@ where
     A: SagaStateExt + HasAsyncSagaWorkflowParticipants,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = accepted_compensation_for_resolution(actor, saga_type, saga_id, &execution_id)?;
-    let workflow = A::async_saga_workflows().iter().copied().find(|workflow| {
-        workflow.step_name() == accepted.context.step_name.as_ref()
-            && workflow
-                .saga_types()
-                .contains(&accepted.context.saga_type.as_ref())
-    });
-    let Some(workflow) = workflow else {
-        return Err(AcceptedStepError::WorkflowNotFound {
-            saga_id,
-            saga_type: accepted.context.saga_type,
-            step_name: accepted.context.step_name,
-        });
-    };
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let workflow = find_workflow_for_accepted(
+        A::async_saga_workflows(),
+        saga_id,
+        &accepted,
+        |w| w.step_name(),
+        |w| w.saga_types(),
+    )?;
     complete_accepted_compensation_with_hook(
         actor,
         saga_type,
@@ -911,29 +1294,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_async_workflow_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt + HasAsyncSagaWorkflowParticipants,
-{
-    let event = complete_accepted_async_workflow_compensation(
-        actor,
-        saga_type,
-        saga_id,
-        execution_id.clone(),
-        completion,
-    )?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_participant_compensation<P>(
+fn complete_accepted_participant_compensation<P>(
     participant: &mut P,
     saga_type: &str,
     saga_id: SagaId,
@@ -943,7 +1304,7 @@ pub fn complete_accepted_participant_compensation<P>(
 where
     P: SagaStateExt + SagaParticipant,
 {
-    actor_reconcile(participant);
+    participant.saga_support_mut().reconcile_cancelled_async();
     complete_accepted_compensation_with_hook(
         participant,
         saga_type,
@@ -954,29 +1315,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_participant_compensation_and_publish<P>(
-    participant: &mut P,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    P: SagaStateExt + SagaParticipant,
-{
-    let event = complete_accepted_participant_compensation(
-        participant,
-        saga_type,
-        saga_id,
-        execution_id.clone(),
-        completion,
-    )?;
-    publish_accepted_event(participant, saga_id, execution_id, event)
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_async_participant_compensation<P>(
+fn complete_accepted_async_participant_compensation<P>(
     participant: &mut P,
     saga_type: &str,
     saga_id: SagaId,
@@ -986,7 +1325,7 @@ pub fn complete_accepted_async_participant_compensation<P>(
 where
     P: SagaStateExt + AsyncSagaParticipant,
 {
-    actor_reconcile(participant);
+    participant.saga_support_mut().reconcile_cancelled_async();
     complete_accepted_compensation_with_hook(
         participant,
         saga_type,
@@ -997,29 +1336,19 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_async_participant_compensation_and_publish<P>(
-    participant: &mut P,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    P: SagaStateExt + AsyncSagaParticipant,
-{
-    let event = complete_accepted_async_participant_compensation(
-        participant,
-        saga_type,
-        saga_id,
-        execution_id.clone(),
-        completion,
-    )?;
-    publish_accepted_event(participant, saga_id, execution_id, event)
-}
-
-fn actor_reconcile<A: HasSagaParticipantSupport>(actor: &mut A) {
-    actor.saga_support_mut().reconcile_cancelled_async();
+fn ensure_compensation_pending(
+    context: &SagaContext,
+    execution_id: &StepExecutionId,
+    analysis: &crate::state_ext::JournalAnalysis<'_>,
+) -> Result<(), AcceptedStepError> {
+    ensure_run_open_for_accepted(context, execution_id, analysis)?;
+    if analysis.evidence.undo_completed || !analysis.evidence.undo_intent_open {
+        return Err(AcceptedStepError::AlreadyResolved {
+            saga_id: context.saga_id,
+            execution_id: execution_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn complete_accepted_compensation_for_type<A>(
@@ -1033,7 +1362,10 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = accepted_compensation_for_resolution(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
+        ensure_compensation_pending(&accepted.context, &execution_id, analysis)
+    })?;
     actor
         .record_event_for_run_strict(
             &accepted.context,
@@ -1044,10 +1376,9 @@ where
         .map_err(|source| {
             accepted_durability_error(saga_id, execution_id.clone(), format!("{source:?}").into())
         })?;
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(saga_type, saga_id);
-    run.accepted_compensation = None;
+    let support = actor.saga_support_mut();
+    let _ = support.clear_accepted_compensation(saga_type, saga_id);
+    let run = support.ensure_run_state(saga_type, saga_id);
     if let Some(SagaStateEntry::Compensating(state)) = run.state.take() {
         run.state = Some(SagaStateEntry::Compensated(
             state.complete_compensation(completion.completed_at_millis),
@@ -1059,8 +1390,7 @@ where
     Ok(SagaChoreographyEvent::CompensationCompleted { context })
 }
 
-#[must_use = "accepted compensation failure event must be published or handled"]
-pub fn fail_accepted_compensation<A>(
+fn fail_accepted_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1071,11 +1401,27 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let accepted = accepted_compensation_for_resolution(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_compensation_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let entries =
+        read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
+            ensure_compensation_pending(&accepted.context, &execution_id, analysis)
+        })?;
     if failure.is_ambiguous {
-        let entries = actor
-            .saga_store()
-            .read_for_saga_type(saga_type, saga_id)
+        actor
+            .saga_support_mut()
+            .quarantine_support_run(
+                &accepted.context,
+                &failure.reason,
+                failure.failed_at_millis,
+                QuarantinePersistOptions {
+                    loaded_entries: Some(&entries),
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: Some(&execution_id),
+                    strict_persistence: true,
+                    log_event_prefix: "accepted_compensation_quarantine",
+                },
+            )
             .map_err(|source| {
                 accepted_durability_error(
                     saga_id,
@@ -1083,24 +1429,6 @@ where
                     format!("{source:?}").into(),
                 )
             })?;
-        let batch = build_quarantine_batch_from_entries(
-            Some(&entries),
-            &accepted.context,
-            &failure.reason,
-            failure.failed_at_millis,
-            true,
-        );
-        if !batch.is_empty() {
-            actor
-                .record_batch_for_run_strict(&accepted.context, batch)
-                .map_err(|source| {
-                    accepted_durability_error(
-                        saga_id,
-                        execution_id.clone(),
-                        format!("{source:?}").into(),
-                    )
-                })?;
-        }
     } else {
         actor
             .record_event_for_run_strict(
@@ -1118,39 +1446,9 @@ where
                     format!("{source:?}").into(),
                 )
             })?;
-    }
-    if failure.is_ambiguous {
-        let existing_started = actor
-            .saga_support()
-            .run_state(saga_type, saga_id)
-            .and_then(|run| run.run_started_at_millis);
-        if existing_started.is_none_or(|started| started == accepted.context.saga_started_at_millis)
-        {
-            let run = actor
-                .saga_support_mut()
-                .ensure_run_state(saga_type, saga_id);
-            run.accepted_compensation = None;
-            if let Some(entry) = run.state.take() {
-                run.state = Some(SagaStateEntry::Quarantined(
-                    entry.into_quarantined(failure.reason.clone(), failure.failed_at_millis),
-                ));
-            }
-            run.resolved_steps.insert(execution_id);
-        }
-        if existing_started.is_none_or(|started| started <= accepted.context.saga_started_at_millis)
-        {
-            actor.record_saga_run_start_for_type(
-                saga_type,
-                saga_id,
-                accepted.context.saga_started_at_millis,
-            );
-            actor.latch_terminal_for_type(saga_type, saga_id, true);
-        }
-    } else {
-        let run = actor
-            .saga_support_mut()
-            .ensure_run_state(saga_type, saga_id);
-        run.accepted_compensation = None;
+        let support = actor.saga_support_mut();
+        let _ = support.clear_accepted_compensation(saga_type, saga_id);
+        let run = support.ensure_run_state(saga_type, saga_id);
         if let Some(SagaStateEntry::Compensating(state)) = run.state.take() {
             run.state = Some(SagaStateEntry::Failed(state.fail(
                 failure.reason.clone(),
@@ -1170,23 +1468,7 @@ where
     })
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn fail_accepted_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    failure: AcceptedCompensationFailure,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    let event =
-        fail_accepted_compensation(actor, saga_type, saga_id, execution_id.clone(), failure)?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
-}
-
-fn accepted_compensation_for_resolution<A>(
+fn accepted_compensation_from_volatile<A>(
     actor: &A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1212,13 +1494,11 @@ where
             actual: execution_id.clone(),
         });
     }
-    ensure_run_non_terminal(actor, &accepted.context, execution_id)?;
     Ok(accepted)
 }
 
 /// Persist the renewed idle deadline before returning a choreography heartbeat.
-#[must_use = "accepted step progress event must be published or handled"]
-pub fn record_accepted_step_progress<A: SagaStateExt>(
+fn record_accepted_step_progress<A: SagaStateExt>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1229,22 +1509,8 @@ pub fn record_accepted_step_progress<A: SagaStateExt>(
     record_accepted_progress_inner(actor, saga_type, saga_id, execution_id, now_millis, false)
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn record_accepted_step_progress_and_publish<A: SagaStateExt>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    now_millis: u64,
-) -> Result<PublishStats, AcceptedStepError> {
-    let event =
-        record_accepted_step_progress(actor, saga_type, saga_id, execution_id.clone(), now_millis)?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
-}
-
 /// Persist the renewed idle deadline before returning a choreography heartbeat.
-#[must_use = "accepted compensation progress event must be published or handled"]
-pub fn record_accepted_compensation_progress<A: SagaStateExt>(
+fn record_accepted_compensation_progress<A: SagaStateExt>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1255,24 +1521,6 @@ pub fn record_accepted_compensation_progress<A: SagaStateExt>(
     record_accepted_progress_inner(actor, saga_type, saga_id, execution_id, now_millis, true)
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn record_accepted_compensation_progress_and_publish<A: SagaStateExt>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    now_millis: u64,
-) -> Result<PublishStats, AcceptedStepError> {
-    let event = record_accepted_compensation_progress(
-        actor,
-        saga_type,
-        saga_id,
-        execution_id.clone(),
-        now_millis,
-    )?;
-    publish_accepted_event(actor, saga_id, execution_id, event)
-}
-
 struct AcceptedProgressSnapshot {
     context: SagaContext,
     participant_id: Box<str>,
@@ -1281,6 +1529,28 @@ struct AcceptedProgressSnapshot {
     compensation_available: bool,
     old_deadline: u64,
     hard_deadline: u64,
+}
+
+impl AcceptedProgressSnapshot {
+    fn from_fields(
+        context: &SagaContext,
+        participant_id: &str,
+        execution_id: &StepExecutionId,
+        policy: &AcceptedStepPolicy,
+        compensation_data: &[u8],
+        old_deadline: u64,
+        hard_deadline: u64,
+    ) -> Self {
+        Self {
+            context: context.clone(),
+            participant_id: participant_id.into(),
+            execution_id: execution_id.clone(),
+            policy: policy.clone(),
+            compensation_available: !compensation_data.is_empty(),
+            old_deadline,
+            hard_deadline,
+        }
+    }
 }
 
 fn snapshot_accepted_progress<A: HasSagaParticipantSupport>(
@@ -1295,33 +1565,33 @@ fn snapshot_accepted_progress<A: HasSagaParticipantSupport>(
         execution_id: execution_id.clone(),
     };
     if is_compensation {
-        let accepted = actor
+        let a = actor
             .saga_support()
             .accepted_compensation_for_type(saga_type, saga_id)
             .ok_or_else(not_found)?;
-        Ok(AcceptedProgressSnapshot {
-            context: accepted.context.clone(),
-            participant_id: accepted.participant_id.clone(),
-            execution_id: accepted.execution_id.clone(),
-            policy: accepted.policy.clone(),
-            compensation_available: !accepted.compensation_data.is_empty(),
-            old_deadline: accepted.deadline_at_millis,
-            hard_deadline: accepted.hard_deadline_at_millis,
-        })
+        Ok(AcceptedProgressSnapshot::from_fields(
+            &a.context,
+            &a.participant_id,
+            &a.execution_id,
+            &a.policy,
+            &a.compensation_data,
+            a.deadline_at_millis,
+            a.hard_deadline_at_millis,
+        ))
     } else {
-        let accepted = actor
+        let a = actor
             .saga_support()
             .accepted_step_for_type(saga_type, saga_id)
             .ok_or_else(not_found)?;
-        Ok(AcceptedProgressSnapshot {
-            context: accepted.context.clone(),
-            participant_id: accepted.participant_id.clone(),
-            execution_id: accepted.execution_id.clone(),
-            policy: accepted.policy.clone(),
-            compensation_available: !accepted.compensation_data.is_empty(),
-            old_deadline: accepted.deadline_at_millis,
-            hard_deadline: accepted.hard_deadline_at_millis,
-        })
+        Ok(AcceptedProgressSnapshot::from_fields(
+            &a.context,
+            &a.participant_id,
+            &a.execution_id,
+            &a.policy,
+            &a.compensation_data,
+            a.deadline_at_millis,
+            a.hard_deadline_at_millis,
+        ))
     }
 }
 
@@ -1405,16 +1675,23 @@ fn persist_deadline_renewal<A: SagaStateExt>(
     let durability = |source: SagaStateStoreError| {
         accepted_durability_error(saga_id, execution_id.clone(), source.to_string().into())
     };
-    if actor
-        .terminal_run_outcome_strict(context)
-        .map_err(durability)?
-        .is_some()
-    {
-        return Err(AcceptedStepError::AlreadyTerminal {
-            saga_id,
-            execution_id: execution_id.clone(),
-        });
-    }
+    read_and_check_accepted_run(actor, context, execution_id, |analysis| {
+        ensure_run_open_for_accepted(context, execution_id, analysis)?;
+        if is_compensation {
+            if analysis.evidence.undo_completed || !analysis.evidence.undo_intent_open {
+                return Err(AcceptedStepError::AlreadyResolved {
+                    saga_id,
+                    execution_id: execution_id.clone(),
+                });
+            }
+        } else if !analysis.evidence.accepted_forward_pending {
+            return Err(AcceptedStepError::AlreadyResolved {
+                saga_id,
+                execution_id: execution_id.clone(),
+            });
+        }
+        Ok(())
+    })?;
     if !is_compensation
         && actor.saga_support().has_resolved_workflow_step_for_type(
             &context.saga_type,
@@ -1441,42 +1718,62 @@ fn persist_deadline_renewal<A: SagaStateExt>(
         .map_err(durability)
 }
 
-fn record_accepted_step_metadata<A>(
+fn record_accepted_step_batch<A>(
     actor: &A,
     accepted: &AcceptedWorkflowStep,
+    include_started: bool,
+    include_run_header: bool,
 ) -> Result<(), SagaStateStoreError>
 where
     A: SagaStateExt,
 {
-    actor.record_event_for_run_strict(
-        &accepted.context,
-        ParticipantEvent::AcceptedStepRecorded {
-            context: accepted.context.clone(),
-            participant_id: accepted.participant_id.clone(),
-            execution_id: accepted.execution_id.clone(),
-            idle_timeout_millis: duration_to_millis_saturating(accepted.policy.idle_timeout),
-            hard_timeout_millis: duration_to_millis_saturating(accepted.policy.hard_timeout),
-            timeout_outcome: accepted.policy.timeout_outcome.clone(),
-            saga_input: accepted.saga_input.clone(),
-            compensation_data: accepted.compensation_data.clone(),
-            accepted_at_millis: accepted.accepted_at_millis,
-            deadline_at_millis: accepted.deadline_at_millis,
-            hard_deadline_at_millis: accepted.hard_deadline_at_millis,
-        },
-    )
+    let recorded = ParticipantEvent::AcceptedStepRecorded {
+        context: accepted.context.clone(),
+        participant_id: accepted.participant_id.clone(),
+        execution_id: accepted.execution_id.clone(),
+        idle_timeout_millis: duration_to_millis_saturating(accepted.policy.idle_timeout),
+        hard_timeout_millis: duration_to_millis_saturating(accepted.policy.hard_timeout),
+        timeout_outcome: accepted.policy.timeout_outcome.clone(),
+        saga_input: accepted.saga_input.clone(),
+        compensation_data: accepted.compensation_data.clone(),
+        accepted_at_millis: accepted.accepted_at_millis,
+        deadline_at_millis: accepted.deadline_at_millis,
+        hard_deadline_at_millis: accepted.hard_deadline_at_millis,
+    };
+    if include_started {
+        let mut batch = Vec::with_capacity(if include_run_header { 3 } else { 2 });
+        if include_run_header {
+            batch.push(ParticipantEvent::ParticipantRunRecorded {
+                saga_type: accepted.context.saga_type.clone(),
+                saga_started_at_millis: accepted.context.saga_started_at_millis,
+                recorded_at_millis: accepted.accepted_at_millis,
+            });
+        }
+        batch.push(ParticipantEvent::StepExecutionStarted {
+            attempt: 1,
+            started_at_millis: accepted.accepted_at_millis,
+        });
+        batch.push(recorded);
+        actor.record_batch_for_run_strict(&accepted.context, batch)
+    } else {
+        actor.record_event_for_run_strict(&accepted.context, recorded)
+    }
 }
 
-#[must_use]
-pub fn poll_accepted_step_timeouts<A>(actor: &mut A, now_millis: u64) -> Vec<SagaChoreographyEvent>
+pub(crate) fn poll_accepted_step_timeouts<A>(
+    actor: &mut A,
+    now_millis: u64,
+) -> Vec<SagaChoreographyEvent>
 where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = actor
-        .saga_support()
-        .runs
+    let support = actor.saga_support();
+    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = support
+        .active_accepted
         .iter()
-        .filter_map(|(key, run)| {
+        .filter_map(|key| {
+            let run = support.run_state(key.saga_type(), key.saga_id())?;
             let accepted = run.accepted_step.as_ref()?;
             if run.resolved_steps.contains(&accepted.execution_id) {
                 return None;
@@ -1526,8 +1823,7 @@ where
     out
 }
 
-#[must_use]
-pub fn poll_accepted_compensation_timeouts<A>(
+pub(crate) fn poll_accepted_compensation_timeouts<A>(
     actor: &mut A,
     now_millis: u64,
 ) -> Vec<SagaChoreographyEvent>
@@ -1535,11 +1831,12 @@ where
     A: SagaStateExt,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
-    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = actor
-        .saga_support()
-        .runs
+    let support = actor.saga_support();
+    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = support
+        .active_accepted
         .iter()
-        .filter_map(|(key, run)| {
+        .filter_map(|key| {
+            let run = support.run_state(key.saga_type(), key.saga_id())?;
             let accepted = run.accepted_compensation.as_ref()?;
             if now_millis > accepted.hard_deadline_at_millis {
                 Some((
@@ -1616,7 +1913,11 @@ pub(super) fn resolve_accepted_timeout_for_type<A>(
 where
     A: SagaStateExt,
 {
-    let accepted = accepted_step_for_resolution(actor, saga_type, saga_id, &execution_id)?;
+    let accepted = accepted_step_from_volatile(actor, saga_type, saga_id, &execution_id)?;
+    let entries =
+        read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
+            ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)
+        })?;
     let timeout_kind = if hard_timeout { "hard" } else { "idle" };
     let reason: Box<str> = format!(
         "accepted step {timeout_kind} timeout saga_id={} step={} execution_id={}",
@@ -1640,9 +1941,23 @@ where
             timed_out_at_millis,
         ),
         AcceptedStepTimeoutOutcome::QuarantineSaga => {
-            let entries = actor
-                .saga_store()
-                .read_for_saga_type(saga_type, saga_id)
+            // Intentionally omit `ParticipantTerminalRecorded` so unpublished timeout
+            // quarantine replays on startup.
+            actor
+                .saga_support_mut()
+                .quarantine_support_run(
+                    &accepted.context,
+                    &reason,
+                    timed_out_at_millis,
+                    QuarantinePersistOptions {
+                        loaded_entries: Some(&entries),
+                        loaded_analysis: None,
+                        include_terminal_tombstone: false,
+                        resolved_execution_id: Some(&execution_id),
+                        strict_persistence: true,
+                        log_event_prefix: "accepted_step_timeout_quarantine",
+                    },
+                )
                 .map_err(|source| {
                     accepted_durability_error(
                         saga_id,
@@ -1650,54 +1965,6 @@ where
                         format!("{source:?}").into(),
                     )
                 })?;
-            // Intentionally omit `ParticipantTerminalRecorded` so unpublished timeout
-            // quarantine replays on startup.
-            let batch = build_quarantine_batch_from_entries(
-                Some(&entries),
-                &accepted.context,
-                &reason,
-                timed_out_at_millis,
-                false,
-            );
-            if !batch.is_empty() {
-                actor
-                    .record_batch_for_run_strict(&accepted.context, batch)
-                    .map_err(|source| {
-                        accepted_durability_error(
-                            saga_id,
-                            execution_id.clone(),
-                            format!("{source:?}").into(),
-                        )
-                    })?;
-            }
-            let existing_started = actor
-                .saga_support()
-                .run_state(saga_type, saga_id)
-                .and_then(|run| run.run_started_at_millis);
-            if existing_started
-                .is_none_or(|started| started == accepted.context.saga_started_at_millis)
-            {
-                let run = actor
-                    .saga_support_mut()
-                    .ensure_run_state(saga_type, saga_id);
-                run.accepted_step = None;
-                run.resolved_steps.insert(execution_id);
-                if let Some(entry) = run.state.take() {
-                    run.state = Some(SagaStateEntry::Quarantined(
-                        entry.into_quarantined(reason.clone(), timed_out_at_millis),
-                    ));
-                }
-            }
-            if existing_started
-                .is_none_or(|started| started <= accepted.context.saga_started_at_millis)
-            {
-                actor.record_saga_run_start_for_type(
-                    saga_type,
-                    saga_id,
-                    accepted.context.saga_started_at_millis,
-                );
-                actor.latch_terminal_for_type(saga_type, saga_id, true);
-            }
             let step = accepted.context.step_name.clone();
             let mut context = accepted.context;
             context.event_timestamp_millis = timed_out_at_millis;
@@ -1711,7 +1978,7 @@ where
     }
 }
 
-fn accepted_step_for_resolution<A>(
+fn accepted_step_from_volatile<A>(
     actor: &A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1754,7 +2021,6 @@ where
             actual: execution_id.clone(),
         });
     }
-    ensure_run_non_terminal(actor, &accepted.context, execution_id)?;
     Ok(accepted.clone())
 }
 
@@ -1808,34 +2074,38 @@ where
     match actor.saga_store().read_for_saga_type(saga_type, saga_id) {
         Ok(entries) => {
             let run = current_run(&entries);
-            if run.terminal.is_none() {
-                let owns_run = run.identity
-                    == Some((
-                        accepted_context.saga_type.as_ref(),
-                        accepted_context.saga_started_at_millis,
-                    ));
-                if !owns_run {
-                    return;
-                }
-                let analysis = analyze_entries(&entries, Some(&accepted_context));
-                if analysis.evidence.accepted_forward_pending
-                    && let Err(source) = actor.record_event_for_run_strict(
-                        &accepted_context,
-                        ParticipantEvent::StepExecutionFailed {
-                            error: error.clone(),
-                            requires_compensation: false,
-                            failed_at_millis: context.event_timestamp_millis,
-                        },
-                    )
-                {
-                    tracing::error!(
-                        target: "core::saga",
-                        event = "accepted_timeout_resolution_persistence_failed",
-                        saga_id = saga_id.get(),
-                        error = %source
-                    );
-                    return;
-                }
+            if run.terminal.is_some() {
+                return;
+            }
+            let owns_run = run.identity
+                == Some((
+                    accepted_context.saga_type.as_ref(),
+                    accepted_context.saga_started_at_millis,
+                ));
+            if !owns_run {
+                return;
+            }
+            let analysis = analyze_entries(&entries, Some(&accepted_context));
+            if !analysis.inspect_admission(&accepted_context).is_admitted()
+                || !analysis.evidence.accepted_forward_pending
+            {
+                return;
+            }
+            if let Err(source) = actor.record_event_for_run_strict(
+                &accepted_context,
+                ParticipantEvent::StepExecutionFailed {
+                    error: error.clone(),
+                    requires_compensation: false,
+                    failed_at_millis: context.event_timestamp_millis,
+                },
+            ) {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "accepted_timeout_resolution_persistence_failed",
+                    saga_id = saga_id.get(),
+                    error = %source
+                );
+                return;
             }
         }
         Err(source) => {
@@ -1848,10 +2118,9 @@ where
             return;
         }
     }
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(saga_type, saga_id);
-    run.accepted_step = None;
+    let support = actor.saga_support_mut();
+    let _ = support.clear_accepted_step(saga_type, saga_id);
+    let run = support.ensure_run_state(saga_type, saga_id);
     if let Some(SagaStateEntry::Executing(state)) = run.state.take() {
         run.state = Some(SagaStateEntry::Failed(state.fail(
             error.clone(),

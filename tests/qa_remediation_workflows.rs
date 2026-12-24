@@ -7,16 +7,13 @@ mod support;
 
 use std::cell::RefCell;
 
-use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks,
-    recover_participant_startup_for_saga_type,
-};
+use icanact_saga_choreography::durability::recover_participant_startup_for_saga_type;
+use icanact_saga_choreography::storage::{ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::{
     CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
     EffectDispatchRequest, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
-    InMemoryParticipantStore, ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId,
-    SagaChoreographyEvent, SagaContext, SagaId, SagaParticipantSupport, SagaWorkflowParticipant,
-    StepError, StepOutput,
+    InMemoryParticipantStore, ParticipantStore, PeerId, SagaChoreographyEvent, SagaContext, SagaId,
+    SagaIngress, SagaParticipantSupport, SagaWorkflowParticipant, StepError, StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -232,13 +229,11 @@ impl Delivery {
 fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Delivery {
     let valid = RefCell::new(Vec::new());
     let invalid = RefCell::new(Vec::new());
-    apply_sync_workflow_participant_saga_ingress_with_hooks(
-        actor,
-        event,
-        |_actor, _event| {},
-        |event| invalid.borrow_mut().push(event.clone()),
-        |_actor, event| valid.borrow_mut().push(event.clone()),
-    );
+    SagaIngress::sync_workflow(actor, event)
+        .detached()
+        .on_invalid(|event| invalid.borrow_mut().push(event.clone()))
+        .on_emitted(|_actor, event| valid.borrow_mut().push(event.clone()))
+        .apply();
     Delivery {
         valid: valid.into_inner(),
         invalid: invalid.into_inner(),
@@ -286,7 +281,7 @@ fn failed_result_write_cannot_publish_workflow_success() {
     assert!(delivery.invalid.is_empty(), "{:?}", delivery.invalid);
     assert!(
         journal
-            .read(SagaId::new(41))
+            .read_for_saga_type("wf_pay", SagaId::new(41))
             .unwrap()
             .iter()
             .any(|entry| matches!(&entry.event,
@@ -302,7 +297,7 @@ fn a_non_owned_undo_request_does_not_consume_the_owned_successor_dedupe_key() {
     let mut actor = Actor::new(&journal);
     let c = ctx("wf_pay", "pay", 100);
     deliver(&mut actor, started(&c));
-    let request_context = c.next_step("terminal_resolver".into());
+    let request_context = c.next_step("terminal_resolver");
     let request = |step: &str| SagaChoreographyEvent::CompensationRequested {
         context: request_context.clone(),
         failed_step: "failed".into(),
@@ -480,7 +475,9 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
         },
     );
 
-    let entries = journal.read(run.saga_id()).unwrap();
+    let entries = journal
+        .read_for_saga_type(run.saga_type(), run.saga_id())
+        .unwrap();
     assert!(
         entries.iter().any(|e| matches!(
             &e.event,
@@ -497,12 +494,15 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
         }
     )));
 
-    // Restart does not auto-resolve it and the id cannot be reused by a new run.
+    // Restart does not auto-resolve it (PB-03 replays unpublished quarantine) and the id cannot be reused.
     let mut check_support = SagaParticipantSupport::new(journal.clone());
+    let recovered =
+        recover_participant_startup_for_saga_type(&mut check_support, "pay", "wf_pay").unwrap();
     assert!(
-        recover_participant_startup_for_saga_type(&mut check_support, "pay", "wf_pay")
-            .unwrap()
-            .is_empty()
+        recovered
+            .iter()
+            .all(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "restart must not auto-resolve a quarantined run: {recovered:?}"
     );
     let mut restarted = Actor::new(&journal);
     let reuse = deliver(&mut restarted, started(&ctx("wf_pay", "pay", 200)));
@@ -511,7 +511,9 @@ fn quarantined_run_retains_evidence_and_is_not_auto_resolved_or_reused() {
         reuse.valid.is_empty() && reuse.invalid.is_empty(),
         "refusal must not manufacture uncertainty in the incoming run: {reuse:?}"
     );
-    let after = journal.read(run.saga_id()).unwrap();
+    let after = journal
+        .read_for_saga_type(run.saga_type(), run.saga_id())
+        .unwrap();
     assert!(after.len() >= entries.len(), "evidence must never shrink");
     assert!(
         after.iter().any(|entry| matches!(

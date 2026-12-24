@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use icanact_saga_choreography::resolver::{TERMINAL_RESOLVER_STEP, TerminalResolver};
 use icanact_saga_choreography::*;
 
 fn policy(stalled_ms: u64) -> TerminalPolicy {
@@ -47,13 +48,13 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 
 fn step_started(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepStarted {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
     }
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
@@ -63,7 +64,7 @@ fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreograp
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
         participant_id: step.into(),
         error_code: Some("E".into()),
         error: format!("{step} failed").into(),
@@ -73,7 +74,7 @@ fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaCho
 
 fn comp_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
     }
 }
 
@@ -267,7 +268,7 @@ fn held_failure_absorbs_success_and_keeps_the_first_failure() {
         "{out:?}"
     );
     let final_out = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step("c".into()),
+        context: ctx.next_step("c"),
     });
     assert!(
         matches!(
@@ -330,7 +331,7 @@ fn compacted_terminal_only_history_escalates_like_full_history() {
     let started_at = SagaContext::now_millis();
     let ctx = context(11, "a", started_at);
     let terminal = SagaChoreographyEvent::SagaFailed {
-        context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
+        context: ctx.next_step(TERMINAL_RESOLVER_STEP),
         reason: "boom".into(),
         failure: None,
     };

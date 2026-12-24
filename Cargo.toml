@@ -10,11 +10,6 @@ authors = ["Greg"]
 default = []
 test-harness = ["icanact-core/test-support", "dep:tracing-subscriber", "dep:tokio"]
 lmdb = ["dep:heed"]
-# Opt-in exhaustive concurrency model checking of a reference dedupe
-# check-and-mark model (the algorithm the in-memory store also uses; shipped
-# LMDB stores are not themselves loom-modeled). Run with:
-# cargo test --features loom (slower; explores all interleavings).
-loom = []
 
 [[test]]
 name = "async_workflow_lifecycle_e2e"
@@ -41,6 +36,11 @@ name = "qa_v2_adversarial_regressions"
 path = "tests/qa_v2_adversarial_regressions.rs"
 required-features = ["lmdb", "test-harness"]
 
+[[test]]
+name = "qa_v3_adversarial_regressions"
+path = "tests/qa_v3_adversarial_regressions.rs"
+required-features = ["lmdb", "test-harness"]
+
 [dependencies]
 # Core dependencies
 # Pin the reviewed actor-core contract so dependents use one actor type identity.
@@ -64,7 +64,3 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Property-based testing for the FSM transition validator and journal replay.
 proptest = "1"
-# Exhaustive concurrency model checking. The crate is always built as a
-# dev-dependency; the `loom` feature only gates the (slow) exhaustive test
-# module so default `cargo test` stays fast.
-loom = "0.7"

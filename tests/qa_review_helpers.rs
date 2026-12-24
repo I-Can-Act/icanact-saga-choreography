@@ -16,14 +16,14 @@ use std::sync::{
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use icanact_saga_choreography::storage::{ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::{
     AcceptedStepPolicy, AcceptedStepTimeoutOutcome, AsyncSagaParticipant, CompensationError,
     CompensationOutput, DependencySpec, EffectDispatchError, EffectDispatchOutcome,
-    EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore, ParticipantEvent,
-    ParticipantStore, ParticipantTerminalKind, PeerId, SagaBoxFuture, SagaChoreographyEvent,
-    SagaContext, SagaFailureDetails, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
-    StepError, StepExecutionId, StepOutput, apply_async_participant_saga_ingress_with_hooks,
-    apply_sync_participant_saga_ingress_with_hooks,
+    EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore, ParticipantStore,
+    PeerId, SagaBoxFuture, SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId,
+    SagaIngress, SagaParticipant, SagaParticipantSupport, SagaStateExt, StepError, StepExecutionId,
+    StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -220,16 +220,17 @@ impl World {
     }
     fn rows(&self) -> Vec<ParticipantEvent> {
         self.journal
-            .read(SagaId::new(7))
+            .read_for_saga_type("order", SagaId::new(7))
             .unwrap()
             .into_iter()
             .map(|e| e.event)
             .collect()
     }
     fn seed(&self, events: Vec<ParticipantEvent>) {
+        let context = ctx("start", 7);
         self.journal
-            .append(
-                SagaId::new(7),
+            .append_for_run(
+                &context,
                 ParticipantEvent::ParticipantRunRecorded {
                     saga_type: "order".into(),
                     saga_started_at_millis: 100,
@@ -238,7 +239,7 @@ impl World {
             )
             .unwrap();
         for event in events {
-            self.journal.append(SagaId::new(7), event).unwrap();
+            self.journal.append_for_run(&context, event).unwrap();
         }
     }
     fn terminal_kinds(&self) -> Vec<ParticipantTerminalKind> {
@@ -317,22 +318,18 @@ fn drive(
     let mut out = Vec::new();
     match mode {
         Mode::Sync => {
-            apply_sync_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            );
+            SagaIngress::sync_participant(actor, event)
+                .detached()
+                .on_emitted(|_, e| out.push(e.clone()))
+                .apply();
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            ));
+            let mut fut = std::pin::pin!(
+                SagaIngress::async_participant(actor, event)
+                    .detached()
+                    .on_emitted(|_, e| out.push(e.clone()))
+                    .apply()
+            );
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -638,7 +635,10 @@ fn late_forward_evidence_after_undo_quarantines_a_new_undo_request() {
         drive(mode, &mut first, start());
         drive(mode, &mut first, comp_request("b"));
         // A late effect landed after the undo completed.
-        world.journal.append(SagaId::new(7), raw_result()).unwrap();
+        world
+            .journal
+            .append_for_run(&ctx("start", 7), raw_result())
+            .unwrap();
         let mut cold = world.actor();
         let out = drive(mode, &mut cold, comp_request("c"));
         assert!(has_quarantine(&out), "{mode:?}");

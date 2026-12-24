@@ -16,7 +16,11 @@ use std::sync::{
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use icanact_saga_choreography::durability::fail_accepted_step;
+use icanact_saga_choreography::durability::AcceptedStepFailure;
+use icanact_saga_choreography::state::SagaStateEntry;
+use icanact_saga_choreography::storage::{
+    JournalEntry, JournalError, ParticipantEvent, StoreAdmission,
+};
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -48,51 +52,45 @@ impl std::ops::Deref for Journal {
 }
 
 impl ParticipantStore for Journal {
-    fn check_and_mark(
-        &self,
-        saga_id: SagaId,
-        key: &str,
-    ) -> Result<bool, icanact_saga_choreography::JournalError> {
-        self.inner.check_and_mark(saga_id, key)
-    }
-
-    fn remove_processed(
-        &self,
-        saga_id: SagaId,
-        key: &str,
-    ) -> Result<(), icanact_saga_choreography::JournalError> {
-        self.inner.remove_processed(saga_id, key)
-    }
-
-    fn append_batch(
-        &self,
-        saga_id: SagaId,
-        events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
-        self.inner.append_batch(saga_id, events)
+    fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+        self.inner.max_run_start_millis()
     }
 
     fn append_batch_for_run(
         &self,
         context: &SagaContext,
         events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
+    ) -> Result<Vec<u64>, JournalError> {
         self.inner.append_batch_for_run(context, events)
+    }
+
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
 
     fn check_and_mark_for_run(
         &self,
         context: &SagaContext,
         key: &str,
-    ) -> Result<bool, icanact_saga_choreography::JournalError> {
+    ) -> Result<bool, JournalError> {
         self.inner.check_and_mark_for_run(context, key)
+    }
+
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
     }
 
     fn remove_processed_for_run(
         &self,
         context: &SagaContext,
         key: &str,
-    ) -> Result<(), icanact_saga_choreography::JournalError> {
+    ) -> Result<(), JournalError> {
         self.inner.remove_processed_for_run(context, key)
     }
 
@@ -101,41 +99,22 @@ impl ParticipantStore for Journal {
         context: &SagaContext,
         key: &str,
         trigger: &str,
-    ) -> Result<icanact_saga_choreography::StoreAdmission, icanact_saga_choreography::JournalError>
-    {
+    ) -> Result<StoreAdmission, JournalError> {
         self.inner.admit_and_record_intent(context, key, trigger)
     }
 
-    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
         self.inner.unresolved_saga_ids()
     }
 
-    fn compact_terminal_detail(
-        &self,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn compact_terminal_detail(&self, limit: usize) -> Result<usize, JournalError> {
         self.inner.compact_terminal_detail(limit)
     }
 
-    fn prune_resolved_before(
-        &self,
-        cutoff: u64,
-        limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn prune_resolved_before(&self, cutoff: u64, limit: usize) -> Result<usize, JournalError> {
         self.inner.prune_resolved_before(cutoff, limit)
     }
 
-    fn append(&self, saga_id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError> {
-        let owned_request = matches!(&event, ParticipantEvent::CompensationRequestRecorded { .. });
-        let sequence = self.inner.append(saga_id, event)?;
-        if owned_request && self.fail_read_after_request.swap(false, Ordering::SeqCst) {
-            self.inner.fail_once(
-                JournalOp::Read,
-                FaultTrigger::NthCall(self.inner.call_count(JournalOp::Read) + 1),
-            );
-        }
-        Ok(sequence)
-    }
     fn append_for_run(
         &self,
         context: &SagaContext,
@@ -151,9 +130,7 @@ impl ParticipantStore for Journal {
         }
         Ok(sequence)
     }
-    fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
-        self.inner.read(saga_id)
-    }
+
     fn read_for_saga_type(
         &self,
         saga_type: &str,
@@ -161,14 +138,13 @@ impl ParticipantStore for Journal {
     ) -> Result<Vec<JournalEntry>, JournalError> {
         self.inner.read_for_saga_type(saga_type, saga_id)
     }
+
     fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
         self.inner.prune_for_saga_type(saga_type, saga_id)
     }
+
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         self.inner.list_sagas()
-    }
-    fn prune(&self, saga_id: SagaId) -> Result<(), JournalError> {
-        self.inner.prune(saga_id)
     }
 }
 
@@ -314,7 +290,7 @@ impl World {
     }
     fn count(&self, kind: &str) -> usize {
         self.journal
-            .read(SagaId::new(SAGA))
+            .read_for_saga_type(TYPE, SagaId::new(SAGA))
             .unwrap()
             .into_iter()
             .filter(|e| format!("{:?}", e.event).starts_with(kind))
@@ -369,22 +345,18 @@ fn drive(
     let mut out = Vec::new();
     match mode {
         Mode::Sync => {
-            apply_sync_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            );
+            SagaIngress::sync_participant(actor, event)
+                .detached()
+                .on_emitted(|_, e| out.push(e.clone()))
+                .apply();
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            ));
+            let mut fut = std::pin::pin!(
+                SagaIngress::async_participant(actor, event)
+                    .detached()
+                    .on_emitted(|_, e| out.push(e.clone()))
+                    .apply()
+            );
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -635,14 +607,10 @@ fn managed_true_failure_keeps_real_undo_ownership() {
         let world = World::new();
         let mut actor = world.actor();
         drive(mode, &mut actor, started_event());
-        let _ = fail_accepted_step(
-            &mut actor,
-            TYPE,
-            SagaId::new(SAGA),
-            StepExecutionId::new("exec-1"),
-            rejection(true),
-        )
-        .unwrap();
+        let _ = actor
+            .accepted_step(TYPE, SagaId::new(SAGA), StepExecutionId::new("exec-1"))
+            .fail(rejection(true))
+            .unwrap();
         assert!(
             !actor
                 .participant_run_evidence_strict(&run_ctx())

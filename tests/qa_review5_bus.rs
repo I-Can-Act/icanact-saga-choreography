@@ -9,18 +9,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync;
+use icanact_saga_choreography::resolver::{
+    TERMINAL_RESOLVER_STEP, TerminalResolverJournalEntry, TerminalResolverJournalError,
+};
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {
     struct Review5Contract {
         saga_type: "qa_review5",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [b],
+        failure_authority: any,
+        success_criteria: all_of [b],
         overall_timeout_ms: 600_000,
         stalled_timeout_ms: 600_000,
         steps: {
-            a => { participant: "a", depends_on: on_start () },
+            a => { participant: "a", depends_on: on_start },
             b => { participant: "b", depends_on: after [a] }
         }
     }
@@ -52,7 +55,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreographyEvent {
-    let context = ctx.next_step(step.into()).with_trace_id(trace);
+    let context = ctx.next_step(step).with_trace_id(trace);
     SagaChoreographyEvent::StepCompleted {
         context,
         output: vec![1],
@@ -64,7 +67,7 @@ fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreography
 
 fn participant_quarantine(ctx: &SagaContext, reason: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaQuarantined {
-        context: ctx.next_step("a".into()),
+        context: ctx.next_step("a"),
         reason: reason.into(),
         step: "a".into(),
         participant_id: "a".into(),
@@ -226,26 +229,30 @@ impl TerminalResolverJournal for FaultJournal {
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_all()
     }
-    fn read_saga_bounded(
+    fn read_saga_for_type_bounded(
         &self,
+        saga_type: &str,
         saga_id: SagaId,
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.inner.read_saga_bounded(saga_id, max_entries)
+        self.inner
+            .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
     }
-    fn visit_unresolved_runs(
+    fn visit_unresolved_runs_for_saga_type(
         &self,
+        saga_type: &str,
         visitor: &mut dyn FnMut(
             &TerminalResolverJournalEntry,
         ) -> Result<(), TerminalResolverJournalError>,
     ) -> Result<(), TerminalResolverJournalError> {
-        self.inner.visit_unresolved_runs(visitor)
+        self.inner
+            .visit_unresolved_runs_for_saga_type(saga_type, visitor)
     }
-    fn compact_terminal_detail_batched(
+    fn compact_terminal_detail(
         &self,
         batch_limit: usize,
     ) -> Result<usize, TerminalResolverJournalError> {
-        self.inner.compact_terminal_detail_batched(batch_limit)
+        self.inner.compact_terminal_detail(batch_limit)
     }
     fn prune_resolved_before(
         &self,
@@ -493,7 +500,7 @@ fn restart_order_case(quarantine_first: bool) {
     let old = context_at(id, "a", base);
     let new = context_at(id, "a", base + 10);
     let old_q = SagaChoreographyEvent::SagaQuarantined {
-        context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
+        context: old.next_step(TERMINAL_RESOLVER_STEP),
         reason: "late old uncertainty".into(),
         step: "a".into(),
         participant_id: "a".into(),
@@ -706,7 +713,7 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
     let old = context_at(5_650, "a", base);
     let new = context_at(5_650, "a", base + 10);
     {
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap());
         let (bus, seen) = durable_bus(Arc::clone(&journal));
         for (ctx, trace) in [(&old, 1), (&new, 3)] {
             bus.publish_strict(started(ctx)).unwrap();
@@ -725,9 +732,9 @@ fn parent_review5_old_quarantine_fences_an_ordinarily_completed_successor_after_
         let release = bus.release_waiter();
         drop(bus);
         assert!(release.wait_timeout(Duration::from_secs(5)));
-        journal.compact_terminal_detail().unwrap();
+        journal.compact_terminal_detail(256).unwrap();
     }
-    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap());
     let (bus, seen) = durable_bus(Arc::clone(&journal));
     let successor_rx = waiter(&bus, &new);
     let _ = bus.publish_best_effort(participant_quarantine(
@@ -768,7 +775,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
     let old = context_at(5_660, "a", base);
     let new = context_at(5_660, "a", base + 10);
     {
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap());
         let (bus, _seen) = durable_bus(Arc::clone(&journal));
         for (ctx, trace) in [(&old, 1), (&new, 3)] {
             bus.publish_strict(started(ctx)).unwrap();
@@ -786,7 +793,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
         let release = bus.release_waiter();
         drop(bus);
         assert!(release.wait_timeout(Duration::from_secs(5)));
-        journal.compact_terminal_detail().unwrap();
+        journal.compact_terminal_detail(256).unwrap();
         // Crash boundary: old uncertainty was journaled, but propagation to the
         // already-closed successor was not. Recovery must not need another event.
         journal
@@ -796,7 +803,7 @@ fn parent_review5_recovery_quarantine_fences_closed_successor_without_new_ingres
             ))
             .unwrap();
     }
-    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap());
     let (bus, seen) = prepared_bus(2);
     bus.attach_durable_terminal_resolver_for_contract::<Review5Contract, _>(
         "qa",
@@ -844,7 +851,7 @@ fn lmdb_pending_fence_survives_close_and_reopen_after_tick_recovery() {
     let ctx = context_at(5_601, "a", SagaContext::now_millis());
     {
         let journal = FaultJournal::new(Arc::new(
-            LmdbTerminalResolverJournal::open(dir.path()).unwrap(),
+            LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap(),
         ));
         let (bus, _seen) = outage_quarantine(&journal, &ctx);
         journal.fail_append.store(false, Ordering::SeqCst);
@@ -856,7 +863,7 @@ fn lmdb_pending_fence_survives_close_and_reopen_after_tick_recovery() {
         drop(journal);
         assert!(release.wait_timeout(Duration::from_secs(5)));
     }
-    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path(), TYPE).unwrap());
     let (bus, seen) = durable_bus(journal);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(count(&seen, is_completed), 0);

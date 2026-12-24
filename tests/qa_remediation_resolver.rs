@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use icanact_saga_choreography::resolver::TerminalResolver;
 use icanact_saga_choreography::*;
 
 fn policy(criteria: SuccessCriteria) -> TerminalPolicy {
@@ -64,12 +65,12 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], compensable)
+    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], compensable)
 }
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
         participant_id: step.into(),
         error_code: Some("E".into()),
         error: format!("{step} failed").into(),
@@ -79,7 +80,7 @@ fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaCho
 
 fn comp_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
     }
 }
 

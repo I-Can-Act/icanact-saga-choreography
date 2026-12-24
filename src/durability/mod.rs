@@ -8,47 +8,32 @@ mod tests;
 
 use std::time::Duration;
 
-use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 use crate::{
     Executing, JournalError, SagaChoreographyEvent, SagaContext, SagaId, SagaParticipantState,
     SagaStateEntry,
 };
 
-#[cfg(any(test, feature = "test-harness"))]
-pub(crate) use accepted::complete_accepted_compensation_for_type;
+pub use accepted::{AcceptedCompensationHandle, AcceptedStepHandle};
 pub(crate) use accepted::{
-    accept_started_workflow_compensation, accept_started_workflow_step,
-    mark_matching_accepted_step_failed,
-};
-pub use accepted::{
-    accept_workflow_step, complete_accepted_async_participant_compensation,
-    complete_accepted_async_participant_compensation_and_publish,
-    complete_accepted_async_workflow_compensation,
-    complete_accepted_async_workflow_compensation_and_publish,
-    complete_accepted_participant_compensation,
-    complete_accepted_participant_compensation_and_publish, complete_accepted_step,
-    complete_accepted_step_and_publish, complete_accepted_workflow_compensation,
-    complete_accepted_workflow_compensation_and_publish, fail_accepted_compensation,
-    fail_accepted_compensation_and_publish, fail_accepted_step, fail_accepted_step_and_publish,
-    poll_accepted_compensation_timeouts, poll_accepted_step_timeouts,
-    record_accepted_compensation_progress, record_accepted_compensation_progress_and_publish,
-    record_accepted_step_progress, record_accepted_step_progress_and_publish,
+    accept_started_workflow_compensation, accept_started_workflow_step, accept_workflow_step_at,
+    mark_matching_accepted_step_failed, poll_accepted_compensation_timeouts,
+    poll_accepted_step_timeouts,
 };
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
 pub use ingress::{
-    apply_async_participant_saga_ingress, apply_async_participant_saga_ingress_with_hooks,
-    apply_async_workflow_participant_saga_ingress,
-    apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
-    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
-    apply_sync_workflow_participant_saga_ingress_with_hooks, publish_active_saga_panic_quarantine,
-    run_async_participant_phase_with_panic_quarantine,
-    run_async_workflow_participant_phase_with_panic_quarantine,
-    run_participant_phase_with_panic_quarantine,
-    run_workflow_participant_phase_with_panic_quarantine,
+    AsyncParticipantIngress, AsyncWorkflowIngress, SagaIngress, SyncParticipantIngress,
+    SyncWorkflowIngress, publish_active_saga_panic_quarantine, run_async_phase_quarantined,
+    run_phase_quarantined,
 };
 
-pub(crate) use recovery::no_effect_rejection_proven;
+pub use crate::errors::{
+    AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
+    AcceptedStepFailure, AcceptedStepPolicyError,
+};
+pub use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
+
+pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
     classify_recovery, is_panic_quarantine_reason, panic_message_from_payload,
     panic_quarantine_reason, panic_quarantine_reason_from_entries,
@@ -78,7 +63,7 @@ pub(super) fn executing_state_from_context(
     .start_execution(at_millis)
 }
 
-pub(super) fn step_accepted_event(
+pub(crate) fn step_accepted_event(
     accepted: &AcceptedWorkflowStep,
     context: SagaContext,
     timeouts_enabled: bool,
@@ -108,46 +93,82 @@ pub(super) fn compensation_accepted_event(
     }
 }
 
+/// Reason prefix attached to quarantine records emitted after a panic during active execution.
 pub const PANIC_QUARANTINE_REASON_PREFIX: &str = "panic_during_active_";
+/// Dedupe key recording that a panic quarantine event was delivered to the bus.
 pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
 
+/// Errors returned when collecting, persisting, or publishing startup recovery decisions.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryCollectionError {
+    /// Failed to list saga IDs from the journal store.
     #[error("failed to list sagas for recovery: {0}")]
-    ListSagas(JournalError),
+    ListSagas(#[source] JournalError),
+    /// Failed to read journal entries for a saga.
     #[error("failed to read saga {saga_id} for recovery: {source}")]
     ReadSaga {
+        /// Identifier of the saga that could not be read.
         saga_id: SagaId,
+        /// Underlying journal error.
+        #[source]
         source: JournalError,
     },
+    /// Failed to mark a recovery deduplication key for a saga.
     #[error("failed to mark recovery dedupe key for saga {saga_id}: {source}")]
     MarkDedupe {
+        /// Identifier of the saga being marked.
         saga_id: SagaId,
+        /// Underlying journal error.
+        #[source]
         source: JournalError,
     },
+    /// Compensation state required for recovery was absent from the journal.
     #[error("missing durable compensation state for saga {saga_id}")]
-    MissingCompensationState { saga_id: SagaId },
+    MissingCompensationState {
+        /// Identifier of the saga missing compensation state.
+        saga_id: SagaId,
+    },
+    /// Multiple recovery handlers were registered for the same saga type.
+    #[error("duplicate recovery registration for saga_type `{saga_type}`")]
+    DuplicateRegistration {
+        /// Saga type with duplicate registration.
+        saga_type: Box<str>,
+    },
     /// A recovery decision could not be made durable, so it was not published.
     #[error("failed to persist recovery decision for saga {saga_id}: {source}")]
     PersistRecovery {
+        /// Identifier of the saga whose recovery decision failed to persist.
         saga_id: SagaId,
+        /// Underlying journal error.
+        #[source]
         source: JournalError,
     },
     /// Publishing recovered events requires an attached bus.
     #[error("saga bus is not attached for startup recovery publication")]
     BusNotAttached,
     /// Publishing a recovered event failed strictly.
-    #[error("failed to publish recovered event for saga {saga_id}: {error}")]
-    PublishRecovery { saga_id: SagaId, error: Box<str> },
+    #[error("failed to publish recovered event for saga {saga_id}: {source}")]
+    PublishRecovery {
+        /// Identifier of the saga whose recovered event failed to publish.
+        saga_id: SagaId,
+        /// Underlying publish error.
+        #[source]
+        source: crate::SagaBusPublishError,
+    },
 }
 
+/// Execution phase currently active inside a participant or workflow invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSagaExecutionPhase {
+    /// Executing forward step logic.
     StepExecution,
+    /// Executing compensation logic.
     CompensationExecution,
 }
 
 impl ActiveSagaExecutionPhase {
+    /// Returns the stable lowercase label for this phase.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StepExecution => "step_execution",
@@ -156,21 +177,64 @@ impl ActiveSagaExecutionPhase {
     }
 }
 
+/// Metadata describing an in-flight saga phase execution on an actor.
 #[derive(Debug, Clone)]
 pub struct ActiveSagaExecution {
+    /// Saga context for the active execution.
     pub context: SagaContext,
+    /// Phase currently running.
     pub phase: ActiveSagaExecutionPhase,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+impl ActiveSagaExecution {
+    /// Creates an execution record with no cancellation flag attached.
+    #[must_use]
+    pub fn new(context: SagaContext, phase: ActiveSagaExecutionPhase) -> Self {
+        Self {
+            context,
+            phase,
+            cancelled: None,
+        }
+    }
+
+    pub(crate) fn with_cancellation(
+        context: SagaContext,
+        phase: ActiveSagaExecutionPhase,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            context,
+            phase,
+            cancelled: Some(cancelled),
+        }
+    }
+
+    /// Returns `true` if the associated async execution guard was dropped before completion.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Provides mutable access to an actor's active saga execution slot for panic quarantine.
 pub trait HasActiveSagaExecution {
+    /// Returns a mutable reference to the slot tracking the currently active execution.
     fn active_saga_execution_slot(&mut self) -> &mut Option<ActiveSagaExecution>;
 }
 
+/// Classification produced when evaluating a saga journal during startup recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryDecision {
+    /// Safe to resume or keep the saga running normally.
     Continue,
+    /// In-flight state is stale or ambiguous and should be quarantined.
     QuarantineStale,
+    /// A prior quarantine or reconciliation record must be replayed on startup.
     ReplayPanicQuarantine,
+    /// The run is already terminal or empty and requires no recovery action.
     TerminalNoAction,
 }
 

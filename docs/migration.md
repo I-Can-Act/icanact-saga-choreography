@@ -182,13 +182,9 @@ and aligns storage, resolver, and ingress semantics:
      `checked_async_workflow_saga_types`).
    - Ad-hoc `.contains(&str)` matching on typed errors (match enum variants directly).
    - Unscoped `SagaParticipantSupport` / `SagaStateExt` / `durability` accepted-step and
-     accepted-compensation helpers (use `(saga_type, saga_id)`-scoped functions:
-     `complete_accepted_step[_and_publish]`, `fail_accepted_step[_and_publish]`,
-     `record_accepted_step_progress[_and_publish]`, `poll_accepted_step_timeouts`,
-     `complete_accepted_*_compensation[_and_publish]`,
-     `fail_accepted_compensation[_and_publish]`,
-     `record_accepted_compensation_progress[_and_publish]`,
-     `poll_accepted_compensation_timeouts`).
+     accepted-compensation helpers (superseded in QA v3 by `actor.accept_step(...)`,
+     `actor.accepted_step(saga_type, saga_id, exec_id)`, and
+     `actor.accepted_compensation(saga_type, saga_id, exec_id)` handles).
    - Legacy LMDB helper aliases: `default_runtime_dir`, `SagaLmdbBackedActor`,
      `open_saga_lmdb_actor`.
    - Split startup recovery: `collect_startup_recovery_events*` and
@@ -225,14 +221,98 @@ and aligns storage, resolver, and ingress semantics:
      branch step when `AnyOf`/`Quorum` criteria are satisfied.
    - The 4-argument managed ingress helpers fail closed when no bus is attached
      (quarantining non-terminal ingress locally without executing business logic).
-7. **Contract macro cleanup:** `define_saga_workflow_contract!` now accepts bare
-   `on_start` and bare `any` alongside `on_start ()` and `any ()`.
+7. **Contract macro cleanup:** `define_saga_workflow_contract!` now uses bare
+   `on_start`, bare `any`, and `success_criteria: all_of [...]` (QA v3 removed the
+   legacy `on_start ()`, `any ()`, and `required_steps: [...]` syntax).
 8. **Async workflow compensation & timeout polling:** added
    `complete_accepted_async_workflow_compensation[_and_publish]`,
    `complete_accepted_async_participant_compensation_and_publish`,
    `complete_accepted_participant_compensation_and_publish`,
    `complete_accepted_workflow_compensation_and_publish`, and
    `poll_accepted_compensation_timeouts`.
+
+   (See the QA v3 section below for the current zero-legacy API surface that supersedes
+   earlier v0.2 / QA v2 helper names listed here for historical traceability.)
+
+## Adversarial QA v3 Remediation & Zero-Legacy API Consolidation
+
+The QA v3 pass resolves `PB-01`..`PB-12`, `PERF-01`..`PERF-04`, `SIMP-01`..`SIMP-04`,
+and `API-01`..`API-04`, and removes every remaining legacy alias so the crate exposes
+a single canonical API surface:
+
+1. **Zero-legacy API removals and replacements:**
+   - **`define_saga_workflow_contract!`:** canonical bare `on_start`, bare `any`, and
+     `success_criteria: all_of [...]` (or `any_of` / `quorum`). Deleted `on_start ()`,
+     `any ()`, and `required_steps: [...]`.
+   - **`LmdbTerminalResolverJournal`:** scoped-only `open(path, saga_type)` and
+     `open_with_options(path, saga_type, options)` using `"rt:{hex(saga_type)}:"`
+     exclusively. Deleted unscoped `open(path)` and `open_for_saga_type*`. Existing
+     unscoped `"r:"` history is refused fail-closed on open.
+   - **`ParticipantStore` & `TerminalResolverJournal`:** `ParticipantStore` is
+     scoped-only (`append_for_run`, `append_batch_for_run`,
+     `append_batch_for_run_if_unchanged`, `read_for_saga_type`, `prune_for_saga_type`,
+     `check_and_mark_for_run`, `is_processed_for_run`, `mark_processed_for_run`,
+     `remove_processed_for_run`, `compact_terminal_detail(batch_limit)`,
+     `prune_resolved_before`). `TerminalResolverJournal` replaces `read_saga_bounded`
+     with `read_saga_for_type_bounded`, adds `append_batch`, and takes `batch_limit` on
+     `compact_terminal_detail(batch_limit)`. `SagaStateExt::prune_saga_strict` is now
+     `prune_saga_for_type_strict`.
+   - **Fluent spawning and binding (`src/binding.rs`):** replaced the 18 deleted
+     `bind_*` / `spawn_and_bind_*` and `checked_*_workflow_saga_types` free functions
+     with `bus.spawn_sync(actor)`, `bus.spawn_async(actor)`, `bus.bind_sync(&actor_ref)`,
+     and `bus.bind_async(&actor_ref)` fluent builders (`.channel::<C>(name, cap)`,
+     `.lazy()`, `.mode(ChannelMode::...)`, `.tell(map_fn)`, `.spawn_opts(opts)`,
+     `.bind_workflow()`, `.bind_participant(...)`) and trait method
+     `Has[Async]SagaWorkflowParticipants::checked_saga_types()`. `spawn_*` attaches
+     the bus automatically and validates steps/`depends_on()`; `bind_*` requires prior
+     `attach_saga_bus` (and validates steps/`depends_on()` on `.bind_workflow()`).
+   - **Fluent `SagaIngress` & unified panic quarantine (`src/durability/ingress.rs`):**
+     replaced free-function `apply_*_saga_ingress*` helpers with
+     `SagaIngress::{sync_participant, sync_workflow, async_participant, async_workflow}(actor, event)`
+     (`.detached()`, `.on_terminal`, `.on_emitted`, `.on_invalid`, `.apply()`) and
+     `durability::run_phase_quarantined` / `durability::run_async_phase_quarantined`.
+   - **Scoped accepted handles (`SagaStateExt`):** replaced free-function
+     accepted-step/compensation helpers with `actor.accept_step(...)`,
+     `actor.accepted_step(saga_type, saga_id, exec_id).{complete, complete_and_publish, fail, fail_and_publish, progress, progress_and_publish}`,
+     `actor.accepted_compensation(saga_type, saga_id, exec_id).{complete_participant, complete_async_participant, complete_workflow, complete_async_workflow, fail, progress}[_and_publish]`,
+     `actor.poll_accepted_step_timeouts(now)`, and
+     `actor.poll_accepted_compensation_timeouts(now)`.
+   - **Public submodules & `prelude`:** organized curated exports under `binding`,
+     `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, and
+     `prelude` with a slim crate root.
+2. **Hardened bus, context, event, and resolver semantics:**
+   - **`PB-01`:** internal `PublishOrigin::Resolver` authenticates ordinary terminal
+     events; external callers cannot forge `TERMINAL_RESOLVER_STEP` or bypass
+     pre-activation/known-run quarantine checks.
+   - **`PB-02` / `API-02`:** typed `SagaReplyError`
+     (`SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>`), validated
+     `SagaContext::{try_new_root, try_from_parts}` with `MAX_OBSERVABLE_RUN_START_MILLIS`
+     ceiling, and `SagaContextError`.
+   - **`PB-03`..`PB-12`:** tombstoned panic-quarantine replay preserving `participant_id`
+     and durable expiry persistence (`PB-03`); older-run quarantine fencing and
+     directional cross-run escalation parity (`PB-04`); `DetachGuard` blocking concurrent
+     reattachment/policy wiring during detach plus high-water validation (`PB-05`);
+     DAG/rollback/renewal soundness, `TerminalPolicy::try_new`, and `clamp_anchors_to_now`
+     (`PB-06`); waiter preservation on replay/duplicate start and `r:`/`rt:` reopen
+     lockout closure (`PB-07`); dropped async phase cancellation marking and drop-panic
+     containment (`PB-08`); watchdog wake outside admission lock, unqueued pending-fence
+     tracking, transactional `complete_resident`, coalesced `poll_pending`, and ingress
+     overflow abandonment (`PB-09`); `AcceptedStepError::PublishFailed { saga_id, execution_id, event, source }`
+     carrying the committed event (`PB-10`); `ParticipantStore` event-key and empty
+     `saga_type` validation (`PB-11`); background LMDB poison-pill run isolation via
+     `PoisonRunTracker` and fail-closed foreground maintenance (`PB-12`).
+   - **`PERF-01`..`PERF-04`:** atomic live-compensation fast path (`PERF-01`), resolver
+     `append_batch` committing derived terminals in one transaction (`PERF-02`), terminal
+     step-tracking release + `TerminalResolver::evict_reconciled_quarantine` (`PERF-03`),
+     lock-free quarantine mirror + `BTreeSet` O(expired) deadline index (`PERF-04`), and
+     private `SagaBusConfig` fields with `resolver_mailbox_capacity` / `waiter_capacity`.
+   - **`SIMP-01`..`SIMP-04`:** unified run analyzer and quarantine primitives, single
+     `SagaIngress` builder, post-failure escalation matrix cleanup, and modularized
+     public submodules.
+   - **`API-01`..`API-04`:** fluent spawn/bind builders, scoped accepted handles,
+     zero-legacy API removals, and documentation contradiction fixes across `README.md`,
+     `docs/architecture.md`, `docs/integration_guide.md`, and `docs/operations.md`.
+   Cross-subsystem regressions are tracked in `tests/qa_v3_adversarial_regressions.rs`.
 
 ## Drain before upgrading from baseline
 

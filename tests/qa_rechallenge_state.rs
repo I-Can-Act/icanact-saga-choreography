@@ -3,6 +3,9 @@
 #[allow(unused_imports)]
 mod support;
 
+use icanact_saga_choreography::storage::{
+    ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
+};
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
 

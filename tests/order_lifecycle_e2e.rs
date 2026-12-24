@@ -16,15 +16,14 @@ use icanact_core::local_sync::contract::TellAsk;
 use icanact_core::testkit::TestWorld;
 
 use icanact_saga_choreography::durability::{
-    ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
-    run_participant_phase_with_panic_quarantine,
+    ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution, SagaIngress,
+    run_phase_quarantined,
 };
 use icanact_saga_choreography::{
     CompensationError, DependencySpec, FailureAuthority, HasSagaParticipantSupport,
     InMemoryParticipantStore, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
     SagaParticipant, SagaParticipantChannel, SagaParticipantSupport, SagaWorkflowContract,
     SagaWorkflowStepContract, StepError, StepOutput, SuccessCriteria, TerminalPolicy,
-    apply_sync_participant_saga_ingress,
 };
 
 const SAGA_TYPE: &str = "order_lifecycle";
@@ -137,7 +136,7 @@ impl Drop for SpawnedTerminalProbe {
 /// A configurable saga participant spawned as a real SyncActor.
 ///
 /// Receives `SagaChoreographyEvent` via channel, processes them through
-/// `apply_sync_participant_saga_ingress`, and re-publishes emitted events to the attached bus.
+/// `SagaIngress::sync_participant`, and re-publishes emitted events to the attached bus.
 struct ConfigurableParticipant {
     step_name: &'static str,
     dependency_spec: DependencySpec,
@@ -214,12 +213,7 @@ impl local_sync::SyncActor for ConfigurableParticipant {
         match msg {
             SagaParticipantChannel::Saga(event) => {
                 if self.bus.is_some() {
-                    apply_sync_participant_saga_ingress(
-                        self,
-                        event,
-                        |_actor, _incoming| {},
-                        |_invalid| {},
-                    );
+                    SagaIngress::sync_participant(self, event).apply();
                 }
             }
             SagaParticipantChannel::Business(()) => {}
@@ -556,8 +550,7 @@ fn all_succeed_saga_completed() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
 
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -634,8 +627,7 @@ fn position_terminal_failure_undoes_the_known_balance_effect() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -713,8 +705,7 @@ fn balance_fails_terminal_after_position_succeeds() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -782,8 +773,7 @@ fn order_fails_terminal_after_both_succeed() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -851,8 +841,7 @@ fn order_fails_require_compensation_triggers_full_compensation() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -914,8 +903,7 @@ fn position_compensation_fails_terminal_causes_quarantine() {
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -936,7 +924,7 @@ fn position_compensation_fails_terminal_causes_quarantine() {
     wait_until(TIMEOUT, || query_state(&p_ref).executed_count >= 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(STEP_BALANCE.into()),
+        context: ctx.next_step(STEP_BALANCE),
         participant_id: STEP_BALANCE.into(),
         error_code: None,
         error: "balance check fatal".into(),
@@ -975,8 +963,7 @@ fn balance_compensation_fails_ambiguous_causes_quarantine() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1027,8 +1014,7 @@ fn balance_compensation_fails_terminal_causes_quarantine() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1087,8 +1073,7 @@ fn position_panics_emits_quarantined() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1114,10 +1099,11 @@ fn position_panics_emits_quarantined() {
 
     let ctx = context_for(9);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_participant_phase_with_panic_quarantine(
+        run_phase_quarantined(
             &mut position,
             &ctx,
             ActiveSagaExecutionPhase::StepExecution,
+            (STEP_POSITION, STEP_POSITION),
             |actor| {
                 let _ = actor.execute_step(&ctx, &[]);
             },
@@ -1143,8 +1129,7 @@ fn balance_panics_after_position_succeeds() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1177,10 +1162,11 @@ fn balance_panics_after_position_succeeds() {
     std::thread::sleep(Duration::from_millis(100));
 
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_participant_phase_with_panic_quarantine(
+        run_phase_quarantined(
             &mut balance,
             &ctx,
             ActiveSagaExecutionPhase::StepExecution,
+            (STEP_BALANCE, STEP_BALANCE),
             |actor| {
                 let _ = actor.execute_step(&ctx, &[]);
             },
@@ -1206,8 +1192,7 @@ fn order_panics_after_both_succeed() {
     let world = TestWorld::new();
     let bus = new_e2e_bus();
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1242,12 +1227,13 @@ fn order_panics_after_both_succeed() {
     assert_eq!(query_state(&p_ref).executed_count, 1);
     assert_eq!(query_state(&b_ref).executed_count, 1);
 
-    let order_ctx = ctx.next_step(STEP_ORDER.into());
+    let order_ctx = ctx.next_step(STEP_ORDER);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_participant_phase_with_panic_quarantine(
+        run_phase_quarantined(
             &mut order,
             &order_ctx,
             ActiveSagaExecutionPhase::StepExecution,
+            (STEP_ORDER, STEP_ORDER),
             |actor| {
                 let _ = actor.execute_step(&order_ctx, &[]);
             },
@@ -1281,8 +1267,7 @@ fn duplicate_saga_started_is_deduped() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1351,7 +1336,7 @@ fn order_does_not_fire_on_partial_dependency() {
 
     // Only one StepCompleted
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
+        ctx.next_step(STEP_POSITION),
         vec![],
         vec![42],
         false,
@@ -1366,7 +1351,7 @@ fn order_does_not_fire_on_partial_dependency() {
 
     // Second StepCompleted
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         false,
@@ -1390,8 +1375,7 @@ fn terminal_latch_prevents_duplicate_events() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1427,7 +1411,7 @@ fn terminal_latch_prevents_duplicate_events() {
 
     // Publish extra StepCompleted for same saga
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step("extra_step".into()),
+        ctx.next_step("extra_step"),
         vec![],
         vec![],
         false,
@@ -1454,8 +1438,7 @@ fn duplicate_dependency_completion_after_order_executes_is_deduped() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1490,7 +1473,7 @@ fn duplicate_dependency_completion_after_order_executes_is_deduped() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         true,
@@ -1520,8 +1503,7 @@ fn duplicate_compensation_request_is_deduped() {
     let bus = new_e2e_bus();
     let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
     let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
 
     let (p_ref, p_h) = spawn_and_subscribe(
@@ -1540,7 +1522,7 @@ fn duplicate_compensation_request_is_deduped() {
     assert_eq!(query_state(&p_ref).compensated_count, 0);
 
     let compensation = SagaChoreographyEvent::CompensationRequested {
-        context: ctx.next_step(STEP_ORDER.into()),
+        context: ctx.next_step(STEP_ORDER),
         failed_step: STEP_ORDER.into(),
         reason: "order failed after partial side effects".into(),
         failure: icanact_saga_choreography::SagaFailureDetails {
@@ -1595,13 +1577,13 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
 
     let ctx = context_for(17);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
+        ctx.next_step(STEP_POSITION),
         vec![],
         vec![42],
         true,
     ));
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
+        ctx.next_step(STEP_POSITION),
         vec![],
         vec![42],
         true,
@@ -1611,7 +1593,7 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 0);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         true,
@@ -1623,7 +1605,7 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
+        ctx.next_step(STEP_POSITION),
         vec![],
         vec![42],
         true,
@@ -1667,13 +1649,13 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
 
     let ctx = context_for(18);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         true,
     ));
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         true,
@@ -1683,7 +1665,7 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 0);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
+        ctx.next_step(STEP_POSITION),
         vec![],
         vec![42],
         true,
@@ -1695,7 +1677,7 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
+        ctx.next_step(STEP_BALANCE),
         vec![],
         vec![42],
         true,
@@ -1717,8 +1699,7 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
-    let _resolver = bus
-        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
 
@@ -1754,18 +1735,10 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     assert_eq!(query_state(&b_ref).executed_count, 1);
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
-    let duplicate_position = SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION.into()),
-        vec![],
-        vec![42],
-        true,
-    );
-    let duplicate_balance = SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE.into()),
-        vec![],
-        vec![42],
-        true,
-    );
+    let duplicate_position =
+        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_POSITION), vec![], vec![42], true);
+    let duplicate_balance =
+        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_BALANCE), vec![], vec![42], true);
     let _ = bus.publish_best_effort(duplicate_position.clone());
     let _ = bus.publish_best_effort(duplicate_balance.clone());
     let _ = bus.publish_best_effort(duplicate_position);

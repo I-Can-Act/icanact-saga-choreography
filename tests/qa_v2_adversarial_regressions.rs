@@ -10,29 +10,29 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync::{self, ChannelId, SyncActor};
+use icanact_saga_choreography::durability::{
+    AcceptedCompensationCompletion, AcceptedStepCompletion, RecoveryDecision, classify_recovery,
+    recover_participant_startup_for_saga_type,
+};
+use icanact_saga_choreography::resolver::{
+    TERMINAL_RESOLVER_STEP, TerminalResolver, TerminalResolverJournalEntry,
+    TerminalResolverJournalError,
+};
+use icanact_saga_choreography::state::SagaStateEntry;
+use icanact_saga_choreography::storage::{ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::{
-    AcceptedCompensationCompletion, AcceptedStepCompletion, AcceptedStepPolicy,
-    AcceptedStepTimeoutOutcome, AsyncSagaParticipant, AsyncSagaWorkflowParticipant,
-    CompensationError, CompensationOutput, DependencySpec, EffectDispatchError,
-    EffectDispatchOutcome, EffectDispatchRequest, FailureAuthority,
+    AcceptedStepPolicy, AcceptedStepTimeoutOutcome, AsyncSagaParticipant,
+    AsyncSagaWorkflowParticipant, CompensationError, CompensationOutput, DependencySpec,
+    EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest, FailureAuthority,
     HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
     InMemoryParticipantStore, InMemoryTerminalResolverJournal, LmdbMaintenanceConfig,
-    LmdbOpenOptions, LmdbParticipantStore, LmdbTerminalResolverJournal, ParticipantEvent,
-    ParticipantStore, ParticipantTerminalKind, RecoveryDecision, SagaBindError, SagaBoxFuture,
-    SagaBusConfig, SagaBusPublishError, SagaBusSetupError, SagaChoreographyBus,
-    SagaChoreographyEvent, SagaContext, SagaId, SagaParticipant, SagaParticipantChannel,
-    SagaParticipantSupport, SagaParticipantSupportExt, SagaReplyToHandle, SagaReplyToResult,
-    SagaStateEntry, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
+    LmdbOpenOptions, LmdbParticipantStore, LmdbTerminalResolverJournal, ParticipantStore,
+    SagaBindError, SagaBoxFuture, SagaBusConfig, SagaBusPublishError, SagaBusSetupError,
+    SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId, SagaIngress, SagaParticipant,
+    SagaParticipantChannel, SagaParticipantSupport, SagaParticipantSupportExt, SagaReplyToHandle,
+    SagaReplyToResult, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
     SagaWorkflowParticipant, SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput,
-    SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalResolver,
-    TerminalResolverJournal, TerminalResolverJournalEntry, TerminalResolverJournalError,
-    accept_workflow_step, apply_async_participant_saga_ingress,
-    apply_async_workflow_participant_saga_ingress, apply_sync_participant_saga_ingress,
-    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
-    bind_sync_workflow_participant_channel_strict, classify_recovery,
-    complete_accepted_async_workflow_compensation_and_publish, complete_accepted_step,
-    record_accepted_compensation_progress, recover_participant_startup_for_saga_type,
-    spawn_and_bind_sync_workflow_channel_strict,
+    SuccessCriteria, TerminalPolicy, TerminalResolverJournal,
 };
 use tempfile::tempdir;
 
@@ -129,28 +129,32 @@ impl TerminalResolverJournal for FaultyResolverJournal {
         self.inner.read_all()
     }
 
-    fn read_saga_bounded(
+    fn read_saga_for_type_bounded(
         &self,
+        saga_type: &str,
         saga_id: SagaId,
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.inner.read_saga_bounded(saga_id, max_entries)
+        self.inner
+            .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
     }
 
-    fn visit_unresolved_runs(
+    fn visit_unresolved_runs_for_saga_type(
         &self,
+        saga_type: &str,
         visitor: &mut dyn FnMut(
             &TerminalResolverJournalEntry,
         ) -> Result<(), TerminalResolverJournalError>,
     ) -> Result<(), TerminalResolverJournalError> {
-        self.inner.visit_unresolved_runs(visitor)
+        self.inner
+            .visit_unresolved_runs_for_saga_type(saga_type, visitor)
     }
 
-    fn compact_terminal_detail_batched(
+    fn compact_terminal_detail(
         &self,
         batch_limit: usize,
     ) -> Result<usize, TerminalResolverJournalError> {
-        self.inner.compact_terminal_detail_batched(batch_limit)
+        self.inner.compact_terminal_detail(batch_limit)
     }
 
     fn prune_resolved_before(
@@ -245,14 +249,14 @@ fn complete_chain(
     })
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        base.next_step("a".into()),
+        base.next_step("a"),
         vec![],
         vec![1],
         false,
     ))
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        base.next_step("b".into()),
+        base.next_step("b"),
         vec![],
         vec![1],
         false,
@@ -284,7 +288,7 @@ fn pb01_transient_unseen_run_append_error_heals_without_bricking_saga_type() {
 
     // Non-start event for an unseen SagaId triggers a quarantine fence whose append fails once.
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        bad.next_step("a".into()),
+        bad.next_step("a"),
         vec![],
         vec![],
         true,
@@ -307,7 +311,7 @@ fn pb01_transient_unseen_run_append_error_heals_without_bricking_saga_type() {
     assert!(
         wait_until(Duration::from_secs(2), || {
             journal
-                .read_saga(bad.saga_id())
+                .read_saga_for_type_bounded(ChainContract::saga_type(), bad.saga_id(), 64)
                 .unwrap()
                 .iter()
                 .any(|e| matches!(e.event, SagaChoreographyEvent::SagaQuarantined { .. }))
@@ -383,7 +387,7 @@ fn pb02_watchdog_does_not_spin_per_published_event_and_bus_config_works() {
     let burst_start = Instant::now();
     for _ in 0..200 {
         bus.publish_strict(SagaChoreographyEvent::step_completed(
-            burst_ctx.next_step("a".into()),
+            burst_ctx.next_step("a"),
             vec![],
             vec![1],
             false,
@@ -462,7 +466,7 @@ fn pb03_panicked_saga_started_subscriber_fences_run_and_does_not_wedge() {
     assert!(
         wait_until(Duration::from_secs(2), || {
             journal
-                .read_saga(target_id)
+                .read_saga_for_type_bounded(ChainContract::saga_type(), target_id, 64)
                 .unwrap()
                 .iter()
                 .any(|e| matches!(e.event, SagaChoreographyEvent::SagaQuarantined { .. }))
@@ -699,12 +703,7 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
                 fn handle_channel(&mut self, _channel_id: ChannelId, msg: Self::Channel) {
                     match msg {
                         SagaParticipantChannel::Saga(event) => {
-                            apply_sync_workflow_participant_saga_ingress(
-                                self,
-                                event,
-                                |_, _| {},
-                                |_| {},
-                            );
+                            SagaIngress::sync_workflow(self, event).apply();
                         }
                         SagaParticipantChannel::Business(_) => {}
                     }
@@ -791,27 +790,25 @@ fn pb04_irreversible_completed_with_effect_quarantines_after_sibling_undo_and_re
         fail_c_for: Arc::clone(&fail_c_for),
     };
 
-    let (_ref_a, handle_a, _sub_a) = spawn_and_bind_sync_workflow_channel_strict::<ActorA, ()>(
-        &bus,
-        ActorA(make_inner(Arc::new(InMemoryParticipantStore::new()))),
-        "step_a_ch",
-        64,
-    )
-    .unwrap();
-    let (_ref_b, handle_b, _sub_b) = spawn_and_bind_sync_workflow_channel_strict::<ActorB, ()>(
-        &bus,
-        ActorB(make_inner(Arc::clone(&b_store))),
-        "step_b_ch",
-        64,
-    )
-    .unwrap();
-    let (_ref_c, handle_c, _sub_c) = spawn_and_bind_sync_workflow_channel_strict::<ActorC, ()>(
-        &bus,
-        ActorC(make_inner(Arc::new(InMemoryParticipantStore::new()))),
-        "step_c_ch",
-        64,
-    )
-    .unwrap();
+    let ((_ref_a, handle_a), _sub_a) = bus
+        .spawn_sync(ActorA(make_inner(
+            Arc::new(InMemoryParticipantStore::new()),
+        )))
+        .channel::<()>("step_a_ch", 64)
+        .bind_workflow()
+        .unwrap();
+    let ((_ref_b, handle_b), _sub_b) = bus
+        .spawn_sync(ActorB(make_inner(Arc::clone(&b_store))))
+        .channel::<()>("step_b_ch", 64)
+        .bind_workflow()
+        .unwrap();
+    let ((_ref_c, handle_c), _sub_c) = bus
+        .spawn_sync(ActorC(make_inner(
+            Arc::new(InMemoryParticipantStore::new()),
+        )))
+        .channel::<()>("step_c_ch", 64)
+        .bind_workflow()
+        .unwrap();
 
     // --- Run 1 (4001): Step C fails -> Step A compensated first, then Quarantined (NEVER Failed) ---
     let fail_ctx = new_ctx(IrrevContract::saga_type(), 4001, "step_a");
@@ -969,15 +966,16 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
         .build()
         .unwrap();
     let panic_res = catch_unwind(AssertUnwindSafe(|| {
-        rt.block_on(apply_async_participant_saga_ingress(
-            &mut actor,
-            SagaChoreographyEvent::SagaStarted {
-                context: ctx_a.clone(),
-                payload: vec![1],
-            },
-            |_, _| {},
-            |_| {},
-        ));
+        rt.block_on(
+            SagaIngress::async_participant(
+                &mut actor,
+                SagaChoreographyEvent::SagaStarted {
+                    context: ctx_a.clone(),
+                    payload: vec![1],
+                },
+            )
+            .apply(),
+        );
     }));
     assert!(panic_res.is_err(), "pre-future panic must still unwind");
     let entries = actor
@@ -1081,15 +1079,16 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
 
     let ctx_b = new_ctx("qa_v2_async_cancel", 5002, "async_effect_step");
     {
-        let mut fut = std::pin::pin!(apply_async_participant_saga_ingress(
-            &mut cancel_actor,
-            SagaChoreographyEvent::SagaStarted {
-                context: ctx_b.clone(),
-                payload: vec![1],
-            },
-            |_, _| {},
-            |_| {},
-        ));
+        let mut fut = std::pin::pin!(
+            SagaIngress::async_participant(
+                &mut cancel_actor,
+                SagaChoreographyEvent::SagaStarted {
+                    context: ctx_b.clone(),
+                    payload: vec![1],
+                },
+            )
+            .apply()
+        );
         let waker = Waker::noop();
         let mut poll_cx = Context::from_waker(waker);
         assert!(matches!(fut.as_mut().poll(&mut poll_cx), Poll::Pending));
@@ -1111,7 +1110,7 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
     );
 
     let comp_req = SagaChoreographyEvent::CompensationRequested {
-        context: ctx_b.next_step("terminal_resolver".into()),
+        context: ctx_b.next_step("terminal_resolver"),
         failed_step: "other_step".into(),
         reason: "sibling_failed".into(),
         failure: icanact_saga_choreography::SagaFailureDetails {
@@ -1123,12 +1122,7 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
         },
         steps_to_compensate: vec!["async_effect_step".into()],
     };
-    rt.block_on(apply_async_participant_saga_ingress(
-        &mut cancel_actor,
-        comp_req,
-        |_, _| {},
-        |_| {},
-    ));
+    rt.block_on(SagaIngress::async_participant(&mut cancel_actor, comp_req).apply());
     assert_eq!(
         compensate_calls.load(Ordering::SeqCst),
         0,
@@ -1195,7 +1189,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
     assert!(
         resolver
             .ingest(&SagaChoreographyEvent::step_completed(
-                base.next_step("a".into()),
+                base.next_step("a"),
                 vec![],
                 vec![1],
                 false,
@@ -1203,7 +1197,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
             .is_empty()
     );
     let out = resolver.ingest(&SagaChoreographyEvent::StepFailed {
-        context: base.next_step("b".into()),
+        context: base.next_step("b"),
         participant_id: "b_actor".into(),
         error_code: Some("E_B".into()),
         error: "b_boom".into(),
@@ -1242,20 +1236,20 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
     });
     // Non-authoritative required step b fails (no workflow_steps -> waits instead of immediate fail).
     let _ = resolver_b.ingest(&SagaChoreographyEvent::StepFailed {
-        context: base_b.next_step("b".into()),
+        context: base_b.next_step("b"),
         participant_id: "b".into(),
         error_code: None,
         error: "b_failed".into(),
         requires_compensation: false,
     });
     let _ = resolver_b.ingest(&SagaChoreographyEvent::step_completed(
-        base_b.next_step("c".into()),
+        base_b.next_step("c"),
         vec![],
         vec![],
         false,
     ));
     let late_out = resolver_b.ingest(&SagaChoreographyEvent::step_completed(
-        base_b.next_step("b".into()),
+        base_b.next_step("b"),
         vec![],
         vec![],
         true,
@@ -1280,7 +1274,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
     })
     .unwrap();
     let spoofed = SagaChoreographyEvent::SagaCompleted {
-        context: base_c.next_step("a".into()),
+        context: base_c.next_step("a"),
     };
     let err = bus
         .publish_strict(spoofed)
@@ -1290,7 +1284,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
 
     // Now authoritative failure arrives from resolver.
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: base_c.next_step("a".into()),
+        context: base_c.next_step("a"),
         participant_id: "a".into(),
         error_code: Some("E_FAIL".into()),
         error: "real_failure".into(),
@@ -1341,14 +1335,14 @@ fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_s
 
     // Complete run and confirm original waiter receives Ok(Completed).
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        c1.next_step("a".into()),
+        c1.next_step("a"),
         vec![],
         vec![1],
         false,
     ))
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        c1.next_step("b".into()),
+        c1.next_step("b"),
         vec![],
         vec![1],
         false,
@@ -1376,7 +1370,7 @@ fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_s
         .unwrap();
     journal
         .append(SagaChoreographyEvent::step_completed(
-            old.next_step("a".into()),
+            old.next_step("a"),
             vec![],
             vec![],
             false,
@@ -1384,7 +1378,7 @@ fn pb07_duplicate_saga_started_preserves_active_waiter_and_activation_callback_s
         .unwrap();
     journal
         .append(SagaChoreographyEvent::step_completed(
-            old.next_step("b".into()),
+            old.next_step("b"),
             vec![],
             vec![],
             false,
@@ -1517,15 +1511,14 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         .unwrap();
     // Detached-bus ingress on Run 2 triggers local pre-admission quarantine without touching Run 1.
     let r2 = ctx_at("qa_v2_p8", 8001, "worker_step", 1_010, 1_010);
-    apply_sync_participant_saga_ingress(
+    SagaIngress::sync_participant(
         &mut actor_a,
         SagaChoreographyEvent::SagaStarted {
             context: r2,
             payload: vec![1],
         },
-        |_, _| {},
-        |_| {},
-    );
+    )
+    .apply();
     assert_eq!(
         actor_a.terminal_run_outcome_strict(&r1).unwrap(),
         Some(ParticipantTerminalKind::Completed),
@@ -1535,15 +1528,14 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
     // Fresh SagaId(8002): replay pre-admission quarantine twice -> no LegacyHistory, no duplicate rows.
     let fresh = ctx_at("qa_v2_p8", 8002, "worker_step", 2_000, 2_000);
     for _ in 0..2 {
-        apply_sync_participant_saga_ingress(
+        SagaIngress::sync_participant(
             &mut actor_a,
             SagaChoreographyEvent::SagaStarted {
                 context: fresh.clone(),
                 payload: vec![1],
             },
-            |_, _| {},
-            |_| {},
-        );
+        )
+        .apply();
     }
     let recovered =
         recover_participant_startup_for_saga_type(&mut actor_a.saga, "worker_step", "qa_v2_p8")
@@ -1594,15 +1586,15 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             },
         )
         .unwrap();
-    apply_sync_participant_saga_ingress_with_hooks(
+    SagaIngress::sync_participant(
         &mut actor_b,
         SagaChoreographyEvent::SagaCompleted {
             context: any_ctx.clone(),
         },
-        |a, _| a.completed_hooks += 1,
-        |_| {},
-        |_, _| {},
-    );
+    )
+    .detached()
+    .on_terminal(|a, _| a.completed_hooks += 1)
+    .apply();
     assert_eq!(actor_b.completed_hooks, 0);
     assert_eq!(
         actor_b.terminal_run_outcome_strict(&any_ctx).unwrap(),
@@ -1619,22 +1611,23 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
     };
     let acc_ctx = new_ctx("qa_v2_p8", 8004, "worker_step");
     let exec_id = StepExecutionId::new("exec_expire_8004");
-    accept_workflow_step(
-        &mut actor_c,
-        acc_ctx.clone(),
-        "worker_step".into(),
-        exec_id.clone(),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_millis(1),
-            hard_timeout: Duration::from_millis(1),
-            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                requires_compensation: false,
+    actor_c
+        .accept_step(
+            acc_ctx.clone(),
+            "worker_step".into(),
+            exec_id.clone(),
+            AcceptedStepPolicy {
+                idle_timeout: Duration::from_millis(1),
+                hard_timeout: Duration::from_millis(1),
+                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                    requires_compensation: false,
+                },
             },
-        },
-        vec![1],
-        vec![],
-    )
-    .unwrap();
+            vec![1],
+            vec![],
+            SagaContext::now_millis(),
+        )
+        .unwrap();
     std::thread::sleep(Duration::from_millis(15));
     let _ = recover_participant_startup_for_saga_type(&mut actor_c.saga, "worker_step", "qa_v2_p8")
         .unwrap();
@@ -1649,20 +1642,19 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             ..
         }
     )));
-    let late_complete = complete_accepted_step(
-        &mut actor_c,
-        "qa_v2_p8",
-        acc_ctx.saga_id(),
-        exec_id,
-        AcceptedStepCompletion {
+    let late_complete = actor_c
+        .accepted_step("qa_v2_p8", acc_ctx.saga_id(), exec_id)
+        .complete(AcceptedStepCompletion {
             completed_at_millis: SagaContext::now_millis(),
             output: vec![1],
             compensation_data: vec![],
-        },
-    );
+        });
     assert!(
-        late_complete.is_err(),
-        "complete_accepted_step must be refused after atomic startup recovery rejected it"
+        matches!(
+            late_complete,
+            Ok(SagaChoreographyEvent::SagaQuarantined { .. }) | Err(_)
+        ),
+        "complete_accepted_step after atomic startup rejection must quarantine or refuse (never succeed): {late_complete:?}"
     );
     let c_entries_after = actor_c
         .store
@@ -1765,17 +1757,18 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(apply_async_workflow_participant_saga_ingress(
-        &mut wf_actor,
-        SagaChoreographyEvent::SagaStarted {
-            context: wf_ctx.clone(),
-            payload: vec![1],
-        },
-        |_, _| {},
-        |_| {},
-    ));
+    rt.block_on(
+        SagaIngress::async_workflow(
+            &mut wf_actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: wf_ctx.clone(),
+                payload: vec![1],
+            },
+        )
+        .apply(),
+    );
     let comp_req = SagaChoreographyEvent::CompensationRequested {
-        context: wf_ctx.next_step("terminal_resolver".into()),
+        context: wf_ctx.next_step("terminal_resolver"),
         failed_step: "later_step".into(),
         reason: "later_failed".into(),
         failure: icanact_saga_choreography::SagaFailureDetails {
@@ -1787,12 +1780,7 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         },
         steps_to_compensate: vec!["async_wf_step".into()],
     };
-    rt.block_on(apply_async_workflow_participant_saga_ingress(
-        &mut wf_actor,
-        comp_req,
-        |_, _| {},
-        |_| {},
-    ));
+    rt.block_on(SagaIngress::async_workflow(&mut wf_actor, comp_req).apply());
 
     // Renew accepted compensation deadline and verify classify_recovery returns Continue.
     let comp_exec = StepExecutionId::new("wf_comp_exec_1");
@@ -1801,14 +1789,10 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         .accepted_compensation_for_type("qa_v2_async_wf_comp", wf_ctx.saga_id())
         .unwrap()
         .deadline_at_millis;
-    record_accepted_compensation_progress(
-        &mut wf_actor,
-        "qa_v2_async_wf_comp",
-        wf_ctx.saga_id(),
-        comp_exec.clone(),
-        old_deadline,
-    )
-    .unwrap();
+    wf_actor
+        .accepted_compensation("qa_v2_async_wf_comp", wf_ctx.saga_id(), comp_exec.clone())
+        .progress(old_deadline)
+        .unwrap();
     let wf_entries = wf_actor
         .store
         .read_for_saga_type("qa_v2_async_wf_comp", wf_ctx.saga_id())
@@ -1819,17 +1803,13 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
         "active accepted compensation after AcceptedDeadlineRenewed must classify as Continue"
     );
 
-    // Complete via complete_accepted_async_workflow_compensation_and_publish.
-    let stats = complete_accepted_async_workflow_compensation_and_publish(
-        &mut wf_actor,
-        "qa_v2_async_wf_comp",
-        wf_ctx.saga_id(),
-        comp_exec,
-        AcceptedCompensationCompletion {
+    // Complete via accepted_compensation(...).complete_async_workflow_and_publish.
+    let stats = wf_actor
+        .accepted_compensation("qa_v2_async_wf_comp", wf_ctx.saga_id(), comp_exec)
+        .complete_async_workflow_and_publish(AcceptedCompensationCompletion {
             completed_at_millis: SagaContext::now_millis(),
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     assert_eq!(stats.delivered, 1);
     assert_eq!(comp_completed_hooks.load(Ordering::SeqCst), 1);
     assert!(seen_d.lock().unwrap().iter().any(|ev| {
@@ -1890,8 +1870,8 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
     .unwrap();
     let long_ctx = new_ctx(&long_st, 9001, "step_long");
     store
-        .append(
-            long_ctx.saga_id(),
+        .append_for_run(
+            &long_ctx,
             ParticipantEvent::ParticipantRunRecorded {
                 saga_type: long_st.clone().into(),
                 saga_started_at_millis: long_ctx.saga_started_at_millis(),
@@ -1908,40 +1888,67 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
     assert!(!store.check_and_mark_for_run(&long_ctx, &key_256).unwrap());
     drop(store);
 
-    // Mixing LmdbTerminalResolverJournal::open ("r:") and open_for_saga_type ("rt:") fails closed.
+    // Mixing legacy unscoped "r:" rows with scoped LmdbTerminalResolverJournal::open(path, st) fails closed,
+    // while multiple saga_types sharing one LMDB v4 directory stay cleanly isolated.
     let mix_dir = tmp.path().join("mix_resolver");
-    let unscoped = LmdbTerminalResolverJournal::open(&mix_dir).unwrap();
-    let mix_ctx = new_ctx("mix_wf", 9002, "a");
-    unscoped
+    let r_alpha = LmdbTerminalResolverJournal::open(&mix_dir, "mix_alpha").unwrap();
+    let r_beta = LmdbTerminalResolverJournal::open(&mix_dir, "mix_beta").unwrap();
+    let alpha_ctx = new_ctx("mix_alpha", 9002, "a");
+    let beta_ctx = new_ctx("mix_beta", 9002, "a");
+    r_alpha
         .append(SagaChoreographyEvent::SagaStarted {
-            context: mix_ctx,
+            context: alpha_ctx.clone(),
             payload: vec![1],
         })
         .unwrap();
-    let scoped_err = LmdbTerminalResolverJournal::open_for_saga_type(&mix_dir, "mix_wf");
+    r_beta
+        .append(SagaChoreographyEvent::SagaStarted {
+            context: beta_ctx.clone(),
+            payload: vec![2],
+        })
+        .unwrap();
+    assert_eq!(r_alpha.read_all().unwrap().len(), 1);
+    assert_eq!(r_beta.read_all().unwrap().len(), 1);
+    drop(r_alpha);
+    drop(r_beta);
+
+    // Seed legacy "resolver:r:next_sequence" metadata into the shared LMDB directory.
+    {
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .map_size(16 * 1024 * 1024)
+                .max_dbs(16)
+                .open(&mix_dir)
+                .unwrap()
+        };
+        let mut wtxn = env.write_txn().unwrap();
+        let meta = env
+            .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
+            .unwrap()
+            .unwrap();
+        meta.put(&mut wtxn, "resolver:r:next_sequence", "1")
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    let scoped_err = LmdbTerminalResolverJournal::open(&mix_dir, "mix_alpha");
     assert!(
         scoped_err.is_err(),
-        "mixing unscoped r: and scoped rt: resolver journals for the same saga_type must fail closed"
+        "opening LmdbTerminalResolverJournal on a directory containing legacy r: metadata must fail closed"
     );
-    drop(unscoped);
 
     // Background maintenance compaction compacts completed runs and shuts down cleanly on drop.
     let compact_dir = tmp.path().join("compact_store");
     let compact_store = LmdbParticipantStore::open_with_options(
         &compact_dir,
         "compact_p",
-        LmdbOpenOptions::default()
-            .with_map_size_bytes(16 * 1024 * 1024)
-            .with_maintenance(LmdbMaintenanceConfig {
-                compact_interval: Duration::from_millis(25),
-                runs_per_batch: 64,
-            }),
+        LmdbOpenOptions::new(16 * 1024 * 1024)
+            .with_maintenance(LmdbMaintenanceConfig::new(Duration::from_millis(25), 64)),
     )
     .unwrap();
     let c_ctx = new_ctx("compact_wf", 9003, "s");
     compact_store
-        .append(
-            c_ctx.saga_id(),
+        .append_for_run(
+            &c_ctx,
             ParticipantEvent::ParticipantRunRecorded {
                 saga_type: "compact_wf".into(),
                 saga_started_at_millis: c_ctx.saga_started_at_millis(),
@@ -1950,8 +1957,8 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
         )
         .unwrap();
     compact_store
-        .append(
-            c_ctx.saga_id(),
+        .append_for_run(
+            &c_ctx,
             ParticipantEvent::StepExecutionCompleted {
                 output: vec![1; 128],
                 compensation_data: vec![2; 128],
@@ -1960,8 +1967,8 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
         )
         .unwrap();
     compact_store
-        .append(
-            c_ctx.saga_id(),
+        .append_for_run(
+            &c_ctx,
             ParticipantEvent::ParticipantTerminalRecorded {
                 saga_type: "compact_wf".into(),
                 saga_started_at_millis: c_ctx.saga_started_at_millis(),
@@ -2099,22 +2106,22 @@ fn pb09_detached_bus_ingress_fails_closed_and_mismatched_depends_on_is_rejected_
         }
     }
 
-    // --- (a) 4-arg apply_sync_workflow_participant_saga_ingress with NO bus attached ---
+    // --- (a) SagaIngress::sync_workflow with NO bus attached ---
     let mut detached = MismatchedStepBActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         exec_calls: 0,
     };
     let detached_ctx = new_ctx(Pb09Contract::saga_type(), 9901, "step_b");
     let mut invalid = Vec::new();
-    apply_sync_workflow_participant_saga_ingress(
+    SagaIngress::sync_workflow(
         &mut detached,
         SagaChoreographyEvent::SagaStarted {
             context: detached_ctx.clone(),
             payload: vec![1],
         },
-        |_, _| {},
-        |ev| invalid.push(ev.clone()),
-    );
+    )
+    .on_invalid(|ev| invalid.push(ev.clone()))
+    .apply();
     assert_eq!(
         detached.exec_calls, 0,
         "detached ingress must NOT execute side effects"
@@ -2131,7 +2138,7 @@ fn pb09_detached_bus_ingress_fails_closed_and_mismatched_depends_on_is_rejected_
         Some(ParticipantTerminalKind::Quarantined)
     );
 
-    // --- (b) Order 1: contract registered first, then bind_sync_workflow_participant_channel_strict ---
+    // --- (b) Order 1: contract registered first, then bus.bind_sync(...).bind_workflow() ---
     let bus1 = SagaChoreographyBus::new();
     bus1.register_workflow_contract_provider::<Pb09Contract>()
         .unwrap();
@@ -2139,13 +2146,11 @@ fn pb09_detached_bus_ingress_fails_closed_and_mismatched_depends_on_is_rejected_
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         exec_calls: 0,
     });
-    let err1 = bind_sync_workflow_participant_channel_strict::<MismatchedStepBActor, ()>(
-        &bus1,
-        &actor_ref1,
-        "step_b_ch",
-        16,
-    )
-    .expect_err("bind must reject mismatched depends_on when contract is already registered");
+    let err1 = bus1
+        .bind_sync(&actor_ref1)
+        .channel::<()>("step_b_ch", 16)
+        .bind_workflow()
+        .expect_err("bind must reject mismatched depends_on when contract is already registered");
     assert!(
         matches!(
             err1,
@@ -2161,13 +2166,11 @@ fn pb09_detached_bus_ingress_fails_closed_and_mismatched_depends_on_is_rejected_
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         exec_calls: 0,
     });
-    let _subs = bind_sync_workflow_participant_channel_strict::<MismatchedStepBActor, ()>(
-        &bus2,
-        &actor_ref2,
-        "step_b_ch",
-        16,
-    )
-    .unwrap();
+    let _subs = bus2
+        .bind_sync(&actor_ref2)
+        .channel::<()>("step_b_ch", 16)
+        .bind_workflow()
+        .unwrap();
     let err2 = bus2
         .register_workflow_contract_provider::<Pb09Contract>()
         .expect_err("register_workflow_contract_provider must reject mismatched depends_on");

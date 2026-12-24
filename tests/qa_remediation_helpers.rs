@@ -13,13 +13,16 @@ use std::sync::{
 };
 use std::task::{Context, Poll, Waker};
 
+use icanact_saga_choreography::state::ParticipantAdmission;
+use icanact_saga_choreography::storage::{
+    JournalEntry, JournalError, ParticipantEvent, StoreAdmission,
+};
 use icanact_saga_choreography::{
     AsyncSagaParticipant, CompensationError, CompensationOutput, EffectDispatchError,
     EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
-    InMemoryParticipantStore, ParticipantEvent, ParticipantStore, PeerId, SagaBoxFuture,
-    SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId, SagaParticipant,
-    SagaParticipantSupport, StepError, StepOutput, apply_async_participant_saga_ingress_with_hooks,
-    apply_sync_participant_saga_ingress_with_hooks,
+    InMemoryParticipantStore, ParticipantStore, PeerId, SagaBoxFuture, SagaChoreographyEvent,
+    SagaContext, SagaFailureDetails, SagaId, SagaIngress, SagaParticipant, SagaParticipantSupport,
+    StepError, StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -203,7 +206,7 @@ impl World {
     }
     fn rows(&self) -> Vec<ParticipantEvent> {
         self.journal
-            .read(SagaId::new(7))
+            .read_for_saga_type("order", SagaId::new(7))
             .unwrap()
             .into_iter()
             .map(|e| e.event)
@@ -273,22 +276,18 @@ fn drive(
     let mut out = Vec::new();
     match mode {
         Mode::Sync => {
-            apply_sync_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            );
+            SagaIngress::sync_participant(actor, event)
+                .detached()
+                .on_emitted(|_, e| out.push(e.clone()))
+                .apply();
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            ));
+            let mut fut = std::pin::pin!(
+                SagaIngress::async_participant(actor, event)
+                    .detached()
+                    .on_emitted(|_, e| out.push(e.clone()))
+                    .apply()
+            );
             let mut cx = Context::from_waker(Waker::noop());
             loop {
                 if let Poll::Ready(()) = fut.as_mut().poll(&mut cx) {
@@ -533,23 +532,253 @@ fn unresolved_run_ownership_is_never_reset_by_a_newer_start() {
     }
 }
 
+#[derive(Clone)]
+struct LegacyJournal {
+    inner: Arc<InMemoryParticipantStore>,
+    legacy: Arc<Mutex<Vec<(SagaId, JournalEntry)>>>,
+}
+
+impl LegacyJournal {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(InMemoryParticipantStore::new()),
+            legacy: Arc::default(),
+        }
+    }
+    fn append_legacy(&self, saga_id: SagaId, event: ParticipantEvent) {
+        let mut rows = self.legacy.lock().unwrap();
+        let sequence = rows.len() as u64 + 1;
+        rows.push((
+            saga_id,
+            JournalEntry {
+                sequence,
+                recorded_at_millis: 1,
+                event,
+            },
+        ));
+    }
+}
+
+impl ParticipantStore for LegacyJournal {
+    fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+        self.inner.max_run_start_millis()
+    }
+    fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+        let mut ids = self.inner.list_sagas()?;
+        for (id, _) in self.legacy.lock().unwrap().iter() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        Ok(ids)
+    }
+    fn admit_and_record_intent(
+        &self,
+        context: &SagaContext,
+        dedupe_key: &str,
+        triggering_event: &str,
+    ) -> Result<StoreAdmission, JournalError> {
+        if self
+            .legacy
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == context.saga_id())
+        {
+            return Ok(StoreAdmission::Rejected(
+                ParticipantAdmission::LegacyHistory,
+            ));
+        }
+        self.inner
+            .admit_and_record_intent(context, dedupe_key, triggering_event)
+    }
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+        let mut ids = self.inner.unresolved_saga_ids()?;
+        for (id, _) in self.legacy.lock().unwrap().iter() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        Ok(ids)
+    }
+    fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError> {
+        self.inner.compact_terminal_detail(batch_limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, JournalError> {
+        self.inner.prune_resolved_before(cutoff_millis, batch_limit)
+    }
+    fn append_for_run(
+        &self,
+        context: &SagaContext,
+        event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
+        self.inner.append_for_run(context, event)
+    }
+    fn append_batch_for_run(
+        &self,
+        context: &SagaContext,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, JournalError> {
+        self.inner.append_batch_for_run(context, events)
+    }
+    fn read_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        let mut rows: Vec<JournalEntry> = self
+            .legacy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == saga_id)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        rows.extend(self.inner.read_for_saga_type(saga_type, saga_id)?);
+        Ok(rows)
+    }
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
+        self.legacy.lock().unwrap().retain(|(id, _)| *id != saga_id);
+        self.inner.prune_for_saga_type(saga_type, saga_id)
+    }
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
+    }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
+    fn remove_processed_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<(), JournalError> {
+        self.inner.remove_processed_for_run(context, key)
+    }
+}
+
+struct LegacyActor {
+    saga: SagaParticipantSupport<LegacyJournal>,
+    shared: Arc<Counters>,
+}
+
+impl HasSagaParticipantSupport for LegacyActor {
+    type Store = LegacyJournal;
+    fn saga_support(&self) -> &SagaParticipantSupport<LegacyJournal> {
+        &self.saga
+    }
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<LegacyJournal> {
+        &mut self.saga
+    }
+}
+
+impl SagaParticipant for LegacyActor {
+    fn step_name(&self) -> &str {
+        "a"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["order"]
+    }
+    fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
+        self.shared.effects.fetch_add(1, Ordering::SeqCst);
+        Ok(StepOutput::Completed {
+            output: vec![1],
+            compensation_data: vec![42],
+        })
+    }
+    fn compensate_step(
+        &mut self,
+        _: &SagaContext,
+        _: &[u8],
+    ) -> Result<CompensationOutput, CompensationError> {
+        self.shared.undos.fetch_add(1, Ordering::SeqCst);
+        Ok(CompensationOutput::Completed)
+    }
+}
+
+impl AsyncSagaParticipant for LegacyActor {
+    fn step_name(&self) -> &str {
+        "a"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["order"]
+    }
+    fn execute_step<'a>(
+        &'a mut self,
+        _: &'a SagaContext,
+        _: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<StepOutput, StepError>> {
+        Box::pin(async move {
+            self.shared.effects.fetch_add(1, Ordering::SeqCst);
+            Ok(StepOutput::Completed {
+                output: vec![1],
+                compensation_data: vec![42],
+            })
+        })
+    }
+    fn compensate_step<'a>(
+        &'a mut self,
+        _: &'a SagaContext,
+        _: &'a [u8],
+    ) -> SagaBoxFuture<'a, Result<CompensationOutput, CompensationError>> {
+        Box::pin(async move {
+            self.shared.undos.fetch_add(1, Ordering::SeqCst);
+            Ok(CompensationOutput::Completed)
+        })
+    }
+}
+
 #[test]
 fn legacy_history_without_run_identity_requires_reconciliation() {
     for mode in MODES {
-        let world = World::new();
-        world
-            .journal
-            .append(
-                SagaId::new(7),
-                ParticipantEvent::StepExecutionStarted {
-                    attempt: 1,
-                    started_at_millis: 50,
-                },
-            )
-            .unwrap();
-        let mut actor = world.actor();
-        let out = drive(mode, &mut actor, start(100));
-        assert_eq!(world.effects(), 0, "{mode:?}: legacy history re-executed");
+        let journal = LegacyJournal::new();
+        journal.append_legacy(
+            SagaId::new(7),
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 50,
+            },
+        );
+        let shared = Arc::new(Counters::default());
+        let mut actor = LegacyActor {
+            saga: SagaParticipantSupport::new(journal),
+            shared: shared.clone(),
+        };
+        let mut out = Vec::new();
+        match mode {
+            Mode::Sync => {
+                SagaIngress::sync_participant(&mut actor, start(100))
+                    .detached()
+                    .on_emitted(|_, e| out.push(e.clone()))
+                    .apply();
+            }
+            Mode::Async => {
+                let mut fut = std::pin::pin!(
+                    SagaIngress::async_participant(&mut actor, start(100))
+                        .detached()
+                        .on_emitted(|_, e| out.push(e.clone()))
+                        .apply()
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                loop {
+                    if let Poll::Ready(()) = fut.as_mut().poll(&mut cx) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            shared.effects.load(Ordering::SeqCst),
+            0,
+            "{mode:?}: legacy history re-executed"
+        );
         assert!(!has_step_completed(&out), "{mode:?}");
     }
 }

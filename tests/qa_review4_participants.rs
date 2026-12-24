@@ -18,10 +18,13 @@ use std::sync::{
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use icanact_saga_choreography::contracts::define_saga_workflow_contract;
 use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks, fail_accepted_step,
+    self, AcceptedCompensationCompletion, AcceptedStepFailure,
     recover_participant_startup_for_saga_type,
 };
+use icanact_saga_choreography::state::SagaStateEntry;
+use icanact_saga_choreography::storage::{ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -166,19 +169,25 @@ impl World {
     fn completed_hooks(&self) -> usize {
         self.shared.completed_hooks.load(Ordering::SeqCst)
     }
-    fn rows(&self) -> Vec<ParticipantEvent> {
+    fn rows_for(&self, saga_type: &str) -> Vec<ParticipantEvent> {
         self.journal
-            .read(SagaId::new(SAGA))
+            .read_for_saga_type(saga_type, SagaId::new(SAGA))
             .unwrap()
             .into_iter()
             .map(|e| e.event)
             .collect()
     }
-    fn count(&self, kind: &str) -> usize {
-        self.rows()
+    fn rows(&self) -> Vec<ParticipantEvent> {
+        self.rows_for(TYPE)
+    }
+    fn count_for(&self, saga_type: &str, kind: &str) -> usize {
+        self.rows_for(saga_type)
             .iter()
             .filter(|e| format!("{e:?}").starts_with(kind))
             .count()
+    }
+    fn count(&self, kind: &str) -> usize {
+        self.count_for(TYPE, kind)
     }
 }
 
@@ -264,22 +273,18 @@ fn drive(
     let mut out = Vec::new();
     match mode {
         Mode::Sync => {
-            apply_sync_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            );
+            SagaIngress::sync_participant(actor, event)
+                .detached()
+                .on_emitted(|_, e| out.push(e.clone()))
+                .apply();
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| out.push(e.clone()),
-            ));
+            let mut fut = std::pin::pin!(
+                SagaIngress::async_participant(actor, event)
+                    .detached()
+                    .on_emitted(|_, e| out.push(e.clone()))
+                    .apply()
+            );
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -420,23 +425,24 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
     for mode in MODES {
         let world = World::new();
         let mut actor = world.actor();
-        let c = run_ctx().next_step("a".into());
-        accept_workflow_step(
-            &mut actor,
-            c.clone(),
-            "a".into(),
-            StepExecutionId::new("cached-exec"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(3600),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                    requires_compensation: false,
+        let c = run_ctx().next_step("a");
+        actor
+            .accept_step(
+                c.clone(),
+                "a".into(),
+                StepExecutionId::new("cached-exec"),
+                AcceptedStepPolicy {
+                    idle_timeout: Duration::from_secs(60),
+                    hard_timeout: Duration::from_secs(3600),
+                    timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                        requires_compensation: false,
+                    },
                 },
-            },
-            vec![1],
-            vec![42],
-        )
-        .unwrap();
+                vec![1],
+                vec![42],
+                c.event_timestamp_millis(),
+            )
+            .unwrap();
         // Model a durable application disposition before volatile cleanup. The
         // journal is authority; an accepted cache entry is not proof of an effect.
         append(&actor, &c, failed_row(false));
@@ -471,9 +477,9 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
 
 define_saga_workflow_contract! {
     struct AcceptContract {
-        saga_type: "qa_r4p_wf", first_step: accf, failure_authority: any (),
-        required_steps: [accf], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
-        steps: { accf => { participant: "accf", depends_on: on_start () } }
+        saga_type: "qa_r4p_wf", first_step: accf, failure_authority: any,
+        success_criteria: all_of [accf], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
+        steps: { accf => { participant: "accf", depends_on: on_start } }
     }
 }
 
@@ -568,13 +574,10 @@ fn wf_ctx() -> SagaContext {
 
 fn deliver(actor: &mut WfActor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
     let valid = RefCell::new(Vec::new());
-    apply_sync_workflow_participant_saga_ingress_with_hooks(
-        actor,
-        event,
-        |_a, _e| {},
-        |_e| {},
-        |_a, e| valid.borrow_mut().push(e.clone()),
-    );
+    SagaIngress::sync_workflow(actor, event)
+        .detached()
+        .on_emitted(|_a, e| valid.borrow_mut().push(e.clone()))
+        .apply();
     valid.into_inner()
 }
 
@@ -593,18 +596,14 @@ fn wf_rejected(world: &World) -> WfActor {
         out.iter().any(|e| e.event_type() == "step_accepted"),
         "{out:?}"
     );
-    let _ = fail_accepted_step(
-        &mut actor,
-        "qa_r4p_wf",
-        c.saga_id(),
-        StepExecutionId::new("ext-1"),
-        AcceptedStepFailure {
+    let _ = actor
+        .accepted_step("qa_r4p_wf", c.saga_id(), StepExecutionId::new("ext-1"))
+        .fail(AcceptedStepFailure {
             reason: "remote rejected".into(),
             requires_compensation: false,
             failed_at_millis: 150,
-        },
-    )
-    .expect("definitive rejection");
+        })
+        .expect("definitive rejection");
     actor
 }
 
@@ -623,7 +622,7 @@ fn workflow_rejected_request_completes_without_undo_then_resends_on_duplicate_an
     let first = deliver(&mut actor, request.clone());
     assert_eq!(count_acks(&first), 1, "{first:?}");
     assert_eq!(world.undos(), 0);
-    assert_eq!(world.count("CompensationCompleted"), 1);
+    assert_eq!(world.count_for("qa_r4p_wf", "CompensationCompleted"), 1);
     assert_eq!(world.completed_hooks(), 1);
     let dup = deliver(&mut actor, request.clone());
     assert!(count_acks(&dup) <= 1, "{dup:?}");
@@ -631,7 +630,7 @@ fn workflow_rejected_request_completes_without_undo_then_resends_on_duplicate_an
     let again = deliver(&mut cold, request);
     assert_eq!(count_acks(&again), 1, "{again:?}");
     assert_eq!(world.undos(), 0);
-    assert_eq!(world.count("CompensationCompleted"), 1);
+    assert_eq!(world.count_for("qa_r4p_wf", "CompensationCompleted"), 1);
     assert_eq!(world.quarantine_hooks(), 0);
 }
 
@@ -645,8 +644,11 @@ fn workflow_failed_completion_append_publishes_no_ack_and_quarantines() {
     );
     let out = deliver(&mut actor, request_event(&wf_ctx(), "accf"));
     assert_eq!(count_acks(&out), 0, "{out:?}");
-    assert_eq!(world.count("CompensationCompleted"), 0);
-    assert_eq!(world.count("CompensationRequestRecorded"), 1);
+    assert_eq!(world.count_for("qa_r4p_wf", "CompensationCompleted"), 0);
+    assert_eq!(
+        world.count_for("qa_r4p_wf", "CompensationRequestRecorded"),
+        1
+    );
     assert_eq!(world.quarantine_hooks(), 1);
     assert_eq!(world.undos(), 0);
 }
@@ -828,20 +830,12 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
                 completed_at_millis: now + 100,
             };
             match mode {
-                Mode::Sync => complete_accepted_participant_compensation(
-                    &mut actor,
-                    TYPE,
-                    c.saga_id(),
-                    execution_id,
-                    completion,
-                ),
-                Mode::Async => complete_accepted_async_participant_compensation(
-                    &mut actor,
-                    TYPE,
-                    c.saga_id(),
-                    execution_id,
-                    completion,
-                ),
+                Mode::Sync => actor
+                    .accepted_compensation(TYPE, c.saga_id(), execution_id)
+                    .complete_participant(completion),
+                Mode::Async => actor
+                    .accepted_compensation(TYPE, c.saga_id(), execution_id)
+                    .complete_async_participant(completion),
             }
         };
 
@@ -890,16 +884,15 @@ fn seed_healthy_run(world: &World) -> SagaId {
         base.saga_started_at_millis(),
         base.event_timestamp_millis(),
     );
-    apply_sync_participant_saga_ingress_with_hooks(
+    SagaIngress::sync_participant(
         &mut world.actor(),
         SagaChoreographyEvent::SagaStarted {
             context: healthy,
             payload: vec![1],
         },
-        |_, _| {},
-        |_| {},
-        |_, _| {},
-    );
+    )
+    .detached()
+    .apply();
     id
 }
 

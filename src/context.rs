@@ -6,6 +6,45 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static LAST_RUN_START: AtomicU64 = AtomicU64::new(0);
 
+/// Upper bound for caller- or journal-supplied run-start tokens so at least
+/// `2^32` fresh tokens remain allocatable before `u64::MAX` exhaustion.
+pub(crate) const MAX_OBSERVABLE_RUN_START_MILLIS: u64 = u64::MAX - (1u64 << 32);
+
+fn observe_high_water(counter: &AtomicU64, retained: u64) -> Result<(), &'static str> {
+    if retained > MAX_OBSERVABLE_RUN_START_MILLIS {
+        return Err("durable run start token high-water mark exceeds safe allocation ceiling");
+    }
+    counter.fetch_max(retained, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Validation errors returned when constructing a [`SagaContext`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SagaContextError {
+    /// The `saga_type` failed topic validation.
+    #[error("invalid saga_type: {reason}")]
+    InvalidSagaType {
+        /// Validation failure reason.
+        reason: Box<str>,
+    },
+    /// The `step_name` was empty.
+    #[error("step_name cannot be empty")]
+    EmptyStepName,
+    /// The `step_name` matched the reserved terminal resolver step name.
+    #[error("step_name `{step_name}` is reserved")]
+    ReservedStepName {
+        /// Reserved step name that was rejected.
+        step_name: Box<str>,
+    },
+    /// The `saga_started_at_millis` run-start token was zero.
+    #[error("saga_started_at_millis must be greater than zero")]
+    ZeroRunStart,
+    /// The `saga_started_at_millis` run-start token exceeded the safe allocation ceiling.
+    #[error("saga_started_at_millis exceeds safe allocation ceiling")]
+    ExhaustedRunStart,
+}
+
 fn allocate_run_start(counter: &AtomicU64, now_millis: u64) -> u64 {
     let mut previous = counter.load(Ordering::Relaxed);
     loop {
@@ -95,21 +134,23 @@ impl SagaContext {
     /// Epoch milliseconds advanced only by monotonic elapsed time after initialization.
     pub fn now_millis() -> u64 {
         static ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
-        let (epoch_millis, instant) = ANCHOR.get_or_init(|| {
-            let instant = Instant::now();
-            let epoch_millis = match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(duration) => duration.as_millis().min(u64::MAX as u128) as u64,
-                Err(err) => {
-                    tracing::error!(
-                        target: "core::saga",
-                        event = "saga_now_millis_failed",
-                        error = %err
-                    );
-                    0
-                }
-            };
-            (epoch_millis, instant)
-        });
+        if let Some((epoch_millis, instant)) = ANCHOR.get() {
+            return epoch_millis
+                .saturating_add(instant.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        }
+        let instant = Instant::now();
+        let epoch_millis = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_millis().min(u64::MAX as u128) as u64,
+            Err(err) => {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "saga_now_millis_failed",
+                    error = %err
+                );
+                return 0;
+            }
+        };
+        let (epoch_millis, instant) = ANCHOR.get_or_init(|| (epoch_millis, instant));
         epoch_millis.saturating_add(instant.elapsed().as_millis().min(u64::MAX as u128) as u64)
     }
 
@@ -126,11 +167,65 @@ impl SagaContext {
         LAST_RUN_START.load(Ordering::Acquire)
     }
 
+    /// Advance the process-global run-start floor from a durable store high-water mark.
+    ///
+    /// Fails closed if `retained` exceeds [`MAX_OBSERVABLE_RUN_START_MILLIS`].
+    pub(crate) fn observe_durable_high_water_millis(retained: u64) -> Result<(), &'static str> {
+        observe_high_water(&LAST_RUN_START, retained)
+    }
+
     /// Retained identities must precede all subsequently allocated run tokens.
+    ///
+    /// Values exceeding [`MAX_OBSERVABLE_RUN_START_MILLIS`] are ignored rather than
+    /// poisoning the process-global allocator.
     pub(crate) fn observe_run_start_millis(retained: u64) {
-        if retained < u64::MAX {
-            LAST_RUN_START.fetch_max(retained, Ordering::AcqRel);
+        if let Err(error) = Self::observe_durable_high_water_millis(retained) {
+            tracing::error!(
+                target: "core::saga",
+                event = "run_start_high_water_rejected",
+                retained,
+                error
+            );
         }
+    }
+
+    /// Construct a validated root context for a new saga run.
+    pub fn try_new_root(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        first_step: impl Into<Box<str>>,
+    ) -> Result<Self, SagaContextError> {
+        let saga_type = saga_type.into();
+        let first_step = first_step.into();
+        crate::workflow_contract::validate_saga_topic(&saga_type).map_err(|reason| {
+            SagaContextError::InvalidSagaType {
+                reason: reason.into(),
+            }
+        })?;
+        if first_step.is_empty() {
+            return Err(SagaContextError::EmptyStepName);
+        }
+        if first_step.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+            return Err(SagaContextError::ReservedStepName {
+                step_name: first_step,
+            });
+        }
+        let started_at = Self::next_run_start_millis();
+        let now = Self::now_millis();
+        let trace_id = Self::next_trace_id();
+        Ok(Self {
+            saga_id,
+            saga_type,
+            step_name: first_step,
+            correlation_id: saga_id.get(),
+            causation_id: trace_id,
+            trace_id,
+            step_index: 0,
+            attempt: 0,
+            initiator_peer_id: [0; 32],
+            saga_started_at_millis: started_at,
+            event_timestamp_millis: now,
+        })
     }
 
     /// Construct a root context for a new saga run with a fresh run identity and trace ID.
@@ -158,7 +253,58 @@ impl SagaContext {
         }
     }
 
+    /// Construct a validated explicit saga context without mutating the global run-token counter.
+    ///
+    /// Permits `step_name == TERMINAL_RESOLVER_STEP` so durable resolver replay fixtures remain valid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_from_parts(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        step_name: impl Into<Box<str>>,
+        correlation_id: u64,
+        causation_id: u64,
+        trace_id: u64,
+        step_index: usize,
+        attempt: u32,
+        initiator_peer_id: PeerId,
+        saga_started_at_millis: u64,
+        event_timestamp_millis: u64,
+    ) -> Result<Self, SagaContextError> {
+        let saga_type = saga_type.into();
+        let step_name = step_name.into();
+        crate::workflow_contract::validate_saga_topic(&saga_type).map_err(|reason| {
+            SagaContextError::InvalidSagaType {
+                reason: reason.into(),
+            }
+        })?;
+        if step_name.is_empty() {
+            return Err(SagaContextError::EmptyStepName);
+        }
+        if saga_started_at_millis == 0 {
+            return Err(SagaContextError::ZeroRunStart);
+        }
+        if saga_started_at_millis > MAX_OBSERVABLE_RUN_START_MILLIS {
+            return Err(SagaContextError::ExhaustedRunStart);
+        }
+        Ok(Self {
+            saga_id,
+            saga_type,
+            step_name,
+            correlation_id,
+            causation_id,
+            trace_id,
+            step_index,
+            attempt,
+            initiator_peer_id,
+            saga_started_at_millis,
+            event_timestamp_millis,
+        })
+    }
+
     /// Construct an explicit saga context with caller-specified fields (for deterministic replay/recovery).
+    ///
+    /// Does not advance the process-global run-start token counter; crate-owned durable store
+    /// loaders advance high-water tokens during store initialization.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -174,7 +320,6 @@ impl SagaContext {
         saga_started_at_millis: u64,
         event_timestamp_millis: u64,
     ) -> Self {
-        Self::observe_run_start_millis(saga_started_at_millis);
         Self {
             saga_id,
             saga_type: saga_type.into(),
@@ -190,103 +335,122 @@ impl SagaContext {
         }
     }
 
+    /// Returns the saga execution identifier.
     #[must_use]
     pub fn saga_id(&self) -> SagaId {
         self.saga_id
     }
 
+    /// Returns the saga type name.
     #[must_use]
     pub fn saga_type(&self) -> &str {
         &self.saga_type
     }
 
+    /// Returns the current step name.
     #[must_use]
     pub fn step_name(&self) -> &str {
         &self.step_name
     }
 
+    /// Returns the correlation ID shared across events in this saga.
     #[must_use]
     pub fn correlation_id(&self) -> u64 {
         self.correlation_id
     }
 
+    /// Returns the ID of the event that caused this event.
     #[must_use]
     pub fn causation_id(&self) -> u64 {
         self.causation_id
     }
 
+    /// Returns the per-event trace ID.
     #[must_use]
     pub fn trace_id(&self) -> u64 {
         self.trace_id
     }
 
+    /// Returns the zero-based step index in the workflow.
     #[must_use]
     pub fn step_index(&self) -> usize {
         self.step_index
     }
 
+    /// Returns the retry attempt number (`0` for the first attempt).
     #[must_use]
     pub fn attempt(&self) -> u32 {
         self.attempt
     }
 
+    /// Returns the peer ID of the saga initiator.
     #[must_use]
     pub fn initiator_peer_id(&self) -> PeerId {
         self.initiator_peer_id
     }
 
+    /// Returns the logical run-start identity token for this execution.
     #[must_use]
     pub fn saga_started_at_millis(&self) -> u64 {
         self.saga_started_at_millis
     }
 
+    /// Returns the event timestamp in milliseconds since the UNIX epoch.
     #[must_use]
     pub fn event_timestamp_millis(&self) -> u64 {
         self.event_timestamp_millis
     }
 
+    /// Returns a copy of this context with an updated `step_name`.
     #[must_use]
     pub fn with_step_name(mut self, step_name: impl Into<Box<str>>) -> Self {
         self.step_name = step_name.into();
         self
     }
 
+    /// Returns a copy of this context with an updated `correlation_id`.
     #[must_use]
     pub fn with_correlation_id(mut self, correlation_id: u64) -> Self {
         self.correlation_id = correlation_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `causation_id`.
     #[must_use]
     pub fn with_causation_id(mut self, causation_id: u64) -> Self {
         self.causation_id = causation_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `trace_id`.
     #[must_use]
     pub fn with_trace_id(mut self, trace_id: u64) -> Self {
         self.trace_id = trace_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `step_index`.
     #[must_use]
     pub fn with_step_index(mut self, step_index: usize) -> Self {
         self.step_index = step_index;
         self
     }
 
+    /// Returns a copy of this context with an updated retry `attempt`.
     #[must_use]
     pub fn with_attempt(mut self, attempt: u32) -> Self {
         self.attempt = attempt;
         self
     }
 
+    /// Returns a copy of this context with an updated `initiator_peer_id`.
     #[must_use]
     pub fn with_initiator_peer_id(mut self, initiator_peer_id: PeerId) -> Self {
         self.initiator_peer_id = initiator_peer_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `event_timestamp_millis`.
     #[must_use]
     pub fn with_event_timestamp_millis(mut self, event_timestamp_millis: u64) -> Self {
         self.event_timestamp_millis = event_timestamp_millis;
@@ -295,9 +459,9 @@ impl SagaContext {
 
     /// Create a context for the next step in sequence
     #[must_use]
-    pub fn next_step(&self, step_name: Box<str>) -> Self {
+    pub fn next_step(&self, step_name: impl Into<Box<str>>) -> Self {
         Self {
-            step_name,
+            step_name: step_name.into(),
             causation_id: self.trace_id,
             trace_id: Self::next_trace_id(),
             step_index: self.step_index.saturating_add(1),
@@ -307,6 +471,7 @@ impl SagaContext {
         }
     }
 
+    /// Allocates the next process-local trace ID.
     pub fn next_trace_id() -> u64 {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -411,10 +576,183 @@ mod tests {
 
         let mut maxed = first;
         maxed.step_index = usize::MAX;
-        let next = maxed.next_step("capture".into());
+        let next = maxed.next_step("capture");
         assert_eq!(next.step_index, usize::MAX);
         assert_eq!(next.causation_id, maxed.trace_id);
         assert_eq!(next.step_name.as_ref(), "capture");
         assert_eq!(next.attempt, 0);
+
+        let from_string = maxed.next_step(String::from("settle"));
+        assert_eq!(from_string.step_name(), "settle");
+        let from_boxed = maxed.next_step(Box::<str>::from("archive"));
+        assert_eq!(from_boxed.step_name(), "archive");
+    }
+
+    #[test]
+    fn from_parts_and_high_water_rejection_never_poison_run_tokens() {
+        let before = SagaContext::current_run_start_millis();
+        let ctx_near_max = SagaContext::from_parts(
+            SagaId::new(1),
+            "wf",
+            "step",
+            1,
+            1,
+            1,
+            0,
+            0,
+            [0; 32],
+            u64::MAX - 1,
+            10,
+        );
+        let ctx_max = SagaContext::from_parts(
+            SagaId::new(2),
+            "wf",
+            "step",
+            2,
+            2,
+            2,
+            0,
+            0,
+            [0; 32],
+            u64::MAX,
+            10,
+        );
+        assert_eq!(ctx_near_max.saga_started_at_millis(), u64::MAX - 1);
+        assert_eq!(ctx_max.saga_started_at_millis(), u64::MAX);
+        // Other unit tests run in parallel and may legitimately advance LAST_RUN_START by small amounts;
+        // verify it was never jumped up to or past the ceiling.
+        assert!(SagaContext::current_run_start_millis() < MAX_OBSERVABLE_RUN_START_MILLIS);
+
+        assert!(
+            SagaContext::observe_durable_high_water_millis(MAX_OBSERVABLE_RUN_START_MILLIS + 1)
+                .is_err()
+        );
+        assert!(SagaContext::observe_durable_high_water_millis(u64::MAX).is_err());
+        SagaContext::observe_run_start_millis(u64::MAX - 1);
+        assert!(SagaContext::current_run_start_millis() < MAX_OBSERVABLE_RUN_START_MILLIS);
+
+        let next = SagaContext::next_run_start_millis();
+        assert!(next > before);
+        assert!(next < MAX_OBSERVABLE_RUN_START_MILLIS);
+
+        let local = AtomicU64::new(0);
+        assert!(observe_high_water(&local, MAX_OBSERVABLE_RUN_START_MILLIS).is_ok());
+        assert_eq!(
+            local.load(Ordering::Acquire),
+            MAX_OBSERVABLE_RUN_START_MILLIS
+        );
+        assert!(observe_high_water(&local, MAX_OBSERVABLE_RUN_START_MILLIS + 1).is_err());
+        assert_eq!(
+            local.load(Ordering::Acquire),
+            MAX_OBSERVABLE_RUN_START_MILLIS
+        );
+    }
+
+    #[test]
+    fn try_new_root_and_try_from_parts_validate_fields() {
+        let overlong = "a".repeat(crate::workflow_contract::MAX_SAGA_TYPE_BYTES + 1);
+        for bad_type in ["", "bad topic", "tab\t", "café", overlong.as_str()] {
+            assert!(matches!(
+                SagaContext::try_new_root(SagaId::new(1), bad_type, "step"),
+                Err(SagaContextError::InvalidSagaType { .. })
+            ));
+            assert!(matches!(
+                SagaContext::try_from_parts(
+                    SagaId::new(1),
+                    bad_type,
+                    "step",
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                    [0; 32],
+                    100,
+                    100
+                ),
+                Err(SagaContextError::InvalidSagaType { .. })
+            ));
+        }
+
+        assert_eq!(
+            SagaContext::try_new_root(SagaId::new(1), "wf", ""),
+            Err(SagaContextError::EmptyStepName)
+        );
+        assert_eq!(
+            SagaContext::try_new_root(SagaId::new(1), "wf", crate::TERMINAL_RESOLVER_STEP),
+            Err(SagaContextError::ReservedStepName {
+                step_name: crate::TERMINAL_RESOLVER_STEP.into(),
+            })
+        );
+        let root = SagaContext::try_new_root(SagaId::new(7), "wf", "reserve").unwrap();
+        assert_eq!(root.saga_id(), SagaId::new(7));
+        assert_eq!(root.saga_type(), "wf");
+        assert_eq!(root.step_name(), "reserve");
+        assert_eq!(root.step_index(), 0);
+        assert_eq!(root.attempt(), 0);
+        assert!(root.saga_started_at_millis() > 0);
+
+        assert_eq!(
+            SagaContext::try_from_parts(SagaId::new(1), "wf", "", 1, 1, 1, 0, 0, [0; 32], 100, 100),
+            Err(SagaContextError::EmptyStepName)
+        );
+        assert_eq!(
+            SagaContext::try_from_parts(SagaId::new(1), "wf", "s", 1, 1, 1, 0, 0, [0; 32], 0, 100),
+            Err(SagaContextError::ZeroRunStart)
+        );
+        assert_eq!(
+            SagaContext::try_from_parts(
+                SagaId::new(1),
+                "wf",
+                "s",
+                1,
+                1,
+                1,
+                0,
+                0,
+                [0; 32],
+                MAX_OBSERVABLE_RUN_START_MILLIS + 1,
+                100
+            ),
+            Err(SagaContextError::ExhaustedRunStart)
+        );
+        assert_eq!(
+            SagaContext::try_from_parts(
+                SagaId::new(1),
+                "wf",
+                "s",
+                1,
+                1,
+                1,
+                0,
+                0,
+                [0; 32],
+                u64::MAX,
+                100
+            ),
+            Err(SagaContextError::ExhaustedRunStart)
+        );
+
+        let replay = SagaContext::try_from_parts(
+            SagaId::new(9),
+            "wf",
+            crate::TERMINAL_RESOLVER_STEP,
+            9,
+            8,
+            7,
+            2,
+            1,
+            [3; 32],
+            MAX_OBSERVABLE_RUN_START_MILLIS,
+            500,
+        )
+        .unwrap();
+        assert_eq!(replay.step_name(), crate::TERMINAL_RESOLVER_STEP);
+        assert_eq!(
+            replay.saga_started_at_millis(),
+            MAX_OBSERVABLE_RUN_START_MILLIS
+        );
+        // Parallel tests may advance LAST_RUN_START slightly; verify try_from_parts never jumped it to the ceiling.
+        assert!(SagaContext::current_run_start_millis() < MAX_OBSERVABLE_RUN_START_MILLIS);
     }
 }

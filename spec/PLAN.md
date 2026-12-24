@@ -23,41 +23,54 @@ exactly-once external execution.
 
 ```
 src/
-├── lib.rs                 # crate docs and public re-exports
-├── context.rs             # SagaId, SagaContext (encapsulated), PeerId
-├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), ParticipantEvent (archived)
-├── errors.rs              # StepOutput, StepError, Compensation*, effect dispatch
+├── lib.rs                 # crate docs, public submodules (binding, contracts, durability,
+│                          # resolver, storage, state, testkit, prelude), curated re-exports
+├── context.rs             # SagaId, SagaContext (try_new_root, try_from_parts,
+│                          # MAX_OBSERVABLE_RUN_START_MILLIS ceiling), SagaContextError, PeerId
+├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), SagaReplyError,
+│                          # SagaReplyToResult, EventRunScope, ParticipantEvent (archived)
+├── errors.rs              # StepOutput, StepError, AcceptedStepError::PublishFailed,
+│                          # Compensation*, effect dispatch
 ├── state.rs               # typestate participant states and transitions
 ├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
-├── state_ext.rs           # SagaStateExt blanket protocol (single-pass admission/replay)
+├── state_ext.rs           # SagaStateExt blanket protocol (single-pass analyzer,
+│                          # scoped accept_step/accepted_step/accepted_compensation handles,
+│                          # poll_accepted_*_timeouts, prune_saga_for_type_strict)
 ├── traits.rs              # SagaParticipant, AsyncSagaParticipant,
 │                          # SagaWorkflowParticipant, AsyncSagaWorkflowParticipant,
-│                          # HasSagaWorkflowParticipants, HasAsyncSagaWorkflowParticipants,
+│                          # HasSagaWorkflowParticipants::checked_saga_types,
+│                          # HasAsyncSagaWorkflowParticipants::checked_saga_types,
 │                          # DependencySpec
 ├── helpers.rs             # sync/async step execution & compensation protocol
 ├── durability/
 │   ├── mod.rs             # durability re-exports and RecoveryCollectionError
-│   ├── ingress.rs         # managed ingress (apply_*) and panic quarantine
-│   ├── accepted.rs        # (saga_type, saga_id)-scoped accepted step/compensation helpers
+│   ├── ingress.rs         # fluent SagaIngress builder and unified run_phase_quarantined /
+│   │                      # run_async_phase_quarantined panic quarantine
+│   ├── accepted.rs        # AcceptedStepHandle / AcceptedCompensationHandle lifecycle
 │   └── recovery.rs        # atomic single-pass startup recovery & hydration
-├── journal.rs             # ParticipantStore: InMemoryParticipantStore and
+├── journal.rs             # scoped-only ParticipantStore: InMemoryParticipantStore and
 │                          # LmdbParticipantStore (feature `lmdb`, LmdbOpenOptions,
 │                          # LmdbMaintenanceConfig)
-├── lmdb_owner.rs          # path-keyed LMDB env ownership, shared schema 4,
-│                          # page-size validation, clear_stale_readers, dedupe hashing
+├── lmdb_owner.rs          # path-keyed LMDB env ownership, shared schema 4, page-size
+│                          # validation, clear_stale_readers, dedupe hashing,
+│                          # PoisonRunTracker background maintenance coordinator
 ├── bus/
-│   ├── mod.rs             # SagaChoreographyBus, SagaBusConfig, terminal replies,
+│   ├── mod.rs             # SagaChoreographyBus, SagaBusConfig (private fields,
+│   │                      # resolver_mailbox_capacity, waiter_capacity),
+│   │                      # PublishOrigin::Resolver auth, DetachGuard, terminal replies,
 │   │                      # release waiter
-│   ├── admission.rs       # AdmissionIndex, ResolverGate, run-phase fencing
+│   ├── admission.rs       # AdmissionIndex, ResolverGate, lock-free quarantine mirror
 │   ├── ingress.rs         # ticketed per-run ingress ordering
 │   └── resolver_actor.rs  # hosted resolver actor, activation, watchdog ticks
-├── binding.rs             # ChannelMode, strict/checked bindings, spawn_and_bind_*
+├── binding.rs             # ChannelMode, fluent Sync/Async Spawn & Bind builders
 ├── workflow_contract.rs   # SagaWorkflowContract, workflow_satisfiable,
-│                          # define_saga_workflow_contract!
+│                          # define_saga_workflow_contract! (on_start, any, success_criteria)
 ├── resolver/
-│   └── mod.rs             # TerminalResolver state machine, O(active) polling,
-│                          # irreversible declared-effect tracking, TerminalPolicy
-├── resolver_journal.rs    # TerminalResolverJournal (in-memory and LMDB, "r:"/"rt:")
+│   └── mod.rs             # TerminalResolver state machine, BTreeSet deadline index,
+│                          # evict_reconciled_quarantine, TerminalPolicy::try_new
+├── resolver_journal.rs    # TerminalResolverJournal (append_batch,
+│                          # read_saga_for_type_bounded, compact_terminal_detail(batch_limit));
+│                          # in-memory and LMDB ("rt:{hex(saga_type)}:" exclusively)
 └── testkit.rs             # SagaTestWorld and deterministic helpers
                            # (feature `test-harness`, or crate tests)
 ```
@@ -95,15 +108,18 @@ For each saga participant the application provides:
    surface: step name, saga types, `execute_step`, `compensate_step`; optional:
    `depends_on` (`DependencySpec`), terminal hooks, identity overrides, and
    `dispatch_effect` for `StepOutput::CompletedWithEffect`.
-4. A saga-event route into the actor (a command/tell variant, or preferably a
-   dedicated `SagaParticipantChannel`), forwarded to the managed ingress helpers
-   `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, or
-   the workflow variants. The `pub(crate)` `handle_*_saga_event_with_emit` functions
-   are the internal protocol core beneath those helpers, not the runtime entry point.
-5. Bus attachment (`SagaParticipantSupport::attach_bus`) before ingress, so the
-   managed helpers can validate and republish emitted events. Subscription/binding
-   helpers in `binding.rs` (`bind_*_strict` for workflow actors) subscribe the actor
-   and register bound steps; they do not attach the bus.
+4. A saga-event route into the actor (preferably a dedicated `SagaParticipantChannel`,
+   or a command/tell variant with `impl AllowsSagaTellIngress`), forwarded to the fluent
+   `SagaIngress::{sync_participant, sync_workflow, async_participant, async_workflow}(self, event)`
+   builder (`.detached()`, `.on_terminal`, `.on_emitted`, `.on_invalid`, `.apply()`).
+   Custom phases outside `SagaIngress` use `durability::run_phase_quarantined` /
+   `durability::run_async_phase_quarantined`.
+5. Bus attachment (`SagaParticipantSupport::attach_bus`) before ingress, so
+   `SagaIngress` can validate and republish emitted events. `bus.spawn_sync` /
+   `bus.spawn_async` attach the bus automatically and pre-validate contract
+   steps/`depends_on()` before `on_start`; `bus.bind_sync` / `bus.bind_async` bind
+   pre-spawned actors that must already have attached the bus (`.bind_workflow()`
+   validates steps/`depends_on()`; `.bind_participant(saga_types)` validates topics only).
 
 The crate imposes no actor folder layout. Application code owns actor construction,
 business state, and message enums.
@@ -112,24 +128,27 @@ business state, and message enums.
 
 Each saga type declares a `SagaWorkflowContract` (usually via
 `define_saga_workflow_contract!`): `saga_type`, `first_step`, the step graph with
-dependencies (`on_start`, `after`, `any_of`, `all_of`), failure authority, required
-(terminal) steps, and overall/stalled timeouts. `validate_workflow_contract` rejects
-invalid contracts at registration (duplicate steps, undeclared dependencies, cycles,
-missing required terminal steps, invalid policy).
+dependencies (`on_start`, `after [...]`, `any_of [...]`, `all_of [...]`),
+`failure_authority` (`any`, `only_steps [...]`, `deny_steps [...]`),
+`success_criteria` (`all_of [...]`, `any_of [...]`, `quorum (n, [...])`), and
+overall/stalled timeouts. `validate_workflow_contract` rejects
+invalid contracts at registration (duplicate steps, undeclared dependencies, empty
+dependency groups, cycles, missing required terminal steps, invalid policy).
 
 A `SagaStarted` is only fanned out when all of the following hold; admission
 (durable run reservation) happens before contract diagnostics, and a refused start
 never fabricates failure for an existing owner:
 
 1. the run is admitted (durable starts are journaled and reserved before fanout);
-2. a terminal policy/resolver is attached (`attach_terminal_resolver*`, durable in
-   production);
+2. a terminal policy/resolver is attached (`attach_terminal_resolver*`, returning
+   `Result<(), SagaBusSetupError>`; durable in production);
 3. a workflow contract is registered, the start step equals `first_step`, the bound
    steps satisfy `workflow_satisfiable` (every required path or satisfiable `AnyOf`/`Quorum`
-   branch is bound and reachable from `on_start`), and every bound participant's
-   `depends_on()` matches its contract step definition (in either registration order) —
-   violations publish a diagnostic `SagaFailed` (for start-time failures) and make
-   `publish_strict` return an admission error;
+   branch is bound and reachable from `on_start`), and every metadata-bearing binding
+   (`bus.spawn_*`, `bus.bind_*().bind_workflow()`, or `subscribe_workflow_step_with_contract_fn`
+   with `Some(depends_on)`) matches its contract step definition (in either registration
+   order) — violations publish a diagnostic `SagaFailed` and make `publish_strict` return
+   `Err(SagaBusPublishError::AdmissionRejected)`;
 4. for durable resolvers, recovery has been activated
    (`activate_terminal_resolver_recovery_for_contract`). Non-durable attachment starts
    activated.
@@ -171,8 +190,13 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   compensable peers first on failure/rollback, and emits `SagaQuarantined` instead of
   `SagaFailed`.
 - Accepted steps (`StepOutput::Accepted`) persist metadata, input, and compensation
-  data before `StepAccepted` publishes; they resolve later through the accepted-step
-  completion/failure/progress helpers, never hand-built lifecycle events.
+  data before `StepAccepted` publishes; they resolve later through the scoped
+  `SagaStateExt` handles (`actor.accept_step(...)`,
+  `actor.accepted_step(saga_type, saga_id, exec_id).{complete, fail, progress}[_and_publish]`,
+  `actor.accepted_compensation(saga_type, saga_id, exec_id).{complete_*, fail, progress}[_and_publish]`,
+  `actor.poll_accepted_step_timeouts(now)`, `actor.poll_accepted_compensation_timeouts(now)`),
+  never hand-built lifecycle events. Publish failures after durable commit return
+  `AcceptedStepError::PublishFailed { saga_id, execution_id, event, source }`.
   `FailStep(requires_compensation = false)` is an explicit safe/no-undo remote
   contract, not cancellation.
 - AllOf dependency observations are journaled before they are marked seen, so a
@@ -180,10 +204,15 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
 
 ## Storage
 
-- `ParticipantStore` holds both `ParticipantEvent` history and dedupe markers, so
-  admission and its intent commit atomically. Built in: `InMemoryParticipantStore`
-  and `LmdbParticipantStore` (feature `lmdb`). Applications may implement the trait
-  for other durable stores.
+- `ParticipantStore` is scoped-only (`append_for_run`, `append_batch_for_run`,
+  `append_batch_for_run_if_unchanged`, `read_for_saga_type`, `prune_for_saga_type`,
+  `check_and_mark_for_run`, `is_processed_for_run`, `mark_processed_for_run`,
+  `remove_processed_for_run`, `compact_terminal_detail(batch_limit)`,
+  `prune_resolved_before`) and holds both `ParticipantEvent` history and dedupe markers,
+  so admission and its intent commit atomically. Built in: `InMemoryParticipantStore`
+  and `LmdbParticipantStore` (feature `lmdb`, supporting background compaction via
+  `LmdbMaintenanceConfig` with `PoisonRunTracker` isolation). Applications may implement
+  the trait for other durable stores.
 - `ParticipantEvent` is an rkyv archive; variants are only appended, never
   renumbered (current appended range includes run identity, terminal tombstones,
   reconciliation evidence, forward-outcome proof, and dependency observations).
@@ -194,12 +223,16 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   in LMDB v4, `(saga_id, saga_type, saga_started_at_millis)` in memory) and retained as
   replay fences. In LMDB v4, short markers stay hex-encoded within LMDB's 511-byte key
   limit, while longer markers use a disjoint `"h:"` + SHA-256 base64url suffix.
-  `prune_saga_strict` is a destructive administrative primitive, never routine cleanup.
-- The resolver journal (`TerminalResolverJournal`) retains saga-wide history;
-  participant and resolver LMDB stores share schema 4 (with OS page-size map validation,
-  `max_readers >= 8`, `clear_stale_readers()` on open, and `"r:"` vs `"rt:"` split-brain
-  refusal). Older schemas are refused on open, and safe compaction
-  (`compact_terminal_detail`) preserves unresolved runs and every fence.
+  `prune_saga_for_type_strict` is a destructive administrative primitive, never routine cleanup.
+- The resolver journal (`TerminalResolverJournal`: `append_batch`,
+  `read_saga_for_type_bounded`, `compact_terminal_detail(batch_limit)`) retains
+  saga-wide history; participant and resolver LMDB stores share schema 4 (with OS
+  page-size map validation, `max_readers >= 8`, `clear_stale_readers()` on open, and
+  scoped-only `LmdbTerminalResolverJournal::open(path, saga_type)` under
+  `"rt:{hex(saga_type)}:"`, refusing legacy unscoped `"r:"` history). Older schemas are
+  refused on open, and safe compaction (`compact_terminal_detail(batch_limit)`) preserves
+  unresolved runs and every fence. Ordinary terminals are authenticated by internal
+  `PublishOrigin::Resolver`.
 
 ## Failure Philosophy
 

@@ -9,14 +9,18 @@
 
 use std::collections::HashSet;
 
+use crate::events::EventRunScope;
 use crate::{
     HasSagaParticipantSupport, JournalEntry, JournalError, ParticipantEvent,
     ParticipantForwardOutcome, ParticipantStore, ParticipantTerminalKind, SagaChoreographyEvent,
     SagaContext, SagaId,
 };
 
+/// Error returned by strict participant state store operations.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SagaStateStoreError {
+    /// Underlying participant journal storage error.
     #[error("journal store: {0}")]
     Journal(#[from] JournalError),
 }
@@ -27,22 +31,34 @@ pub enum ParticipantAdmission {
     /// The event's run may be processed; its run record is durable.
     Admitted,
     /// The same run (id, type, start time) already has a durable terminal tombstone.
-    TerminalReplay { outcome: ParticipantTerminalKind },
+    TerminalReplay {
+        /// Durable terminal outcome recorded for this run.
+        outcome: ParticipantTerminalKind,
+    },
     /// A strictly newer run for this saga id and workflow has already been recorded.
-    StaleRun { latest_started_at_millis: u64 },
+    StaleRun {
+        /// Start timestamp in milliseconds of the newer recorded run.
+        latest_started_at_millis: u64,
+    },
     /// An unresolved run still owns this saga id and workflow; a new run cannot replace it.
-    ActiveRunReuse { active_started_at_millis: u64 },
+    ActiveRunReuse {
+        /// Start timestamp in milliseconds of the currently unresolved run.
+        active_started_at_millis: u64,
+    },
     /// Legacy execution evidence has no durable run identity and needs reconciliation.
     LegacyHistory,
     /// The latest run is quarantined; the saga id and workflow cannot be reused until
     /// an operator explicitly resolves or archives it.
     QuarantinedReuse {
+        /// Start timestamp in milliseconds of the quarantined run.
         quarantined_started_at_millis: u64,
+        /// Recorded quarantine reason blocking reuse.
         reason: Box<str>,
     },
 }
 
 impl ParticipantAdmission {
+    /// Returns `true` when this admission result is `ParticipantAdmission::Admitted`.
     pub fn is_admitted(&self) -> bool {
         matches!(self, Self::Admitted)
     }
@@ -52,20 +68,32 @@ impl ParticipantAdmission {
 /// result written before a declared effect dispatch. No volatile cache is authority.
 #[derive(Clone, Debug, Default)]
 pub struct ParticipantRunEvidence {
+    /// Whether forward execution intent has been opened without a matching result.
     pub forward_intent_open: bool,
+    /// Whether an accepted forward step is still pending resolution.
     pub accepted_forward_pending: bool,
+    /// Whether a raw forward execution result has been recorded in the journal.
     pub forward_result_recorded: bool,
+    /// Durable forward outcome recorded after execution and any effect dispatch.
     pub forward_outcome: Option<ParticipantForwardOutcome>,
+    /// Serialized output bytes recorded for the run's forward step.
     pub output: Vec<u8>,
+    /// Serialized compensation payload recorded for undoing the forward step.
     pub compensation_data: Vec<u8>,
+    /// Declared effect name preserved for reconciliation, if any.
     pub reconciliation_effect: Option<Box<str>>,
+    /// Dispatch receipt preserved for reconciliation, if any.
     pub reconciliation_receipt: Option<Box<str>>,
+    /// Whether compensation execution intent has been opened without completion.
     pub undo_intent_open: bool,
     /// An owned undo request or compensating accepted failure remains unresolved
     /// even before execution of the undo has started.
     pub undo_required: bool,
+    /// Whether compensation for this run has completed.
     pub undo_completed: bool,
+    /// Whether this run has been durably quarantined.
     pub quarantined: bool,
+    /// Whether durable evidence indicates the run requires manual reconciliation.
     pub needs_reconciliation: bool,
     /// An authoritative `StepExecutionFailed { requires_compensation: false }`
     /// for accepted forward work proves no materialised effect needs undo (it is
@@ -74,6 +102,7 @@ pub struct ParticipantRunEvidence {
     /// activity, reconciliation or quarantine never leave a misleading `true`.
     /// An owned compensation request alone does not clear it.
     pub forward_definitively_rejected: bool,
+    /// Latest journal record timestamp in milliseconds observed for this run.
     pub last_updated_at_millis: u64,
 }
 
@@ -99,13 +128,81 @@ impl ParticipantRunEvidence {
     }
 
     /// Completion may be ordinary only when this participant has no open,
-    /// unconfirmed, or unreconciled work for the run.
+    /// unconfirmed, unreversed, quarantined, or unreconciled work for the run.
     pub fn completion_requires_quarantine(&self) -> bool {
         self.forward_intent_open
             || self.accepted_forward_pending
             || self.undo_intent_open
+            || (self.undo_required && !self.undo_completed)
+            || self.quarantined
             || self.needs_reconciliation
             || (self.forward_result_recorded && self.forward_outcome.is_none())
+    }
+}
+
+/// Borrowed zero-clone run evidence produced by [`analyze_entries`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BorrowedRunEvidence<'a> {
+    pub(crate) forward_intent_open: bool,
+    pub(crate) accepted_forward_pending: bool,
+    pub(crate) forward_result_recorded: bool,
+    pub(crate) forward_outcome: Option<&'a ParticipantForwardOutcome>,
+    pub(crate) output: &'a [u8],
+    pub(crate) compensation_data: &'a [u8],
+    pub(crate) reconciliation_effect: Option<&'a str>,
+    pub(crate) reconciliation_receipt: Option<&'a str>,
+    pub(crate) undo_intent_open: bool,
+    pub(crate) undo_required: bool,
+    pub(crate) undo_completed: bool,
+    pub(crate) quarantined: bool,
+    pub(crate) needs_reconciliation: bool,
+    pub(crate) forward_definitively_rejected: bool,
+    pub(crate) last_updated_at_millis: u64,
+}
+
+impl<'a> BorrowedRunEvidence<'a> {
+    pub(crate) fn failure_requires_quarantine(&self) -> bool {
+        self.forward_intent_open
+            || self.accepted_forward_pending
+            || self.undo_intent_open
+            || (self.undo_required && !self.undo_completed)
+            || self.quarantined
+            || self.needs_reconciliation
+            || (!self.compensation_data.is_empty() && !self.undo_completed)
+            || (self.forward_outcome.is_some_and(|o| o.effect.is_some()) && !self.undo_completed)
+            || (self.forward_result_recorded
+                && self.forward_outcome.is_none()
+                && !self.undo_completed)
+    }
+
+    pub(crate) fn completion_requires_quarantine(&self) -> bool {
+        self.forward_intent_open
+            || self.accepted_forward_pending
+            || self.undo_intent_open
+            || (self.undo_required && !self.undo_completed)
+            || self.quarantined
+            || self.needs_reconciliation
+            || (self.forward_result_recorded && self.forward_outcome.is_none())
+    }
+
+    pub(crate) fn to_owned(self) -> ParticipantRunEvidence {
+        ParticipantRunEvidence {
+            forward_intent_open: self.forward_intent_open,
+            accepted_forward_pending: self.accepted_forward_pending,
+            forward_result_recorded: self.forward_result_recorded,
+            forward_outcome: self.forward_outcome.cloned(),
+            output: self.output.to_vec(),
+            compensation_data: self.compensation_data.to_vec(),
+            reconciliation_effect: self.reconciliation_effect.map(Into::into),
+            reconciliation_receipt: self.reconciliation_receipt.map(Into::into),
+            undo_intent_open: self.undo_intent_open,
+            undo_required: self.undo_required,
+            undo_completed: self.undo_completed,
+            quarantined: self.quarantined,
+            needs_reconciliation: self.needs_reconciliation,
+            forward_definitively_rejected: self.forward_definitively_rejected,
+            last_updated_at_millis: self.last_updated_at_millis,
+        }
     }
 }
 
@@ -148,6 +245,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .is_terminal_latched_for_type(saga_type, saga_id)
     }
 
+    /// Records the start timestamp in memory for one `(saga_type, saga_id)` run.
     fn record_saga_run_start_for_type(
         &mut self,
         saga_type: &str,
@@ -161,6 +259,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         support.track_orphan_candidate(saga_type, saga_id);
     }
 
+    /// Returns the maximum number of non-quarantined terminal and orphan volatile entries retained.
     fn terminal_latch_retention_limit(&self) -> usize {
         self.saga_support().latch_retention_limit()
     }
@@ -172,6 +271,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .latch_terminal_scope(saga_type, saga_id, is_quarantined);
     }
 
+    /// Clears the in-memory terminal and quarantine latches for `(saga_type, saga_id)`.
     fn unlatch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
         self.saga_support_mut()
             .unlatch_terminal_scope(saga_type, saga_id);
@@ -264,6 +364,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         Ok(admission)
     }
 
+    /// Evaluates durable admission for `context` without writing a run record to the journal.
     fn inspect_participant_event_strict(
         &self,
         context: &SagaContext,
@@ -299,7 +400,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(analyze_entries(&entries, Some(context)).evidence)
+        Ok(analyze_entries(&entries, Some(context)).evidence.to_owned())
     }
 
     /// Durable proof after business/effect success and before completion publication.
@@ -446,11 +547,82 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             })
             .count()
     }
+
+    /// Durably accepts responsibility for a forward step and returns the recorded state.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_step(
+        &mut self,
+        context: SagaContext,
+        participant_id: Box<str>,
+        execution_id: crate::StepExecutionId,
+        policy: crate::AcceptedStepPolicy,
+        saga_input: Vec<u8>,
+        compensation_data: Vec<u8>,
+        now_millis: u64,
+    ) -> Result<crate::support::AcceptedWorkflowStep, crate::AcceptedStepError>
+    where
+        Self: Sized,
+    {
+        crate::durability::accept_workflow_step_at(
+            self,
+            context,
+            participant_id,
+            execution_id,
+            policy,
+            saga_input,
+            compensation_data,
+            now_millis,
+        )
+    }
+
+    /// Returns a scoped handle for completing, failing, or heartbeating an accepted forward step.
+    fn accepted_step<'a>(
+        &'a mut self,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: crate::StepExecutionId,
+    ) -> crate::durability::AcceptedStepHandle<'a, Self>
+    where
+        Self: Sized,
+    {
+        crate::durability::AcceptedStepHandle::new(self, saga_type, saga_id, execution_id)
+    }
+
+    /// Returns a scoped handle for completing, failing, or heartbeating an accepted compensation.
+    fn accepted_compensation<'a>(
+        &'a mut self,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: crate::StepExecutionId,
+    ) -> crate::durability::AcceptedCompensationHandle<'a, Self>
+    where
+        Self: Sized,
+    {
+        crate::durability::AcceptedCompensationHandle::new(self, saga_type, saga_id, execution_id)
+    }
+
+    /// Evaluates deadlines for all active accepted forward steps at `now_millis`.
+    #[must_use]
+    fn poll_accepted_step_timeouts(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent>
+    where
+        Self: Sized,
+    {
+        crate::durability::poll_accepted_step_timeouts(self, now_millis)
+    }
+
+    /// Evaluates deadlines for all active accepted compensations at `now_millis`.
+    #[must_use]
+    fn poll_accepted_compensation_timeouts(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent>
+    where
+        Self: Sized,
+    {
+        crate::durability::poll_accepted_compensation_timeouts(self, now_millis)
+    }
 }
 
-pub(crate) fn retain_terminal_from_entries_strict<A>(
+pub(crate) fn retain_terminal_from_analysis_strict<A>(
     actor: &mut A,
-    entries: &[JournalEntry],
+    analysis: &JournalAnalysis<'_>,
     context: &SagaContext,
     outcome: ParticipantTerminalKind,
     reason: &str,
@@ -458,7 +630,6 @@ pub(crate) fn retain_terminal_from_entries_strict<A>(
 where
     A: SagaStateExt + ?Sized,
 {
-    let analysis = analyze_entries(entries, Some(context));
     let previous_tombstone = analysis.tombstone_of(context).map(|(kind, _)| kind);
     let evidence = &analysis.evidence;
     let already_quarantined =
@@ -517,6 +688,22 @@ where
     Ok(final_outcome)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn retain_terminal_from_entries_strict<A>(
+    actor: &mut A,
+    entries: &[JournalEntry],
+    context: &SagaContext,
+    outcome: ParticipantTerminalKind,
+    reason: &str,
+) -> Result<ParticipantTerminalKind, SagaStateStoreError>
+where
+    A: SagaStateExt + ?Sized,
+{
+    let analysis = analyze_entries(entries, Some(context));
+    retain_terminal_from_analysis_strict(actor, &analysis, context, outcome, reason)
+}
+
 pub(crate) fn retain_terminal_saga_with_outcome_strict<A>(
     actor: &mut A,
     context: &SagaContext,
@@ -530,12 +717,13 @@ where
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
         .map_err(SagaStateStoreError::Journal)?;
-    retain_terminal_from_entries_strict(actor, &entries, context, outcome, reason)
+    let analysis = analyze_entries(&entries, Some(context));
+    retain_terminal_from_analysis_strict(actor, &analysis, context, outcome, reason)
 }
 
-pub(crate) fn retain_terminal_event_from_entries_strict<A>(
+pub(crate) fn retain_terminal_event_from_analysis_strict<A>(
     actor: &mut A,
-    entries: &[JournalEntry],
+    analysis: &JournalAnalysis<'_>,
     event: &SagaChoreographyEvent,
 ) -> Result<Option<ParticipantTerminalKind>, SagaStateStoreError>
 where
@@ -553,7 +741,8 @@ where
         }
         _ => return Ok(None),
     };
-    retain_terminal_from_entries_strict(actor, entries, event.context(), outcome, reason).map(Some)
+    retain_terminal_from_analysis_strict(actor, analysis, event.context(), outcome, reason)
+        .map(Some)
 }
 
 pub(crate) fn retain_terminal_event_with_outcome_strict<A>(
@@ -567,7 +756,8 @@ where
         .saga_store()
         .read_for_saga_type(&event.context().saga_type, event.context().saga_id)
         .map_err(SagaStateStoreError::Journal)?;
-    retain_terminal_event_from_entries_strict(actor, &entries, event)
+    let analysis = analyze_entries(&entries, Some(event.context()));
+    retain_terminal_event_from_analysis_strict(actor, &analysis, event)
 }
 
 pub(crate) fn compacted_failed_tombstone_owner(
@@ -599,37 +789,13 @@ pub(crate) fn compacted_failed_tombstone_owner(
 }
 
 fn is_identifying_event(event: &ParticipantEvent) -> bool {
-    matches!(
-        event,
-        ParticipantEvent::AcceptedDeadlineRenewed { .. }
-            | ParticipantEvent::CompensationRequestRecorded { .. }
-            | ParticipantEvent::AcceptedStepRecorded { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
-    )
+    matches!(event.run_scope(), EventRunScope::Explicit { .. })
 }
 
 fn has_empty_saga_type(event: &ParticipantEvent) -> bool {
-    match event {
-        ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-            outcome.context.saga_type.is_empty()
-        }
-        ParticipantEvent::ParticipantRunRecorded { saga_type, .. }
-        | ParticipantEvent::ParticipantTerminalRecorded { saga_type, .. } => saga_type.is_empty(),
-        ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-        | ParticipantEvent::CompensationRequestRecorded { context, .. }
-        | ParticipantEvent::AcceptedStepRecorded { context, .. }
-        | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-        | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-        | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-            context.saga_type.is_empty()
-        }
-        _ => false,
-    }
+    event
+        .explicit_run_identity()
+        .is_some_and(|(saga_type, _)| saga_type.is_empty())
 }
 
 fn is_forward_execution_marker(event: &ParticipantEvent) -> bool {
@@ -645,14 +811,14 @@ fn is_forward_execution_marker(event: &ParticipantEvent) -> bool {
 }
 
 #[derive(Default)]
-struct EvidenceFold {
-    evidence: ParticipantRunEvidence,
+struct EvidenceFold<'a> {
+    evidence: BorrowedRunEvidence<'a>,
     undo_seen: bool,
     forward_compensation_required: bool,
 }
 
-impl EvidenceFold {
-    fn apply(&mut self, entry: &JournalEntry) {
+impl<'a> EvidenceFold<'a> {
+    fn apply(&mut self, entry: &'a JournalEntry) {
         self.evidence.last_updated_at_millis = self
             .evidence
             .last_updated_at_millis
@@ -668,7 +834,7 @@ impl EvidenceFold {
                 self.evidence.forward_intent_open = false;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.accepted_forward_pending = true;
-                self.evidence.compensation_data = compensation_data.clone();
+                self.evidence.compensation_data = compensation_data.as_slice();
             }
             ParticipantEvent::CompensationRequestRecorded { .. } => {
                 self.evidence.undo_required = true;
@@ -683,8 +849,8 @@ impl EvidenceFold {
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.forward_result_recorded = true;
                 self.evidence.forward_outcome = None;
-                self.evidence.output = output.clone();
-                self.evidence.compensation_data = compensation_data.clone();
+                self.evidence.output = output.as_slice();
+                self.evidence.compensation_data = compensation_data.as_slice();
                 if self.undo_seen {
                     self.evidence.needs_reconciliation = true;
                 }
@@ -695,9 +861,9 @@ impl EvidenceFold {
                 self.evidence.accepted_forward_pending = false;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.forward_result_recorded = true;
-                self.evidence.output = outcome.output.clone();
-                self.evidence.compensation_data = outcome.compensation_data.clone();
-                self.evidence.forward_outcome = Some(outcome.clone());
+                self.evidence.output = outcome.output.as_slice();
+                self.evidence.compensation_data = outcome.compensation_data.as_slice();
+                self.evidence.forward_outcome = Some(outcome);
                 if self.undo_seen {
                     self.evidence.needs_reconciliation = true;
                 }
@@ -728,7 +894,7 @@ impl EvidenceFold {
                         && !self.evidence.needs_reconciliation
                         && !self.evidence.undo_required
                     {
-                        self.evidence.compensation_data.clear();
+                        self.evidence.compensation_data = &[];
                     }
                 }
             }
@@ -767,8 +933,8 @@ impl EvidenceFold {
             } => {
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
-                self.evidence.output = output.clone();
-                self.evidence.compensation_data = compensation_data.clone();
+                self.evidence.output = output.as_slice();
+                self.evidence.compensation_data = compensation_data.as_slice();
             }
             ParticipantEvent::ParticipantEffectReconciliationEvidence {
                 output,
@@ -779,10 +945,10 @@ impl EvidenceFold {
             } => {
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
-                self.evidence.output = output.clone();
-                self.evidence.compensation_data = compensation_data.clone();
-                self.evidence.reconciliation_effect = effect.clone();
-                self.evidence.reconciliation_receipt = receipt.clone();
+                self.evidence.output = output.as_slice();
+                self.evidence.compensation_data = compensation_data.as_slice();
+                self.evidence.reconciliation_effect = effect.as_deref();
+                self.evidence.reconciliation_receipt = receipt.as_deref();
             }
             ParticipantEvent::Quarantined { .. }
             | ParticipantEvent::ParticipantTerminalRecorded {
@@ -822,10 +988,11 @@ impl<'a> RunRecord<'a> {
 pub(crate) struct JournalAnalysis<'a> {
     pub(crate) has_legacy: bool,
     pub(crate) runs: Vec<RunRecord<'a>>,
-    pub(crate) evidence: ParticipantRunEvidence,
+    pub(crate) evidence: BorrowedRunEvidence<'a>,
     pub(crate) completed_dependencies: HashSet<Box<str>>,
     pub(crate) target_forward_execution_recorded: bool,
     pub(crate) target_has_run_record: bool,
+    pub(crate) target_last_seq: Option<u64>,
     pub(crate) latest_target_comp_request_head: Option<&'a str>,
 }
 
@@ -859,43 +1026,43 @@ impl<'a> JournalAnalysis<'a> {
         if self.has_legacy {
             return ParticipantAdmission::LegacyHistory;
         }
-        let type_runs: Vec<&RunRecord<'_>> = self
-            .runs
-            .iter()
-            .filter(|run| run.saga_type == context.saga_type.as_ref())
-            .collect();
-        if let Some((outcome, _)) = self.terminal_of(context) {
-            return ParticipantAdmission::TerminalReplay { outcome };
+        let target_type = context.saga_type.as_ref();
+        let target_start = context.saga_started_at_millis;
+        let mut latest_started: Option<u64> = None;
+        let mut quarantined: Option<(u64, &'a str)> = None;
+        let mut active_other: Option<u64> = None;
+        for run in self.runs.iter().filter(|run| run.saga_type == target_type) {
+            let is_target = run.started_at == target_start;
+            let term = run.effective_terminal();
+            if is_target && let Some((outcome, _)) = term {
+                return ParticipantAdmission::TerminalReplay { outcome };
+            }
+            latest_started = Some(latest_started.map_or(run.started_at, |l| l.max(run.started_at)));
+            if quarantined.is_none()
+                && let Some((ParticipantTerminalKind::Quarantined, reason)) = term
+            {
+                quarantined = Some((run.started_at, reason));
+            }
+            if !is_target && term.is_none() && active_other.is_none() {
+                active_other = Some(run.started_at);
+            }
         }
-        if let Some(latest) = type_runs.iter().map(|r| r.started_at).max()
-            && context.saga_started_at_millis < latest
+        if let Some(latest) = latest_started
+            && target_start < latest
         {
             return ParticipantAdmission::StaleRun {
                 latest_started_at_millis: latest,
             };
         }
-        if let Some((started_at, reason)) =
-            type_runs
-                .iter()
-                .find_map(|run| match run.effective_terminal() {
-                    Some((ParticipantTerminalKind::Quarantined, reason)) => {
-                        Some((run.started_at, reason))
-                    }
-                    _ => None,
-                })
-        {
+        if let Some((started_at, reason)) = quarantined {
             return ParticipantAdmission::QuarantinedReuse {
                 quarantined_started_at_millis: started_at,
                 reason: reason.into(),
             };
         }
-        if !self.contains(context)
-            && let Some(active) = type_runs
-                .iter()
-                .find(|run| run.effective_terminal().is_none())
-        {
+        if let Some(active_started_at_millis) = active_other {
             return ParticipantAdmission::ActiveRunReuse {
-                active_started_at_millis: active.started_at,
+                active_started_at_millis,
             };
         }
         ParticipantAdmission::Admitted
@@ -918,6 +1085,8 @@ pub(crate) fn analyze_entries<'a>(
     let mut segment_has_implicit = false;
     let mut segment_has_start_orphan = false;
     let mut segment_identified = false;
+    let mut segment_owner: Option<(&'a str, u64)> = None;
+    let mut segment_mixed_owners = false;
 
     let mut fold = EvidenceFold::default();
     let mut pre_run_implicit_indices: Vec<usize> = Vec::new();
@@ -925,6 +1094,7 @@ pub(crate) fn analyze_entries<'a>(
     let mut target_forward_execution_recorded = false;
     let mut target_run_slice_active = false;
     let mut target_has_run_record = false;
+    let mut target_last_seq: Option<u64> = None;
     let mut latest_target_comp_request_head: Option<&'a str> = None;
 
     let matches_target_run = |run: (&str, u64)| {
@@ -938,6 +1108,9 @@ pub(crate) fn analyze_entries<'a>(
                 && ctx.saga_type == target.saga_type
                 && ctx.saga_started_at_millis == target.saga_started_at_millis
         })
+    };
+    let record_target_seq = |target_last_seq: &mut Option<u64>, seq: u64| {
+        *target_last_seq = Some(target_last_seq.map_or(seq, |prev| prev.max(seq)));
     };
 
     for (index, entry) in entries.iter().enumerate() {
@@ -953,7 +1126,9 @@ pub(crate) fn analyze_entries<'a>(
                 saga_started_at_millis,
                 ..
             } => {
-                if (active.is_none() && segment_has_implicit && !segment_identified)
+                // Any implicit execution/undo event before ParticipantRunRecorded must not
+                // silently vanish even if preceded by receipt metadata or another run's evidence.
+                if (active.is_none() && segment_has_implicit)
                     || (active_closed && segment_has_start_orphan && !segment_identified)
                 {
                     has_legacy = true;
@@ -964,6 +1139,8 @@ pub(crate) fn analyze_entries<'a>(
                 segment_has_implicit = false;
                 segment_has_start_orphan = false;
                 segment_identified = false;
+                segment_owner = None;
+                segment_mixed_owners = false;
 
                 if let Some(idx) = runs.iter().position(|r| {
                     r.saga_type == saga_type.as_ref() && r.started_at == *saga_started_at_millis
@@ -987,6 +1164,7 @@ pub(crate) fn analyze_entries<'a>(
                     }
                     target_has_run_record = true;
                     target_run_slice_active = true;
+                    record_target_seq(&mut target_last_seq, entry.sequence);
                 } else {
                     target_run_slice_active = false;
                 }
@@ -998,7 +1176,9 @@ pub(crate) fn analyze_entries<'a>(
                 reason,
                 ..
             } => {
-                if (active.is_none() && segment_has_implicit && !segment_identified)
+                if (active.is_none()
+                    && segment_has_implicit
+                    && (!segment_identified || segment_mixed_owners))
                     || (active_closed && segment_has_start_orphan && !segment_identified)
                 {
                     has_legacy = true;
@@ -1030,6 +1210,8 @@ pub(crate) fn analyze_entries<'a>(
                 segment_has_implicit = false;
                 segment_has_start_orphan = false;
                 segment_identified = false;
+                segment_owner = None;
+                segment_mixed_owners = false;
             }
             ParticipantEvent::Quarantined { reason, .. } => {
                 // Respect active_closed so a Quarantined event written after Run 1 closed
@@ -1043,6 +1225,15 @@ pub(crate) fn analyze_entries<'a>(
             }
             e if is_identifying_event(e) => {
                 segment_identified = true;
+                if active.is_none()
+                    && let Some(owner) = e.explicit_run_identity()
+                {
+                    match segment_owner {
+                        None => segment_owner = Some(owner),
+                        Some(prev) if prev != owner => segment_mixed_owners = true,
+                        Some(_) => {}
+                    }
+                }
             }
             ParticipantEvent::CompensationCompleted { .. } => {
                 if (active.is_none() || active_closed)
@@ -1092,47 +1283,44 @@ pub(crate) fn analyze_entries<'a>(
             target_forward_execution_recorded = true;
         }
 
-        let explicit_belongs = match event {
-            ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-            | ParticipantEvent::AcceptedStepRecorded { context, .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-            | ParticipantEvent::CompensationRequestRecorded { context, .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-                Some(same_target_ctx(context))
-            }
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                Some(same_target_ctx(&outcome.context))
-            }
-            ParticipantEvent::ParticipantTerminalRecorded {
+        let explicit_belongs = match event.run_scope() {
+            EventRunScope::Explicit { context } => Some(same_target_ctx(context)),
+            EventRunScope::TerminalBoundary {
                 saga_type,
-                saga_started_at_millis,
+                started_at_millis,
                 ..
-            } => Some(matches_target_run((
-                saga_type.as_ref(),
-                *saga_started_at_millis,
-            ))),
-            ParticipantEvent::ParticipantRunRecorded { .. } => Some(false),
-            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
-                if let Some(owner) = compacted_failed_tombstone_owner(entries, index) {
-                    Some(matches_target_run(owner))
-                } else if !saw_run_record && active.is_none() {
-                    pre_run_implicit_indices.push(index);
-                    Some(false)
-                } else {
-                    Some(!active_closed && active.is_some_and(matches_target_run))
+            } => Some(matches_target_run((saga_type, started_at_millis))),
+            EventRunScope::RunBoundary { .. } => Some(false),
+            EventRunScope::Implicit => match event {
+                ParticipantEvent::CompensationCompleted { .. }
+                    if active.is_none() || active_closed =>
+                {
+                    if let Some(owner) = compacted_failed_tombstone_owner(entries, index) {
+                        Some(matches_target_run(owner))
+                    } else if !saw_run_record && active.is_none() {
+                        pre_run_implicit_indices.push(index);
+                        Some(false)
+                    } else {
+                        Some(!active_closed && active.is_some_and(matches_target_run))
+                    }
                 }
-            }
-            _ => None,
+                _ => None,
+            },
         };
 
         match explicit_belongs {
-            Some(true) => fold.apply(entry),
+            Some(true) => {
+                record_target_seq(&mut target_last_seq, entry.sequence);
+                if is_forward_execution_marker(event) {
+                    target_forward_execution_recorded = true;
+                }
+                fold.apply(entry);
+            }
             Some(false) => {}
             None => {
                 let allow_after_close = !matches!(event, ParticipantEvent::Quarantined { .. });
                 if (!active_closed || allow_after_close) && active.is_some_and(matches_target_run) {
+                    record_target_seq(&mut target_last_seq, entry.sequence);
                     fold.apply(entry);
                 } else if !saw_run_record && active.is_none() {
                     pre_run_implicit_indices.push(index);
@@ -1141,59 +1329,45 @@ pub(crate) fn analyze_entries<'a>(
         }
     }
 
-    if (active.is_none() && segment_has_implicit && !segment_identified)
+    if (active.is_none() && segment_has_implicit && (!segment_identified || segment_mixed_owners))
         || (active_closed && segment_has_start_orphan && !segment_identified)
     {
         has_legacy = true;
     }
 
-    if target_context.is_some() && !saw_run_record {
+    if target_context.is_some() && !saw_run_record && !pre_run_implicit_indices.is_empty() {
         // Re-fold in chronological order when no ParticipantRunRecorded exists (legacy journal).
-        if !pre_run_implicit_indices.is_empty() {
-            let mut merged = EvidenceFold::default();
-            let mut pre_iter = pre_run_implicit_indices.iter().copied().peekable();
-            for (index, entry) in entries.iter().enumerate() {
-                let is_pre = pre_iter.peek().copied() == Some(index);
-                if is_pre {
-                    pre_iter.next();
-                    merged.apply(entry);
-                    if !saw_terminal_record && is_forward_execution_marker(&entry.event) {
-                        target_forward_execution_recorded = true;
-                    }
-                    continue;
+        let mut merged = EvidenceFold::default();
+        let mut pre_iter = pre_run_implicit_indices.iter().copied().peekable();
+        for (index, entry) in entries.iter().enumerate() {
+            let is_pre = pre_iter.peek().copied() == Some(index);
+            if is_pre {
+                pre_iter.next();
+                merged.apply(entry);
+                if !saw_terminal_record && is_forward_execution_marker(&entry.event) {
+                    target_forward_execution_recorded = true;
                 }
-                let explicit = match &entry.event {
-                    ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-                    | ParticipantEvent::AcceptedStepRecorded { context, .. }
-                    | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-                    | ParticipantEvent::CompensationRequestRecorded { context, .. }
-                    | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-                    | ParticipantEvent::ParticipantEffectReconciliationEvidence {
-                        context, ..
-                    }
-                    | ParticipantEvent::ParticipantDependencyCompletedRecorded {
-                        context, ..
-                    } => same_target_ctx(context),
-                    ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                        same_target_ctx(&outcome.context)
-                    }
-                    ParticipantEvent::ParticipantTerminalRecorded {
-                        saga_type,
-                        saga_started_at_millis,
-                        ..
-                    } => matches_target_run((saga_type.as_ref(), *saga_started_at_millis)),
-                    ParticipantEvent::CompensationCompleted { .. } => {
-                        compacted_failed_tombstone_owner(entries, index)
-                            .is_some_and(matches_target_run)
-                    }
-                    _ => false,
-                };
-                if explicit {
-                    merged.apply(entry);
-                }
+                continue;
             }
-            fold = merged;
+            let explicit = match entry.event.run_scope() {
+                EventRunScope::Explicit { context } => same_target_ctx(context),
+                EventRunScope::TerminalBoundary {
+                    saga_type,
+                    started_at_millis,
+                    ..
+                } => matches_target_run((saga_type, started_at_millis)),
+                EventRunScope::RunBoundary { .. } => false,
+                EventRunScope::Implicit => {
+                    matches!(entry.event, ParticipantEvent::CompensationCompleted { .. })
+                        && compacted_failed_tombstone_owner(entries, index)
+                            .is_some_and(matches_target_run)
+                }
+            };
+            if explicit {
+                merged.apply(entry);
+            }
         }
+        fold = merged;
     }
 
     JournalAnalysis {
@@ -1203,6 +1377,7 @@ pub(crate) fn analyze_entries<'a>(
         completed_dependencies,
         target_forward_execution_recorded,
         target_has_run_record,
+        target_last_seq,
         latest_target_comp_request_head,
     }
 }
@@ -1274,8 +1449,11 @@ mod tests {
         ));
         assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
         assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
-        assert_eq!(actor.saga.terminal_saga_order.len(), 1);
-        assert_eq!(actor.saga.terminal_saga_order[0].saga_id(), s2);
+        assert_eq!(actor.saga.terminal_live_count, 1);
+        assert_eq!(
+            actor.saga.terminal_saga_order.back().unwrap().0.saga_id(),
+            s2
+        );
         assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
         assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
         actor.clear_in_memory_saga_run_tracking_for_type(wf, s2);
@@ -1296,7 +1474,7 @@ mod tests {
             actor.latch_terminal_for_type("wf", SagaId::new(i as u64 + 1), false);
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
-        assert!(actor.saga.terminal_saga_order.len() <= cap);
+        assert!(actor.saga.terminal_live_count <= cap);
         assert!(!actor.is_terminal_saga_latched_for_type("wf", SagaId::new(1)));
     }
 
@@ -1546,6 +1724,172 @@ mod tests {
         let ctx = DeterministicContextBuilder::default().build();
         assert!(actor.inspect_participant_event_strict(&ctx).is_err());
         assert!(actor.admit_participant_event_strict(&ctx).is_err());
+    }
+
+    #[test]
+    fn completion_requires_quarantine_for_unresolved_undo_and_quarantined_state() {
+        let mut evidence = crate::state::ParticipantRunEvidence {
+            undo_required: true,
+            ..Default::default()
+        };
+        assert!(evidence.completion_requires_quarantine());
+        evidence.undo_completed = true;
+        assert!(!evidence.completion_requires_quarantine());
+        evidence.quarantined = true;
+        assert!(evidence.completion_requires_quarantine());
+    }
+
+    #[test]
+    fn explicit_forward_marker_after_interleaved_run_or_terminal_is_recorded() {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(88)
+            .build();
+        let mut r2 = r1.clone();
+        r2.saga_started_at_millis += 10;
+        let outcome = crate::ParticipantForwardOutcome {
+            context: r1.clone(),
+            output: vec![1],
+            saga_input: vec![2],
+            compensation_data: vec![3],
+            effect: None,
+            receipt: None,
+            recorded_at_millis: 5,
+        };
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: r2.saga_started_at_millis,
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: r2.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 2,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 3,
+                event: ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome },
+            },
+        ];
+        assert!(analyze_entries(&entries, Some(&r1)).target_forward_execution_recorded);
+    }
+
+    #[test]
+    fn pre_run_implicit_after_dependency_or_other_reconciliation_flags_legacy() {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(91)
+            .build();
+        let mut r2 = r1.clone();
+        r2.saga_started_at_millis += 10;
+        let dep_then_implicit = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                    context: r1.clone(),
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 2,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 3,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: r1.saga_started_at_millis,
+                    recorded_at_millis: 3,
+                },
+            },
+        ];
+        assert!(analyze_entries(&dep_then_implicit, Some(&r1)).has_legacy);
+
+        let other_recon_then_implicit = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantReconciliationEvidence {
+                    context: r1.clone(),
+                    output: vec![],
+                    compensation_data: vec![],
+                    reason: "other".into(),
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::CompensationStarted {
+                    attempt: 1,
+                    started_at_millis: 2,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 3,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: r2.saga_started_at_millis,
+                    recorded_at_millis: 3,
+                },
+            },
+        ];
+        assert!(analyze_entries(&other_recon_then_implicit, Some(&r2)).has_legacy);
+    }
+
+    #[test]
+    fn active_run_reuse_fires_even_when_target_already_has_run_record() {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(92)
+            .build();
+        let mut r2 = r1.clone();
+        r2.saga_started_at_millis += 10;
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: r1.saga_started_at_millis,
+                    recorded_at_millis: 1,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 2,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: r2.saga_started_at_millis,
+                    recorded_at_millis: 2,
+                },
+            },
+        ];
+        assert!(matches!(
+            analyze_entries(&entries, Some(&r2)).inspect_admission(&r2),
+            ParticipantAdmission::ActiveRunReuse {
+                active_started_at_millis
+            } if active_started_at_millis == r1.saga_started_at_millis
+        ));
     }
 
     #[test]

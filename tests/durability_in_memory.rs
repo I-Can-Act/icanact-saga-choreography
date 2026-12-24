@@ -10,15 +10,18 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks,
-    recover_participant_startup_for_saga_type,
+    PANIC_QUARANTINE_PUBLISH_KEY, SagaIngress, recover_participant_startup_for_saga_type,
+};
+use icanact_saga_choreography::storage::{
+    JournalEntry, JournalError, ParticipantEvent, ParticipantForwardOutcome,
+    ParticipantTerminalKind, StoreAdmission,
 };
 use icanact_saga_choreography::{
     AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError, CompensationOutput,
     HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
-    ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId, SagaChoreographyEvent,
-    SagaContext, SagaFailureDetails, SagaId, SagaParticipantSupport, SagaStateExt,
-    SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput,
+    ParticipantStore, PeerId, SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId,
+    SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant, StepError, StepExecutionId,
+    StepOutput,
 };
 use support::FaultStore;
 
@@ -62,29 +65,29 @@ impl HasSagaWorkflowParticipants for Actor {
     }
 }
 
-struct OldJournal(Vec<icanact_saga_choreography::JournalEntry>);
+struct OldJournal(Vec<JournalEntry>);
 impl ParticipantStore for OldJournal {
-    fn check_and_mark(
+    fn check_and_mark_for_run(
         &self,
-        _saga_id: SagaId,
+        _context: &SagaContext,
         _key: &str,
-    ) -> Result<bool, icanact_saga_choreography::JournalError> {
+    ) -> Result<bool, JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
-    fn remove_processed(
+    fn remove_processed_for_run(
         &self,
-        _saga_id: SagaId,
+        _context: &SagaContext,
         _key: &str,
-    ) -> Result<(), icanact_saga_choreography::JournalError> {
+    ) -> Result<(), JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
-    fn append_batch(
+    fn append_batch_for_run(
         &self,
-        _saga_id: SagaId,
+        _context: &SagaContext,
         _events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, icanact_saga_choreography::JournalError> {
+    ) -> Result<Vec<u64>, JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
@@ -93,48 +96,40 @@ impl ParticipantStore for OldJournal {
         _context: &SagaContext,
         _key: &str,
         _trigger: &str,
-    ) -> Result<icanact_saga_choreography::StoreAdmission, icanact_saga_choreography::JournalError>
-    {
+    ) -> Result<StoreAdmission, JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
-    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
         self.list_sagas()
     }
 
-    fn compact_terminal_detail(
-        &self,
-        _limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn compact_terminal_detail(&self, _limit: usize) -> Result<usize, JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
-    fn prune_resolved_before(
-        &self,
-        _cutoff: u64,
-        _limit: usize,
-    ) -> Result<usize, icanact_saga_choreography::JournalError> {
+    fn prune_resolved_before(&self, _cutoff: u64, _limit: usize) -> Result<usize, JournalError> {
         unreachable!("read-only recovery fixture")
     }
 
-    fn append(
+    fn append_for_run(
         &self,
-        _: SagaId,
-        _: ParticipantEvent,
-    ) -> Result<u64, icanact_saga_choreography::JournalError> {
+        _context: &SagaContext,
+        _event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
         unreachable!("read-only recovery fixture")
     }
-    fn read(
+    fn read_for_saga_type(
         &self,
-        _: SagaId,
-    ) -> Result<Vec<icanact_saga_choreography::JournalEntry>, icanact_saga_choreography::JournalError>
-    {
+        _saga_type: &str,
+        _saga_id: SagaId,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
         Ok(self.0.clone())
     }
-    fn list_sagas(&self) -> Result<Vec<SagaId>, icanact_saga_choreography::JournalError> {
+    fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         Ok(vec![SagaId::new(909)])
     }
-    fn prune(&self, _: SagaId) -> Result<(), icanact_saga_choreography::JournalError> {
+    fn prune_for_saga_type(&self, _saga_type: &str, _saga_id: SagaId) -> Result<(), JournalError> {
         unreachable!("no recovery pruning")
     }
 }
@@ -152,7 +147,7 @@ fn stale_generic_execution_or_undo_recovers_as_quarantine_with_original_identity
         },
     ] {
         let journal = OldJournal(vec![
-            icanact_saga_choreography::JournalEntry {
+            JournalEntry {
                 sequence: 1,
                 recorded_at_millis: 10,
                 event: ParticipantEvent::ParticipantRunRecorded {
@@ -161,7 +156,7 @@ fn stale_generic_execution_or_undo_recovers_as_quarantine_with_original_identity
                     recorded_at_millis: 10,
                 },
             },
-            icanact_saga_choreography::JournalEntry {
+            JournalEntry {
                 sequence: 2,
                 recorded_at_millis: 20,
                 event,
@@ -183,18 +178,20 @@ fn stale_accepted_timeout_cannot_resolve_a_new_run_with_the_same_execution_id() 
     let journal = Journal::new(InMemoryParticipantStore::new());
 
     let c = ctx("wf_accept", "reserve", 300);
-    append(&journal, c.saga_id(), run_recorded("wf_accept", 300));
+    append(&journal, &c, run_recorded("wf_accept", 300));
     let mut actor = Actor::new(&journal);
-    icanact_saga_choreography::durability::accept_workflow_step(
-        &mut actor,
-        c.clone(),
-        "reserve".into(),
-        StepExecutionId::new("ext-77"),
-        policy(),
-        vec![],
-        b"release".to_vec(),
-    )
-    .unwrap();
+    let now = actor.now_millis();
+    actor
+        .accept_step(
+            c.clone(),
+            "reserve".into(),
+            StepExecutionId::new("ext-77"),
+            policy(),
+            vec![],
+            b"release".to_vec(),
+            now,
+        )
+        .unwrap();
     deliver(
         &mut actor,
         SagaChoreographyEvent::step_failed_for_participant(
@@ -304,18 +301,16 @@ fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
 
 fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
     let out = RefCell::new(Vec::new());
-    apply_sync_workflow_participant_saga_ingress_with_hooks(
-        actor,
-        event,
-        |_actor, _event| {},
-        |event| panic!("valid transition rejected: {event:?}"),
-        |_actor, event| out.borrow_mut().push(event.clone()),
-    );
+    SagaIngress::sync_workflow(actor, event)
+        .detached()
+        .on_invalid(|event| panic!("valid transition rejected: {event:?}"))
+        .on_emitted(|_actor, event| out.borrow_mut().push(event.clone()))
+        .apply();
     out.into_inner()
 }
 
-fn append(journal: &Journal, saga_id: SagaId, event: ParticipantEvent) {
-    journal.append(saga_id, event).expect("append");
+fn append(journal: &Journal, context: &SagaContext, event: ParticipantEvent) {
+    journal.append_for_run(context, event).expect("append");
 }
 
 fn run_recorded(saga_type: &str, started: u64) -> ParticipantEvent {
@@ -371,17 +366,17 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
 
     let old = ctx("wf_accept", "reserve", 100);
-    let id = old.saga_id();
-    append(&journal, id, run_recorded("wf_accept", 100));
-    append(&journal, id, started_event());
-    append(&journal, id, accepted_step(&old, false));
+    append(&journal, &old, run_recorded("wf_accept", 100));
+    append(&journal, &old, started_event());
+    append(&journal, &old, accepted_step(&old, false));
     append(
         &journal,
-        id,
+        &old,
         terminal("wf_accept", 100, ParticipantTerminalKind::Completed),
     );
-    append(&journal, id, run_recorded("wf_accept", 200));
-    append(&journal, id, started_event());
+    let new_run = ctx("wf_accept", "reserve", 200);
+    append(&journal, &new_run, run_recorded("wf_accept", 200));
+    append(&journal, &new_run, started_event());
 
     // The new run holds an open forward intent with unknown outcome, which is unsafe
     // at any age and must be quarantined visibly. The resolved old run's accepted step
@@ -406,12 +401,12 @@ fn recovery_does_not_fold_a_resolved_old_run_into_the_current_run() {
 #[test]
 fn recovery_skips_resolved_run_but_durable_fence_survives() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
-    let id = ctx("wf_pay", "pay", 100).saga_id();
-    append(&journal, id, run_recorded("wf_pay", 100));
-    append(&journal, id, started_event());
+    let run = ctx("wf_pay", "pay", 100);
+    append(&journal, &run, run_recorded("wf_pay", 100));
+    append(&journal, &run, started_event());
     append(
         &journal,
-        id,
+        &run,
         terminal("wf_pay", 100, ParticipantTerminalKind::Completed),
     );
 
@@ -440,26 +435,52 @@ fn restart_never_auto_resolves_quarantined_accepted_work() {
 
     let run = ctx("wf_accept", "reserve", 100);
     let id = run.saga_id();
-    append(&journal, id, run_recorded("wf_accept", 100));
-    append(&journal, id, started_event());
+    append(&journal, &run, run_recorded("wf_accept", 100));
+    append(&journal, &run, started_event());
     // Expired accepted step that would otherwise be failed and compensated.
-    append(&journal, id, accepted_step(&run, true));
+    append(&journal, &run, accepted_step(&run, true));
     append(
         &journal,
-        id,
+        &run,
         terminal("wf_accept", 100, ParticipantTerminalKind::Quarantined),
     );
-    let before = journal.read(id).unwrap().len();
+    let before = journal.read_for_saga_type("wf_accept", id).unwrap().len();
 
     let mut support = SagaParticipantSupport::new(journal.clone());
     let events =
         recover_participant_startup_for_saga_type(&mut support, "reserve", "wf_accept").unwrap();
+    // Unconfirmed quarantine may only replay SagaQuarantined (never auto-resolve the expired step).
     assert!(
-        events.is_empty(),
+        matches!(
+            events.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { context, .. }]
+                if context.saga_id() == id && context.saga_started_at_millis() == 100
+        ),
         "quarantined work auto-resolved: {events:?}"
     );
     assert_eq!(support.accepted_workflow_step_count(), 0);
-    assert_eq!(journal.read(id).unwrap().len(), before, "evidence mutated");
+    assert_eq!(
+        journal.read_for_saga_type("wf_accept", id).unwrap().len(),
+        before,
+        "evidence mutated"
+    );
+
+    journal
+        .mark_processed_for_run(&run, PANIC_QUARANTINE_PUBLISH_KEY)
+        .unwrap();
+    let mut acked = SagaParticipantSupport::new(journal.clone());
+    let after_ack =
+        recover_participant_startup_for_saga_type(&mut acked, "reserve", "wf_accept").unwrap();
+    assert!(
+        after_ack.is_empty(),
+        "acknowledged quarantine must not replay: {after_ack:?}"
+    );
+    assert_eq!(acked.accepted_workflow_step_count(), 0);
+    assert_eq!(
+        journal.read_for_saga_type("wf_accept", id).unwrap().len(),
+        before,
+        "evidence mutated"
+    );
 }
 
 #[test]
@@ -467,15 +488,14 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     let journal = FaultStore::new(InMemoryParticipantStore::new());
 
     let run = ctx("wf_pay", "pay", 100);
-    let id = run.saga_id();
     let request_ctx = ctx("wf_pay", "coordinator", 100);
-    append(&journal, id, run_recorded("wf_pay", 100));
-    append(&journal, id, started_event());
+    append(&journal, &run, run_recorded("wf_pay", 100));
+    append(&journal, &run, started_event());
     append(
         &journal,
-        id,
+        &run,
         ParticipantEvent::ParticipantForwardOutcomeRecorded {
-            outcome: icanact_saga_choreography::ParticipantForwardOutcome {
+            outcome: ParticipantForwardOutcome {
                 context: run.clone(),
                 output: b"paid".to_vec(),
                 saga_input: b"in".to_vec(),
@@ -488,7 +508,7 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
     );
     append(
         &journal,
-        id,
+        &request_ctx,
         ParticipantEvent::CompensationRequestRecorded {
             context: request_ctx.clone(),
             failed_step: "ship".into(),

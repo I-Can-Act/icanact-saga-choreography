@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use icanact_saga_choreography::{
-    JournalEntry, JournalError, ParticipantEvent, ParticipantStore, SagaContext, SagaId,
-    StoreAdmission,
+    ParticipantStore, SagaContext, SagaId,
+    storage::{JournalEntry, JournalError, ParticipantEvent, StoreAdmission},
 };
 
 /// Named crash/fault points in the participant pipeline.
@@ -210,34 +210,11 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
         self.inner.max_run_start_millis()
     }
 
-    fn append(&self, saga_id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError> {
-        self.check(JournalOp::Append, &[event_kind(&event)])?;
-        self.inner.append(saga_id, event)
-    }
-
-    fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
-        self.check(JournalOp::Read, &[])?;
-        self.inner.read(saga_id)
-    }
-
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         self.check(JournalOp::ListSagas, &[])?;
         self.inner.list_sagas()
     }
 
-    fn prune(&self, saga_id: SagaId) -> Result<(), JournalError> {
-        self.check(JournalOp::Prune, &[])?;
-        self.inner.prune(saga_id)
-    }
-    fn append_batch(
-        &self,
-        saga_id: SagaId,
-        events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, JournalError> {
-        let kinds: Vec<_> = events.iter().map(event_kind).collect();
-        self.check(JournalOp::AppendBatch, &kinds)?;
-        self.inner.append_batch(saga_id, events)
-    }
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
@@ -248,22 +225,17 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
         self.inner
             .admit_and_record_intent(context, dedupe_key, triggering_event)
     }
-    fn check_and_mark(&self, saga_id: SagaId, key: &str) -> Result<bool, JournalError> {
-        self.check(JournalOp::CheckAndMark, &[])?;
-        self.inner.check_and_mark(saga_id, key)
-    }
-    fn remove_processed(&self, saga_id: SagaId, key: &str) -> Result<(), JournalError> {
-        self.check(JournalOp::RemoveProcessed, &[])?;
-        self.inner.remove_processed(saga_id, key)
-    }
+
     fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
         self.check(JournalOp::UnresolvedSagas, &[])?;
         self.inner.unresolved_saga_ids()
     }
+
     fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError> {
         self.check(JournalOp::CompactTerminalDetail, &[])?;
         self.inner.compact_terminal_detail(batch_limit)
     }
+
     fn prune_resolved_before(
         &self,
         cutoff_millis: u64,
@@ -292,6 +264,18 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
         self.inner.append_batch_for_run(context, events)
     }
 
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        let kinds: Vec<_> = events.iter().map(event_kind).collect();
+        self.check(JournalOp::AppendBatch, &kinds)?;
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
+    }
+
     fn read_for_saga_type(
         &self,
         saga_type: &str,
@@ -313,6 +297,10 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
     ) -> Result<bool, JournalError> {
         self.check(JournalOp::CheckAndMark, &[])?;
         self.inner.check_and_mark_for_run(context, key)
+    }
+
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
     }
 
     fn remove_processed_for_run(

@@ -12,9 +12,8 @@
 //! ```rust,no_run
 //! use icanact_saga_choreography::{
 //!     CompensationError, CompensationOutput, HasSagaParticipantSupport, InMemoryParticipantStore,
-//!     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaParticipant,
+//!     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaIngress, SagaParticipant,
 //!     SagaParticipantSupport, SagaParticipantSupportExt, StepError, StepOutput,
-//!     apply_sync_participant_saga_ingress,
 //! };
 //!
 //! // 1. Add one embedded saga support field to your actor
@@ -63,9 +62,9 @@
 //!
 //! impl MyActor {
 //!     pub fn handle_saga_event(&mut self, event: SagaChoreographyEvent) {
-//!         // 5. Route saga events through the ingress helper, which validates emitted
-//!         //    transitions and republishes them through the attached bus:
-//!         apply_sync_participant_saga_ingress(self, event, |_actor, _incoming| {}, |_invalid| {});
+//!         // 5. Route saga events through the fluent ingress builder, which validates
+//!         //    emitted transitions and republishes them through the attached bus:
+//!         SagaIngress::sync_participant(self, event).apply();
 //!     }
 //! }
 //!
@@ -75,153 +74,145 @@
 //!         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
 //!     };
 //!     // 4. Attach the bus so ingress can republish emitted events
-//!     //    (spawn_and_bind_* and SagaTestWorld::spawn_* do this automatically):
+//!     //    (bus.spawn_sync / bus.spawn_async and SagaTestWorld::spawn_* do this automatically):
 //!     actor.attach_saga_bus(bus);
 //! }
 //! ```
 
-#![allow(missing_docs)]
+#![warn(missing_docs)]
 
-// === Core Types ===
-mod binding;
+// === Public Submodules ===
+pub mod binding;
 mod bus;
 mod context;
 pub mod durability;
 mod errors;
 mod events;
-mod state;
-mod support;
-
-// === Traits ===
-mod state_ext;
-mod traits;
-
-// === Storage ===
+mod helpers;
 mod journal;
 #[cfg(feature = "lmdb")]
 mod lmdb_owner;
-
-// === Helpers ===
-mod helpers;
-mod resolver;
+/// Terminal resolution policy, state machine, and resolver journal types.
+pub mod resolver;
 mod resolver_journal;
+mod state_ext;
+mod support;
 #[cfg(any(test, feature = "test-harness"))]
-mod testkit;
+pub mod testkit;
+mod traits;
 mod workflow_contract;
 
-// === Re-exports ===
+/// Workflow contract trait, step descriptor, error type, validator, and macro.
+pub mod contracts {
+    pub use crate::define_saga_workflow_contract;
+    pub use crate::workflow_contract::{
+        MAX_SAGA_TYPE_BYTES, SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract,
+        required_steps_from_success_criteria, validate_workflow_contract,
+    };
+}
 
-// Types & Bindings
-pub use binding::{
-    ChannelMode, SagaBindError, SagaParticipantChannel, bind_async_participant_channel,
-    bind_async_participant_channel_lazy, bind_async_participant_tell,
-    bind_async_workflow_participant_channel_lazy_strict,
-    bind_async_workflow_participant_channel_strict, bind_async_workflow_participant_tell_strict,
-    bind_sync_participant_channel, bind_sync_participant_channel_lazy, bind_sync_participant_tell,
-    bind_sync_workflow_participant_channel_lazy_strict,
-    bind_sync_workflow_participant_channel_strict, bind_sync_workflow_participant_tell_strict,
-    checked_async_workflow_saga_types, checked_workflow_saga_types,
-    spawn_and_bind_async_participant_channel, spawn_and_bind_async_workflow_channel_strict,
-    spawn_and_bind_async_workflow_channel_with_opts, spawn_and_bind_sync_participant_channel,
-    spawn_and_bind_sync_workflow_channel_strict, spawn_and_bind_sync_workflow_channel_with_opts,
-};
+/// Participant journal storage traits, errors, entries, and backends.
+pub mod storage {
+    pub use crate::events::{ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind};
+    #[cfg(feature = "lmdb")]
+    pub use crate::journal::lmdb::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
+    pub use crate::journal::{
+        InMemoryParticipantStore, JournalEntry, JournalError, ParticipantStore, StoreAdmission,
+    };
+}
+
+/// Participant typestate containers and runtime admission/support types.
+pub mod state;
+
+/// Convenient glob-import bundle for actor authors.
+pub mod prelude {
+    pub use crate::binding::{ChannelMode, SagaBindError, SagaParticipantChannel};
+    pub use crate::bus::{SagaBusConfig, SagaChoreographyBus};
+    pub use crate::context::{PeerId, SagaContext, SagaId};
+    pub use crate::contracts::{
+        SagaWorkflowContract, SagaWorkflowStepContract, define_saga_workflow_contract,
+    };
+    pub use crate::durability::SagaIngress;
+    pub use crate::errors::{
+        AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError,
+        CompensationOutput, EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest,
+        StepError, StepExecutionId, StepOutput,
+    };
+    pub use crate::events::{SagaChoreographyEvent, SagaTerminalOutcome};
+    #[cfg(feature = "lmdb")]
+    pub use crate::resolver::LmdbTerminalResolverJournal;
+    pub use crate::resolver::{
+        FailureAuthority, InMemoryTerminalResolverJournal, SuccessCriteria, TerminalPolicy,
+        TerminalResolverJournal,
+    };
+    pub use crate::state_ext::SagaStateExt;
+    pub use crate::storage::{InMemoryParticipantStore, ParticipantStore};
+    #[cfg(feature = "lmdb")]
+    pub use crate::storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
+    pub use crate::support::{
+        HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
+    };
+    pub use crate::traits::{
+        AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
+        HasAsyncSagaWorkflowParticipants, HasSagaWorkflowParticipants, SagaBoxFuture,
+        SagaParticipant, SagaWorkflowParticipant,
+    };
+}
+
+// === Curated Crate-Root Re-exports ===
+pub use binding::{ChannelMode, SagaBindError, SagaParticipantChannel};
 pub use bus::{
     SagaBusConfig, SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError,
     SagaChoreographyBus,
 };
-pub use context::{PeerId, SagaContext, SagaId};
-pub use durability::{
-    ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution, RecoveryCollectionError,
-    RecoveryDecision, accept_workflow_step, apply_async_participant_saga_ingress,
-    apply_async_participant_saga_ingress_with_hooks, apply_async_workflow_participant_saga_ingress,
-    apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
-    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
-    apply_sync_workflow_participant_saga_ingress_with_hooks, classify_recovery,
-    complete_accepted_async_participant_compensation,
-    complete_accepted_async_participant_compensation_and_publish,
-    complete_accepted_async_workflow_compensation,
-    complete_accepted_async_workflow_compensation_and_publish,
-    complete_accepted_participant_compensation,
-    complete_accepted_participant_compensation_and_publish, complete_accepted_step,
-    complete_accepted_step_and_publish, complete_accepted_workflow_compensation,
-    complete_accepted_workflow_compensation_and_publish, fail_accepted_compensation,
-    fail_accepted_compensation_and_publish, fail_accepted_step, fail_accepted_step_and_publish,
-    poll_accepted_compensation_timeouts, poll_accepted_step_timeouts,
-    publish_active_saga_panic_quarantine, record_accepted_compensation_progress,
-    record_accepted_compensation_progress_and_publish, record_accepted_step_progress,
-    record_accepted_step_progress_and_publish, recover_and_publish_participant_startup,
-    recover_participant_startup_for_saga_type, recover_participants_startup,
-    run_async_participant_phase_with_panic_quarantine,
-    run_async_workflow_participant_phase_with_panic_quarantine,
-    run_participant_phase_with_panic_quarantine,
-    run_workflow_participant_phase_with_panic_quarantine,
-};
-
-// State (typestate)
-pub use state::{
-    Compensated, Compensating, Completed, Executing, Failed, Idle, Quarantined,
-    SagaParticipantState, SagaStateEntry, Triggered,
-};
-pub use support::{
-    AcceptedWorkflowCompensation, AcceptedWorkflowStep, HasSagaParticipantSupport,
-    SagaParticipantSupport, SagaParticipantSupportExt, SagaScopeKey, SagaSupportPublishError,
-};
-
-// Events
-pub use events::{
-    ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind, SagaChoreographyEvent,
-    SagaFailureDetails, SagaReplyTo, SagaReplyToHandle, SagaReplyToResult, SagaTerminalOutcome,
-};
-
-// Errors
+pub use context::{PeerId, SagaContext, SagaContextError, SagaId};
+pub use contracts::{SagaWorkflowContract, SagaWorkflowStepContract};
+pub use durability::SagaIngress;
 pub use errors::{
-    AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
-    AcceptedStepError, AcceptedStepFailure, AcceptedStepPolicy, AcceptedStepPolicyError,
-    AcceptedStepTimeoutOutcome, CompensationError, CompensationOutput, EffectDispatchError,
-    EffectDispatchOutcome, EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
+    AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError,
+    CompensationOutput, EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest,
+    StepError, StepExecutionId, StepOutput,
 };
-
-// Traits
-pub use state_ext::{
-    ParticipantAdmission, ParticipantRunEvidence, SagaStateExt, SagaStateStoreError,
+pub use events::{
+    SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
+    SagaReplyToResult, SagaTerminalOutcome,
 };
+#[cfg(feature = "lmdb")]
+pub use resolver::LmdbTerminalResolverJournal;
+pub use resolver::{
+    FailureAuthority, InMemoryTerminalResolverJournal, SuccessCriteria, TerminalPolicy,
+    TerminalResolverJournal,
+};
+pub use state_ext::SagaStateExt;
+pub use storage::{InMemoryParticipantStore, ParticipantStore};
+#[cfg(feature = "lmdb")]
+pub use storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
+pub use support::{HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt};
 pub use traits::{
     AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
     HasAsyncSagaWorkflowParticipants, HasSagaWorkflowParticipants, SagaBoxFuture, SagaParticipant,
     SagaWorkflowParticipant,
 };
 
-// Storage
-#[cfg(feature = "lmdb")]
-pub use journal::lmdb::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
-pub use journal::{
-    InMemoryParticipantStore, JournalEntry, JournalError, ParticipantStore, StoreAdmission,
+// === Crate-Internal Re-exports (keeps crate root strictly curated) ===
+pub(crate) use contracts::{required_steps_from_success_criteria, validate_workflow_contract};
+pub(crate) use durability::{
+    AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
+    AcceptedStepFailure, ActiveSagaExecutionPhase,
 };
-
-// Resolver & Contracts
-pub use resolver::{
-    FailureAuthority, SuccessCriteria, TERMINAL_RESOLVER_STEP, TerminalPolicy, TerminalPolicyError,
-    TerminalResolver,
-};
-#[cfg(feature = "lmdb")]
-pub use resolver_journal::lmdb::LmdbTerminalResolverJournal;
-pub use resolver_journal::{
-    InMemoryTerminalResolverJournal, TerminalResolverJournal, TerminalResolverJournalEntry,
+pub(crate) use resolver::{
+    TERMINAL_RESOLVER_STEP, TerminalResolver, TerminalResolverJournalEntry,
     TerminalResolverJournalError,
 };
-#[cfg(any(test, feature = "test-harness"))]
-pub use testkit::AsyncSagaParticipantHandle;
-#[cfg(any(test, feature = "test-harness"))]
-pub use testkit::{
-    DeterministicContextBuilder, compensation_requested, drive_scenario, drive_workflow_scenario,
-    saga_started, step_completed, step_failed,
+pub(crate) use state::{Executing, SagaParticipantState, SagaStateEntry};
+pub(crate) use state_ext::ParticipantAdmission;
+pub(crate) use storage::{
+    JournalEntry, JournalError, ParticipantEvent, ParticipantForwardOutcome,
+    ParticipantTerminalKind, StoreAdmission,
 };
-#[cfg(any(test, feature = "test-harness"))]
-pub use testkit::{SagaTestWorld, SyncSagaParticipantHandle};
-pub use workflow_contract::{
-    SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract,
-    required_steps_from_success_criteria, validate_workflow_contract,
-};
+pub(crate) use support::SagaSupportPublishError;
+#[cfg(test)]
+pub(crate) use testkit::{DeterministicContextBuilder, saga_started};
 
 #[cfg(all(doctest, feature = "lmdb"))]
 #[doc = include_str!("../README.md")]

@@ -12,18 +12,18 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use icanact_saga_choreography::contracts::define_saga_workflow_contract;
 use icanact_saga_choreography::durability::{
-    apply_sync_workflow_participant_saga_ingress_with_hooks, complete_accepted_step,
-    recover_participant_startup_for_saga_type,
+    AcceptedStepCompletion, AcceptedStepFailure, recover_participant_startup_for_saga_type,
 };
+use icanact_saga_choreography::storage::{JournalEntry, ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::{
-    AcceptedStepCompletion, AcceptedStepFailure, AcceptedStepPolicy, AcceptedStepTimeoutOutcome,
-    CompensationError, CompensationOutput, DependencySpec, EffectDispatchError,
-    EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
-    HasSagaWorkflowParticipants, InMemoryParticipantStore, JournalEntry, ParticipantEvent,
-    ParticipantStore, ParticipantTerminalKind, PeerId, SagaChoreographyBus, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant, StepError,
-    StepExecutionId, StepOutput, fail_accepted_step,
+    AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError, CompensationOutput,
+    DependencySpec, EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest,
+    HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
+    ParticipantStore, PeerId, SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId,
+    SagaIngress, SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant, StepError,
+    StepExecutionId, StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -33,27 +33,27 @@ const SAGA: u64 = 77;
 
 type Seen = Arc<Mutex<Vec<SagaChoreographyEvent>>>;
 
-icanact_saga_choreography::define_saga_workflow_contract! {
+define_saga_workflow_contract! {
     struct SlowContract {
-        saga_type: "wf_slow", first_step: slow, failure_authority: any (),
-        required_steps: [slow], overall_timeout_ms: 30_000, stalled_timeout_ms: 150,
-        steps: { slow => { participant: "slow", depends_on: on_start () } }
+        saga_type: "wf_slow", first_step: slow, failure_authority: any,
+        success_criteria: all_of [slow], overall_timeout_ms: 30_000, stalled_timeout_ms: 150,
+        steps: { slow => { participant: "slow", depends_on: on_start } }
     }
 }
 
-icanact_saga_choreography::define_saga_workflow_contract! {
+define_saga_workflow_contract! {
     struct BareContract {
-        saga_type: "wf_accn", first_step: accn, failure_authority: any (),
-        required_steps: [accn], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
-        steps: { accn => { participant: "accn", depends_on: on_start () } }
+        saga_type: "wf_accn", first_step: accn, failure_authority: any,
+        success_criteria: all_of [accn], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
+        steps: { accn => { participant: "accn", depends_on: on_start } }
     }
 }
 
-icanact_saga_choreography::define_saga_workflow_contract! {
+define_saga_workflow_contract! {
     struct AcceptContract {
-        saga_type: "wf_accf", first_step: accf, failure_authority: any (),
-        required_steps: [accf], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
-        steps: { accf => { participant: "accf", depends_on: on_start () } }
+        saga_type: "wf_accf", first_step: accf, failure_authority: any,
+        success_criteria: all_of [accf], overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
+        steps: { accf => { participant: "accf", depends_on: on_start } }
     }
 }
 
@@ -231,7 +231,11 @@ impl SagaWorkflowParticipant<Actor> for Effect {
         request: &EffectDispatchRequest<'_>,
     ) -> Result<EffectDispatchOutcome, EffectDispatchError> {
         actor.dispatched += 1;
-        actor.rows_at_dispatch = actor.saga.store().read(request.context.saga_id()).ok();
+        actor.rows_at_dispatch = actor
+            .saga
+            .store()
+            .read_for_saga_type(request.context.saga_type(), request.context.saga_id())
+            .ok();
         Ok(EffectDispatchOutcome::Durable {
             receipt: "outbox-1".into(),
         })
@@ -385,7 +389,7 @@ fn dependency_done(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
 
 fn saga_failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaFailed {
-        context: c.next_step("terminal_resolver".into()),
+        context: c.next_step("terminal_resolver"),
         reason: reason.into(),
         failure: None,
     }
@@ -393,7 +397,7 @@ fn saga_failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
 
 fn undo_request(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationRequested {
-        context: c.next_step("terminal_resolver".into()),
+        context: c.next_step("terminal_resolver"),
         failed_step: "later".into(),
         reason: "rollback".into(),
         failure: icanact_saga_choreography::SagaFailureDetails {
@@ -422,13 +426,11 @@ impl Delivery {
 fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Delivery {
     let valid = RefCell::new(Vec::new());
     let invalid = RefCell::new(Vec::new());
-    apply_sync_workflow_participant_saga_ingress_with_hooks(
-        actor,
-        event,
-        |_a, _e| {},
-        |e| invalid.borrow_mut().push(e.clone()),
-        |_a, e| valid.borrow_mut().push(e.clone()),
-    );
+    SagaIngress::sync_workflow(actor, event)
+        .detached()
+        .on_invalid(|e| invalid.borrow_mut().push(e.clone()))
+        .on_emitted(|_a, e| valid.borrow_mut().push(e.clone()))
+        .apply();
     Delivery {
         valid: valid.into_inner(),
         invalid: invalid.into_inner(),
@@ -441,12 +443,14 @@ fn recover(journal: &Journal, step: &'static str, ty: &'static str) -> Vec<SagaC
         .expect("startup recovery should collect")
 }
 
-fn rows(journal: &Journal) -> Vec<JournalEntry> {
-    journal.read(SagaId::new(SAGA)).unwrap()
+fn rows(journal: &Journal, saga_type: &str) -> Vec<JournalEntry> {
+    journal
+        .read_for_saga_type(saga_type, SagaId::new(SAGA))
+        .unwrap()
 }
 
-fn count_rows(journal: &Journal, kind: &str) -> usize {
-    rows(journal)
+fn count_rows(journal: &Journal, saga_type: &str, kind: &str) -> usize {
+    rows(journal, saga_type)
         .iter()
         .filter(|e| format!("{:?}", e.event).starts_with(kind))
         .count()
@@ -540,8 +544,7 @@ fn managed_work_longer_than_the_stall_window_never_escapes_as_an_ordinary_failur
         .expect("contract");
     bus.subscribe_workflow_step_fn("wf_slow", "slow", |_| true)
         .unwrap();
-    let _resolver = bus
-        .attach_terminal_resolver_for_contract::<SlowContract>("rechallenge-resolver")
+    bus.attach_terminal_resolver_for_contract::<SlowContract>("rechallenge-resolver")
         .expect("resolver");
     let c = ctx("wf_slow", "slow", SagaContext::now_millis());
     bus.publish_strict(started(&c)).expect("start admitted");
@@ -589,8 +592,14 @@ fn plain_completion_is_a_single_proof_append_with_no_raw_result() {
     let mut actor = Actor::new(&journal);
     let out = deliver(&mut actor, started(&c));
 
-    assert_eq!(count_rows(&journal, "StepExecutionCompleted"), 0);
-    assert_eq!(count_rows(&journal, "ParticipantForwardOutcomeRecorded"), 1);
+    assert_eq!(
+        count_rows(&journal, "wf_plain", "StepExecutionCompleted"),
+        0
+    );
+    assert_eq!(
+        count_rows(&journal, "wf_plain", "ParticipantForwardOutcomeRecorded"),
+        1
+    );
     let proof = actor
         .participant_run_evidence_strict(&c)
         .unwrap()
@@ -627,7 +636,7 @@ fn plain_proof_append_failure_keeps_typed_bytes_and_never_reports_success() {
 
     assert_eq!(out.count("step_completed"), 0, "{:?}", out.valid);
     assert_eq!(out.count("saga_quarantined"), 1, "{:?}", out.valid);
-    let evidence = rows(&journal)
+    let evidence = rows(&journal, "wf_plain")
         .into_iter()
         .find_map(|e| match e.event {
             ParticipantEvent::ParticipantReconciliationEvidence {
@@ -711,16 +720,15 @@ fn authoritative_accepted_completion_is_a_single_proof_append() {
     let journal = stores();
     let c = ctx("wf_accf", "accf", 100);
     let mut actor = accepted_actor(&journal, &c);
-    let event = complete_accepted_step(
-        &mut actor,
-        c.saga_type(),
-        c.saga_id(),
-        StepExecutionId::new("ext-1"),
-        completion(),
-    )
-    .expect("completion");
-    assert_eq!(count_rows(&journal, "StepExecutionCompleted"), 0);
-    assert_eq!(count_rows(&journal, "ParticipantForwardOutcomeRecorded"), 1);
+    let event = actor
+        .accepted_step(c.saga_type(), c.saga_id(), StepExecutionId::new("ext-1"))
+        .complete(completion())
+        .expect("completion");
+    assert_eq!(count_rows(&journal, "wf_accf", "StepExecutionCompleted"), 0);
+    assert_eq!(
+        count_rows(&journal, "wf_accf", "ParticipantForwardOutcomeRecorded"),
+        1
+    );
     let proof = actor
         .participant_run_evidence_strict(&c)
         .unwrap()
@@ -749,22 +757,20 @@ fn accepted_completion_append_failure_keeps_typed_bytes_and_quarantines() {
         JournalOp::Append,
         FaultTrigger::EventKind("ParticipantForwardOutcomeRecorded"),
     );
-    let result = complete_accepted_step(
-        &mut actor,
-        c.saga_type(),
-        c.saga_id(),
-        StepExecutionId::new("ext-1"),
-        completion(),
-    );
+    let result = actor
+        .accepted_step(c.saga_type(), c.saga_id(), StepExecutionId::new("ext-1"))
+        .complete(completion());
     assert!(result.is_err(), "{result:?}");
-    let evidence = rows(&journal).into_iter().find_map(|e| match e.event {
-        ParticipantEvent::ParticipantReconciliationEvidence {
-            output,
-            compensation_data,
-            ..
-        } => Some((output, compensation_data)),
-        _ => None,
-    });
+    let evidence = rows(&journal, "wf_accf")
+        .into_iter()
+        .find_map(|e| match e.event {
+            ParticipantEvent::ParticipantReconciliationEvidence {
+                output,
+                compensation_data,
+                ..
+            } => Some((output, compensation_data)),
+            _ => None,
+        });
     assert_eq!(
         evidence,
         Some((b"done".to_vec(), b"release".to_vec())),
@@ -805,8 +811,7 @@ fn assert_rejected_accepted_step_fails_ordinarily<
         .expect("contract");
     bus.subscribe_workflow_step_fn(C::saga_type(), step, |_| true)
         .unwrap();
-    let _resolver = bus
-        .attach_terminal_resolver_for_contract::<C>("rechallenge-resolver")
+    bus.attach_terminal_resolver_for_contract::<C>("rechallenge-resolver")
         .expect("resolver");
     let c = ctx(C::saga_type(), step, SagaContext::now_millis());
     bus.publish_strict(started(&c)).expect("start admitted");
@@ -814,18 +819,14 @@ fn assert_rejected_accepted_step_fails_ordinarily<
     let mut actor = Actor::new(&journal);
     actor.saga.attach_bus(bus.clone());
     deliver(&mut actor, started(&c));
-    let rejection = fail_accepted_step(
-        &mut actor,
-        c.saga_type(),
-        c.saga_id(),
-        StepExecutionId::new(execution),
-        AcceptedStepFailure {
+    let rejection = actor
+        .accepted_step(c.saga_type(), c.saga_id(), StepExecutionId::new(execution))
+        .fail(AcceptedStepFailure {
             failed_at_millis: SagaContext::now_millis(),
             reason: "remote rejected".into(),
             requires_compensation: false,
-        },
-    )
-    .expect("authoritative failure");
+        })
+        .expect("authoritative failure");
     bus.publish_strict(rejection).expect("failure published");
 
     let (tx, rx) = mpsc::channel();
@@ -909,7 +910,7 @@ fn real_accepted_watchdog_resolves_potential_undo_metadata_before_terminal_failu
         deliver(&mut actor, event.clone());
     }
     assert_eq!(
-        count_rows(&journal, "StepExecutionFailed"),
+        count_rows(&journal, "wf_accf", "StepExecutionFailed"),
         1,
         "real watchdog must publish the definitive step disposition before its terminal: {events:?}"
     );
@@ -927,7 +928,7 @@ fn real_accepted_watchdog_resolves_potential_undo_metadata_before_terminal_failu
 
 fn resolver_timeout(c: &SagaContext) -> SagaChoreographyEvent {
     let timeout = c
-        .next_step("accf".into())
+        .next_step("accf")
         .with_event_timestamp_millis(c.saga_started_at_millis() + 10);
     SagaChoreographyEvent::StepFailed {
         context: timeout,
@@ -946,7 +947,7 @@ fn resolver_origin_accepted_timeout_is_durably_resolved_before_the_failure_arriv
 
     deliver(&mut actor, resolver_timeout(&c));
     assert_eq!(
-        count_rows(&journal, "StepExecutionFailed"),
+        count_rows(&journal, "wf_accf", "StepExecutionFailed"),
         1,
         "volatile metadata may not vanish without durable resolution"
     );
@@ -995,11 +996,14 @@ fn old_run_timeout_cannot_resolve_the_successor_run() {
     let successor = ctx("wf_accf", "accf", 200);
     let out = deliver(&mut actor, started(&successor));
     assert_eq!(out.count("step_accepted"), 1, "{:?}", out.valid);
-    let failures_before = count_rows(&journal, "StepExecutionFailed");
+    let failures_before = count_rows(&journal, "wf_accf", "StepExecutionFailed");
 
     deliver(&mut actor, resolver_timeout(&old));
 
-    assert_eq!(count_rows(&journal, "StepExecutionFailed"), failures_before);
+    assert_eq!(
+        count_rows(&journal, "wf_accf", "StepExecutionFailed"),
+        failures_before
+    );
     assert!(
         actor
             .participant_run_evidence_strict(&successor)
@@ -1047,8 +1051,11 @@ fn startup_resends_the_proven_undo_acknowledgement_without_a_new_request_or_undo
     let mut restarted = Actor::new(&journal);
     recover_participant_startup_for_saga_type(&mut restarted.saga, "plain", "wf_plain").unwrap();
     assert_eq!(restarted.comp_calls, 0, "no physical undo at startup");
-    assert_eq!(count_rows(&journal, "CompensationStarted"), 1);
-    assert_eq!(count_rows(&journal, "CompensationRequestRecorded"), 1);
+    assert_eq!(count_rows(&journal, "wf_plain", "CompensationStarted"), 1);
+    assert_eq!(
+        count_rows(&journal, "wf_plain", "CompensationRequestRecorded"),
+        1
+    );
 }
 
 #[test]
@@ -1096,7 +1103,7 @@ fn allof_dependency_observed_before_a_restart_still_completes_the_join() {
     assert_eq!(first.calls, 0);
     assert_eq!(out.count("step_started"), 0);
     assert_eq!(
-        count_rows(&journal, "ParticipantDependencyCompletedRecorded"),
+        count_rows(&journal, "wf_all", "ParticipantDependencyCompletedRecorded"),
         1
     );
 

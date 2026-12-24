@@ -9,11 +9,14 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
 use icanact_saga_choreography::SagaBoxFuture;
+use icanact_saga_choreography::state::ParticipantAdmission;
+use icanact_saga_choreography::storage::{
+    JournalEntry, JournalError, ParticipantEvent, ParticipantTerminalKind, StoreAdmission,
+};
 use icanact_saga_choreography::{
     AsyncSagaParticipant, CompensationError, CompensationOutput, EffectDispatchError,
-    EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore,
-    ParticipantAdmission, ParticipantEvent, ParticipantStore, ParticipantTerminalKind, PeerId,
-    SagaContext, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
+    EffectDispatchRequest, HasSagaParticipantSupport, InMemoryParticipantStore, ParticipantStore,
+    PeerId, SagaContext, SagaId, SagaParticipant, SagaParticipantSupport, SagaStateExt,
     SagaWorkflowParticipant, StepError, StepOutput,
 };
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -94,7 +97,9 @@ fn terminal_run_stays_fenced_after_reconstruction_and_cache_eviction() {
     ));
 
     // Evidence is retained, not pruned.
-    let entries = journal.read(run.saga_id()).unwrap();
+    let entries = journal
+        .read_for_saga_type(run.saga_type(), run.saga_id())
+        .unwrap();
     assert!(entries.iter().any(|e| matches!(
         e.event,
         ParticipantEvent::ParticipantTerminalRecorded {
@@ -219,7 +224,13 @@ fn a_new_run_cannot_replace_an_unresolved_run() {
             .unwrap()
             .is_admitted()
     );
-    assert_eq!(journal.read(active.saga_id()).unwrap().len(), 1);
+    assert_eq!(
+        journal
+            .read_for_saga_type(active.saga_type(), active.saga_id())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -256,7 +267,10 @@ fn admission_and_terminal_retention_fail_closed_on_journal_errors() {
     );
     assert!(actor.admit_participant_event_strict(&run).is_err());
     assert!(
-        journal.read(run.saga_id()).unwrap().is_empty(),
+        journal
+            .read_for_saga_type(run.saga_type(), run.saga_id())
+            .unwrap()
+            .is_empty(),
         "failed run write leaves no record"
     );
 
@@ -338,7 +352,6 @@ fn run_dedupe_separates_duplicates_runs_and_errors() {
 
 #[test]
 fn current_schema_archives_roundtrip_with_expected_variant_layout() {
-    use icanact_saga_choreography::JournalEntry;
     let events = [
         ParticipantEvent::AcceptedDeadlineRenewed {
             context: ctx("s", 1),
@@ -415,20 +428,163 @@ fn current_schema_archives_roundtrip_with_expected_variant_layout() {
     );
 }
 
+#[derive(Clone)]
+struct LegacyStore {
+    inner: std::sync::Arc<InMemoryParticipantStore>,
+    legacy: std::sync::Arc<std::sync::Mutex<Vec<(SagaId, JournalEntry)>>>,
+}
+
+impl LegacyStore {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(InMemoryParticipantStore::new()),
+            legacy: std::sync::Arc::default(),
+        }
+    }
+
+    fn append_legacy(&self, saga_id: SagaId, event: ParticipantEvent) {
+        let mut rows = self.legacy.lock().unwrap();
+        let sequence = rows.len() as u64 + 1;
+        rows.push((
+            saga_id,
+            JournalEntry {
+                sequence,
+                recorded_at_millis: 1,
+                event,
+            },
+        ));
+    }
+}
+
+impl ParticipantStore for LegacyStore {
+    fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+        self.inner.max_run_start_millis()
+    }
+    fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+        let mut ids = self.inner.list_sagas()?;
+        for (id, _) in self.legacy.lock().unwrap().iter() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        Ok(ids)
+    }
+    fn admit_and_record_intent(
+        &self,
+        context: &SagaContext,
+        dedupe_key: &str,
+        triggering_event: &str,
+    ) -> Result<StoreAdmission, JournalError> {
+        if self
+            .legacy
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == context.saga_id())
+        {
+            return Ok(StoreAdmission::Rejected(
+                ParticipantAdmission::LegacyHistory,
+            ));
+        }
+        self.inner
+            .admit_and_record_intent(context, dedupe_key, triggering_event)
+    }
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+        let mut ids = self.inner.unresolved_saga_ids()?;
+        for (id, _) in self.legacy.lock().unwrap().iter() {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        Ok(ids)
+    }
+    fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError> {
+        self.inner.compact_terminal_detail(batch_limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff_millis: u64,
+        batch_limit: usize,
+    ) -> Result<usize, JournalError> {
+        self.inner.prune_resolved_before(cutoff_millis, batch_limit)
+    }
+    fn append_for_run(
+        &self,
+        context: &SagaContext,
+        event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
+        self.inner.append_for_run(context, event)
+    }
+    fn append_batch_for_run(
+        &self,
+        context: &SagaContext,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, JournalError> {
+        self.inner.append_batch_for_run(context, events)
+    }
+    fn read_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) -> Result<Vec<JournalEntry>, JournalError> {
+        let mut rows: Vec<JournalEntry> = self
+            .legacy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == saga_id)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        rows.extend(self.inner.read_for_saga_type(saga_type, saga_id)?);
+        Ok(rows)
+    }
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
+        self.legacy.lock().unwrap().retain(|(id, _)| *id != saga_id);
+        self.inner.prune_for_saga_type(saga_type, saga_id)
+    }
+    fn check_and_mark_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<bool, JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
+    }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
+    fn remove_processed_for_run(
+        &self,
+        context: &SagaContext,
+        key: &str,
+    ) -> Result<(), JournalError> {
+        self.inner.remove_processed_for_run(context, key)
+    }
+}
+
+struct LegacyActor(SagaParticipantSupport<LegacyStore>);
+
+impl HasSagaParticipantSupport for LegacyActor {
+    type Store = LegacyStore;
+    fn saga_support(&self) -> &SagaParticipantSupport<LegacyStore> {
+        &self.0
+    }
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<LegacyStore> {
+        &mut self.0
+    }
+}
+
 #[test]
 fn legacy_execution_history_without_identity_requires_reconciliation() {
-    let journal = stores();
+    let journal = LegacyStore::new();
     let run = ctx("order", 100);
-    journal
-        .append(
-            run.saga_id(),
-            ParticipantEvent::StepTriggered {
-                triggering_event: "saga_started".into(),
-                triggered_at_millis: 1,
-            },
-        )
-        .unwrap();
-    let actor = Actor::new(&journal);
+    journal.append_legacy(
+        run.saga_id(),
+        ParticipantEvent::StepTriggered {
+            triggering_event: "saga_started".into(),
+            triggered_at_millis: 1,
+        },
+    );
+    let actor = LegacyActor(SagaParticipantSupport::new(journal.clone()));
     assert!(
         !actor
             .admit_participant_event_strict(&run)
@@ -436,7 +592,13 @@ fn legacy_execution_history_without_identity_requires_reconciliation() {
             .is_admitted(),
         "unidentified legacy execution evidence must not permit another effect"
     );
-    assert_eq!(journal.read(run.saga_id()).unwrap().len(), 1);
+    assert_eq!(
+        journal
+            .read_for_saga_type(run.saga_type(), run.saga_id())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -544,7 +706,7 @@ fn effect_dispatch_defaults_fail_closed_for_sync_async_and_workflow() {
 
 #[test]
 fn terminal_tombstone_is_terminal_for_startup_recovery() {
-    use icanact_saga_choreography::{RecoveryDecision, classify_recovery};
+    use icanact_saga_choreography::durability::{RecoveryDecision, classify_recovery};
     let journal = stores();
     let run = ctx("order", 100);
     let mut actor = Actor::new(&journal);
@@ -552,7 +714,9 @@ fn terminal_tombstone_is_terminal_for_startup_recovery() {
     actor
         .retain_terminal_saga_strict(&run, ParticipantTerminalKind::Completed, "done")
         .unwrap();
-    let entries = journal.read(run.saga_id()).unwrap();
+    let entries = journal
+        .read_for_saga_type(run.saga_type(), run.saga_id())
+        .unwrap();
     let decision = classify_recovery(&entries, u64::MAX / 2);
     assert!(matches!(decision, RecoveryDecision::TerminalNoAction));
 }

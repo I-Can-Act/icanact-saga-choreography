@@ -21,6 +21,8 @@ use std::sync::{
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
+use icanact_saga_choreography::contracts::define_saga_workflow_contract;
+use icanact_saga_choreography::storage::{ParticipantEvent, ParticipantTerminalKind};
 use icanact_saga_choreography::*;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
@@ -30,12 +32,12 @@ define_saga_workflow_contract! {
     struct RcContract {
         saga_type: "qa_rc",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [a],
+        failure_authority: any,
+        success_criteria: all_of [a],
         overall_timeout_ms: 20_000,
         stalled_timeout_ms: 400,
         steps: {
-            a => { participant: "a", depends_on: on_start () }
+            a => { participant: "a", depends_on: on_start }
         }
     }
 }
@@ -229,7 +231,7 @@ impl World {
 
 fn rows_of(journal: &Journal) -> Vec<ParticipantEvent> {
     journal
-        .read(SagaId::new(7))
+        .read_for_saga_type(TYPE, SagaId::new(7))
         .unwrap()
         .into_iter()
         .map(|e| e.event)
@@ -314,22 +316,18 @@ fn drive_with(
 ) {
     match mode {
         Mode::Sync => {
-            apply_sync_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| sink(e.clone()),
-            );
+            SagaIngress::sync_participant(actor, event)
+                .detached()
+                .on_emitted(|_, e| sink(e.clone()))
+                .apply();
         }
         Mode::Async => {
-            let mut fut = std::pin::pin!(apply_async_participant_saga_ingress_with_hooks(
-                actor,
-                event,
-                |_, _| {},
-                |_| {},
-                |_, e| sink(e.clone()),
-            ));
+            let mut fut = std::pin::pin!(
+                SagaIngress::async_participant(actor, event)
+                    .detached()
+                    .on_emitted(|_, e| sink(e.clone()))
+                    .apply()
+            );
             let mut cx = Context::from_waker(Waker::noop());
             while fut.as_mut().poll(&mut cx).is_pending() {}
         }
@@ -782,20 +780,21 @@ fn allof_observations_from_another_run_do_not_count() {
     for mode in MODES {
         let world = World::new();
         // An older run of the same saga id durably observed `x`.
+        let old_ctx = ctx("x", 3, 50);
         world
             .journal
-            .append(
-                SagaId::new(7),
+            .append_for_run(
+                &old_ctx,
                 ParticipantEvent::ParticipantDependencyCompletedRecorded {
-                    context: ctx("x", 3, 50),
+                    context: old_ctx.clone(),
                     recorded_at_millis: 1,
                 },
             )
             .unwrap();
         world
             .journal
-            .append(
-                SagaId::new(7),
+            .append_for_run(
+                &old_ctx,
                 ParticipantEvent::ParticipantTerminalRecorded {
                     saga_type: TYPE.into(),
                     saga_started_at_millis: 50,

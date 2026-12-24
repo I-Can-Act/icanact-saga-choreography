@@ -8,14 +8,17 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync::{self, SyncActor};
+use icanact_saga_choreography::resolver::{
+    TerminalResolverJournalEntry, TerminalResolverJournalError,
+};
 use icanact_saga_choreography::*;
 
 const T: &str = "backpressure";
 
 define_saga_workflow_contract! {
-    struct Linear { saga_type: "backpressure", first_step: a, failure_authority: any (), required_steps: [b],
+    struct Linear { saga_type: "backpressure", first_step: a, failure_authority: any, success_criteria: all_of [b],
         overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
-        steps: { a => { participant: "a", depends_on: on_start () }, b => { participant: "b", depends_on: after [a] } } }
+        steps: { a => { participant: "a", depends_on: on_start }, b => { participant: "b", depends_on: after [a] } } }
 }
 
 /// Storage that is slower than the participants, so the resolver falls behind.
@@ -37,17 +40,25 @@ impl TerminalResolverJournal for SlowJournal {
     fn read_all(&self) -> JournalResult<Rows> {
         self.0.read_all()
     }
-    fn read_saga_bounded(&self, saga_id: SagaId, max_entries: usize) -> JournalResult<Rows> {
-        self.0.read_saga_bounded(saga_id, max_entries)
-    }
-    fn visit_unresolved_runs(
+    fn read_saga_for_type_bounded(
         &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        max_entries: usize,
+    ) -> JournalResult<Rows> {
+        self.0
+            .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
+    }
+    fn visit_unresolved_runs_for_saga_type(
+        &self,
+        saga_type: &str,
         visitor: &mut dyn FnMut(&TerminalResolverJournalEntry) -> JournalResult<()>,
     ) -> JournalResult<()> {
-        self.0.visit_unresolved_runs(visitor)
+        self.0
+            .visit_unresolved_runs_for_saga_type(saga_type, visitor)
     }
-    fn compact_terminal_detail_batched(&self, batch_limit: usize) -> JournalResult<usize> {
-        self.0.compact_terminal_detail_batched(batch_limit)
+    fn compact_terminal_detail(&self, batch_limit: usize) -> JournalResult<usize> {
+        self.0.compact_terminal_detail(batch_limit)
     }
     fn prune_resolved_before(&self, cutoff: u64, batch_limit: usize) -> JournalResult<usize> {
         self.0.prune_resolved_before(cutoff, batch_limit)
@@ -106,7 +117,9 @@ impl SyncActor for P {
     fn handle_ask(&mut self, _: ()) {}
     fn handle_channel(&mut self, _: local_sync::ChannelId, m: Self::Channel) {
         if let SagaParticipantChannel::Saga(e) = m {
-            apply_sync_participant_saga_ingress(self, e, |_, _| {}, |e| println!("INVALID {e:?}"));
+            SagaIngress::sync_participant(self, e)
+                .on_invalid(|e| println!("INVALID {e:?}"))
+                .apply();
         }
     }
 }
