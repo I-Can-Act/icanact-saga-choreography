@@ -26,10 +26,12 @@ src/
 ├── lib.rs                 # crate docs, public submodules (binding, contracts, durability,
 │                          # resolver, storage, state, testkit, prelude), curated re-exports
 ├── context.rs             # SagaId, SagaContext (try_new_root, try_from_parts,
+│                          # try_next_run_start_millis, try_with_step_name, try_next_step,
 │                          # MAX_OBSERVABLE_RUN_START_MILLIS ceiling), SagaContextError, PeerId
 ├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), SagaReplyError,
 │                          # SagaReplyToResult, EventRunScope, ParticipantEvent (archived)
-├── errors.rs              # StepOutput, StepError, AcceptedStepError::PublishFailed,
+├── errors.rs              # StepOutput, StepError, AcceptedStepPolicy::try_new,
+│                          # AcceptedStepPolicyError, AcceptedStepError::{Durability, PublishFailed},
 │                          # Compensation*, effect dispatch
 ├── state.rs               # typestate participant states and transitions
 ├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
@@ -118,8 +120,11 @@ For each saga participant the application provides:
    `SagaIngress` can validate and republish emitted events. `bus.spawn_sync` /
    `bus.spawn_async` attach the bus automatically and pre-validate contract
    steps/`depends_on()` before `on_start`; `bus.bind_sync` / `bus.bind_async` bind
-   pre-spawned actors that must already have attached the bus (`.bind_workflow()`
-   validates steps/`depends_on()`; `.bind_participant(saga_types)` validates topics only).
+   pre-spawned actors that must already have attached the bus (`.bind_workflow()`,
+   `.bind_participant(step_name, depends_on, saga_types)`, and
+   `.bind_participant_with_id(...)` validate against the contract and register live step
+   coverage; `.bind_observer(saga_types)` subscribes topic-only observers; channel capacity
+   `0` is rejected with `SagaBindError::InvalidChannelCapacity`).
 
 The crate imposes no actor folder layout. Application code owns actor construction,
 business state, and message enums.
@@ -145,10 +150,15 @@ never fabricates failure for an existing owner:
 3. a workflow contract is registered, the start step equals `first_step`, the bound
    steps satisfy `workflow_satisfiable` (every required path or satisfiable `AnyOf`/`Quorum`
    branch is bound and reachable from `on_start`), and every metadata-bearing binding
-   (`bus.spawn_*`, `bus.bind_*().bind_workflow()`, or `subscribe_workflow_step_with_contract_fn`
-   with `Some(depends_on)`) matches its contract step definition (in either registration
-   order) — violations publish a diagnostic `SagaFailed` and make `publish_strict` return
-   `Err(SagaBusPublishError::AdmissionRejected)`;
+   (`bus.spawn_*`, `bus.bind_*().bind_workflow()`, `bus.bind_*().bind_participant(...)`,
+   `bus.bind_*().bind_participant_with_id(...)`, or
+   `subscribe_workflow_step_with_contract_fn` with `Some(depends_on)`) matches its contract
+   step definition (in either registration order) — pre-fanout startup wiring violations
+   reject any registered waiter with `Err(SagaReplyError::StartRejected)` and make
+   `publish_strict` return `Err(SagaBusPublishError::AdmissionRejected)` **without**
+   latching `BusState.terminals` or broadcasting a synthetic `SagaFailed` to half-wired
+   participants (so retries with the same `SagaContext` after wiring completes never
+   split-brain);
 4. for durable resolvers, recovery has been activated
    (`activate_terminal_resolver_recovery_for_contract`). Non-durable attachment starts
    activated.
@@ -209,10 +219,16 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   `check_and_mark_for_run`, `is_processed_for_run`, `mark_processed_for_run`,
   `remove_processed_for_run`, `compact_terminal_detail(batch_limit)`,
   `prune_resolved_before`) and holds both `ParticipantEvent` history and dedupe markers,
-  so admission and its intent commit atomically. Built in: `InMemoryParticipantStore`
-  and `LmdbParticipantStore` (feature `lmdb`, supporting background compaction via
-  `LmdbMaintenanceConfig` with `PoisonRunTracker` isolation). Applications may implement
-  the trait for other durable stores.
+  so admission and its intent commit atomically. In LMDB schema 4, every distinct
+  participant actor sharing an LMDB directory **must** pass its own unique
+  `participant_key` to `LmdbParticipantStore::open(path, participant_key)` (or
+  `open_with_options`), namespaced by `"{hex(participant_key)}:{saga_id:020}:{hex(saga_type)}:{start:020}:"`
+  (attaching two live `SagaParticipantSupport` instances with the same durable namespace
+  emits a `duplicate_participant_store_namespace_attached` warning).
+  Built in: `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`,
+  supporting background compaction via `LmdbMaintenanceConfig` with per-job `next_due`
+  scheduling, cursor-based `PoisonRunTracker` isolation, and terminal fence `bytecheck`
+  validation). Applications may implement the trait for other durable stores.
 - `ParticipantEvent` is an rkyv archive; variants are only appended, never
   renumbered (current appended range includes run identity, terminal tombstones,
   reconciliation evidence, forward-outcome proof, and dependency observations).
@@ -232,7 +248,9 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   `"rt:{hex(saga_type)}:"`, refusing legacy unscoped `"r:"` history). Older schemas are
   refused on open, and safe compaction (`compact_terminal_detail(batch_limit)`) preserves
   unresolved runs and every fence. Ordinary terminals are authenticated by internal
-  `PublishOrigin::Resolver`.
+  `PublishOrigin::Resolver`; external `SagaQuarantined` for unknown or detached runs is
+  rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout, resolver
+  ingress, or durable journaling.
 
 ## Failure Philosophy
 

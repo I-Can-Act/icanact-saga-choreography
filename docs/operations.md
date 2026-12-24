@@ -17,15 +17,23 @@ load, Linux/Windows or external-service certification.
    `"rt:{hex(saga_type)}:"` exclusively.
    Attachment holds recovery output.
 2. Open participant stores and restore projections atomically before binding ingress.
+   When sharing one LMDB v4 directory across multiple participant actors, every distinct
+   participant actor **must** pass its own unique `participant_key` to
+   `LmdbParticipantStore::open(path, participant_key)` (or
+   `open_with_options(path, participant_key, options)`), which namespaces participant data
+   by `"{hex(participant_key)}:"` (unlike `LmdbTerminalResolverJournal::open(path, saga_type)`,
+   which isolates workflows under `"rt:{hex(saga_type)}:"`). Attaching two live
+   `SagaParticipantSupport` instances with the same durable namespace emits a
+   `duplicate_participant_store_namespace_attached` warning.
    With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call the single-pass
    `durability::recover_participant_startup_for_saga_type` (or
    `durability::recover_participants_startup` for multiple registrations sharing a store)
-   to write any expired `StepExecutionFailed(false)` rejection, hydrate accepted work,
-   confirmed completed projections, recorded unstarted undo requests and current-run
-   fences, and return the startup events to deliver in step 3. If the bus is already
-   attached and participants are bound, `durability::recover_and_publish_participant_startup`
-   runs recovery and strictly publishes recovered events, consuming
-   `PANIC_QUARANTINE_PUBLISH_KEY` only when quarantine replay is actually delivered.
+   to atomically persist expired `StepExecutionFailed(false)` rejections and recovery
+   quarantines, hydrate accepted work, confirmed completed projections, recorded unstarted
+   undo requests and current-run fences, and collect the recovered choreography events
+   (`StepCompleted`, `StepFailed`, `StepAccepted`, `CompensationAccepted`,
+   `CompensationCompleted`, `CompensationFailed`, `SagaQuarantined`, `CompensationRequested`)
+   to publish to the bus in step 3.
    One run with missing undo state never blocks the rest of the store: recovery reports
    that run as `SagaQuarantined` and continues visiting every run. A `FailStep` deadline
    with `requires_compensation=false` that passed during downtime is recorded before its
@@ -34,12 +42,21 @@ load, Linux/Windows or external-service certification.
    Applications remain responsible for their business projections and reconciliation;
    opening stores is not permission to replay unresolved business effects.
 3. Bind every required participant through the fluent `bus.spawn_sync` / `bus.spawn_async` /
-   `bus.bind_sync` / `bus.bind_async` builders (or `subscribe_workflow_step_with_contract_fn`).
-   Deliver the
-   collected startup events through normal ingress. Resolver output produced by
-   ingestion **and** the watchdog stays held until activation. Known-run quarantine
-   replies raised by participants are held too, then resolved at activation without
-   republishing the ingress event or appending it again just to notify a waiter.
+   `bus.bind_sync` / `bus.bind_async` builders (`bind_workflow`, or
+   `bind_participant(step_name, depends_on, saga_types)` / `bind_participant_with_id(...)`,
+   or `subscribe_workflow_step_with_contract_fn`; channel capacity `0` is rejected with
+   `SagaBindError::InvalidChannelCapacity`, and `bind_observer(saga_types)` subscribes
+   topic-only observers).
+   Publish any collected startup events from step 2 to the bus via
+   `bus.publish_strict(event)` — do **not** feed them back into `SagaIngress`, which
+   ignores outbound choreography transitions. Alternatively, once the bus is attached and
+   participants are bound, call `durability::recover_and_publish_participant_startup`,
+   which continues past individual publish errors across runs and marks
+   `PANIC_QUARANTINE_PUBLISH_KEY` only when quarantine replay is actually delivered.
+   The unactivated resolver journals published startup events and holds derived outputs
+   (produced by ingestion **and** the watchdog) and known-run quarantine waiter replies
+   until step 4, resolving them at activation without republishing the ingress event or
+   appending it again just to notify a waiter.
 4. Call `activate_terminal_resolver_recovery_for_contract` only after binding is live.
    Activation queues retained output; it is not an acknowledgement that remote work
    has finished. Only then admit new `SagaStarted` events.
@@ -264,9 +281,14 @@ application's responsibility.
   Waiters receive typed `SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>` values.
   Participant volatile latch retention defaults to `4,096` and reads
   `SAGA_PARTICIPANT_TERMINAL_LATCH_RETENTION`.
-- Multiple workflows can share one LMDB directory via `(saga_id, saga_type, start)`
-  participant keys and `LmdbTerminalResolverJournal::open(path, saga_type)`
-  (`rt:{hex(saga_type)}:` exclusively). Opening a directory containing legacy unscoped
+- Multiple workflows and participants can share one LMDB directory: every distinct
+  participant actor **must** pass its own unique `participant_key` to
+  `LmdbParticipantStore::open(path, participant_key)` (or `open_with_options`), which
+  namespaces rows by `"{hex(participant_key)}:{saga_id:020}:{hex(saga_type)}:{start:020}:"`
+  (attaching two live `SagaParticipantSupport` instances with the same durable namespace
+  emits a `duplicate_participant_store_namespace_attached` warning), while
+  `LmdbTerminalResolverJournal::open(path, saga_type)` isolates each workflow under
+  `"rt:{hex(saga_type)}:"` exclusively. Opening a directory containing legacy unscoped
   `"r:"` resolver history is refused fail-closed to prevent split-brain.
 - LMDB dedupe keys keep short markers hex-encoded within LMDB's 511-byte key limit and
   hash longer markers (up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) with `"h:"` + SHA-256
@@ -286,9 +308,11 @@ application's responsibility.
   terminal outputs are persisted before waking terminal waiters. Ordinary terminal events
   are authenticated by internal `PublishOrigin::Resolver`; external callers cannot forge
   `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or bypass pre-activation/known-run
-  quarantine checks. An event the saturated
-  resolver cannot accept is reported as **not delivered**, so required-path shortfall
-  handling and `publish_strict` errors surface it instead of counting phantom delivery.
+  quarantine checks, and external `SagaQuarantined` for unknown or detached runs is
+  rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout, resolver
+  ingress, or durable journaling. An event the saturated resolver cannot accept is
+  reported as **not delivered**, so required-path shortfall handling and `publish_strict`
+  errors surface it instead of counting phantom delivery.
 - `TerminalResolverJournal::compact_terminal_detail(batch_limit)` caps at 256 runs and
   256 detail deletions per write transaction and returns the number of runs changed.
   `TerminalResolverJournal::append_batch(&[SagaChoreographyEvent])` commits an event
@@ -328,10 +352,12 @@ application's responsibility.
   replay-fence cost; capacity exhaustion is an error, never permission to forget IDs.
   `LmdbParticipantStore` (and `LmdbTerminalResolverJournal`) support **background detail
   compaction** configured via `LmdbOpenOptions::with_maintenance(LmdbMaintenanceConfig::new(compact_interval, runs_per_batch))`:
-  a shared per-environment maintenance coordinator thread compacts resolved detail in
-  bounded batches and isolates corrupt/unreadable **poison-pill runs** in a bounded
-  1,024-run skip set (logging once at `warn`, leaving the poison row untouched, continuing
-  to compact healthy runs behind it, and retrying after 16 idle ticks at `debug`). By
+  a shared per-environment maintenance coordinator thread schedules jobs using per-job
+  `next_due` deadlines, compacts resolved detail in bounded batches, validates terminal
+  fences with rkyv `bytecheck`, and isolates corrupt/unreadable **poison-pill runs** in a
+  bounded cursor-based `PoisonRunTracker` (1,024-run skip set; logging once at `warn`,
+  leaving the poison row untouched, continuing to compact healthy runs behind it without
+  FIFO starvation, and retrying after 16 idle ticks at `debug`). By
   contrast, foreground `ParticipantStore::compact_terminal_detail(batch_limit)` and
   `TerminalResolverJournal::compact_terminal_detail(batch_limit)` are **fail-closed**
   and return `Err(...)` immediately on a corrupt run. Compaction holds back the
@@ -380,9 +406,14 @@ acknowledgement was lost resends only `CompensationCompleted` at startup (no new
 physical undo; ambiguous or terminally resolved history is not resent). Missing confirmation is not automatic success.
 
 `actor.accepted_step(saga_type, saga_id, exec_id).complete(...)` (and `.complete_and_publish(...)`) may return `SagaQuarantined` for late identified
-completion, including after cold restart. If `.complete_and_publish(...)` commits durably
+completion, including after cold restart. Construct accepted-step policies via
+`AcceptedStepPolicy::try_new(idle_timeout, hard_timeout, timeout_outcome)` (encapsulated
+fields with getters; validation errors use `AcceptedStepPolicyError`, re-exported at the
+crate root and `prelude`). If `.complete_and_publish(...)` commits durably
 but bus publication fails, it returns `Err(AcceptedStepError::PublishFailed { saga_id, execution_id, event, source })`
-carrying the event to retry. Publish the returned event, not only
+carrying the event to retry (`source: SagaSupportPublishError`, also re-exported at the
+crate root and `prelude`); storage failures return `AcceptedStepError::Durability`
+preserving `#[source] Option<JournalError>`. Publish the returned event, not only
 `StepCompleted`; typed reconciliation evidence retains the late output/compensation under
 its original run without contaminating a successor. Result-write errors retain evidence
 and quarantine where storage permits; they do not authorize another external execution.
@@ -413,9 +444,13 @@ crate version in `Cargo.toml` is bumped to `0.2.0` for the remediated contract (
 There is no built-in “clear quarantine and safely retry” API. Stop starts for the affected
 identity; retain/export journal, dedupe and external receipts; query every possibly-run
 operation; reconcile forward/undo outcomes out of band and record an audited application
-resolution. (After out-of-band reconciliation on a standalone `TerminalResolver`,
-`evict_reconciled_quarantine(saga_id)` can remove only the reconciled quarantined entry;
-active and ordinary-terminal runs are left untouched.) Preserve a durable replacement replay fence before any deliberate archival
+resolution. (After out-of-band reconciliation on a **standalone** `TerminalResolver`,
+`evict_reconciled_quarantine(saga_id)` removes only the volatile reconciled quarantined
+entry while leaving active and ordinary-terminal runs untouched; live bus reconciliation
+uses a new `SagaId`. On participants,
+`SagaParticipantSupport::evict_reconciled_quarantine(saga_type, saga_id)` /
+`SagaStateExt::evict_reconciled_quarantine` evict the reconciled volatile quarantine entry
+while keeping durable replay fences intact.) Preserve a durable replacement replay fence before any deliberate archival
 or deletion. An operator cannot turn uncertain work into safe replay merely by changing
 a timestamp or pruning a journal. Prefer a separately identified, reconciled new business
 operation with a **new saga ID** rather than erasing the old quarantine. There is no
