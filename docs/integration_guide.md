@@ -37,13 +37,18 @@ To make a workflow startup-safe (required for non-test runtime):
 4. register bound participant steps before any `SagaStarted`
 5. activate resolver recovery after participant hydration/binding is live
 
-Missing wiring publishes a diagnostic `SagaFailed` and returns
-`Err(SagaBusPublishError::AdmissionRejected)` from `publish_strict` before business fanout.
+Pre-fanout startup wiring violations (`missing_steps`, missing policy, missing contract,
+`first_step` mismatch) fail fast before fanout by rejecting any registered waiter with
+`Err(SagaReplyError::StartRejected)` and returning `Err(SagaBusPublishError::AdmissionRejected)`
+from `publish_strict`, **without** latching `BusState.terminals` or broadcasting a synthetic
+`SagaFailed` to half-wired participants (matching pre-activation, detached, and overload
+refusals so retries with the same `SagaContext` after wiring completes never split-brain).
 A refused start must not poison an existing owner; a live delivery shortfall quarantines possible
 delivered work. `register_workflow_contract_provider` does not implicitly attach a resolver;
 resolver attachment must succeed explicitly. Common actor imports are bundled in
-`icanact_saga_choreography::prelude::*`, alongside focused submodules (`binding`, `contracts`,
-`durability`, `resolver`, `storage`, `state`, `testkit`).
+`icanact_saga_choreography::prelude::*` (including `AcceptedStepPolicyError` and
+`SagaSupportPublishError`, also re-exported at the crate root), alongside focused submodules
+(`binding`, `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`).
 
 ## Generic Example Workflow
 
@@ -192,7 +197,10 @@ fluent spawning and binding builders on `SagaChoreographyBus`:
 - Bind a pre-spawned actor ref (must ALREADY have called `actor.attach_saga_bus(bus.clone())`):
   - `bus.bind_sync(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
   - `bus.bind_async(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
-  - (`.bind_workflow()` calls `Has[Async]SagaWorkflowParticipants::checked_saga_types()` and validates steps/`depends_on()`; `.bind_participant(&[...])` validates `saga_type` topics only.)
+  - `.bind_workflow()` calls `Has[Async]SagaWorkflowParticipants::checked_saga_types()` and validates steps/`depends_on()`.
+  - `.bind_participant(step_name, depends_on, saga_types)` (and `.bind_participant_with_id(...)`) validate against the contract and register live workflow-step coverage.
+  - `.bind_observer(saga_types)` subscribes a topic-only observer without registering workflow step coverage.
+  - Channel capacity `0` is rejected with `Err(SagaBindError::InvalidChannelCapacity)`.
 
 All of these register live workflow-step coverage. Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
 Production restart recovery requires the durable resolver attachment above. The
@@ -200,8 +208,16 @@ non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolat
 Activate recovery only after participant binding is complete; attachment retains
 unpublished recovery output until that explicit boundary.
 
-Required order: attach resolver -> bind/hydrate participants -> activate recovery -> only then
-publish new `SagaStarted`. `CompletedWithEffect` participants must implement `dispatch_effect`
+Required order: (1) attach durable resolver (holds recovery output) -> (2) open participant
+stores (every distinct participant actor sharing an LMDB v4 directory **must** pass a unique
+`participant_key` to `LmdbParticipantStore::open(path, participant_key)` / `open_with_options`;
+duplicate live namespaces warn with `duplicate_participant_store_namespace_attached`) and run
+`durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup`
+-> (3) bind participants and publish collected startup events via `bus.publish_strict(event)`
+(never `SagaIngress`, which ignores outbound transitions; or after binding, call
+`durability::recover_and_publish_participant_startup`, which continues past individual publish
+errors and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) activate
+recovery -> only then publish new `SagaStarted`. `CompletedWithEffect` participants must implement `dispatch_effect`
 on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or
 `AsyncSagaWorkflowParticipant` (the default
 returns `Unsupported` and quarantines). Plain `Completed` needs no hook. Use a stable external
@@ -260,9 +276,9 @@ Participants whose `execute_step(...)` dispatches external work should return `S
 - `actor.accepted_step(saga_type, saga_id, exec_id).fail(failure)` / `.fail_and_publish(failure)`
 - `actor.accepted_step(saga_type, saga_id, exec_id).progress(now_millis)` / `.progress_and_publish(now_millis)`
 
-For low-level direct acceptance outside `execute_step`, use `actor.accept_step(context, participant_id, execution_id, policy, saga_input, compensation_data, now_millis)`. If an `*_and_publish` call committed durably but bus publication fails, it returns `Err(AcceptedStepError::PublishFailed { saga_id, execution_id, event, source })` carrying the exact event to retry publishing. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path (constructing validated contexts via `SagaContext::try_new_root` / `SagaContext::try_from_parts`, enforcing `MAX_OBSERVABLE_RUN_START_MILLIS`).
+For low-level direct acceptance outside `execute_step`, use `actor.accept_step(context, participant_id, execution_id, policy, saga_input, compensation_data, now_millis)`. If an `*_and_publish` call committed durably but bus publication fails, it returns `Err(AcceptedStepError::PublishFailed { saga_id, execution_id, event, source })` carrying the exact event to retry publishing (`source: SagaSupportPublishError`), while storage failures return `AcceptedStepError::Durability` preserving `#[source] Option<JournalError>`. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path (constructing validated contexts via panic-free `SagaContext::{try_new_root, try_from_parts, try_next_run_start_millis, try_with_step_name, try_next_step}`, enforcing `MAX_OBSERVABLE_RUN_START_MILLIS`).
 
-Accepted steps carry an `AcceptedStepPolicy`: resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `.progress(now_millis)` (or use `.progress_and_publish(now_millis)`) on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. Poll local expiries with `actor.poll_accepted_step_timeouts(now_millis)` and `actor.poll_accepted_compensation_timeouts(now_millis)`. On restart, persisted accepted-step metadata is recovered atomically by `durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup` / `durability::recover_and_publish_participant_startup`, and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
+Accepted steps carry an `AcceptedStepPolicy`, constructed and validated via `AcceptedStepPolicy::try_new(idle_timeout, hard_timeout, timeout_outcome)` (encapsulated fields with getters; errors return `AcceptedStepPolicyError`): resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `.progress(now_millis)` (or use `.progress_and_publish(now_millis)`) on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. Poll local expiries with `actor.poll_accepted_step_timeouts(now_millis)` and `actor.poll_accepted_compensation_timeouts(now_millis)`. On restart, persisted accepted-step metadata is recovered atomically by `durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup` / `durability::recover_and_publish_participant_startup`, and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
 
 When compensation dispatch is also asynchronous, return `CompensationOutput::Accepted { execution_id, policy }` from `compensate_step(...)`. Resolve actors through `actor.accepted_compensation(saga_type, saga_id, exec_id)` (each completion method also has an `*_and_publish` variant): `.complete_workflow(...)`, `.complete_async_workflow(...)`, `.complete_participant(...)`, or `.complete_async_participant(...)`; use `.progress(now_millis)` / `.progress_and_publish(now_millis)` for heartbeats and `.fail(failure)` / `.fail_and_publish(failure)` for failure. The completion methods invoke the matching participant completion hook after durable resolution. Accepted compensation is durable across participant restart. Its idle or hard timeout quarantines the saga because an unresolved external release is ambiguous; the resolver never reports rollback complete before authoritative confirmation.
 
