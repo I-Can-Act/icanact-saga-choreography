@@ -20,6 +20,7 @@ pub(super) struct ResolverGate {
     pub(super) saga_type: Box<str>,
     pub(super) journal: Option<Arc<dyn TerminalResolverJournal>>,
     pub(super) activated: AtomicBool,
+    pub(super) recovery_finished: AtomicBool,
     pub(super) backlog: AtomicUsize,
     pub(super) has_watchdog_work: AtomicBool,
     /// Bounded run index that serializes start admission. With a journal it is
@@ -906,6 +907,15 @@ impl ResolverGate {
 
     pub(super) fn phase(&self, context: &SagaContext) -> Option<RunPhase> {
         self.index().phase(context)
+    }
+
+    pub(super) fn is_quarantined(&self, context: &SagaContext) -> bool {
+        let index = self.index();
+        index.phase(context) == Some(RunPhase::Quarantined)
+            || (!index.ephemeral
+                && index
+                    .pending_fence_keys
+                    .contains(&(context.saga_id, context.saga_started_at_millis)))
     }
 
     /// Run authority within this resolver's saga type: preserve a resident hit,

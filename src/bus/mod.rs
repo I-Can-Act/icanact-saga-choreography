@@ -1147,7 +1147,8 @@ impl SagaChoreographyBus {
             )
         };
         if let Some(outcome) = event.terminal_outcome() {
-            if !matches!(outcome, SagaTerminalOutcome::Quarantined { .. }) {
+            let is_quarantine = matches!(outcome, SagaTerminalOutcome::Quarantined { .. });
+            if !is_quarantine {
                 if resolver_owned && context.step_name.as_ref() != TERMINAL_RESOLVER_STEP {
                     return (
                         PublishStats::default(),
@@ -1161,12 +1162,21 @@ impl SagaChoreographyBus {
                 }
                 if gate
                     .as_ref()
-                    .is_some_and(|gate| gate.phase(&context) == Some(RunPhase::Quarantined))
+                    .is_some_and(|gate| gate.is_quarantined(&context))
                 {
                     return (PublishStats::default(), None);
                 }
             }
-            if !self.store_terminal_outcome(&context, outcome) {
+            let store_outcome = if is_quarantine
+                && resolver_owned
+                && context.step_name.as_ref() != TERMINAL_RESOLVER_STEP
+            {
+                gate.as_ref()
+                    .is_some_and(|g| g.activated.load(Ordering::Acquire) && g.known_run(&context))
+            } else {
+                true
+            };
+            if store_outcome && !self.store_terminal_outcome(&context, outcome) {
                 return (PublishStats::default(), None);
             }
         }
@@ -1836,6 +1846,7 @@ impl SagaChoreographyBus {
             journal,
             _release: self.inner.release.guard(),
             activated: AtomicBool::new(!durable),
+            recovery_finished: AtomicBool::new(!durable),
             backlog: AtomicUsize::new(0),
             has_watchdog_work: AtomicBool::new(has_watchdog_work),
             admission: Mutex::new(admission),
@@ -1999,7 +2010,7 @@ impl SagaChoreographyBus {
             })?;
             (runtime.resolver_ref.clone(), Arc::clone(&runtime.gate))
         };
-        if gate.activated.load(Ordering::Acquire) {
+        if gate.recovery_finished.load(Ordering::Acquire) {
             return Ok(());
         }
         let signal = ActivationSignal::new();
@@ -2096,9 +2107,7 @@ impl SagaChoreographyBus {
                 && state
                     .runtimes
                     .get(context.saga_type.as_ref())
-                    .is_some_and(|runtime| {
-                        runtime.gate.phase(context) == Some(RunPhase::Quarantined)
-                    })
+                    .is_some_and(|runtime| runtime.gate.is_quarantined(context))
             {
                 return false;
             }
@@ -2229,7 +2238,7 @@ impl SagaChoreographyBus {
             && state
                 .runtimes
                 .get(context.saga_type.as_ref())
-                .is_some_and(|runtime| runtime.gate.phase(context) == Some(RunPhase::Quarantined))
+                .is_some_and(|runtime| runtime.gate.is_quarantined(context))
         {
             return false;
         }

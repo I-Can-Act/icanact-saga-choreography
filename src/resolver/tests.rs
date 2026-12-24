@@ -2754,3 +2754,163 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
             .is_empty()
     );
 }
+
+#[test]
+fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
+    // Use a non-AnyParticipant failure authority so only unwinnable DAG checks trigger holds.
+    let mut policy = open_position_policy(Duration::from_millis(100));
+    policy.failure_authority = FailureAuthority::OnlySteps(HashSet::new());
+
+    // Case 1: No-effect StepCompleted followed by no-effect StepFailed is ignored
+    // and must not make the downstream DAG appear unwinnable.
+    let mut resolver = TerminalResolver::new(policy.clone());
+    let base = ctx_at("risk_check", 991, 1_000, 1_000);
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::SagaStarted {
+                    context: base.clone(),
+                    payload: vec![],
+                },
+                1_000,
+            )
+            .is_empty()
+    );
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::StepCompleted {
+                    context: base.next_step("risk_check".into()),
+                    output: vec![],
+                    saga_input: vec![],
+                    compensation_available: false,
+                    has_declared_effect: false,
+                },
+                1_001,
+            )
+            .is_empty()
+    );
+    let after_contradictory = resolver.ingest_at(
+        &SagaChoreographyEvent::StepFailed {
+            context: base.next_step("risk_check".into()),
+            participant_id: "account-balance".into(),
+            error_code: Some("late_err".into()),
+            error: "stale failure".into(),
+            requires_compensation: false,
+        },
+        1_002,
+    );
+    assert!(
+        after_contradictory.is_empty(),
+        "late no-effect StepFailed after no-effect StepCompleted must be ignored: {after_contradictory:?}"
+    );
+    assert!(
+        !resolver.states[&SagaId::new(991)].is_terminal(),
+        "saga must remain active after ignored no-effect StepFailed"
+    );
+    for step in [
+        "positions_check",
+        "universe_filter_hold",
+        "book_snapshot_check",
+    ] {
+        assert!(
+            resolver
+                .ingest_at(
+                    &SagaChoreographyEvent::StepCompleted {
+                        context: base.next_step(step.into()),
+                        output: vec![],
+                        saga_input: vec![],
+                        compensation_available: false,
+                        has_declared_effect: false,
+                    },
+                    1_003,
+                )
+                .is_empty()
+        );
+    }
+    let final_out = resolver.ingest_at(
+        &SagaChoreographyEvent::StepCompleted {
+            context: base.next_step("create_order".into()),
+            output: vec![],
+            saga_input: vec![],
+            compensation_available: false,
+            has_declared_effect: false,
+        },
+        1_004,
+    );
+    assert!(
+        matches!(
+            final_out.as_slice(),
+            [SagaChoreographyEvent::SagaCompleted { .. }]
+        ),
+        "saga must still complete cleanly: {final_out:?}"
+    );
+
+    // Case 2: StepCompleted with effect followed by StepFailed quarantines the saga.
+    let mut resolver_fx = TerminalResolver::new(policy.clone());
+    let base_fx = ctx_at("risk_check", 992, 2_000, 2_000);
+    let _ = resolver_fx.ingest_at(&completed_effect(&base_fx, "risk_check"), 2_001);
+    let quarantined = resolver_fx.ingest_at(
+        &SagaChoreographyEvent::StepFailed {
+            context: base_fx.next_step("risk_check".into()),
+            participant_id: "account-balance".into(),
+            error_code: Some("late_err".into()),
+            error: "contradictory failure after effect".into(),
+            requires_compensation: false,
+        },
+        2_002,
+    );
+    assert!(
+        matches!(
+            quarantined.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { step, .. }] if step.as_ref() == "risk_check"
+        ),
+        "contradictory StepFailed after effect completion must quarantine: {quarantined:?}"
+    );
+    assert_eq!(
+        resolver_fx.states[&SagaId::new(992)].terminal_kind(),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+
+    // Case 3: No-effect StepCompleted followed by StepFailed requiring compensation
+    // records the step as compensable and quarantines the saga.
+    let mut resolver_req = TerminalResolver::new(policy);
+    let base_req = ctx_at("risk_check", 993, 3_000, 3_000);
+    let _ = resolver_req.ingest_at(
+        &SagaChoreographyEvent::StepCompleted {
+            context: base_req.next_step("risk_check".into()),
+            output: vec![],
+            saga_input: vec![],
+            compensation_available: false,
+            has_declared_effect: false,
+        },
+        3_001,
+    );
+    let quarantined_req = resolver_req.ingest_at(
+        &SagaChoreographyEvent::StepFailed {
+            context: base_req.next_step("risk_check".into()),
+            participant_id: "account-balance".into(),
+            error_code: Some("late_err".into()),
+            error: "contradictory compensable failure".into(),
+            requires_compensation: true,
+        },
+        3_002,
+    );
+    assert!(
+        matches!(
+            quarantined_req.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { step, .. }] if step.as_ref() == "risk_check"
+        ),
+        "contradictory compensable StepFailed must quarantine: {quarantined_req:?}"
+    );
+    assert!(
+        resolver_req.states[&SagaId::new(993)]
+            .compensable_steps
+            .iter()
+            .any(|s| s.as_ref() == "risk_check")
+    );
+    assert_eq!(
+        resolver_req.states[&SagaId::new(993)].terminal_kind(),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+}

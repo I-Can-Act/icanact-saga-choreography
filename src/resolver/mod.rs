@@ -1455,6 +1455,46 @@ fn apply_step_failure(
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> bool {
     let step_name = &input.context.step_name;
+    if state.completed_steps.contains(step_name.as_ref()) {
+        let has_prior_effect = state.compensable_steps.contains(step_name)
+            || state.irreversible_effect_steps.contains(step_name)
+            || state.completed_compensation_steps.contains(step_name);
+        if !has_prior_effect && !input.requires_compensation {
+            return false;
+        }
+        let added_compensable = if input.requires_compensation
+            && !state.compensable_steps.contains(step_name)
+            && !state.completed_compensation_steps.contains(step_name)
+            && !state.irreversible_effect_steps.contains(step_name)
+        {
+            state.compensable_steps.push(step_name.clone());
+            true
+        } else {
+            false
+        };
+        if state.is_rolling_back()
+            && !state.irreversible_effect_steps.contains(step_name)
+            && !state.completed_compensation_steps.contains(step_name)
+        {
+            if added_compensable {
+                adopt_late_effect(state, step_name, input.context, out);
+            }
+            return added_compensable;
+        }
+        if !state.is_terminal() {
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: terminal_context(input.context),
+                reason: format!(
+                    "step={step_name} reported failure after already completing with effect"
+                )
+                .into(),
+                step: step_name.clone(),
+                participant_id: input.participant_id,
+            });
+            state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        }
+        return true;
+    }
     let was_accepted = state.accepted_steps.remove(step_name.as_ref()).is_some();
     state.started_steps.insert(step_name.clone());
     let newly_failed = state.failed_steps.insert(step_name.clone());
@@ -1488,7 +1528,8 @@ fn apply_step_failure(
         }
     }
     let should_hold = authorized
-        || (input.check_unwinnable_dag && is_workflow_unwinnable(policy, &state.failed_steps));
+        || (input.check_unwinnable_dag
+            && is_workflow_unwinnable(policy, &state.failed_steps, &state.completed_steps));
     if should_hold {
         hold_step_failure(
             state,
@@ -1502,14 +1543,20 @@ fn apply_step_failure(
     newly_failed || newly_compensable || upgrades_pending_failure
 }
 
-fn is_workflow_unwinnable(policy: &TerminalPolicy, failed_steps: &HashSet<Box<str>>) -> bool {
+fn is_workflow_unwinnable(
+    policy: &TerminalPolicy,
+    failed_steps: &HashSet<Box<str>>,
+    completed_steps: &HashSet<Box<str>>,
+) -> bool {
     if policy.workflow_steps.is_empty() {
         return false;
     }
     let live: HashSet<Box<str>> = policy
         .workflow_steps
         .iter()
-        .filter(|step| !failed_steps.contains(step.step_name))
+        .filter(|step| {
+            !failed_steps.contains(step.step_name) || completed_steps.contains(step.step_name)
+        })
         .map(|step| Box::from(step.step_name))
         .collect();
     !crate::workflow_contract::workflow_satisfiable(

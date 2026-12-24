@@ -3003,6 +3003,7 @@ mod admission_tests {
             journal: Some(journal.clone()),
             _release: bus.inner.release.guard(),
             activated: AtomicBool::new(false),
+            recovery_finished: AtomicBool::new(false),
             backlog: AtomicUsize::new(0),
             has_watchdog_work: AtomicBool::new(false),
             admission: Mutex::new(AdmissionIndex::durable(limits(32, 128))),
@@ -3673,6 +3674,7 @@ mod admission_tests {
             journal: Some(journal.clone()),
             _release: bus.inner.release.guard(),
             activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
             backlog: AtomicUsize::new(0),
             has_watchdog_work: AtomicBool::new(false),
             admission: Mutex::new(AdmissionIndex::durable(limits(16, 64))),
@@ -3795,6 +3797,7 @@ mod admission_tests {
             journal: None,
             _release: bus.inner.release.guard(),
             activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
             backlog: AtomicUsize::new(0),
             has_watchdog_work: AtomicBool::new(false),
             admission: Mutex::new(AdmissionIndex::ephemeral(limits(8, 64))),
@@ -3920,6 +3923,134 @@ mod admission_tests {
             after_epoch, initial_epoch,
             "normal step events must not wake the watchdog"
         );
+    }
+
+    #[test]
+    fn ingress_abandon_and_enqueue_failure_wake_idle_watchdog_for_durable_fence() {
+        for test_abandon in [true, false] {
+            let journal = Arc::new(LookupJournal::default());
+            let bus = SagaChoreographyBus::with_config(
+                SagaBusConfig::default().with_watchdog_tick_interval(Duration::from_secs(60)),
+            );
+            let gate = Arc::new(ResolverGate {
+                saga_type: "adm_chain".into(),
+                journal: Some(journal),
+                _release: bus.inner.release.guard(),
+                activated: AtomicBool::new(true),
+                recovery_finished: AtomicBool::new(true),
+                backlog: AtomicUsize::new(0),
+                has_watchdog_work: AtomicBool::new(false),
+                admission: Mutex::new(AdmissionIndex::durable(limits(8, 64))),
+                ingress: IngressOrder::default(),
+            });
+            let (resolver_ref, handle) = local_sync::spawn(TerminalResolverActor {
+                resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
+                recovery_events: Vec::new(),
+                held_events: Vec::new(),
+                held_quarantine_replies: Default::default(),
+                activated: true,
+                gate: Arc::clone(&gate),
+                bus: Arc::downgrade(&bus.inner),
+                responder: Arc::from("qa"),
+                saga_type: "adm_chain".into(),
+                last_fence_error_log: None,
+                suppressed_fence_errors: 0,
+                _release: bus.inner.release.guard(),
+            });
+            handle.shutdown();
+
+            let initial_epoch = bus.inner.watchdog.0.lock().unwrap().work_epoch;
+            let c = ctx(
+                "adm_chain",
+                if test_abandon { 9910 } else { 9911 },
+                "a",
+                SagaContext::now_millis(),
+            );
+            let ticket = gate
+                .open_ingress(Arc::downgrade(&bus.inner), &resolver_ref, &c)
+                .unwrap();
+            let delivery = if test_abandon {
+                ticket.abandon("explicit abandon for watchdog wakeup test")
+            } else {
+                ticket.deliver(super::super::ingress::ResolverIngress {
+                    event: completed(&c, "a", 1, true),
+                    delivered_steps: HashSet::new(),
+                })
+            };
+            assert_eq!(
+                delivery,
+                super::super::ingress::IngressDelivery::DroppedAndFenced
+            );
+            let after_epoch = bus.inner.watchdog.0.lock().unwrap().work_epoch;
+            assert!(
+                after_epoch > initial_epoch,
+                "expected idle watchdog wakeup when test_abandon={test_abandon}, got initial={initial_epoch} after={after_epoch}"
+            );
+            assert!(gate.is_quarantined(&c));
+            assert!(gate.has_watchdog_work.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn external_quarantine_respects_activation_and_known_run_before_storing_terminal() {
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let base = SagaContext::now_millis();
+        let active = ctx("adm_chain", 9920, "a", base);
+        let spoofed = ctx("adm_chain", 9921, "a", base);
+        journal.append(started(&active)).unwrap();
+
+        let bus = SagaChoreographyBus::new();
+        bus.register_workflow_contract_provider::<Chain>().unwrap();
+        for step in Chain::steps() {
+            bus.subscribe_workflow_step_fn(Chain::saga_type(), step.step_name, |_| true)
+                .unwrap();
+        }
+        bus.attach_durable_terminal_resolver_for_contract::<Chain, _>("qa", journal)
+            .unwrap();
+
+        let pre_activation_quarantine = SagaChoreographyEvent::SagaQuarantined {
+            context: active.next_step("a".into()),
+            reason: "pre-activation participant quarantine".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+        bus.publish_strict(pre_activation_quarantine).unwrap();
+        let active_waiter = register_run_waiter(&bus, &active);
+        assert!(
+            active_waiter
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "pre-activation external quarantine must stay held until ActivateRecovery"
+        );
+        assert!(bus.take_terminal_outcome_for_run(&active).is_none());
+
+        bus.activate_terminal_resolver_recovery("adm_chain")
+            .unwrap();
+        let reply = active_waiter
+            .recv_timeout(Duration::from_millis(500))
+            .expect("held quarantine reply should resolve on ActivateRecovery")
+            .expect("ask should succeed")
+            .expect("quarantine reply should be Ok");
+        assert!(matches!(
+            reply.outcome,
+            SagaTerminalOutcome::Quarantined { .. }
+        ));
+
+        let spoofed_quarantine = SagaChoreographyEvent::SagaQuarantined {
+            context: spoofed.next_step("a".into()),
+            reason: "spoofed unknown run quarantine".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+        bus.publish_strict(spoofed_quarantine).unwrap();
+        let spoofed_waiter = register_run_waiter(&bus, &spoofed);
+        assert!(
+            spoofed_waiter
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "spoofed external quarantine for unknown run must not satisfy waiter"
+        );
+        assert!(bus.take_terminal_outcome_for_run(&spoofed).is_none());
     }
 }
 

@@ -178,9 +178,7 @@ impl TerminalResolverActor {
                 terminal_event,
                 SagaChoreographyEvent::SagaQuarantined { .. }
             );
-            if !is_quarantine
-                && self.gate.phase(terminal_event.context()) == Some(RunPhase::Quarantined)
-            {
+            if !is_quarantine && self.gate.is_quarantined(terminal_event.context()) {
                 continue;
             }
             let authoritative = Self::is_authoritative_resolver_output(&terminal_event);
@@ -539,6 +537,11 @@ impl SyncActor for TerminalResolverActor {
                 return;
             }
             TerminalResolverTell::ActivateRecovery(ack) => {
+                if self.activated {
+                    self.gate.recovery_finished.store(true, Ordering::Release);
+                    ack.0.finish(true);
+                    return;
+                }
                 self.activated = true;
                 let settled = self.resolver.settle_restored_unstarted_steps();
                 self.held_events.extend(settled);
@@ -581,6 +584,7 @@ impl SyncActor for TerminalResolverActor {
                             .complete_quarantine_reply_from_event(&event, self.responder.as_ref());
                     }
                 }
+                self.gate.recovery_finished.store(true, Ordering::Release);
                 ack.0.finish(true);
                 return;
             }
