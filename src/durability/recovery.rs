@@ -56,51 +56,74 @@ pub fn panic_quarantine_reason_from_entries(entries: &[JournalEntry]) -> Option<
 
 /// The latest participant run recorded in a saga journal.
 pub(super) struct CurrentRun<'a> {
-    /// Entries belonging to the latest run (everything from its run record on).
-    pub(super) entries: &'a [JournalEntry],
+    /// Entries belonging to the latest run (filtered by segment and explicit identity).
+    pub(super) entries: Vec<&'a JournalEntry>,
     /// `(saga_type, saga_started_at_millis)` of the latest run, when identified.
     pub(super) identity: Option<(&'a str, u64)>,
     /// Durable terminal tombstone of the latest run, if any.
     pub(super) terminal: Option<ParticipantTerminalKind>,
 }
 
+fn entry_explicit_identity(event: &ParticipantEvent) -> Option<(&str, u64)> {
+    match event {
+        ParticipantEvent::ParticipantRunRecorded {
+            saga_type,
+            saga_started_at_millis,
+            ..
+        }
+        | ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type,
+            saga_started_at_millis,
+            ..
+        } => Some((saga_type.as_ref(), *saga_started_at_millis)),
+        ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => Some((
+            outcome.context.saga_type.as_ref(),
+            outcome.context.saga_started_at_millis,
+        )),
+        ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
+        | ParticipantEvent::CompensationRequestRecorded { context, .. }
+        | ParticipantEvent::AcceptedStepRecorded { context, .. }
+        | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
+        | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
+        | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
+        | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
+            Some((context.saga_type.as_ref(), context.saga_started_at_millis))
+        }
+        _ => None,
+    }
+}
+
+fn is_segment_anchor_event(event: &ParticipantEvent) -> bool {
+    matches!(
+        event,
+        ParticipantEvent::ParticipantRunRecorded { .. }
+            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
+            | ParticipantEvent::AcceptedDeadlineRenewed { .. }
+            | ParticipantEvent::CompensationRequestRecorded { .. }
+            | ParticipantEvent::AcceptedStepRecorded { .. }
+            | ParticipantEvent::AcceptedCompensationRecorded { .. }
+            | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
+    )
+}
+
 /// Segregates the latest run's history from earlier runs of the same saga id so
-/// recovery never folds a resolved older run into the current one.
+/// recovery never folds a resolved or late-quarantined older run into the
+/// active successor run.
 pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
-    let last_run = entries
-        .iter()
-        .rposition(|entry| matches!(entry.event, ParticipantEvent::ParticipantRunRecorded { .. }));
-    let identity = match last_run {
-        Some(index) => match &entries[index].event {
-            ParticipantEvent::ParticipantRunRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => Some((saga_type.as_ref(), *saga_started_at_millis)),
-            _ => None,
-        },
-        None => entries.iter().rev().find_map(|entry| match &entry.event {
-            ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type,
-                saga_started_at_millis,
-                ..
-            } => Some((saga_type.as_ref(), *saga_started_at_millis)),
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => Some((
-                outcome.context.saga_type.as_ref(),
-                outcome.context.saga_started_at_millis,
-            )),
-            ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-            | ParticipantEvent::CompensationRequestRecorded { context, .. }
-            | ParticipantEvent::AcceptedStepRecorded { context, .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-                Some((context.saga_type.as_ref(), context.saga_started_at_millis))
+    let mut identity: Option<(&str, u64)> = None;
+    let mut has_older_run = false;
+    for entry in entries {
+        if let Some((etype, estarted)) = entry_explicit_identity(&entry.event) {
+            if let Some((_, best_started)) = identity
+                && estarted != best_started
+            {
+                has_older_run = true;
             }
-            _ => None,
-        }),
-    };
+            if identity.is_none_or(|(_, best_started)| estarted >= best_started) {
+                identity = Some((etype, estarted));
+            }
+        }
+    }
     let terminal = identity.and_then(|(run_type, run_started)| {
         entries.iter().rev().find_map(|entry| match &entry.event {
             ParticipantEvent::ParticipantTerminalRecorded {
@@ -114,8 +137,31 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
             _ => None,
         })
     });
+    let run_entries = if let Some((win_type, win_started)) = identity {
+        let mut active_segment: Option<(&str, u64)> = None;
+        let mut filtered = Vec::new();
+        for entry in entries {
+            let explicit = entry_explicit_identity(&entry.event);
+            if is_segment_anchor_event(&entry.event)
+                && let Some(seg) = explicit
+            {
+                active_segment = Some(seg);
+            }
+            let in_matching_segment = match active_segment {
+                Some(seg) => seg == (win_type, win_started),
+                None => !has_older_run,
+            };
+            let explicit_matches = explicit.is_none_or(|id| id == (win_type, win_started));
+            if in_matching_segment && explicit_matches {
+                filtered.push(entry);
+            }
+        }
+        filtered
+    } else {
+        entries.iter().collect()
+    };
     CurrentRun {
-        entries: last_run.map_or(entries, |index| &entries[index..]),
+        entries: run_entries,
         identity,
         terminal,
     }
@@ -175,7 +221,7 @@ pub(super) struct RunSnapshot<'a> {
 
 impl<'a> RunSnapshot<'a> {
     pub(super) fn scan(
-        entries: &'a [JournalEntry],
+        entries: impl IntoIterator<Item = &'a JournalEntry>,
         identity: Option<(&'a str, u64)>,
         target_step: Option<&str>,
     ) -> Self {
@@ -676,7 +722,7 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
         return RecoveryDecision::TerminalNoAction;
     }
     let run = current_run(entries);
-    let snap = RunSnapshot::scan(run.entries, run.identity, None);
+    let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, None);
     if snap.panic_quarantine_reason.is_some() {
         return RecoveryDecision::ReplayPanicQuarantine;
     }
@@ -1007,7 +1053,8 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                 entries.push(written);
             }
             let run = current_run(&entries);
-            let snap = RunSnapshot::scan(run.entries, run.identity, Some(step_name));
+            let snap =
+                RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
             match hydrate_recovered_run(
                 support, saga_id, &entries, &run, &snap, step_name, saga_type, now,
             ) {
@@ -1103,7 +1150,7 @@ fn collect_recovered_run<S: ParticipantStore>(
     if run.terminal.is_some() {
         return Ok((out, None));
     }
-    let snap = RunSnapshot::scan(run.entries, run.identity, Some(step_name));
+    let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
     if let Some((context, reason)) = snap.latest_reconciliation
         && context.saga_type.as_ref() == saga_type
     {

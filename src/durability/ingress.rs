@@ -8,12 +8,13 @@ use super::{
     ActiveSagaExecution, ActiveSagaExecutionPhase, HasActiveSagaExecution,
     PANIC_QUARANTINE_PUBLISH_KEY, is_valid_emitted_transition,
 };
-use crate::helpers::{CatchUnwindFuture, Who, quarantine_run_local_no_bus};
-use crate::state_ext::analyze_entries;
+use crate::helpers::{
+    CatchUnwindFuture, Who, build_quarantine_batch_from_entries, quarantine_run_local_no_bus,
+};
 use crate::{
-    AsyncSagaParticipant, AsyncSagaWorkflowParticipant, HasAsyncSagaWorkflowParticipants,
-    HasSagaParticipantSupport, HasSagaWorkflowParticipants, ParticipantEvent, ParticipantStore,
-    ParticipantTerminalKind, SagaChoreographyEvent, SagaContext, SagaParticipant,
+    AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
+    HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
+    ParticipantAdmission, ParticipantStore, SagaChoreographyEvent, SagaContext, SagaParticipant,
     SagaParticipantSupport, SagaStateEntry, SagaStateExt, SagaWorkflowParticipant,
 };
 
@@ -24,10 +25,13 @@ struct IngressHooks<FT, FI, FE> {
     require_attached_bus: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_bus_attached<A, FWho>(
     actor: &mut A,
     event: &SagaChoreographyEvent,
     who: FWho,
+    matches_type: bool,
+    dependencies: DependencySpec,
     require_attached_bus: bool,
     on_invalid: &mut dyn FnMut(&SagaChoreographyEvent),
 ) -> bool
@@ -40,6 +44,39 @@ where
     }
     if require_attached_bus {
         if !event.is_terminal() {
+            if !matches_type {
+                return false;
+            }
+            let identity = who(actor);
+            let relevant = match event {
+                SagaChoreographyEvent::SagaStarted { .. } => dependencies.is_on_saga_start(),
+                SagaChoreographyEvent::StepCompleted { context, .. } => match dependencies {
+                    DependencySpec::OnSagaStart => false,
+                    DependencySpec::After(step) => context.step_name.as_ref() == step,
+                    DependencySpec::AnyOf(steps) | DependencySpec::AllOf(steps) => {
+                        steps.contains(&context.step_name.as_ref())
+                    }
+                },
+                SagaChoreographyEvent::CompensationRequested {
+                    steps_to_compensate,
+                    ..
+                } => steps_to_compensate
+                    .first()
+                    .is_some_and(|head| head.as_ref() == identity.step.as_ref()),
+                _ => false,
+            };
+            if !relevant {
+                return false;
+            }
+            if matches!(
+                actor.inspect_participant_event_strict(event.context()),
+                Ok(ParticipantAdmission::TerminalReplay { .. }
+                    | ParticipantAdmission::StaleRun { .. }
+                    | ParticipantAdmission::ActiveRunReuse { .. }
+                    | ParticipantAdmission::QuarantinedReuse { .. })
+            ) {
+                return false;
+            }
             tracing::error!(
                 target: "core::saga",
                 event = "saga_ingress_bus_not_attached_fail_closed",
@@ -47,7 +84,6 @@ where
                 saga_type = %event.context().saga_type,
                 event_type = event.event_type()
             );
-            let identity = who(actor);
             quarantine_run_local_no_bus(
                 actor,
                 &identity,
@@ -158,10 +194,16 @@ fn apply_sync_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvalid, FOnE
     FOnInvalid: FnMut(&SagaChoreographyEvent),
     FOnEmitted: FnMut(&mut P, &SagaChoreographyEvent),
 {
+    let matches_type = participant
+        .saga_types()
+        .contains(&event.context().saga_type.as_ref());
+    let dependencies = participant.depends_on();
     if !check_bus_attached(
         participant,
         &event,
         Who::sync,
+        matches_type,
+        dependencies,
         require_attached_bus,
         &mut on_invalid_transition,
     ) {
@@ -365,6 +407,8 @@ fn apply_sync_workflow_participant_saga_ingress_inner<A, FApplyTerminal, FOnInva
         actor,
         &event,
         |_| Who::from_parts(workflow.step_name(), workflow.participant_id_owned()),
+        true,
+        workflow.depends_on(),
         require_attached_bus,
         &mut on_invalid_transition,
     ) {
@@ -536,10 +580,16 @@ async fn apply_async_participant_saga_ingress_inner<P, FApplyTerminal, FOnInvali
     FOnInvalid: FnMut(&SagaChoreographyEvent),
     FOnEmitted: FnMut(&mut P, &SagaChoreographyEvent),
 {
+    let matches_type = participant
+        .saga_types()
+        .contains(&event.context().saga_type.as_ref());
+    let dependencies = participant.depends_on();
     if !check_bus_attached(
         participant,
         &event,
         Who::asynchronous,
+        matches_type,
+        dependencies,
         require_attached_bus,
         &mut on_invalid_transition,
     ) {
@@ -662,6 +712,8 @@ async fn apply_async_workflow_participant_saga_ingress_inner<
         actor,
         &event,
         |_| Who::from_parts(workflow.step_name(), workflow.participant_id_owned()),
+        true,
+        workflow.depends_on(),
         require_attached_bus,
         &mut on_invalid_transition,
     ) {
@@ -914,32 +966,28 @@ where
     let reason = panic_quarantine_reason(phase, message.as_ref());
     let now = SagaContext::now_millis();
 
-    if let Some(run) = saga.run_state_mut(&context.saga_type, context.saga_id)
+    let existing_started = saga
+        .run_state(&context.saga_type, context.saga_id)
+        .and_then(|run| run.run_started_at_millis);
+    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
+        && let Some(run) = saga.run_state_mut(&context.saga_type, context.saga_id)
         && let Some(entry) = run.state.take()
     {
         run.state = Some(SagaStateEntry::Quarantined(
             entry.into_quarantined(reason.clone(), now),
         ));
     }
-    saga.ensure_run_state(&context.saga_type, context.saga_id)
-        .run_started_at_millis = Some(context.saga_started_at_millis);
-    saga.latch_terminal_scope(&context.saga_type, context.saga_id, true);
+    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
+        saga.ensure_run_state(&context.saga_type, context.saga_id)
+            .run_started_at_millis = Some(context.saga_started_at_millis);
+        saga.latch_terminal_scope(&context.saga_type, context.saga_id, true);
+    }
 
-    let (has_run_record, already_quarantined, tombstone_is_quarantined) = match saga
+    let entries = match saga
         .store
         .read_for_saga_type(&context.saga_type, context.saga_id)
     {
-        Ok(entries) => {
-            let analysis = analyze_entries(&entries, Some(context));
-            let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
-            let q = analysis.evidence.quarantined
-                || tombstone == Some(ParticipantTerminalKind::Quarantined);
-            (
-                analysis.target_has_run_record,
-                q,
-                tombstone == Some(ParticipantTerminalKind::Quarantined),
-            )
-        }
+        Ok(entries) => Some(entries),
         Err(err) => {
             tracing::error!(
                 target: "core::saga",
@@ -947,33 +995,12 @@ where
                 saga_id = context.saga_id.get(),
                 error = %err
             );
-            (false, false, false)
+            None
         }
     };
 
-    let mut batch = Vec::new();
-    if !already_quarantined {
-        if !has_run_record {
-            batch.push(ParticipantEvent::ParticipantRunRecorded {
-                saga_type: context.saga_type.clone(),
-                saga_started_at_millis: context.saga_started_at_millis,
-                recorded_at_millis: now,
-            });
-        }
-        batch.push(ParticipantEvent::Quarantined {
-            reason: reason.clone(),
-            quarantined_at_millis: now,
-        });
-    }
-    if !tombstone_is_quarantined {
-        batch.push(ParticipantEvent::ParticipantTerminalRecorded {
-            saga_type: context.saga_type.clone(),
-            saga_started_at_millis: context.saga_started_at_millis,
-            outcome: ParticipantTerminalKind::Quarantined,
-            reason: reason.clone(),
-            recorded_at_millis: now,
-        });
-    }
+    let batch =
+        build_quarantine_batch_from_entries(entries.as_deref(), context, &reason, now, true);
     if !batch.is_empty()
         && let Err(err) = saga.store.append_batch_for_run(context, batch)
     {

@@ -982,9 +982,11 @@ pub(crate) fn analyze_entries<'a>(
                 }
 
                 if matches_target_run((saga_type.as_ref(), *saga_started_at_millis)) {
+                    if !target_has_run_record {
+                        target_forward_execution_recorded = false;
+                    }
                     target_has_run_record = true;
                     target_run_slice_active = true;
-                    target_forward_execution_recorded = false;
                 } else {
                     target_run_slice_active = false;
                 }

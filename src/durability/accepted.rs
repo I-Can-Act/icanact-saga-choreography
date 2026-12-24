@@ -9,6 +9,7 @@ use super::{
     compensation_accepted_event, duration_to_millis_saturating, executing_state_from_context,
     step_accepted_event,
 };
+use crate::helpers::build_quarantine_batch_from_entries;
 use crate::state_ext::{SagaStateStoreError, analyze_entries};
 use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 use crate::{
@@ -159,42 +160,34 @@ fn persist_quarantine_batch<A: SagaStateExt>(
     reason: &str,
     at_millis: u64,
 ) {
-    if let Some(run) = actor
-        .saga_support_mut()
-        .run_state_mut(&context.saga_type, context.saga_id)
+    let existing_started = actor
+        .saga_support()
+        .run_state(&context.saga_type, context.saga_id)
+        .and_then(|run| run.run_started_at_millis);
+    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
+        && let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&context.saga_type, context.saga_id)
         && let Some(entry) = run.state.take()
     {
         run.state = Some(SagaStateEntry::Quarantined(
             entry.into_quarantined(reason.into(), at_millis),
         ));
     }
-    actor.record_saga_run_start_for_type(
-        &context.saga_type,
-        context.saga_id,
-        context.saga_started_at_millis,
-    );
-    actor.latch_terminal_for_type(&context.saga_type, context.saga_id, true);
+    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
+        actor.record_saga_run_start_for_type(
+            &context.saga_type,
+            context.saga_id,
+            context.saga_started_at_millis,
+        );
+        actor.latch_terminal_for_type(&context.saga_type, context.saga_id, true);
+    }
 
-    let (has_run_record, already_quarantined, tombstone_is_quarantined) = match actor
+    let entries = match actor
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
     {
-        Ok(entries) => {
-            let analysis = analyze_entries(&entries, Some(context));
-            let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
-            let q = analysis.evidence.quarantined
-                || tombstone == Some(ParticipantTerminalKind::Quarantined);
-            let is_latest_open_run = analysis.runs.last().is_some_and(|r| {
-                r.saga_type == context.saga_type.as_ref()
-                    && r.started_at == context.saga_started_at_millis
-                    && r.terminal_tombstone.is_none()
-            });
-            (
-                analysis.target_has_run_record && is_latest_open_run,
-                q,
-                tombstone == Some(ParticipantTerminalKind::Quarantined),
-            )
-        }
+        Ok(entries) => Some(entries),
         Err(error) => {
             tracing::error!(
                 target: "core::saga",
@@ -202,32 +195,11 @@ fn persist_quarantine_batch<A: SagaStateExt>(
                 saga_id = context.saga_id.get(),
                 error = %error
             );
-            (false, false, false)
+            None
         }
     };
-    let mut batch = Vec::new();
-    if !already_quarantined {
-        if !has_run_record {
-            batch.push(ParticipantEvent::ParticipantRunRecorded {
-                saga_type: context.saga_type.clone(),
-                saga_started_at_millis: context.saga_started_at_millis,
-                recorded_at_millis: at_millis,
-            });
-        }
-        batch.push(ParticipantEvent::Quarantined {
-            reason: reason.into(),
-            quarantined_at_millis: at_millis,
-        });
-    }
-    if !tombstone_is_quarantined {
-        batch.push(ParticipantEvent::ParticipantTerminalRecorded {
-            saga_type: context.saga_type.clone(),
-            saga_started_at_millis: context.saga_started_at_millis,
-            outcome: ParticipantTerminalKind::Quarantined,
-            reason: reason.into(),
-            recorded_at_millis: at_millis,
-        });
-    }
+    let batch =
+        build_quarantine_batch_from_entries(entries.as_deref(), context, reason, at_millis, true);
     if !batch.is_empty()
         && let Err(error) = actor.record_batch_for_run_strict(context, batch)
     {
@@ -1111,33 +1083,13 @@ where
                     format!("{source:?}").into(),
                 )
             })?;
-        let analysis = analyze_entries(&entries, Some(&accepted.context));
-        let tombstone = analysis.tombstone_of(&accepted.context).map(|(k, _)| k);
-        let already_quarantined = analysis.evidence.quarantined
-            || tombstone == Some(ParticipantTerminalKind::Quarantined);
-        let mut batch = Vec::new();
-        if !already_quarantined {
-            if !analysis.target_has_run_record {
-                batch.push(ParticipantEvent::ParticipantRunRecorded {
-                    saga_type: accepted.context.saga_type.clone(),
-                    saga_started_at_millis: accepted.context.saga_started_at_millis,
-                    recorded_at_millis: failure.failed_at_millis,
-                });
-            }
-            batch.push(ParticipantEvent::Quarantined {
-                reason: failure.reason.clone(),
-                quarantined_at_millis: failure.failed_at_millis,
-            });
-        }
-        if tombstone != Some(ParticipantTerminalKind::Quarantined) {
-            batch.push(ParticipantEvent::ParticipantTerminalRecorded {
-                saga_type: accepted.context.saga_type.clone(),
-                saga_started_at_millis: accepted.context.saga_started_at_millis,
-                outcome: ParticipantTerminalKind::Quarantined,
-                reason: failure.reason.clone(),
-                recorded_at_millis: failure.failed_at_millis,
-            });
-        }
+        let batch = build_quarantine_batch_from_entries(
+            Some(&entries),
+            &accepted.context,
+            &failure.reason,
+            failure.failed_at_millis,
+            true,
+        );
         if !batch.is_empty() {
             actor
                 .record_batch_for_run_strict(&accepted.context, batch)
@@ -1167,19 +1119,38 @@ where
                 )
             })?;
     }
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(saga_type, saga_id);
-    run.accepted_compensation = None;
     if failure.is_ambiguous {
-        if let Some(entry) = run.state.take() {
-            run.state = Some(SagaStateEntry::Quarantined(
-                entry.into_quarantined(failure.reason.clone(), failure.failed_at_millis),
-            ));
+        let existing_started = actor
+            .saga_support()
+            .run_state(saga_type, saga_id)
+            .and_then(|run| run.run_started_at_millis);
+        if existing_started.is_none_or(|started| started == accepted.context.saga_started_at_millis)
+        {
+            let run = actor
+                .saga_support_mut()
+                .ensure_run_state(saga_type, saga_id);
+            run.accepted_compensation = None;
+            if let Some(entry) = run.state.take() {
+                run.state = Some(SagaStateEntry::Quarantined(
+                    entry.into_quarantined(failure.reason.clone(), failure.failed_at_millis),
+                ));
+            }
+            run.resolved_steps.insert(execution_id);
         }
-        run.resolved_steps.insert(execution_id);
-        actor.latch_terminal_for_type(saga_type, saga_id, true);
+        if existing_started.is_none_or(|started| started <= accepted.context.saga_started_at_millis)
+        {
+            actor.record_saga_run_start_for_type(
+                saga_type,
+                saga_id,
+                accepted.context.saga_started_at_millis,
+            );
+            actor.latch_terminal_for_type(saga_type, saga_id, true);
+        }
     } else {
+        let run = actor
+            .saga_support_mut()
+            .ensure_run_state(saga_type, saga_id);
+        run.accepted_compensation = None;
         if let Some(SagaStateEntry::Compensating(state)) = run.state.take() {
             run.state = Some(SagaStateEntry::Failed(state.fail(
                 failure.reason.clone(),
@@ -1679,29 +1650,15 @@ where
                         format!("{source:?}").into(),
                     )
                 })?;
-            let analysis = analyze_entries(&entries, Some(&accepted.context));
-            let tombstone = analysis.tombstone_of(&accepted.context).map(|(k, _)| k);
-            let already_quarantined = analysis.evidence.quarantined
-                || tombstone == Some(ParticipantTerminalKind::Quarantined);
-            let is_latest_open_run = analysis.runs.last().is_some_and(|r| {
-                r.saga_type == accepted.context.saga_type.as_ref()
-                    && r.started_at == accepted.context.saga_started_at_millis
-                    && r.terminal_tombstone.is_none()
-            });
-            let mut batch = Vec::new();
-            if !already_quarantined {
-                if !analysis.target_has_run_record || !is_latest_open_run {
-                    batch.push(ParticipantEvent::ParticipantRunRecorded {
-                        saga_type: accepted.context.saga_type.clone(),
-                        saga_started_at_millis: accepted.context.saga_started_at_millis,
-                        recorded_at_millis: timed_out_at_millis,
-                    });
-                }
-                batch.push(ParticipantEvent::Quarantined {
-                    reason: reason.clone(),
-                    quarantined_at_millis: timed_out_at_millis,
-                });
-            }
+            // Intentionally omit `ParticipantTerminalRecorded` so unpublished timeout
+            // quarantine replays on startup.
+            let batch = build_quarantine_batch_from_entries(
+                Some(&entries),
+                &accepted.context,
+                &reason,
+                timed_out_at_millis,
+                false,
+            );
             if !batch.is_empty() {
                 actor
                     .record_batch_for_run_strict(&accepted.context, batch)
@@ -1713,17 +1670,34 @@ where
                         )
                     })?;
             }
-            let run = actor
-                .saga_support_mut()
-                .ensure_run_state(saga_type, saga_id);
-            run.accepted_step = None;
-            run.resolved_steps.insert(execution_id);
-            if let Some(entry) = run.state.take() {
-                run.state = Some(SagaStateEntry::Quarantined(
-                    entry.into_quarantined(reason.clone(), timed_out_at_millis),
-                ));
+            let existing_started = actor
+                .saga_support()
+                .run_state(saga_type, saga_id)
+                .and_then(|run| run.run_started_at_millis);
+            if existing_started
+                .is_none_or(|started| started == accepted.context.saga_started_at_millis)
+            {
+                let run = actor
+                    .saga_support_mut()
+                    .ensure_run_state(saga_type, saga_id);
+                run.accepted_step = None;
+                run.resolved_steps.insert(execution_id);
+                if let Some(entry) = run.state.take() {
+                    run.state = Some(SagaStateEntry::Quarantined(
+                        entry.into_quarantined(reason.clone(), timed_out_at_millis),
+                    ));
+                }
             }
-            actor.latch_terminal_for_type(saga_type, saga_id, true);
+            if existing_started
+                .is_none_or(|started| started <= accepted.context.saga_started_at_millis)
+            {
+                actor.record_saga_run_start_for_type(
+                    saga_type,
+                    saga_id,
+                    accepted.context.saga_started_at_millis,
+                );
+                actor.latch_terminal_for_type(saga_type, saga_id, true);
+            }
             let step = accepted.context.step_name.clone();
             let mut context = accepted.context;
             context.event_timestamp_millis = timed_out_at_millis;

@@ -1695,59 +1695,17 @@ where
     Ok(())
 }
 
-/// Evidence-preserving quarantine: transitions volatile state, pins terminal latch
-/// (dropping payload buffers), writes `[ParticipantRunRecorded?, Quarantined,
-/// ParticipantTerminalRecorded(Quarantined)]` in one batch (suppressing duplicate
-/// `Quarantined` if already durably quarantined), then emits `SagaQuarantined`.
-pub(crate) fn quarantine_run<A, F>(
-    actor: &mut A,
-    who: &Who,
+/// Builds an idempotent quarantine journal batch for `context` from existing
+/// `entries`, reopening a `ParticipantRunRecorded` header whenever the target
+/// run lacks one or is no longer the latest open run.
+pub(crate) fn build_quarantine_batch_from_entries(
+    entries: Option<&[JournalEntry]>,
     context: &SagaContext,
-    loaded_entries: Option<&[JournalEntry]>,
-    reason: Box<str>,
-    now: u64,
-    emit: &mut F,
-) where
-    A: SagaStateExt,
-    F: FnMut(SagaChoreographyEvent),
-{
-    if let Some(run) = actor
-        .saga_support_mut()
-        .run_state_mut(&context.saga_type, context.saga_id)
-        && let Some(entry) = run.state.take()
-    {
-        run.state = Some(SagaStateEntry::Quarantined(
-            entry.into_quarantined(reason.clone(), now),
-        ));
-    }
-    actor.record_saga_run_start_for_type(
-        &context.saga_type,
-        context.saga_id,
-        context.saga_started_at_millis,
-    );
-    actor.latch_terminal_for_type(&context.saga_type, context.saga_id, true);
-
-    let fetched = if loaded_entries.is_none() {
-        match actor
-            .saga_store()
-            .read_for_saga_type(&context.saga_type, context.saga_id)
-        {
-            Ok(entries) => Some(entries),
-            Err(error) => {
-                tracing::error!(
-                    target: "core::saga",
-                    event = "saga_quarantine_read_failed",
-                    saga_id = context.saga_id.get(),
-                    error = %error
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let entries_slice = loaded_entries.or(fetched.as_deref());
-    let (has_run_record, already_quarantined, tombstone_is_quarantined) = match entries_slice {
+    reason: &str,
+    at_millis: u64,
+    include_terminal_tombstone: bool,
+) -> Vec<ParticipantEvent> {
+    let (has_run_record, already_quarantined, tombstone_is_quarantined) = match entries {
         Some(entries) => {
             let analysis = analyze_entries(entries, Some(context));
             let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
@@ -1773,23 +1731,86 @@ pub(crate) fn quarantine_run<A, F>(
             batch.push(ParticipantEvent::ParticipantRunRecorded {
                 saga_type: context.saga_type.clone(),
                 saga_started_at_millis: context.saga_started_at_millis,
-                recorded_at_millis: now,
+                recorded_at_millis: at_millis,
             });
         }
         batch.push(ParticipantEvent::Quarantined {
-            reason: reason.clone(),
-            quarantined_at_millis: now,
+            reason: reason.into(),
+            quarantined_at_millis: at_millis,
         });
     }
-    if !tombstone_is_quarantined {
+    if include_terminal_tombstone && !tombstone_is_quarantined {
         batch.push(ParticipantEvent::ParticipantTerminalRecorded {
             saga_type: context.saga_type.clone(),
             saga_started_at_millis: context.saga_started_at_millis,
             outcome: ParticipantTerminalKind::Quarantined,
-            reason: reason.clone(),
-            recorded_at_millis: now,
+            reason: reason.into(),
+            recorded_at_millis: at_millis,
         });
     }
+    batch
+}
+
+/// Evidence-preserving quarantine: transitions volatile state, pins terminal latch
+/// (dropping payload buffers), writes `[ParticipantRunRecorded?, Quarantined,
+/// ParticipantTerminalRecorded(Quarantined)]` in one batch (suppressing duplicate
+/// `Quarantined` if already durably quarantined), then emits `SagaQuarantined`.
+pub(crate) fn quarantine_run<A, F>(
+    actor: &mut A,
+    who: &Who,
+    context: &SagaContext,
+    loaded_entries: Option<&[JournalEntry]>,
+    reason: Box<str>,
+    now: u64,
+    emit: &mut F,
+) where
+    A: SagaStateExt,
+    F: FnMut(SagaChoreographyEvent),
+{
+    let existing_started = actor
+        .saga_support()
+        .run_state(&context.saga_type, context.saga_id)
+        .and_then(|run| run.run_started_at_millis);
+    if existing_started.is_none_or(|started| started == context.saga_started_at_millis)
+        && let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&context.saga_type, context.saga_id)
+        && let Some(entry) = run.state.take()
+    {
+        run.state = Some(SagaStateEntry::Quarantined(
+            entry.into_quarantined(reason.clone(), now),
+        ));
+    }
+    if existing_started.is_none_or(|started| started <= context.saga_started_at_millis) {
+        actor.record_saga_run_start_for_type(
+            &context.saga_type,
+            context.saga_id,
+            context.saga_started_at_millis,
+        );
+        actor.latch_terminal_for_type(&context.saga_type, context.saga_id, true);
+    }
+
+    let fetched = if loaded_entries.is_none() {
+        match actor
+            .saga_store()
+            .read_for_saga_type(&context.saga_type, context.saga_id)
+        {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "saga_quarantine_read_failed",
+                    saga_id = context.saga_id.get(),
+                    error = %error
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let entries_slice = loaded_entries.or(fetched.as_deref());
+    let batch = build_quarantine_batch_from_entries(entries_slice, context, &reason, now, true);
     if !batch.is_empty()
         && let Err(error) = actor.record_batch_for_run_strict(context, batch)
     {
@@ -2311,7 +2332,16 @@ where
                     outcome.compensation_data.clone(),
                 )
             }
-            UndoClassification::Nothing => return CompensationStart::Skip,
+            UndoClassification::Nothing => {
+                if has_volatile_cache {
+                    let reason: Box<str> =
+                        "volatile state disagreed with durable journal during compensation; reconciliation required"
+                            .into();
+                    quarantine_run(actor, who, exec_context, None, reason.clone(), now, emit);
+                    return CompensationStart::Quarantined(reason);
+                }
+                return CompensationStart::Skip;
+            }
         }
     };
 
