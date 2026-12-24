@@ -1,6 +1,10 @@
 //! Review4 state foundation: compensation-requiring forward failures keep their
 //! obligation without pending accepted work, and the exact-run derived
 //! `forward_definitively_rejected` marker.
+use icanact_saga_choreography::state::ParticipantRunEvidence;
+use icanact_saga_choreography::storage::{
+    ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
+};
 use icanact_saga_choreography::*;
 
 struct Actor(SagaParticipantSupport<InMemoryParticipantStore>);

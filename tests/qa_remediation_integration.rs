@@ -1,4 +1,8 @@
 //! Integration-edge safety assertions added after inspecting the actual lane diffs.
+use icanact_saga_choreography::contracts::define_saga_workflow_contract;
+use icanact_saga_choreography::resolver::TerminalResolver;
+use icanact_saga_choreography::state::ParticipantAdmission;
+use icanact_saga_choreography::storage::ParticipantTerminalKind;
 use icanact_saga_choreography::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,12 +27,12 @@ define_saga_workflow_contract! {
     struct IntegrationContract {
         saga_type: "integration-qa",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [finish],
+        failure_authority: any,
+        success_criteria: all_of [finish],
         overall_timeout_ms: 60_000,
         stalled_timeout_ms: 60_000,
         steps: {
-            a => { participant: "a", depends_on: on_start () },
+            a => { participant: "a", depends_on: on_start },
             finish => { participant: "finish", depends_on: after [a] }
         }
     }
@@ -65,11 +69,11 @@ fn policy() -> TerminalPolicy {
 }
 
 fn effect(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(c.next_step(step.into()), vec![1], vec![], true)
+    SagaChoreographyEvent::step_completed(c.next_step(step), vec![1], vec![], true)
 }
 fn failure(c: &SagaContext) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: c.next_step("failed".into()),
+        context: c.next_step("failed"),
         participant_id: "p".into(),
         error_code: None,
         error: "failed".into(),
@@ -93,20 +97,22 @@ fn completion_after_accepted_effect_was_undone_escalates_terminal_failure_to_qua
     let mut r = TerminalResolver::new(policy());
     let c = ctx(5001, "a", SagaContext::now_millis());
     let mut actor = Support(SagaParticipantSupport::new(InMemoryParticipantStore::new()));
-    let accepted = accept_workflow_step(
-        &mut actor,
-        c.clone(),
-        "p".into(),
-        StepExecutionId::new("external-a"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_secs(60),
-            hard_timeout: Duration::from_secs(60),
-            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-        },
-        vec![],
-        vec![1],
-    )
-    .unwrap();
+    let accepted = actor
+        .accept_step(
+            c.clone(),
+            "p".into(),
+            StepExecutionId::new("external-a"),
+            AcceptedStepPolicy {
+                idle_timeout: Duration::from_secs(60),
+                hard_timeout: Duration::from_secs(60),
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            },
+            vec![],
+            vec![1],
+            c.event_timestamp_millis(),
+        )
+        .unwrap()
+        .step_accepted_event();
     r.ingest(&accepted);
     assert!(matches!(
         r.ingest(&failure(&c)).as_slice(),
