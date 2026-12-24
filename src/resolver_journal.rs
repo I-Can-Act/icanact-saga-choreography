@@ -3,17 +3,23 @@ use std::sync::Mutex;
 use crate::journal::{MemoryRuns, RowDisposition, RunSummary, context_key};
 use crate::{SagaChoreographyEvent, SagaId};
 
+/// A single sequenced event stored in a terminal resolver journal.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TerminalResolverJournalEntry {
+    /// Monotonically increasing sequence number assigned to this entry.
     pub sequence: u64,
+    /// Recorded choreography event.
     pub event: SagaChoreographyEvent,
 }
 
+/// Errors returned by terminal resolver journal operations.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalResolverJournalError {
+    /// Underlying storage or validation error.
     #[error("terminal resolver journal storage error: {0}")]
     Storage(Box<str>),
+    /// The `u64` journal sequence counter has reached its maximum value.
     #[error("terminal resolver journal sequence space exhausted")]
     SequenceExhausted,
 }
@@ -25,7 +31,9 @@ pub enum TerminalResolverJournalError {
 pub trait TerminalResolverJournal: Send + Sync + 'static {
     /// Monotonic run-token high water, independent of replay retention.
     fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError>;
+    /// Appends a single choreography event and returns its assigned sequence number.
     fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError>;
+    /// Appends a batch of choreography events and returns their assigned sequence numbers.
     fn append_batch(
         &self,
         events: &[SagaChoreographyEvent],
@@ -36,6 +44,7 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
         }
         Ok(sequences)
     }
+    /// Reads all retained journal entries in sequence order.
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>;
     /// Every retained row of one `(saga_type, saga_id)` in sequence order. More
     /// than `max_entries` rows is an error, never a truncated history.
@@ -152,6 +161,7 @@ fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
     TerminalResolverJournalError::Storage(error.to_string().into())
 }
 
+/// Bounded in-memory implementation of `TerminalResolverJournal`.
 pub struct InMemoryTerminalResolverJournal {
     state: Mutex<MemoryRuns<TerminalResolverJournalEntry>>,
 }
@@ -161,6 +171,7 @@ impl Default for InMemoryTerminalResolverJournal {
     }
 }
 impl InMemoryTerminalResolverJournal {
+    /// Creates an in-memory resolver journal with explicit terminal and protected run capacities.
     pub fn with_capacity(terminal_capacity: usize, protected_capacity: usize) -> Self {
         Self {
             state: Mutex::new(MemoryRuns::new(terminal_capacity, protected_capacity)),
@@ -354,17 +365,20 @@ pub mod lmdb {
         Ok(format!("rt:{}:", hex(saga_type)))
     }
 
+    /// LMDB-backed implementation of `TerminalResolverJournal` scoped to a single `saga_type`.
     #[derive(Debug)]
     pub struct LmdbTerminalResolverJournal {
         db: IndexedStore,
         expected_saga_type: Box<str>,
     }
     impl LmdbTerminalResolverJournal {
+        /// Opens or creates a resolver journal for `saga_type` in the shared LMDB environment at `path`.
         pub fn open(path: &Path, saga_type: &str) -> Result<Self, TerminalResolverJournalError> {
             let namespace = saga_type_namespace(saga_type)?;
             let owner = LmdbEnvOwner::acquire_schema(path).map_err(storage)?;
             Self::with_owner(owner, namespace, saga_type.into(), None)
         }
+        /// Opens or creates a resolver journal for `saga_type` using explicit `LmdbOpenOptions`.
         pub fn open_with_options(
             path: &Path,
             saga_type: &str,

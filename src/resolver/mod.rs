@@ -14,13 +14,18 @@ pub use crate::resolver_journal::{
     TerminalResolverJournalError,
 };
 
+/// Reserved step name used for events emitted by the terminal resolver.
 pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
 const DEFAULT_TERMINAL_LATCH_RETENTION: usize = 4096;
 
+/// Controls which workflow steps may authorize saga rollback on failure.
 #[derive(Clone, Debug)]
 pub enum FailureAuthority {
+    /// Any participant step may authorize failure.
     AnyParticipant,
+    /// Only the listed step names may authorize failure.
     OnlySteps(HashSet<Box<str>>),
+    /// All steps except the listed step names may authorize failure.
     DenySteps(HashSet<Box<str>>),
 }
 
@@ -34,12 +39,18 @@ impl FailureAuthority {
     }
 }
 
+/// Condition determining when a saga's forward work has succeeded.
 #[derive(Clone, Debug)]
 pub enum SuccessCriteria {
+    /// Every listed step must complete.
     AllOf(HashSet<Box<str>>),
+    /// At least one listed step must complete.
     AnyOf(HashSet<Box<str>>),
+    /// At least `required_count` steps in `group_steps` must complete.
     Quorum {
+        /// Candidate step names counted toward the quorum.
         group_steps: HashSet<Box<str>>,
+        /// Minimum number of distinct steps in `group_steps` that must complete.
         required_count: usize,
     },
 }
@@ -98,6 +109,7 @@ impl SuccessCriteria {
     }
 }
 
+/// Policy governing success, failure authority, and timeouts for a saga type.
 #[derive(Clone, Debug)]
 pub struct TerminalPolicy {
     pub(crate) saga_type: Box<str>,
@@ -115,6 +127,7 @@ pub struct TerminalPolicy {
 }
 
 impl TerminalPolicy {
+    /// Creates a terminal policy from static workflow step descriptors.
     pub fn new(
         saga_type: Box<str>,
         policy_id: Box<str>,
@@ -135,6 +148,7 @@ impl TerminalPolicy {
         }
     }
 
+    /// Creates and validates a terminal policy, returning `TerminalPolicyError` if invalid.
     pub fn try_new(
         saga_type: Box<str>,
         policy_id: Box<str>,
@@ -157,45 +171,55 @@ impl TerminalPolicy {
         Ok(policy)
     }
 
+    /// Returns the `saga_type` topic this policy applies to.
     pub fn saga_type(&self) -> &str {
         &self.saga_type
     }
 
+    /// Returns the identifier of this policy.
     pub fn policy_id(&self) -> &str {
         &self.policy_id
     }
 
+    /// Returns the configured failure authority rule.
     pub fn failure_authority(&self) -> &FailureAuthority {
         &self.failure_authority
     }
 
+    /// Returns the configured success criteria.
     pub fn success_criteria(&self) -> &SuccessCriteria {
         &self.success_criteria
     }
 
+    /// Returns the hard wall-clock budget for forward execution or rollback.
     pub fn overall_timeout(&self) -> Duration {
         self.overall_timeout
     }
 
+    /// Returns the progress watchdog timeout measured since the last progress event.
     pub fn stalled_timeout(&self) -> Duration {
         self.stalled_timeout
     }
 
+    /// Returns a copy of this policy with an updated overall timeout.
     pub fn with_overall_timeout(mut self, overall_timeout: Duration) -> Self {
         self.overall_timeout = overall_timeout;
         self
     }
 
+    /// Returns a copy of this policy with an updated stalled timeout.
     pub fn with_stalled_timeout(mut self, stalled_timeout: Duration) -> Self {
         self.stalled_timeout = stalled_timeout;
         self
     }
 
+    /// Returns a copy of this policy with an updated failure authority rule.
     pub fn with_failure_authority(mut self, failure_authority: FailureAuthority) -> Self {
         self.failure_authority = failure_authority;
         self
     }
 
+    /// Returns a copy of this policy borrowing static workflow step descriptors.
     pub fn with_workflow_steps(
         mut self,
         workflow_steps: &'static [SagaWorkflowStepContract],
@@ -204,6 +228,7 @@ impl TerminalPolicy {
         self
     }
 
+    /// Returns a copy of this policy owning workflow step descriptors.
     pub fn with_owned_workflow_steps(
         mut self,
         workflow_steps: Vec<SagaWorkflowStepContract>,
@@ -212,6 +237,7 @@ impl TerminalPolicy {
         self
     }
 
+    /// Returns the workflow step descriptors attached to this policy.
     pub fn workflow_steps(&self) -> &[SagaWorkflowStepContract] {
         &self.workflow_steps
     }
@@ -221,20 +247,28 @@ impl TerminalPolicy {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalPolicyError {
+    /// `SuccessCriteria::AllOf` contains no steps.
     #[error("AllOf success criteria has no steps")]
     EmptyAllOf,
+    /// `SuccessCriteria::AnyOf` contains no steps.
     #[error("AnyOf success criteria has no steps")]
     EmptyAnyOf,
+    /// `SuccessCriteria::Quorum` has an empty `group_steps` set.
     #[error("Quorum success criteria has an empty group")]
     EmptyQuorumGroup,
+    /// `SuccessCriteria::Quorum` has a `required_count` of zero.
     #[error("Quorum success criteria requires zero steps")]
     ZeroQuorum,
+    /// `SuccessCriteria::Quorum` requires more steps than `group_steps` contains.
     #[error("Quorum required_count exceeds group size")]
     QuorumExceedsGroup,
+    /// `overall_timeout` is less than 1 millisecond.
     #[error("overall_timeout is zero")]
     ZeroOverallTimeout,
+    /// `stalled_timeout` is less than 1 millisecond.
     #[error("stalled_timeout is zero")]
     ZeroStalledTimeout,
+    /// `saga_type` failed topic validation with the given reason.
     #[error("invalid saga_type: {0}")]
     InvalidSagaType(&'static str),
 }
@@ -283,6 +317,7 @@ fn duration_millis_sat(d: Duration) -> u64 {
 
 #[cfg(test)]
 impl TerminalPolicy {
+    /// Returns a default `order_lifecycle` terminal policy fixture for unit tests.
     pub fn order_lifecycle_default() -> Self {
         let mut required_steps: HashSet<Box<str>> = HashSet::new();
         required_steps.insert("create_order".into());
@@ -576,6 +611,7 @@ pub(crate) fn post_failure_event_escalates(
     }
 }
 
+/// Stateful engine that resolves saga runs to terminal outcomes under a `TerminalPolicy`.
 #[derive(Debug)]
 pub struct TerminalResolver {
     policy: TerminalPolicy,
@@ -589,10 +625,12 @@ pub struct TerminalResolver {
 }
 
 impl TerminalResolver {
+    /// Creates a resolver using the default or environment-configured latch retention.
     pub fn new(policy: TerminalPolicy) -> Self {
         Self::with_latch_retention(policy, read_terminal_latch_retention_env())
     }
 
+    /// Validates `policy` and creates a resolver if valid.
     pub fn try_new(policy: TerminalPolicy) -> Result<Self, TerminalPolicyError> {
         policy.validate()?;
         Ok(Self::new(policy))
@@ -652,10 +690,12 @@ impl TerminalResolver {
         }
     }
 
+    /// Returns the `TerminalPolicy` enforced by this resolver.
     pub fn policy(&self) -> &TerminalPolicy {
         &self.policy
     }
 
+    /// Processes a choreography event at the current wall-clock time and returns any emitted events.
     pub fn ingest(&mut self, event: &SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
         self.ingest_at(event, SagaContext::now_millis())
     }
@@ -671,6 +711,7 @@ impl TerminalResolver {
         self.ingest_event_internal(event, SagaContext::now_millis(), true, delivered_steps)
     }
 
+    /// Evaluates elapsed deadlines at the current wall-clock time and returns any emitted events.
     pub fn poll_timeouts(&mut self) -> Vec<SagaChoreographyEvent> {
         self.poll_timeouts_at(SagaContext::now_millis())
     }

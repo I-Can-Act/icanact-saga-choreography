@@ -981,11 +981,15 @@ use crate::{ParticipantAdmission, ParticipantTerminalKind, SagaContext};
 /// Admission and execution intent are committed together, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreAdmission {
+    /// The run was admitted and its execution intent was durably recorded.
     Admitted,
+    /// The triggering dedupe key was already recorded for this exact run.
     Duplicate,
+    /// Admission was refused for the reason carried in `ParticipantAdmission`.
     Rejected(ParticipantAdmission),
 }
 
+/// Durable storage abstraction for participant admission, event journaling, and dedupe markers.
 pub trait ParticipantStore: Send + Sync + 'static {
     /// Largest retained or previously recorded run token. Legacy stores may
     /// return zero; durable stores must retain this across history maintenance.
@@ -999,12 +1003,14 @@ pub trait ParticipantStore: Send + Sync + 'static {
     /// all SAGAs that may need to be resumed.
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError>;
 
+    /// Atomically admits the run for `context` and records the execution intent for `dedupe_key`.
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
         dedupe_key: &str,
         triggering_event: &str,
     ) -> Result<StoreAdmission, JournalError>;
+    /// Returns all saga IDs with unresolved or quarantined runs.
     fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError>;
     /// At most 256 runs and 256 detail rows per call/transaction. Returns runs changed.
     fn compact_terminal_detail(&self, batch_limit: usize) -> Result<usize, JournalError>;
@@ -1052,11 +1058,13 @@ pub trait ParticipantStore: Send + Sync + 'static {
     /// Destructive administrative primitive removing all entries for `(saga_type, saga_id)`.
     fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError>;
 
+    /// Atomically marks `key` as processed for `context`, returning `true` if newly marked.
     fn check_and_mark_for_run(
         &self,
         context: &SagaContext,
         key: &str,
     ) -> Result<bool, JournalError>;
+    /// Returns `true` if `key` is already marked processed for `context`.
     fn is_processed_for_run(
         &self,
         _context: &SagaContext,
@@ -1064,9 +1072,11 @@ pub trait ParticipantStore: Send + Sync + 'static {
     ) -> Result<bool, JournalError> {
         Ok(false)
     }
+    /// Marks `key` as processed for `context`, ignoring whether it was already present.
     fn mark_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<(), JournalError> {
         self.check_and_mark_for_run(context, key).map(|_| ())
     }
+    /// Removes the processed marker for `key` on the run identified by `context`.
     fn remove_processed_for_run(
         &self,
         context: &SagaContext,
@@ -1632,9 +1642,11 @@ impl Default for InMemoryParticipantStore {
     }
 }
 impl InMemoryParticipantStore {
+    /// Creates an in-memory participant store with default terminal and protected capacities (4096 each).
     pub fn new() -> Self {
         Self::with_capacity(4096, 4096)
     }
+    /// Creates an in-memory participant store with explicit terminal and protected run capacities.
     pub fn with_capacity(terminal_capacity: usize, protected_capacity: usize) -> Self {
         Self {
             state: Mutex::new(MemoryRuns::new(terminal_capacity, protected_capacity)),
@@ -1975,6 +1987,7 @@ pub mod lmdb {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// LMDB-backed implementation of `ParticipantStore` scoped to a single participant key.
     #[derive(Debug)]
     pub struct LmdbParticipantStore {
         db: IndexedStore,
@@ -1989,6 +2002,7 @@ pub mod lmdb {
             }
             Ok(())
         }
+        /// Opens or creates a participant store for `participant_key` in the shared LMDB environment at `path`.
         pub fn open(path: &Path, participant_key: &str) -> Result<Self, JournalError> {
             Self::validate_participant_key(participant_key)?;
             Self::with_owner(
@@ -1997,6 +2011,7 @@ pub mod lmdb {
                 None,
             )
         }
+        /// Opens or creates a participant store for `participant_key` using explicit `LmdbOpenOptions`.
         pub fn open_with_options(
             path: &Path,
             participant_key: &str,

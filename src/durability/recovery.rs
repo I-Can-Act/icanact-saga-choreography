@@ -15,6 +15,7 @@ use crate::{
     SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry,
 };
 
+/// Formats a panic quarantine reason string for the given active phase and message.
 pub fn panic_quarantine_reason(phase: ActiveSagaExecutionPhase, message: &str) -> Box<str> {
     format!(
         "{PANIC_QUARANTINE_REASON_PREFIX}{}:{message}",
@@ -23,10 +24,12 @@ pub fn panic_quarantine_reason(phase: ActiveSagaExecutionPhase, message: &str) -
     .into_boxed_str()
 }
 
+/// Returns `true` if `reason` has the panic quarantine reason prefix.
 pub fn is_panic_quarantine_reason(reason: &str) -> bool {
     reason.starts_with(PANIC_QUARANTINE_REASON_PREFIX)
 }
 
+/// Extracts a message string from a panic payload, falling back for non-string payloads.
 pub fn panic_message_from_payload(payload: &(dyn std::any::Any + Send)) -> Box<str> {
     if let Some(s) = payload.downcast_ref::<&'static str>() {
         (*s).into()
@@ -736,6 +739,7 @@ pub(crate) fn no_effect_rejection_proven(evidence: &crate::state::ParticipantRun
         && !evidence.quarantined
 }
 
+/// Classifies the latest run in `entries` at `now_ms` into a startup recovery decision.
 #[must_use]
 pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecision {
     if entries.is_empty() {

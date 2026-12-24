@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+/// Stable identifier for an accepted step or compensation execution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StepExecutionId(Box<str>);
 
 impl StepExecutionId {
+    /// Creates a new step execution identifier from the given string value.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into().into_boxed_str())
     }
@@ -23,20 +25,31 @@ impl std::fmt::Display for StepExecutionId {
     }
 }
 
+/// Outcome applied when an accepted step reaches its timeout deadline.
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum AcceptedStepTimeoutOutcome {
-    FailStep { requires_compensation: bool },
+    /// Fails the step when the deadline expires.
+    FailStep {
+        /// Whether failing the step should trigger compensation.
+        requires_compensation: bool,
+    },
+    /// Quarantines the saga when the deadline expires.
     QuarantineSaga,
 }
 
+/// Timeout policy governing an accepted step or compensation execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedStepPolicy {
+    /// Resettable idle timeout duration; must be at least 1 ms and no greater than `hard_timeout`.
     pub idle_timeout: Duration,
+    /// Non-resettable maximum lifetime duration; must be at least 1 ms.
     pub hard_timeout: Duration,
+    /// Outcome applied when either timeout deadline expires.
     pub timeout_outcome: AcceptedStepTimeoutOutcome,
 }
 
 impl AcceptedStepPolicy {
+    /// Validates that timeout durations are at least 1 ms and `idle_timeout` does not exceed `hard_timeout`.
     #[must_use = "policy validation errors must be checked before accepting step work"]
     pub fn validate(&self) -> Result<(), AcceptedStepPolicyError> {
         if self.idle_timeout < Duration::from_millis(1) {
@@ -55,93 +68,140 @@ impl AcceptedStepPolicy {
     }
 }
 
+/// Validation error returned by `AcceptedStepPolicy::validate`.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepPolicyError {
+    /// The idle timeout was less than 1 ms.
     #[error("accepted step idle timeout must be at least 1ms")]
     ZeroIdleTimeout,
+    /// The hard timeout was less than 1 ms.
     #[error("accepted step hard timeout must be at least 1ms")]
     ZeroHardTimeout,
+    /// The idle timeout exceeded the hard timeout.
     #[error(
         "accepted step idle timeout ({idle_timeout:?}) exceeds hard timeout ({hard_timeout:?})"
     )]
     IdleTimeoutExceedsHardTimeout {
+        /// Configured idle timeout duration.
         idle_timeout: Duration,
+        /// Configured hard timeout duration.
         hard_timeout: Duration,
     },
 }
 
+/// Completion payload for a previously accepted step execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedStepCompletion {
+    /// Completion timestamp in epoch milliseconds.
     pub completed_at_millis: u64,
+    /// Output bytes produced by the completed step.
     pub output: Vec<u8>,
+    /// Data retained for compensation if the saga rolls back.
     pub compensation_data: Vec<u8>,
 }
 
+/// Failure payload for a previously accepted step execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedStepFailure {
+    /// Failure timestamp in epoch milliseconds.
     pub failed_at_millis: u64,
+    /// Description of why the step failed.
     pub reason: Box<str>,
+    /// Whether this failure requires compensating previously completed steps.
     pub requires_compensation: bool,
 }
 
+/// Error returned when managing or resolving accepted step or compensation executions.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepError {
+    /// The step execution has already been accepted for this saga.
     #[error("step execution {execution_id} for saga {saga_id} is already accepted")]
     AlreadyAccepted {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
     },
+    /// No matching accepted execution was found for this saga.
     #[error("step execution {execution_id} for saga {saga_id} was not found")]
     NotFound {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
     },
+    /// The supplied execution identifier does not match the recorded one.
     #[error("execution id mismatch for saga {saga_id}: expected {expected}, actual {actual}")]
     ExecutionIdMismatch {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Recorded execution identifier.
         expected: StepExecutionId,
+        /// Supplied execution identifier.
         actual: StepExecutionId,
     },
+    /// No workflow participant matched the saga type and step name.
     #[error(
         "workflow participant not found for saga {saga_id} (type `{saga_type}`, step `{step_name}`)"
     )]
     WorkflowNotFound {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Saga workflow type name.
         saga_type: Box<str>,
+        /// Step name within the workflow.
         step_name: Box<str>,
     },
+    /// The accepted execution has already been resolved.
     #[error("step execution {execution_id} for saga {saga_id} is already resolved")]
     AlreadyResolved {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
     },
+    /// The saga or execution is already in a terminal state.
     #[error("step execution {execution_id} for saga {saga_id} is already terminal")]
     AlreadyTerminal {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
     },
+    /// The supplied timeout policy failed validation.
     #[error("invalid policy for step execution {execution_id}: {source}")]
     InvalidPolicy {
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
+        /// Underlying policy validation error.
         #[source]
         source: AcceptedStepPolicyError,
     },
+    /// Persisting accepted execution state failed.
     #[error("durability error for step execution {execution_id} in saga {saga_id}: {error}")]
     Durability {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
+        /// Underlying durability error message.
         error: Box<str>,
     },
+    /// State committed durably, but publishing the corresponding choreography event failed.
     #[error(
         "step execution {execution_id} for saga {saga_id} committed durably, but publishing `{}` failed: {source}",
         event.event_type()
     )]
     PublishFailed {
+        /// Identifier of the saga.
         saga_id: super::SagaId,
+        /// Identifier of the step execution.
         execution_id: StepExecutionId,
+        /// Choreography event that failed to publish.
         event: Box<crate::SagaChoreographyEvent>,
+        /// Underlying publish error.
         #[source]
         source: crate::SagaSupportPublishError,
     },
@@ -182,10 +242,13 @@ pub enum StepOutput {
 /// Borrowed request handed to a participant `dispatch_effect` hook.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectDispatchRequest<'a> {
+    /// Saga context for the completed step.
     pub context: &'a super::SagaContext,
     /// Effect identifier carried by `StepOutput::CompletedWithEffect`.
     pub effect: &'a str,
+    /// Output bytes produced by the step.
     pub output: &'a [u8],
+    /// Compensation bytes recorded for the step.
     pub compensation_data: &'a [u8],
 }
 
@@ -196,6 +259,7 @@ pub struct EffectDispatchRequest<'a> {
 /// sends must NOT return it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectDispatchOutcome {
+    /// The effect hand-off was durably recorded.
     Durable {
         /// Stable receipt/idempotency reference recorded as evidence.
         receipt: Box<str>,
@@ -209,10 +273,18 @@ pub enum EffectDispatchOutcome {
 pub enum EffectDispatchError {
     /// The participant has no durable dispatch implementation (the default).
     #[error("no durable dispatch implemented for effect `{effect}`")]
-    Unsupported { effect: Box<str> },
+    Unsupported {
+        /// Effect identifier lacking a durable dispatch implementation.
+        effect: Box<str>,
+    },
     /// Dispatch failed; `ambiguous` means the effect may have been handed off.
     #[error("effect dispatch failed (ambiguous={ambiguous}): {reason}")]
-    Failed { reason: Box<str>, ambiguous: bool },
+    Failed {
+        /// Description of why effect dispatch failed.
+        reason: Box<str>,
+        /// Whether the effect may already have been handed off before failing.
+        ambiguous: bool,
+    },
 }
 
 /// Output from compensation execution.
@@ -232,14 +304,18 @@ pub enum CompensationOutput {
 /// Completion data for a previously accepted compensation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedCompensationCompletion {
+    /// Completion timestamp in epoch milliseconds.
     pub completed_at_millis: u64,
 }
 
 /// Failure data for a previously accepted compensation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedCompensationFailure {
+    /// Failure timestamp in epoch milliseconds.
     pub failed_at_millis: u64,
+    /// Description of why compensation failed.
     pub reason: Box<str>,
+    /// Whether compensation may have partially applied before failing.
     pub is_ambiguous: bool,
 }
 

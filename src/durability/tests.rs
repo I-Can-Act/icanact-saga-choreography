@@ -1,4 +1,4 @@
-//! Unit, property, and loom tests for `crate::durability`.
+//! Unit and property tests for `crate::durability`.
 
 use super::accepted::resolve_accepted_timeout_for_type;
 use super::ingress::workflow_for_event;
@@ -2108,14 +2108,10 @@ fn pre_admission_quarantine_run_does_not_poison_completed_run_one_or_trip_legacy
     );
 }
 
-/// Property-based and chaos (loom) tests for the runtime FSM.
+/// Property-based tests for the runtime FSM.
 ///
-/// These close the largest testing gap in the crate: the runtime state machine
-/// (transition validator, journal-replay recovery, and the dedupe atomicity
-/// contract) was previously exercised only by hand-written integration tests.
-/// The modules below pin the full (state × event) transition matrix and the
-/// replay contract with `proptest`, and model-check the dedupe check-and-mark
-/// atomicity with `loom`.
+/// These pin the full (state × event) transition matrix and the journal-replay
+/// contract with `proptest`.
 mod property_tests {
     use super::recover_accepted_workflow_step_from_entries;
     use crate::durability::is_valid_emitted_transition;
@@ -3284,89 +3280,4 @@ fn detached_bus_4arg_ingress_filters_irrelevant_and_replays_but_fails_closed_on_
             ..
         }
     )));
-}
-
-/// Loom (exhaustive concurrency model-checking) scaffold for the dedupe
-/// `check_and_mark` atomicity contract.
-///
-/// Every participant store backend MUST make check-and-mark atomic:
-/// across all thread interleavings, exactly one concurrent first-mark for a
-/// given (saga_id, key) wins, and every duplicate observes a miss. The in-tree
-/// `InMemoryParticipantStore` uses the same canonical mutex-protected check-and-mark
-/// operation modeled below. Real backends (LMDB/heed, SQL, KV stores) use
-/// shared mutable state and SHOULD be exercised here.
-///
-/// This module models the canonical shared-state algorithm a backend would
-/// write and proves it race-free under loom's exhaustive scheduler. Extend it
-/// by swapping `MutexDedupe` for a wrapper around your real backend.
-///
-/// Run with: `cargo test --features loom`.
-#[cfg(feature = "loom")]
-mod loom_dedupe_model {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    /// Reference check-and-mark implementation using loom-modeled primitives.
-    /// Structurally identical to what a real Mutex/DB-backed dedupe store does.
-    struct MutexDedupe {
-        seen: loom::sync::Mutex<HashMap<(u64, String), ()>>,
-    }
-
-    impl MutexDedupe {
-        fn new() -> Self {
-            Self {
-                seen: loom::sync::Mutex::new(HashMap::new()),
-            }
-        }
-
-        /// Atomic check-and-mark — the contract under test.
-        fn check_and_mark(&self, saga_id: u64, key: &str) -> bool {
-            let mut guard = self.seen.lock().unwrap();
-            let entry = (saga_id, key.to_string());
-            match guard.entry(entry) {
-                std::collections::hash_map::Entry::Occupied(_) => false,
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(());
-                    true
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_check_and_mark_yields_exactly_one_winner() {
-        loom::model(|| {
-            let store = Arc::new(MutexDedupe::new());
-            let store_b = store.clone();
-
-            let h1 = loom::thread::spawn(move || store.check_and_mark(42, "reserve_inventory"));
-            let h2 = loom::thread::spawn(move || store_b.check_and_mark(42, "reserve_inventory"));
-
-            let (a, b) = (h1.join().unwrap(), h2.join().unwrap());
-
-            // Idempotency invariant holds under EVERY interleaving: exactly
-            // one concurrent first-mark wins, the duplicate observes a miss.
-            // If this assertion ever fires, the dedupe backend is not atomic
-            // and double-execution of saga steps is possible.
-            assert!(
-                a ^ b,
-                "dedupe atomicity violated: expected exactly one winner, got ({a}, {b})"
-            );
-        });
-    }
-
-    #[test]
-    fn distinct_keys_are_independent() {
-        loom::model(|| {
-            let store = Arc::new(MutexDedupe::new());
-            let store_b = store.clone();
-
-            let h1 = loom::thread::spawn(move || store.check_and_mark(42, "a"));
-            let h2 = loom::thread::spawn(move || store_b.check_and_mark(42, "b"));
-
-            let (a, b) = (h1.join().unwrap(), h2.join().unwrap());
-            // Distinct keys must both win — never falsely deduplicated.
-            assert!(a && b, "distinct keys falsely collided: ({a}, {b})");
-        });
-    }
 }

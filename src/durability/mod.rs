@@ -93,34 +93,54 @@ pub(super) fn compensation_accepted_event(
     }
 }
 
+/// Reason prefix attached to quarantine records emitted after a panic during active execution.
 pub const PANIC_QUARANTINE_REASON_PREFIX: &str = "panic_during_active_";
+/// Dedupe key recording that a panic quarantine event was delivered to the bus.
 pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
 
+/// Errors returned when collecting, persisting, or publishing startup recovery decisions.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryCollectionError {
+    /// Failed to list saga IDs from the journal store.
     #[error("failed to list sagas for recovery: {0}")]
     ListSagas(#[source] JournalError),
+    /// Failed to read journal entries for a saga.
     #[error("failed to read saga {saga_id} for recovery: {source}")]
     ReadSaga {
+        /// Identifier of the saga that could not be read.
         saga_id: SagaId,
+        /// Underlying journal error.
         #[source]
         source: JournalError,
     },
+    /// Failed to mark a recovery deduplication key for a saga.
     #[error("failed to mark recovery dedupe key for saga {saga_id}: {source}")]
     MarkDedupe {
+        /// Identifier of the saga being marked.
         saga_id: SagaId,
+        /// Underlying journal error.
         #[source]
         source: JournalError,
     },
+    /// Compensation state required for recovery was absent from the journal.
     #[error("missing durable compensation state for saga {saga_id}")]
-    MissingCompensationState { saga_id: SagaId },
+    MissingCompensationState {
+        /// Identifier of the saga missing compensation state.
+        saga_id: SagaId,
+    },
+    /// Multiple recovery handlers were registered for the same saga type.
     #[error("duplicate recovery registration for saga_type `{saga_type}`")]
-    DuplicateRegistration { saga_type: Box<str> },
+    DuplicateRegistration {
+        /// Saga type with duplicate registration.
+        saga_type: Box<str>,
+    },
     /// A recovery decision could not be made durable, so it was not published.
     #[error("failed to persist recovery decision for saga {saga_id}: {source}")]
     PersistRecovery {
+        /// Identifier of the saga whose recovery decision failed to persist.
         saga_id: SagaId,
+        /// Underlying journal error.
         #[source]
         source: JournalError,
     },
@@ -130,19 +150,25 @@ pub enum RecoveryCollectionError {
     /// Publishing a recovered event failed strictly.
     #[error("failed to publish recovered event for saga {saga_id}: {source}")]
     PublishRecovery {
+        /// Identifier of the saga whose recovered event failed to publish.
         saga_id: SagaId,
+        /// Underlying publish error.
         #[source]
         source: crate::SagaBusPublishError,
     },
 }
 
+/// Execution phase currently active inside a participant or workflow invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSagaExecutionPhase {
+    /// Executing forward step logic.
     StepExecution,
+    /// Executing compensation logic.
     CompensationExecution,
 }
 
 impl ActiveSagaExecutionPhase {
+    /// Returns the stable lowercase label for this phase.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StepExecution => "step_execution",
@@ -151,14 +177,18 @@ impl ActiveSagaExecutionPhase {
     }
 }
 
+/// Metadata describing an in-flight saga phase execution on an actor.
 #[derive(Debug, Clone)]
 pub struct ActiveSagaExecution {
+    /// Saga context for the active execution.
     pub context: SagaContext,
+    /// Phase currently running.
     pub phase: ActiveSagaExecutionPhase,
     cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ActiveSagaExecution {
+    /// Creates an execution record with no cancellation flag attached.
     #[must_use]
     pub fn new(context: SagaContext, phase: ActiveSagaExecutionPhase) -> Self {
         Self {
@@ -180,6 +210,7 @@ impl ActiveSagaExecution {
         }
     }
 
+    /// Returns `true` if the associated async execution guard was dropped before completion.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
@@ -188,15 +219,22 @@ impl ActiveSagaExecution {
     }
 }
 
+/// Provides mutable access to an actor's active saga execution slot for panic quarantine.
 pub trait HasActiveSagaExecution {
+    /// Returns a mutable reference to the slot tracking the currently active execution.
     fn active_saga_execution_slot(&mut self) -> &mut Option<ActiveSagaExecution>;
 }
 
+/// Classification produced when evaluating a saga journal during startup recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryDecision {
+    /// Safe to resume or keep the saga running normally.
     Continue,
+    /// In-flight state is stale or ambiguous and should be quarantined.
     QuarantineStale,
+    /// A prior quarantine or reconciliation record must be replayed on startup.
     ReplayPanicQuarantine,
+    /// The run is already terminal or empty and requires no recovery action.
     TerminalNoAction,
 }
 

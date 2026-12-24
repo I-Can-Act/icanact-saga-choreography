@@ -25,10 +25,14 @@ pub(crate) fn validate_saga_topic(topic: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Static descriptor for a single step in a saga workflow contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SagaWorkflowStepContract {
+    /// Unique name identifying this step within the workflow.
     pub step_name: &'static str,
+    /// Identifier of the participant responsible for executing this step.
     pub participant_id: &'static str,
+    /// Dependency condition that triggers this step.
     pub depends_on: DependencySpec,
 }
 
@@ -36,11 +40,13 @@ pub struct SagaWorkflowStepContract {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaContractError {
+    /// The workflow contract or its terminal policy failed validation.
     #[error("{0}")]
     Validation(Box<str>),
 }
 
 impl SagaContractError {
+    /// Returns the human-readable validation error message.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
@@ -53,12 +59,18 @@ impl SagaContractError {
     }
 }
 
+/// Compile-time declaration of a saga workflow's steps, entry point, and terminal policy.
 pub trait SagaWorkflowContract {
+    /// Returns the workflow's `saga_type` topic identifier.
     fn saga_type() -> &'static str;
+    /// Returns the name of the entry step triggered on saga start.
     fn first_step() -> &'static str;
+    /// Returns all step descriptors declared by this workflow.
     fn steps() -> &'static [SagaWorkflowStepContract];
+    /// Returns the workflow's configured `TerminalPolicy`.
     fn terminal_policy() -> TerminalPolicy;
 
+    /// Returns `Self::terminal_policy()`, attaching `Self::steps()` when none are set.
     fn effective_terminal_policy() -> TerminalPolicy {
         let policy = Self::terminal_policy();
         if policy.workflow_steps().is_empty() {
@@ -68,6 +80,7 @@ pub trait SagaWorkflowContract {
         }
     }
 
+    /// Validates this workflow contract and its effective terminal policy.
     #[must_use = "contract validation errors must be checked"]
     fn validate() -> Result<(), SagaContractError> {
         let policy = Self::effective_terminal_policy();
@@ -80,6 +93,7 @@ pub trait SagaWorkflowContract {
     }
 }
 
+/// Returns the steps that must all complete for `criteria` to be satisfied.
 #[must_use]
 pub fn required_steps_from_success_criteria(criteria: &SuccessCriteria) -> HashSet<Box<str>> {
     match criteria {
@@ -100,6 +114,7 @@ fn referenced_steps_from_success_criteria(criteria: &SuccessCriteria) -> HashSet
     }
 }
 
+/// Validates a workflow contract's topology, topics, failure authority, and terminal policy.
 #[must_use = "contract validation errors must be checked"]
 pub fn validate_workflow_contract(
     saga_type: &str,
@@ -464,6 +479,7 @@ fn detect_dependency_cycle(
     Ok(())
 }
 
+/// Declares a unit struct implementing `SagaWorkflowContract` with compile-time step checks.
 #[macro_export]
 macro_rules! define_saga_workflow_contract {
     // Internal helper arms (no root-namespace __saga_contract_* pollution)

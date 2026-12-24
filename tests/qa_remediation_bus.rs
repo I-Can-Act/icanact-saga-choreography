@@ -395,18 +395,24 @@ impl SyncActor for ParkedActor {
     }
 }
 
+static PARKED_POOL_LOCK: Mutex<()> = Mutex::new(());
+
 struct Parked {
     // Drop `release` before `bus` so disconnecting the channel unblocks every
     // queued `ParkedActor::handle_channel` call on the shared sync worker pool
     // before `BusInner::drop` waits for `TerminalResolverActor` shutdown.
+    // Hold `_pool_guard` until last so concurrent tests never park two shared
+    // `local_sync` worker threads simultaneously.
     release: mpsc::Sender<()>,
     bus: SagaChoreographyBus,
     seen: Seen,
     journal: Arc<InMemoryTerminalResolverJournal>,
     _handle: local_sync::ActorHandle,
+    _pool_guard: std::sync::MutexGuard<'static, ()>,
 }
 
 fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
+    let pool_guard = PARKED_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
     let bus = SagaChoreographyBus::new();
     bus.register_workflow_contract_provider::<BusContract>()
@@ -467,11 +473,12 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
     assert!(saturated, "actor channel never saturated");
     (
         Parked {
+            release,
             bus,
             seen,
             journal,
-            release,
             _handle: handle,
+            _pool_guard: pool_guard,
         },
         ctx,
     )

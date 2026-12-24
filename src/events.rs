@@ -2,20 +2,29 @@
 
 use super::{AcceptedStepTimeoutOutcome, SagaContext, StepExecutionId};
 
+/// Error returned to a caller waiting for a saga terminal outcome.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaReplyError {
+    /// The terminal waiter expired after its TTL elapsed.
     #[error("terminal waiter expired after ttl")]
     Expired,
+    /// The saga bus shut down before a terminal outcome arrived.
     #[error("saga bus shut down before terminal outcome")]
     BusShutdown,
+    /// Starting the saga was rejected before execution began.
     #[error("saga start rejected: {reason}")]
-    StartRejected { reason: Box<str> },
+    StartRejected {
+        /// Reason the saga start was rejected.
+        reason: Box<str>,
+    },
+    /// The reply channel closed with the provided error message.
     #[error("{0}")]
     Closed(Box<str>),
 }
 
 impl SagaReplyError {
+    /// Returns the error message string without the variant prefix.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
@@ -27,15 +36,23 @@ impl SagaReplyError {
     }
 }
 
+/// Result delivered to a saga terminal outcome waiter.
 pub type SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>;
+/// One-shot reply handle used to deliver a `SagaReplyToResult`.
 pub type SagaReplyToHandle = icanact_core::local_sync::ReplyTo<SagaReplyToResult>;
 
+/// Structured failure metadata captured from a failing saga step.
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SagaFailureDetails {
+    /// Name of the step that failed.
     pub step_name: Box<str>,
+    /// Identifier of the participant that reported the failure.
     pub participant_id: Box<str>,
+    /// Optional machine-readable error code.
     pub error_code: Option<Box<str>>,
+    /// Human-readable error message describing the failure.
     pub error_message: Box<str>,
+    /// Failure timestamp in epoch milliseconds.
     pub at_millis: u64,
 }
 
@@ -142,10 +159,15 @@ pub enum SagaChoreographyEvent {
     /// Emitted when compensation was dispatched and awaits authoritative resolution.
     #[non_exhaustive]
     CompensationAccepted {
+        /// The saga context containing identifiers and metadata.
         context: SagaContext,
+        /// Participant that accepted responsibility for this compensation.
         participant_id: Box<str>,
+        /// External or participant-local compensation execution identifier.
         execution_id: StepExecutionId,
+        /// Resettable idle deadline in epoch milliseconds.
         deadline_at_millis: u64,
+        /// Non-resettable hard deadline in epoch milliseconds.
         hard_deadline_at_millis: u64,
     },
     /// Emitted when compensation completes successfully.
@@ -177,31 +199,47 @@ pub enum SagaChoreographyEvent {
     },
 }
 
+/// Terminal outcome reported for a completed, failed, or quarantined saga.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SagaTerminalOutcome {
+    /// The saga completed successfully.
     Completed {
+        /// The saga context containing identifiers and metadata.
         context: SagaContext,
     },
+    /// The saga failed and reached a terminal failure state.
     Failed {
+        /// The saga context containing identifiers and metadata.
         context: SagaContext,
+        /// The reason for the saga failure.
         reason: Box<str>,
+        /// Optional structured failure metadata preserved from the failing step.
         failure: Option<SagaFailureDetails>,
     },
+    /// The saga was quarantined due to unrecoverable or ambiguous state.
     Quarantined {
+        /// The saga context containing identifiers and metadata.
         context: SagaContext,
+        /// The reason the saga was quarantined.
         reason: Box<str>,
+        /// The step during which quarantine occurred.
         step: Box<str>,
+        /// The participant that triggered quarantine.
         participant_id: Box<str>,
     },
 }
 
+/// Reply payload delivered to a waiter when a saga reaches a terminal outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SagaReplyTo {
+    /// Identifier of the participant or component sending the terminal reply.
     pub responder: Box<str>,
+    /// Terminal outcome of the saga.
     pub outcome: SagaTerminalOutcome,
 }
 
 impl SagaChoreographyEvent {
+    /// Constructs a `StepCompleted` event without a declared external effect.
     #[must_use]
     pub fn step_completed(
         context: SagaContext,
@@ -218,6 +256,7 @@ impl SagaChoreographyEvent {
         }
     }
 
+    /// Constructs a `StepCompleted` event carrying a declared external effect.
     #[must_use]
     pub fn step_completed_with_effect(
         context: SagaContext,
@@ -234,6 +273,7 @@ impl SagaChoreographyEvent {
         }
     }
 
+    /// Constructs a `SagaFailed` event with `failure` set to `None`.
     #[must_use]
     pub fn saga_failed_default(context: SagaContext, reason: Box<str>) -> Self {
         Self::SagaFailed {
@@ -243,6 +283,7 @@ impl SagaChoreographyEvent {
         }
     }
 
+    /// Constructs a `StepFailed` event using `context.step_name` as the participant identifier and no error code.
     #[must_use]
     pub fn step_failed_default(
         context: SagaContext,
@@ -259,6 +300,7 @@ impl SagaChoreographyEvent {
         )
     }
 
+    /// Constructs a `StepFailed` event for an explicit participant and optional error code.
     #[must_use]
     pub fn step_failed_for_participant(
         context: SagaContext,
@@ -332,6 +374,7 @@ impl SagaChoreographyEvent {
         }
     }
 
+    /// Converts a terminal event into its corresponding `SagaTerminalOutcome`, or `None` for non-terminal events.
     pub fn terminal_outcome(&self) -> Option<SagaTerminalOutcome> {
         match self {
             Self::SagaCompleted { context } => Some(SagaTerminalOutcome::Completed {
@@ -367,16 +410,24 @@ impl SagaChoreographyEvent {
 /// Its stored context is reused verbatim on recovery, not re-traced.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ParticipantForwardOutcome {
+    /// Saga context captured when the forward outcome was recorded.
     pub context: SagaContext,
+    /// Output bytes produced by forward step execution.
     pub output: Vec<u8>,
+    /// Original input payload executed by the step.
     pub saga_input: Vec<u8>,
+    /// Data stored for potential compensation if rollback is needed.
     pub compensation_data: Vec<u8>,
+    /// Optional declared external effect identifier.
     pub effect: Option<Box<str>>,
+    /// Optional durable receipt returned when dispatching the declared effect.
     pub receipt: Option<Box<str>>,
+    /// Timestamp in epoch milliseconds when the outcome was recorded.
     pub recorded_at_millis: u64,
 }
 
 impl ParticipantForwardOutcome {
+    /// Builds the `StepCompleted` choreography event corresponding to this forward outcome.
     #[must_use]
     pub fn completion_event(&self) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepCompleted {
@@ -394,10 +445,15 @@ impl ParticipantForwardOutcome {
 pub enum ParticipantEvent {
     /// Compact progress evidence; never repeats business or compensation payloads.
     AcceptedDeadlineRenewed {
+        /// Saga context for the renewed accepted execution.
         context: SagaContext,
+        /// Identifier of the accepted execution whose deadline was renewed.
         execution_id: crate::StepExecutionId,
+        /// Whether the renewed execution is a compensation rather than a forward step.
         is_compensation: bool,
+        /// Updated resettable idle deadline in epoch milliseconds.
         deadline_at_millis: u64,
+        /// Timestamp in epoch milliseconds when the deadline was renewed.
         renewed_at_millis: u64,
     },
     /// Emitted when a step is triggered by an incoming choreography event.
@@ -455,11 +511,17 @@ pub enum ParticipantEvent {
     },
     /// Durable copy of the compensation request that caused external rollback work.
     CompensationRequestRecorded {
+        /// Saga context for the compensation request.
         context: SagaContext,
+        /// Name of the step that triggered compensation.
         failed_step: Box<str>,
+        /// Reason compensation was requested.
         reason: Box<str>,
+        /// Failure evidence that triggered compensation.
         failure: SagaFailureDetails,
+        /// Names of steps to compensate, in reverse execution order.
         steps_to_compensate: Vec<Box<str>>,
+        /// Timestamp in epoch milliseconds when compensation was requested.
         requested_at_millis: u64,
     },
     /// Emitted when a participant is quarantined due to unrecoverable errors.
@@ -496,17 +558,25 @@ pub enum ParticipantEvent {
     },
     /// Durable metadata for compensation awaiting authoritative resolution.
     AcceptedCompensationRecorded {
+        /// Saga context stamped at acceptance time.
         context: SagaContext,
+        /// Participant that accepted responsibility for the compensation.
         participant_id: Box<str>,
+        /// External or participant-local compensation execution identifier.
         execution_id: StepExecutionId,
         /// Original workflow input needed for deterministic participant recovery.
         saga_input: Vec<u8>,
         /// Exact compensation input accepted by the participant.
         compensation_data: Vec<u8>,
+        /// Resettable idle timeout duration in milliseconds.
         idle_timeout_millis: u64,
+        /// Non-resettable hard timeout duration in milliseconds.
         hard_timeout_millis: u64,
+        /// Timestamp in epoch milliseconds when compensation was accepted.
         accepted_at_millis: u64,
+        /// Current resettable idle deadline in epoch milliseconds.
         deadline_at_millis: u64,
+        /// Non-resettable hard deadline in epoch milliseconds.
         hard_deadline_at_millis: u64,
     },
     /// Durable identity of a participant run (appended; never reorders earlier variants).
@@ -514,50 +584,75 @@ pub enum ParticipantEvent {
     /// A run is identified by saga id (journal key), `saga_type` and
     /// `saga_started_at_millis`.
     ParticipantRunRecorded {
+        /// Saga workflow type name for the run.
         saga_type: Box<str>,
+        /// Start timestamp of the saga run in epoch milliseconds.
         saga_started_at_millis: u64,
+        /// Timestamp in epoch milliseconds when the run identity was recorded.
         recorded_at_millis: u64,
     },
     /// Durable terminal tombstone for one participant run. Retained so replay of the
     /// same run stays fenced after restart and after in-memory cache eviction.
     ParticipantTerminalRecorded {
+        /// Saga workflow type name for the run.
         saga_type: Box<str>,
+        /// Start timestamp of the saga run in epoch milliseconds.
         saga_started_at_millis: u64,
+        /// Terminal classification recorded for the run.
         outcome: ParticipantTerminalKind,
+        /// Reason associated with the terminal outcome.
         reason: Box<str>,
+        /// Timestamp in epoch milliseconds when the terminal tombstone was recorded.
         recorded_at_millis: u64,
     },
     /// Typed recovery evidence when the ordinary result write failed after an
     /// effect. This is not a successful result and never authorizes replay.
     /// Compensation bytes stay out of public quarantine reasons and logs.
     ParticipantReconciliationEvidence {
+        /// Saga context for the execution requiring reconciliation.
         context: SagaContext,
+        /// Output bytes produced before the result write failed.
         output: Vec<u8>,
+        /// Compensation bytes retained for operator reconciliation.
         compensation_data: Vec<u8>,
+        /// Reason the ordinary result write failed.
         reason: Box<str>,
+        /// Timestamp in epoch milliseconds when the evidence was recorded.
         recorded_at_millis: u64,
     },
     /// Confirmed forward outcome, including the original input/context for safe
     /// retransmission. Appended tag 15; unconfirmed result rows are not this proof.
-    ParticipantForwardOutcomeRecorded { outcome: ParticipantForwardOutcome },
+    ParticipantForwardOutcomeRecorded {
+        /// Durable forward outcome snapshot for safe retransmission.
+        outcome: ParticipantForwardOutcome,
+    },
     /// Durable observation that an incoming dependency step completed for this
     /// run. The context names the dependency step (`context.step_name`) and the
     /// exact run identity. Appended tag 16. This is receipt metadata, not
     /// execution evidence: a history of only these rows is idle.
     ParticipantDependencyCompletedRecorded {
+        /// Saga context naming the completed dependency step and run identity.
         context: SagaContext,
+        /// Timestamp in epoch milliseconds when completion was observed.
         recorded_at_millis: u64,
     },
     /// Typed recovery evidence when forward outcome persistence failed after a
     /// declared external effect was dispatched. Preserves `effect` and `receipt`
     /// for operator reconciliation without authorizing automatic replay. Appended tag 17.
     ParticipantEffectReconciliationEvidence {
+        /// Saga context for the execution requiring reconciliation.
         context: SagaContext,
+        /// Output bytes produced before persistence failed.
         output: Vec<u8>,
+        /// Compensation bytes retained for operator reconciliation.
         compensation_data: Vec<u8>,
+        /// Optional declared external effect identifier.
         effect: Option<Box<str>>,
+        /// Optional durable receipt returned when dispatching the effect.
         receipt: Option<Box<str>>,
+        /// Reason forward outcome persistence failed.
         reason: Box<str>,
+        /// Timestamp in epoch milliseconds when the evidence was recorded.
         recorded_at_millis: u64,
     },
 }
@@ -646,7 +741,9 @@ impl ParticipantEvent {
 /// Terminal classification stored in a participant terminal tombstone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ParticipantTerminalKind {
+    /// The participant run completed successfully.
     Completed,
+    /// The participant run failed without requiring operator quarantine.
     Failed,
     /// Needs explicit operator resolution; blocks reuse of the saga id.
     Quarantined,

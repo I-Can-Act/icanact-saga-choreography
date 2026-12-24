@@ -16,9 +16,11 @@ use crate::{
     SagaContext, SagaId,
 };
 
+/// Error returned by strict participant state store operations.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SagaStateStoreError {
+    /// Underlying participant journal storage error.
     #[error("journal store: {0}")]
     Journal(#[from] JournalError),
 }
@@ -29,22 +31,34 @@ pub enum ParticipantAdmission {
     /// The event's run may be processed; its run record is durable.
     Admitted,
     /// The same run (id, type, start time) already has a durable terminal tombstone.
-    TerminalReplay { outcome: ParticipantTerminalKind },
+    TerminalReplay {
+        /// Durable terminal outcome recorded for this run.
+        outcome: ParticipantTerminalKind,
+    },
     /// A strictly newer run for this saga id and workflow has already been recorded.
-    StaleRun { latest_started_at_millis: u64 },
+    StaleRun {
+        /// Start timestamp in milliseconds of the newer recorded run.
+        latest_started_at_millis: u64,
+    },
     /// An unresolved run still owns this saga id and workflow; a new run cannot replace it.
-    ActiveRunReuse { active_started_at_millis: u64 },
+    ActiveRunReuse {
+        /// Start timestamp in milliseconds of the currently unresolved run.
+        active_started_at_millis: u64,
+    },
     /// Legacy execution evidence has no durable run identity and needs reconciliation.
     LegacyHistory,
     /// The latest run is quarantined; the saga id and workflow cannot be reused until
     /// an operator explicitly resolves or archives it.
     QuarantinedReuse {
+        /// Start timestamp in milliseconds of the quarantined run.
         quarantined_started_at_millis: u64,
+        /// Recorded quarantine reason blocking reuse.
         reason: Box<str>,
     },
 }
 
 impl ParticipantAdmission {
+    /// Returns `true` when this admission result is `ParticipantAdmission::Admitted`.
     pub fn is_admitted(&self) -> bool {
         matches!(self, Self::Admitted)
     }
@@ -54,20 +68,32 @@ impl ParticipantAdmission {
 /// result written before a declared effect dispatch. No volatile cache is authority.
 #[derive(Clone, Debug, Default)]
 pub struct ParticipantRunEvidence {
+    /// Whether forward execution intent has been opened without a matching result.
     pub forward_intent_open: bool,
+    /// Whether an accepted forward step is still pending resolution.
     pub accepted_forward_pending: bool,
+    /// Whether a raw forward execution result has been recorded in the journal.
     pub forward_result_recorded: bool,
+    /// Durable forward outcome recorded after execution and any effect dispatch.
     pub forward_outcome: Option<ParticipantForwardOutcome>,
+    /// Serialized output bytes recorded for the run's forward step.
     pub output: Vec<u8>,
+    /// Serialized compensation payload recorded for undoing the forward step.
     pub compensation_data: Vec<u8>,
+    /// Declared effect name preserved for reconciliation, if any.
     pub reconciliation_effect: Option<Box<str>>,
+    /// Dispatch receipt preserved for reconciliation, if any.
     pub reconciliation_receipt: Option<Box<str>>,
+    /// Whether compensation execution intent has been opened without completion.
     pub undo_intent_open: bool,
     /// An owned undo request or compensating accepted failure remains unresolved
     /// even before execution of the undo has started.
     pub undo_required: bool,
+    /// Whether compensation for this run has completed.
     pub undo_completed: bool,
+    /// Whether this run has been durably quarantined.
     pub quarantined: bool,
+    /// Whether durable evidence indicates the run requires manual reconciliation.
     pub needs_reconciliation: bool,
     /// An authoritative `StepExecutionFailed { requires_compensation: false }`
     /// for accepted forward work proves no materialised effect needs undo (it is
@@ -76,6 +102,7 @@ pub struct ParticipantRunEvidence {
     /// activity, reconciliation or quarantine never leave a misleading `true`.
     /// An owned compensation request alone does not clear it.
     pub forward_definitively_rejected: bool,
+    /// Latest journal record timestamp in milliseconds observed for this run.
     pub last_updated_at_millis: u64,
 }
 
@@ -218,6 +245,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .is_terminal_latched_for_type(saga_type, saga_id)
     }
 
+    /// Records the start timestamp in memory for one `(saga_type, saga_id)` run.
     fn record_saga_run_start_for_type(
         &mut self,
         saga_type: &str,
@@ -231,6 +259,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         support.track_orphan_candidate(saga_type, saga_id);
     }
 
+    /// Returns the maximum number of non-quarantined terminal and orphan volatile entries retained.
     fn terminal_latch_retention_limit(&self) -> usize {
         self.saga_support().latch_retention_limit()
     }
@@ -242,6 +271,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .latch_terminal_scope(saga_type, saga_id, is_quarantined);
     }
 
+    /// Clears the in-memory terminal and quarantine latches for `(saga_type, saga_id)`.
     fn unlatch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
         self.saga_support_mut()
             .unlatch_terminal_scope(saga_type, saga_id);
@@ -334,6 +364,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         Ok(admission)
     }
 
+    /// Evaluates durable admission for `context` without writing a run record to the journal.
     fn inspect_participant_event_strict(
         &self,
         context: &SagaContext,

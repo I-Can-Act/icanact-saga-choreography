@@ -226,41 +226,49 @@ impl SagaBusConfig {
         }
     }
 
+    /// Returns the configured saga admission capacity.
     #[must_use]
     pub fn admission_capacity(&self) -> usize {
         self.admission_capacity
     }
 
+    /// Returns the maximum number of ordinary terminal outcomes retained per bus.
     #[must_use]
     pub fn terminal_retention_limit(&self) -> usize {
         self.terminal_retention_limit
     }
 
+    /// Returns the terminal timeout watchdog tick interval.
     #[must_use]
     pub fn watchdog_tick_interval(&self) -> Duration {
         self.watchdog_tick_interval
     }
 
+    /// Returns the maximum number of quarantined terminal latches retained per bus or resolver.
     #[must_use]
     pub fn terminal_latch_retention(&self) -> usize {
         self.terminal_latch_retention
     }
 
+    /// Returns how long a pending terminal reply waiter remains valid before expiring.
     #[must_use]
     pub fn waiter_ttl(&self) -> Duration {
         self.waiter_ttl
     }
 
+    /// Returns the mailbox capacity for each terminal resolver actor.
     #[must_use]
     pub fn resolver_mailbox_capacity(&self) -> usize {
         self.resolver_mailbox_capacity
     }
 
+    /// Returns the maximum number of concurrent pending terminal reply waiters.
     #[must_use]
     pub fn waiter_capacity(&self) -> usize {
         self.waiter_capacity
     }
 
+    /// Sets the saga admission capacity. Panics if zero.
     #[must_use]
     pub fn with_admission_capacity(mut self, admission_capacity: usize) -> Self {
         assert!(admission_capacity > 0, "admission capacity must be nonzero");
@@ -268,6 +276,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the ordinary terminal retention limit. Panics if zero.
     #[must_use]
     pub fn with_terminal_retention_limit(mut self, terminal_retention_limit: usize) -> Self {
         assert!(
@@ -278,6 +287,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the watchdog tick interval. Panics if zero.
     #[must_use]
     pub fn with_watchdog_tick_interval(mut self, watchdog_tick_interval: Duration) -> Self {
         assert!(
@@ -288,6 +298,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the quarantined terminal latch retention limit. Panics if zero.
     #[must_use]
     pub fn with_terminal_latch_retention(mut self, terminal_latch_retention: usize) -> Self {
         assert!(
@@ -298,6 +309,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the pending terminal reply waiter TTL. Panics if zero.
     #[must_use]
     pub fn with_waiter_ttl(mut self, waiter_ttl: Duration) -> Self {
         assert!(!waiter_ttl.is_zero(), "waiter TTL must be nonzero");
@@ -305,6 +317,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the terminal resolver actor mailbox capacity. Panics if zero.
     #[must_use]
     pub fn with_resolver_mailbox_capacity(mut self, resolver_mailbox_capacity: usize) -> Self {
         assert!(
@@ -315,6 +328,7 @@ impl SagaBusConfig {
         self
     }
 
+    /// Sets the maximum number of concurrent pending terminal reply waiters. Panics if zero.
     #[must_use]
     pub fn with_waiter_capacity(mut self, waiter_capacity: usize) -> Self {
         assert!(waiter_capacity > 0, "waiter capacity must be nonzero");
@@ -710,6 +724,8 @@ struct StartConfiguration {
     step_count: usize,
 }
 
+/// In-process pub/sub bus coordinating saga workflow contracts, step subscriptions,
+/// terminal resolvers, and run-scoped reply waiters.
 #[derive(Clone)]
 pub struct SagaChoreographyBus {
     inner: Arc<BusInner>,
@@ -871,44 +887,67 @@ fn required_path_description(
     labels.join(",")
 }
 
+/// Typed error returned by [`SagaChoreographyBus`] publish and waiter registration operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SagaBusPublishError {
+    /// The pending terminal reply waiter registry has reached capacity.
     #[error("terminal waiter registry full")]
     WaiterRegistryFull,
+    /// A terminal reply waiter is already registered for the same saga run.
     #[error("terminal reply waiter already registered")]
     DuplicateWaiter,
+    /// Spawning the shared terminal timeout watchdog thread failed.
     #[error("terminal watchdog spawn failed: {0}")]
     WatchdogUnavailable(Box<str>),
+    /// Publication or saga start was rejected by admission, contract, or authority checks.
     #[error(
         "saga start admission rejected: saga_type={saga_type} saga_id={saga_id} reason={reason}"
     )]
     AdmissionRejected {
+        /// Identifier of the rejected saga run.
         saga_id: SagaId,
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Human-readable rejection reason.
         reason: Box<str>,
     },
+    /// Delivery to the attached terminal resolver failed or overflowed after fanout.
     #[error(
         "partial delivery: saga_type={saga_type} saga_id={saga_id} step={step_name} attempted={attempted} delivered={delivered}"
     )]
     PartialDelivery {
+        /// Identifier of the affected saga run.
         saga_id: SagaId,
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Step name from the published event context.
         step_name: Box<str>,
+        /// Number of subscriber deliveries attempted.
         attempted: u32,
+        /// Number of subscriber deliveries that succeeded.
         delivered: u32,
     },
+    /// Fanout did not deliver to enough required workflow-step roles to satisfy the contract.
     #[error(
         "required_path_delivery_shortfall: saga_type={saga_type} saga_id={saga_id} step={step_name} event_type={event_type} attempted={attempted} delivered={delivered} required_min_delivered={required_min_delivered} required_path={required_path}"
     )]
     RequiredPathDeliveryShortfall {
+        /// Identifier of the affected saga run.
         saga_id: SagaId,
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Step name from the published event context.
         step_name: Box<str>,
+        /// Event variant name.
         event_type: &'static str,
+        /// Number of subscriber deliveries attempted.
         attempted: u32,
+        /// Number of subscriber deliveries that succeeded.
         delivered: u32,
+        /// Minimum delivered count required along the workflow path.
         required_min_delivered: u32,
+        /// Sorted description of required step-to-participant bindings.
         required_path: Box<str>,
     },
 }
@@ -918,63 +957,99 @@ pub enum SagaBusPublishError {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaBusSetupError {
+    /// Workflow contract validation failed.
     #[error("{0}")]
     InvalidContract(#[from] crate::workflow_contract::SagaContractError),
+    /// Terminal policy validation failed.
     #[error("invalid terminal policy: {0}")]
     InvalidPolicy(#[from] crate::resolver::TerminalPolicyError),
+    /// A saga topic or step name was invalid.
     #[error("{0}")]
     InvalidTopic(Box<str>),
+    /// Underlying pub/sub subscription registration failed.
     #[error("{0}")]
     InvalidSubscription(Box<str>),
+    /// A workflow-step binding referenced a step not declared by the registered contract.
     #[error(
         "bound workflow step is not declared by contract: saga_type={saga_type} step={step_name}"
     )]
     UndeclaredWorkflowStep {
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Undeclared step name.
         step_name: Box<str>,
     },
+    /// A participant's dependency specification did not match the workflow contract.
     #[error(
         "workflow step dependency mismatch: saga_type={saga_type} step={step_name} participant={participant_id} expected={expected:?} actual={actual:?}"
     )]
     StepDependencyMismatch {
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Step name whose dependency mismatched.
         step_name: Box<str>,
+        /// Participant identifier associated with the binding.
         participant_id: Box<str>,
+        /// Dependency declared by the workflow contract.
         expected: DependencySpec,
+        /// Dependency declared by the binding.
         actual: DependencySpec,
     },
+    /// Previously bound steps are absent from the contract being registered.
     #[error(
         "bound step set contains steps not declared by workflow contract: saga_type={saga_type} unknown_steps={unknown_steps}"
     )]
     UnknownBoundSteps {
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Comma-separated list of unknown step names.
         unknown_steps: Box<str>,
     },
+    /// A step required by the contract's success criteria was not declared.
     #[error(
         "workflow contract required terminal step not declared: saga_type={saga_type} step={step}"
     )]
-    MissingRequiredStep { saga_type: Box<str>, step: Box<str> },
+    MissingRequiredStep {
+        /// Saga type topic.
+        saga_type: Box<str>,
+        /// Missing required step name.
+        step: Box<str>,
+    },
+    /// A terminal resolver policy or journal conflicted with an existing or detaching attachment.
     #[error("{detail}")]
     ConflictingPolicy {
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Human-readable conflict description.
         detail: Box<str>,
     },
+    /// A durable terminal resolver journal operation failed.
     #[error("terminal resolver journal error: {0}")]
     JournalError(#[from] crate::TerminalResolverJournalError),
+    /// Recovery history exceeded the configured admission capacity.
     #[error("{0}")]
     OversizedHistory(Box<str>),
+    /// No terminal resolver is currently attached for `saga_type`.
     #[error("terminal resolver not attached: {saga_type}")]
-    ResolverNotAttached { saga_type: Box<str> },
+    ResolverNotAttached {
+        /// Saga type topic.
+        saga_type: Box<str>,
+    },
+    /// Activating recovery on the attached terminal resolver failed or was interrupted.
     #[error("terminal resolver recovery {action} saga_type={saga_type}")]
     ActivationFailed {
+        /// Saga type topic.
         saga_type: Box<str>,
+        /// Failure phase description.
         action: &'static str,
     },
+    /// Spawning the shared terminal timeout watchdog thread failed.
     #[error("terminal watchdog spawn failed: {0}")]
     WatchdogUnavailable(Box<str>),
 }
 
 impl SagaChoreographyBus {
+    /// Creates a bus configured from environment variables via [`SagaBusConfig::from_env`].
     pub fn new() -> Self {
         Self::with_config(SagaBusConfig::from_env())
     }
@@ -1158,6 +1233,7 @@ impl SagaChoreographyBus {
         }
     }
 
+    /// Validates `saga_type` and subscribes `f` to events published on that topic.
     pub fn subscribe_checked_fn<F>(
         &self,
         saga_type: &str,
@@ -1174,6 +1250,7 @@ impl SagaChoreographyBus {
             .map_err(|err| SagaBusSetupError::InvalidSubscription(err.to_string().into_boxed_str()))
     }
 
+    /// Removes `sub`, updating step coverage counts and detaching its resolver if applicable.
     pub fn unsubscribe(&self, sub: FirehoseSubscription) -> bool {
         let detached_runtime = {
             let mut state = self.write_state();
@@ -1332,6 +1409,8 @@ impl SagaChoreographyBus {
         self.fanout_with_snapshot(topic.as_ref(), event, true, origin, start_snapshot)
     }
 
+    /// Publishes `event` with admission enforcement and returns delivery statistics or an error
+    /// on rejection or delivery shortfall.
     #[must_use = "handle admission rejection and delivery shortfall errors from strict publish"]
     pub fn publish_strict(
         &self,
@@ -1639,6 +1718,7 @@ impl SagaChoreographyBus {
         (stats, error)
     }
 
+    /// Validates and registers the workflow contract provided by `C`.
     pub fn register_workflow_contract_provider<C: SagaWorkflowContract>(
         &self,
     ) -> Result<(), SagaBusSetupError> {
@@ -1990,6 +2070,7 @@ impl SagaChoreographyBus {
         reply.is_some_and(|reply| reply.reply(Err(error)).is_ok())
     }
 
+    /// Attaches an in-memory terminal resolver actor for `policy` with the given `responder` name.
     pub fn attach_terminal_resolver(
         &self,
         policy: TerminalPolicy,
@@ -2053,6 +2134,7 @@ impl SagaChoreographyBus {
         true
     }
 
+    /// Attaches a durable, journal-backed terminal resolver actor for `policy` and `journal`.
     pub fn attach_durable_terminal_resolver<J: TerminalResolverJournal>(
         &self,
         policy: TerminalPolicy,
@@ -2414,6 +2496,7 @@ impl SagaChoreographyBus {
         }
     }
 
+    /// Attaches an in-memory terminal resolver using `C::effective_terminal_policy`.
     pub fn attach_terminal_resolver_for_contract<C: SagaWorkflowContract>(
         &self,
         responder: &'static str,
@@ -2421,6 +2504,7 @@ impl SagaChoreographyBus {
         self.attach_terminal_resolver(C::effective_terminal_policy(), responder)
     }
 
+    /// Attaches a durable terminal resolver using `C::effective_terminal_policy` and `journal`.
     pub fn attach_durable_terminal_resolver_for_contract<
         C: SagaWorkflowContract,
         J: TerminalResolverJournal,
@@ -2432,6 +2516,7 @@ impl SagaChoreographyBus {
         self.attach_durable_terminal_resolver(C::effective_terminal_policy(), responder, journal)
     }
 
+    /// Completes recovery activation for the terminal resolver attached to `saga_type`.
     pub fn activate_terminal_resolver_recovery(
         &self,
         saga_type: &str,
@@ -2468,15 +2553,19 @@ impl SagaChoreographyBus {
         Ok(())
     }
 
+    /// Completes recovery activation for the terminal resolver attached to `C::saga_type`.
     pub fn activate_terminal_resolver_recovery_for_contract<C: SagaWorkflowContract>(
         &self,
     ) -> Result<(), SagaBusSetupError> {
         self.activate_terminal_resolver_recovery(C::saga_type())
     }
 
+    /// Removes and returns the recorded terminal reply for the run identified by `context`.
     pub fn take_terminal_reply_for_run(&self, context: &SagaContext) -> Option<SagaReplyTo> {
         self.write_state().take_reply(&RunKey::of(context))
     }
+
+    /// Removes and returns the recorded terminal outcome for the run identified by `context`.
     pub fn take_terminal_outcome_for_run(
         &self,
         context: &SagaContext,

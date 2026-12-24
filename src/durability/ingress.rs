@@ -55,6 +55,7 @@ impl<'a, A>
 where
     A: SagaParticipant + SagaStateExt,
 {
+    /// Starts managed ingress for a single synchronous participant.
     #[must_use]
     pub fn sync_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
         Self {
@@ -74,6 +75,7 @@ impl<'a, A>
 where
     A: HasSagaParticipantSupport + HasSagaWorkflowParticipants + Send + 'static,
 {
+    /// Starts managed ingress for a synchronous multi-workflow actor.
     #[must_use]
     pub fn sync_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
         Self {
@@ -93,6 +95,7 @@ impl<'a, A>
 where
     A: AsyncSagaParticipant + SagaStateExt,
 {
+    /// Starts managed ingress for a single asynchronous participant.
     #[must_use]
     pub fn async_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
         Self {
@@ -112,6 +115,7 @@ impl<'a, A>
 where
     A: HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants + Send + 'static,
 {
+    /// Starts managed ingress for an asynchronous multi-workflow actor.
     #[must_use]
     pub fn async_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
         Self {
@@ -134,6 +138,7 @@ impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
         self
     }
 
+    /// Registers a hook invoked when a terminal event is retained for the run.
     #[must_use]
     pub fn on_terminal<FT2>(self, on_terminal: FT2) -> SagaIngress<'a, A, K, FT2, FE, FI>
     where
@@ -150,6 +155,7 @@ impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
         }
     }
 
+    /// Registers a hook invoked for each valid emitted event before publication.
     #[must_use]
     pub fn on_emitted<FE2>(self, on_emitted: FE2) -> SagaIngress<'a, A, K, FT, FE2, FI>
     where
@@ -166,6 +172,7 @@ impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
         }
     }
 
+    /// Registers a hook invoked when an emitted transition or workflow resolution is invalid.
     #[must_use]
     pub fn on_invalid<FI2>(self, on_invalid: FI2) -> SagaIngress<'a, A, K, FT, FE, FI2>
     where
@@ -190,6 +197,7 @@ where
     FE: FnMut(&mut A, &SagaChoreographyEvent),
     FI: FnMut(&SagaChoreographyEvent),
 {
+    /// Applies the event through the synchronous participant and publishes emitted events.
     pub fn apply(self) {
         apply_sync_with_adapter(
             self.actor,
@@ -213,6 +221,7 @@ where
     FE: FnMut(&mut A, &SagaChoreographyEvent),
     FI: FnMut(&SagaChoreographyEvent),
 {
+    /// Resolves the matching synchronous workflow, applies the event, and publishes emitted events.
     pub fn apply(mut self) {
         let workflow = match workflow_for_event::<A>(&self.event) {
             Ok(Some(workflow)) => workflow,
@@ -250,6 +259,7 @@ where
     FE: FnMut(&mut A, &SagaChoreographyEvent),
     FI: FnMut(&SagaChoreographyEvent),
 {
+    /// Applies the event through the asynchronous participant and publishes emitted events.
     pub async fn apply(self) {
         apply_async_with_adapter(
             self.actor,
@@ -274,6 +284,7 @@ where
     FE: FnMut(&mut A, &SagaChoreographyEvent),
     FI: FnMut(&SagaChoreographyEvent),
 {
+    /// Resolves the matching asynchronous workflow, applies the event, and publishes emitted events.
     pub async fn apply(mut self) {
         let workflow = match async_workflow_for_event::<A>(&self.event) {
             Ok(Some(workflow)) => workflow,
@@ -844,6 +855,7 @@ pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
     emit(emitted);
 }
 
+/// Persists a panic quarantine record for the active run and strictly publishes it if a bus is attached.
 pub fn publish_active_saga_panic_quarantine<S>(
     saga: &mut SagaParticipantSupport<S>,
     context: &SagaContext,

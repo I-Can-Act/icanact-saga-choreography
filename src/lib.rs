@@ -79,7 +79,7 @@
 //! }
 //! ```
 
-#![allow(missing_docs)]
+#![warn(missing_docs)]
 
 // === Public Submodules ===
 pub mod binding;
@@ -92,6 +92,7 @@ mod helpers;
 mod journal;
 #[cfg(feature = "lmdb")]
 mod lmdb_owner;
+/// Terminal resolution policy, state machine, and resolver journal types.
 pub mod resolver;
 mod resolver_journal;
 mod state_ext;

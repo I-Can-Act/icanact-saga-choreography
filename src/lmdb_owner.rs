@@ -11,14 +11,18 @@ use crate::journal::{
 use heed::types::{Bytes, Str};
 use heed::{Database, Env, EnvOpenOptions};
 
+/// Configuration for background LMDB terminal compaction.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmdbMaintenanceConfig {
+    /// Interval between background compaction sweeps.
     pub compact_interval: Duration,
+    /// Maximum number of resolved runs compacted per sweep.
     pub runs_per_batch: usize,
 }
 
 impl LmdbMaintenanceConfig {
+    /// Creates a maintenance configuration with the given sweep interval and batch size.
     #[must_use]
     pub fn new(compact_interval: Duration, runs_per_batch: usize) -> Self {
         Self {
@@ -28,11 +32,15 @@ impl LmdbMaintenanceConfig {
     }
 }
 
+/// Options controlling how a shared LMDB environment is opened and maintained.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmdbOpenOptions {
+    /// Maximum virtual memory map size in bytes (must be a multiple of the OS page size).
     pub map_size_bytes: usize,
+    /// Optional override for the maximum number of concurrent LMDB reader slots.
     pub max_readers: Option<u32>,
+    /// Optional background compaction configuration for this store handle.
     pub maintenance: Option<LmdbMaintenanceConfig>,
 }
 
@@ -51,6 +59,7 @@ impl Default for LmdbOpenOptions {
 }
 
 impl LmdbOpenOptions {
+    /// Creates open options with the specified map size and default reader and maintenance settings.
     #[must_use]
     pub fn new(map_size_bytes: usize) -> Self {
         Self {
@@ -60,24 +69,28 @@ impl LmdbOpenOptions {
         }
     }
 
+    /// Sets the LMDB map size in bytes.
     #[must_use]
     pub fn with_map_size_bytes(mut self, map_size_bytes: usize) -> Self {
         self.map_size_bytes = map_size_bytes;
         self
     }
 
+    /// Sets the maximum number of concurrent LMDB reader slots.
     #[must_use]
     pub fn with_max_readers(mut self, max_readers: u32) -> Self {
         self.max_readers = Some(max_readers);
         self
     }
 
+    /// Enables background compaction with the supplied configuration.
     #[must_use]
     pub fn with_maintenance(mut self, maintenance: LmdbMaintenanceConfig) -> Self {
         self.maintenance = Some(maintenance);
         self
     }
 
+    /// Loads LMDB open options from `SAGA_LMDB_MAP_SIZE_BYTES` and `SAGA_LMDB_MAX_READERS`.
     pub fn from_env() -> Result<Self, String> {
         let map_size = validate_map_size(map_size_bytes().map_err(|e| e.to_string())?)?;
         let max_readers = max_readers_override().map_err(|e| e.to_string())?;

@@ -22,14 +22,25 @@ fn observe_high_water(counter: &AtomicU64, retained: u64) -> Result<(), &'static
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaContextError {
+    /// The `saga_type` failed topic validation.
     #[error("invalid saga_type: {reason}")]
-    InvalidSagaType { reason: Box<str> },
+    InvalidSagaType {
+        /// Validation failure reason.
+        reason: Box<str>,
+    },
+    /// The `step_name` was empty.
     #[error("step_name cannot be empty")]
     EmptyStepName,
+    /// The `step_name` matched the reserved terminal resolver step name.
     #[error("step_name `{step_name}` is reserved")]
-    ReservedStepName { step_name: Box<str> },
+    ReservedStepName {
+        /// Reserved step name that was rejected.
+        step_name: Box<str>,
+    },
+    /// The `saga_started_at_millis` run-start token was zero.
     #[error("saga_started_at_millis must be greater than zero")]
     ZeroRunStart,
+    /// The `saga_started_at_millis` run-start token exceeded the safe allocation ceiling.
     #[error("saga_started_at_millis exceeds safe allocation ceiling")]
     ExhaustedRunStart,
 }
@@ -324,103 +335,122 @@ impl SagaContext {
         }
     }
 
+    /// Returns the saga execution identifier.
     #[must_use]
     pub fn saga_id(&self) -> SagaId {
         self.saga_id
     }
 
+    /// Returns the saga type name.
     #[must_use]
     pub fn saga_type(&self) -> &str {
         &self.saga_type
     }
 
+    /// Returns the current step name.
     #[must_use]
     pub fn step_name(&self) -> &str {
         &self.step_name
     }
 
+    /// Returns the correlation ID shared across events in this saga.
     #[must_use]
     pub fn correlation_id(&self) -> u64 {
         self.correlation_id
     }
 
+    /// Returns the ID of the event that caused this event.
     #[must_use]
     pub fn causation_id(&self) -> u64 {
         self.causation_id
     }
 
+    /// Returns the per-event trace ID.
     #[must_use]
     pub fn trace_id(&self) -> u64 {
         self.trace_id
     }
 
+    /// Returns the zero-based step index in the workflow.
     #[must_use]
     pub fn step_index(&self) -> usize {
         self.step_index
     }
 
+    /// Returns the retry attempt number (`0` for the first attempt).
     #[must_use]
     pub fn attempt(&self) -> u32 {
         self.attempt
     }
 
+    /// Returns the peer ID of the saga initiator.
     #[must_use]
     pub fn initiator_peer_id(&self) -> PeerId {
         self.initiator_peer_id
     }
 
+    /// Returns the logical run-start identity token for this execution.
     #[must_use]
     pub fn saga_started_at_millis(&self) -> u64 {
         self.saga_started_at_millis
     }
 
+    /// Returns the event timestamp in milliseconds since the UNIX epoch.
     #[must_use]
     pub fn event_timestamp_millis(&self) -> u64 {
         self.event_timestamp_millis
     }
 
+    /// Returns a copy of this context with an updated `step_name`.
     #[must_use]
     pub fn with_step_name(mut self, step_name: impl Into<Box<str>>) -> Self {
         self.step_name = step_name.into();
         self
     }
 
+    /// Returns a copy of this context with an updated `correlation_id`.
     #[must_use]
     pub fn with_correlation_id(mut self, correlation_id: u64) -> Self {
         self.correlation_id = correlation_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `causation_id`.
     #[must_use]
     pub fn with_causation_id(mut self, causation_id: u64) -> Self {
         self.causation_id = causation_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `trace_id`.
     #[must_use]
     pub fn with_trace_id(mut self, trace_id: u64) -> Self {
         self.trace_id = trace_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `step_index`.
     #[must_use]
     pub fn with_step_index(mut self, step_index: usize) -> Self {
         self.step_index = step_index;
         self
     }
 
+    /// Returns a copy of this context with an updated retry `attempt`.
     #[must_use]
     pub fn with_attempt(mut self, attempt: u32) -> Self {
         self.attempt = attempt;
         self
     }
 
+    /// Returns a copy of this context with an updated `initiator_peer_id`.
     #[must_use]
     pub fn with_initiator_peer_id(mut self, initiator_peer_id: PeerId) -> Self {
         self.initiator_peer_id = initiator_peer_id;
         self
     }
 
+    /// Returns a copy of this context with an updated `event_timestamp_millis`.
     #[must_use]
     pub fn with_event_timestamp_millis(mut self, event_timestamp_millis: u64) -> Self {
         self.event_timestamp_millis = event_timestamp_millis;
@@ -441,6 +471,7 @@ impl SagaContext {
         }
     }
 
+    /// Allocates the next process-local trace ID.
     pub fn next_trace_id() -> u64 {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         COUNTER.fetch_add(1, Ordering::Relaxed)

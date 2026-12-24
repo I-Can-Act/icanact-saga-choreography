@@ -216,8 +216,10 @@ pub trait SagaWorkflowParticipant<A>: Send + Sync + 'static {
 
 /// Access trait for actors that register distinct workflow-scoped participant contracts.
 pub trait HasSagaWorkflowParticipants: Sized + Send + 'static {
+    /// Returns the static list of workflow-scoped participants registered on this actor.
     fn saga_workflows() -> &'static [&'static dyn SagaWorkflowParticipant<Self>];
 
+    /// Returns all registered saga types after validating there are no duplicate bindings.
     fn checked_saga_types() -> Result<Vec<&'static str>, crate::SagaBindError> {
         crate::binding::checked_unique_saga_types::<Self>(
             Self::saga_workflows().iter().map(|w| w.saga_types()),
@@ -235,6 +237,7 @@ pub trait HasSagaWorkflowParticipants: Sized + Send + 'static {
 /// surface, and the actor's `Tell` type has a dedicated internal saga event variant.
 pub trait AllowsSagaTellIngress {}
 
+/// Boxed, `Send` future returned by async saga participant methods.
 pub type SagaBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Async variant of [`SagaParticipant`].
@@ -242,28 +245,35 @@ pub type SagaBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Use this when a participant step needs to await actor asks or other async IO.
 /// This keeps sync and async choreography execution models distinct at the type level.
 pub trait AsyncSagaParticipant {
+    /// The step name this participant handles.
     fn step_name(&self) -> &str;
 
+    /// Stable participant identity used for terminal failure fidelity.
     fn participant_id(&self) -> &str {
         self.step_name()
     }
 
+    /// Parsed `ActorId` view of participant identity when valid.
     fn participant_actor_id(&self) -> Result<ActorId, ActorIdError> {
         ActorId::new(self.participant_id())
     }
 
+    /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
         format_participant_id(self.participant_id())
     }
 
+    /// Which saga types this participant joins.
     fn saga_types(&self) -> &[&'static str];
 
+    /// Asynchronously executes the forward step.
     fn execute_step<'a>(
         &'a mut self,
         context: &'a SagaContext,
         input: &'a [u8],
     ) -> SagaBoxFuture<'a, Result<StepOutput, StepError>>;
 
+    /// Asynchronously executes compensation (undo).
     fn compensate_step<'a>(
         &'a mut self,
         context: &'a SagaContext,
@@ -284,14 +294,19 @@ pub trait AsyncSagaParticipant {
         })
     }
 
+    /// Called after the saga completes successfully.
     fn on_saga_completed(&mut self, _context: &SagaContext) {}
 
+    /// Called after the saga fails.
     fn on_saga_failed(&mut self, _context: &SagaContext, _reason: &str) {}
 
+    /// Called after compensation completes.
     fn on_compensation_completed(&mut self, _context: &SagaContext) {}
 
+    /// Called when the saga is quarantined.
     fn on_quarantined(&mut self, _context: &SagaContext, _reason: &str) {}
 
+    /// Dependency specification controlling when this participant executes.
     fn depends_on(&self) -> DependencySpec {
         DependencySpec::OnSagaStart
     }
@@ -299,22 +314,28 @@ pub trait AsyncSagaParticipant {
 
 /// Async workflow-scoped participant contract for actors that join multiple saga workflows.
 pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
+    /// The step name this workflow participant handles.
     fn step_name(&self) -> &'static str;
 
+    /// Stable participant identity used for terminal failure fidelity.
     fn participant_id(&self) -> &'static str {
         self.step_name()
     }
 
+    /// Parsed `ActorId` view of participant identity when valid.
     fn participant_actor_id(&self) -> Result<ActorId, ActorIdError> {
         ActorId::new(self.participant_id())
     }
 
+    /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
         format_participant_id(self.participant_id())
     }
 
+    /// Which saga types this workflow participant joins.
     fn saga_types(&self) -> &[&'static str];
 
+    /// Asynchronously executes the forward step for this workflow.
     fn execute_step<'a>(
         &'a self,
         actor: &'a mut A,
@@ -322,6 +343,7 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
         input: &'a [u8],
     ) -> SagaBoxFuture<'a, Result<StepOutput, StepError>>;
 
+    /// Asynchronously executes compensation for this workflow.
     fn compensate_step<'a>(
         &'a self,
         actor: &'a mut A,
@@ -329,6 +351,7 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
         compensation_data: &'a [u8],
     ) -> SagaBoxFuture<'a, Result<CompensationOutput, CompensationError>>;
 
+    /// Asynchronously dispatches the effect of `StepOutput::CompletedWithEffect` for this workflow.
     fn dispatch_effect<'a>(
         &'a self,
         _actor: &'a mut A,
@@ -341,11 +364,16 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
         })
     }
 
+    /// Called after the saga completes successfully.
     fn on_saga_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    /// Called after the saga fails.
     fn on_saga_failed(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
+    /// Called after compensation completes.
     fn on_compensation_completed(&self, _actor: &mut A, _context: &SagaContext) {}
+    /// Called when the saga is quarantined.
     fn on_quarantined(&self, _actor: &mut A, _context: &SagaContext, _reason: &str) {}
 
+    /// Dependency specification controlling when this participant executes.
     fn depends_on(&self) -> DependencySpec {
         DependencySpec::OnSagaStart
     }
@@ -353,8 +381,10 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
 
 /// Access trait for actors that register distinct async workflow-scoped participant contracts.
 pub trait HasAsyncSagaWorkflowParticipants: Sized + Send + 'static {
+    /// Returns the static list of async workflow-scoped participants registered on this actor.
     fn async_saga_workflows() -> &'static [&'static dyn AsyncSagaWorkflowParticipant<Self>];
 
+    /// Returns all registered saga types after validating there are no duplicate bindings.
     fn checked_saga_types() -> Result<Vec<&'static str>, crate::SagaBindError> {
         crate::binding::checked_unique_saga_types::<Self>(
             Self::async_saga_workflows().iter().map(|w| w.saga_types()),

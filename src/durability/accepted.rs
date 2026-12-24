@@ -111,6 +111,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         }
     }
 
+    /// Durably resolves the accepted step as completed and returns the event to publish.
     #[must_use = "accepted step completion event must be published or handled"]
     pub fn complete(
         self,
@@ -125,6 +126,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         )
     }
 
+    /// Durably resolves the accepted step as completed and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn complete_and_publish(
         self,
@@ -140,6 +142,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         )
     }
 
+    /// Durably resolves the accepted step as failed and returns the event to publish.
     #[must_use = "accepted step failure event must be published or handled"]
     pub fn fail(
         self,
@@ -154,6 +157,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         )
     }
 
+    /// Durably resolves the accepted step as failed and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn fail_and_publish(
         self,
@@ -167,6 +171,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         )
     }
 
+    /// Records a heartbeat for the accepted step at `now_millis` and returns the renewal event.
     #[must_use = "accepted step progress event must be published or handled"]
     pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
         record_accepted_step_progress(
@@ -178,6 +183,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
         )
     }
 
+    /// Records a heartbeat for the accepted step at `now_millis` and strictly publishes the renewal event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
         run_and_publish(
@@ -228,6 +234,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for a single sync participant and returns the event to publish.
     #[must_use = "accepted compensation completion event must be published or handled"]
     pub fn complete_participant(
         self,
@@ -245,6 +252,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for a single sync participant and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn complete_participant_and_publish(
         self,
@@ -264,6 +272,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         })
     }
 
+    /// Durably completes an accepted compensation for a single async participant and returns the event to publish.
     #[must_use = "accepted compensation completion event must be published or handled"]
     pub fn complete_async_participant(
         self,
@@ -281,6 +290,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for a single async participant and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn complete_async_participant_and_publish(
         self,
@@ -300,6 +310,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         })
     }
 
+    /// Durably completes an accepted compensation for a sync workflow actor and returns the event to publish.
     #[must_use = "accepted compensation completion event must be published or handled"]
     pub fn complete_workflow(
         self,
@@ -317,6 +328,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for a sync workflow actor and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn complete_workflow_and_publish(
         self,
@@ -341,6 +353,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for an async workflow actor and returns the event to publish.
     #[must_use = "accepted compensation completion event must be published or handled"]
     pub fn complete_async_workflow(
         self,
@@ -358,6 +371,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably completes an accepted compensation for an async workflow actor and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn complete_async_workflow_and_publish(
         self,
@@ -382,6 +396,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably fails the accepted compensation and returns the event to publish.
     #[must_use = "accepted compensation failure event must be published or handled"]
     pub fn fail(
         self,
@@ -396,6 +411,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Durably fails the accepted compensation and strictly publishes the event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn fail_and_publish(
         self,
@@ -411,6 +427,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Records a heartbeat for the accepted compensation at `now_millis` and returns the renewal event.
     #[must_use = "accepted compensation progress event must be published or handled"]
     pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
         record_accepted_compensation_progress(
@@ -422,6 +439,7 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         )
     }
 
+    /// Records a heartbeat for the accepted compensation at `now_millis` and strictly publishes the renewal event.
     #[must_use = "publish result must be checked for delivery errors"]
     pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
         run_and_publish(

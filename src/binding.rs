@@ -22,7 +22,9 @@ pub type AsyncActorHandle<A> = (AsyncActorRef<A>, local_async::ActorHandle);
 /// Channel registration mode for saga participant bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelMode {
+    /// Register the actor channel during binding and fail immediately on error.
     Eager,
+    /// Defer actor channel registration until the first delivered event.
     Lazy,
 }
 
@@ -36,15 +38,23 @@ impl ChannelMode {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaBindError {
+    /// Eager registration of the actor's saga channel failed.
     #[error("failed to register saga channel `{channel_name}`")]
-    ChannelRegistrationFailed { channel_name: Box<str> },
+    ChannelRegistrationFailed {
+        /// Name of the channel that failed to register.
+        channel_name: Box<str>,
+    },
+    /// An actor declared the same `saga_type` in multiple workflow participants.
     #[error(
         "duplicate workflow registration for saga_type `{saga_type}` on actor type `{actor_type}`"
     )]
     DuplicateWorkflowSagaType {
+        /// Duplicated saga type name.
         saga_type: Box<str>,
+        /// Rust type name of the offending actor.
         actor_type: &'static str,
     },
+    /// Underlying bus validation or subscription setup failed.
     #[error("{0}")]
     BusSetup(#[from] SagaBusSetupError),
 }
@@ -67,11 +77,14 @@ fn log_forward_failure(channel_name: &str, event: &SagaChoreographyEvent) {
     );
 }
 
+/// Channel message wrapper carrying either a saga event or business payload.
 #[derive(Clone, Debug)]
 // Keep the public channel shape direct so actor channel conversions stay simple.
 #[allow(clippy::large_enum_variant)]
 pub enum SagaParticipantChannel<C> {
+    /// Saga choreography event forwarded from the bus.
     Saga(SagaChoreographyEvent),
+    /// Ordinary business message for the actor.
     Business(C),
 }
 
@@ -419,12 +432,14 @@ where
         }
     }
 
+    /// Sets spawn options for the sync actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_sync::SpawnOpts) -> Self {
         self.opts = opts;
         self
     }
 
+    /// Configures channel-based event delivery with the given name and capacity.
     #[must_use]
     pub fn channel<C>(
         self,
@@ -447,6 +462,7 @@ where
         }
     }
 
+    /// Configures tell-based event delivery using `map_event`.
     #[must_use]
     pub fn tell<F>(self, map_event: F) -> SyncTellSpawnBuilder<'a, A, F>
     where
@@ -482,18 +498,21 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
+    /// Sets whether the channel is registered eagerly or lazily.
     #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Defers channel registration until the first delivered event.
     #[must_use]
     pub fn lazy(mut self) -> Self {
         self.mode = ChannelMode::Lazy;
         self
     }
 
+    /// Sets spawn options for the sync actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_sync::SpawnOpts) -> Self {
         self.opts = opts;
@@ -525,6 +544,7 @@ where
         }
     }
 
+    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(
         self,
     ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -536,6 +556,7 @@ where
         self.spawn_and_subscribe(routes)
     }
 
+    /// Spawns the actor and subscribes the participant routes declared by `A`.
     pub fn bind_participant(
         self,
     ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -566,6 +587,7 @@ where
     A::Contract: local_sync::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
+    /// Sets spawn options for the sync actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_sync::SpawnOpts) -> Self {
         self.opts = opts;
@@ -589,6 +611,7 @@ where
         }
     }
 
+    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(
         self,
     ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -600,6 +623,7 @@ where
         self.spawn_and_subscribe(routes)
     }
 
+    /// Spawns the actor and subscribes the participant routes declared by `A`.
     pub fn bind_participant(
         self,
     ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -635,12 +659,14 @@ where
         }
     }
 
+    /// Sets spawn options for the async actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_async::SpawnOpts) -> Self {
         self.opts = opts;
         self
     }
 
+    /// Configures channel-based event delivery with the given name and capacity.
     #[must_use]
     pub fn channel<C>(
         self,
@@ -662,6 +688,7 @@ where
         }
     }
 
+    /// Configures tell-based event delivery using `map_event`.
     #[must_use]
     pub fn tell<F>(self, map_event: F) -> AsyncTellSpawnBuilder<'a, A, F>
     where
@@ -695,18 +722,21 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
+    /// Sets whether the channel is registered eagerly or lazily.
     #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Defers channel registration until the first delivered event.
     #[must_use]
     pub fn lazy(mut self) -> Self {
         self.mode = ChannelMode::Lazy;
         self
     }
 
+    /// Sets spawn options for the async actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_async::SpawnOpts) -> Self {
         self.opts = opts;
@@ -738,6 +768,7 @@ where
         }
     }
 
+    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
     pub async fn bind_workflow(
         self,
     ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -749,6 +780,7 @@ where
         self.spawn_and_subscribe(routes).await
     }
 
+    /// Spawns the actor and subscribes the participant routes declared by `A`.
     pub async fn bind_participant(
         self,
     ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -779,6 +811,7 @@ where
     A::Contract: local_async::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
+    /// Sets spawn options for the async actor.
     #[must_use]
     pub fn spawn_opts(mut self, opts: local_async::SpawnOpts) -> Self {
         self.opts = opts;
@@ -802,6 +835,7 @@ where
         }
     }
 
+    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
     pub async fn bind_workflow(
         self,
     ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -813,6 +847,7 @@ where
         self.spawn_and_subscribe(routes).await
     }
 
+    /// Spawns the actor and subscribes the participant routes declared by `A`.
     pub async fn bind_participant(
         self,
     ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
@@ -845,6 +880,7 @@ where
         Self { bus, actor_ref }
     }
 
+    /// Configures channel-based event delivery with the given name and capacity.
     #[must_use]
     pub fn channel<C>(
         self,
@@ -866,6 +902,7 @@ where
         }
     }
 
+    /// Configures tell-based event delivery using `map_event`.
     #[must_use]
     pub fn tell<F>(self, map_event: F) -> SyncTellBindBuilder<'a, A, F>
     where
@@ -899,18 +936,21 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
+    /// Sets whether the channel is registered eagerly or lazily.
     #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Defers channel registration until the first delivered event.
     #[must_use]
     pub fn lazy(mut self) -> Self {
         self.mode = ChannelMode::Lazy;
         self
     }
 
+    /// Subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(self) -> Result<Vec<FirehoseSubscription>, SagaBindError>
     where
         A: HasSagaWorkflowParticipants,
@@ -927,6 +967,7 @@ where
         subscribe_routes(self.bus, routes, forward)
     }
 
+    /// Subscribes the actor to events for each unique topic in `saga_types`.
     pub fn bind_participant(
         self,
         saga_types: &[&str],
@@ -955,6 +996,7 @@ where
     A::Contract: local_sync::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
+    /// Subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(self) -> Result<Vec<FirehoseSubscription>, SagaBindError>
     where
         A: HasSagaWorkflowParticipants,
@@ -966,6 +1008,7 @@ where
         subscribe_routes(self.bus, routes, forward)
     }
 
+    /// Subscribes the actor to events for each unique topic in `saga_types`.
     pub fn bind_participant(
         self,
         saga_types: &[&str],
@@ -990,6 +1033,7 @@ where
         Self { bus, actor_ref }
     }
 
+    /// Configures channel-based event delivery with the given name and capacity.
     #[must_use]
     pub fn channel<C>(
         self,
@@ -1010,6 +1054,7 @@ where
         }
     }
 
+    /// Configures tell-based event delivery using `map_event`.
     #[must_use]
     pub fn tell<F>(self, map_event: F) -> AsyncTellBindBuilder<'a, A, F>
     where
@@ -1041,18 +1086,21 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
+    /// Sets whether the channel is registered eagerly or lazily.
     #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Defers channel registration until the first delivered event.
     #[must_use]
     pub fn lazy(mut self) -> Self {
         self.mode = ChannelMode::Lazy;
         self
     }
 
+    /// Subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(self) -> Result<Vec<FirehoseSubscription>, SagaBindError>
     where
         A: HasAsyncSagaWorkflowParticipants,
@@ -1069,6 +1117,7 @@ where
         subscribe_routes(self.bus, routes, forward)
     }
 
+    /// Subscribes the actor to events for each unique topic in `saga_types`.
     pub fn bind_participant(
         self,
         saga_types: &[&str],
@@ -1097,6 +1146,7 @@ where
     A::Contract: local_async::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
+    /// Subscribes all workflow participant routes declared by `A`.
     pub fn bind_workflow(self) -> Result<Vec<FirehoseSubscription>, SagaBindError>
     where
         A: HasAsyncSagaWorkflowParticipants,
@@ -1108,6 +1158,7 @@ where
         subscribe_routes(self.bus, routes, forward)
     }
 
+    /// Subscribes the actor to events for each unique topic in `saga_types`.
     pub fn bind_participant(
         self,
         saga_types: &[&str],

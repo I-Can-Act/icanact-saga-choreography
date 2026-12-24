@@ -14,25 +14,38 @@ use crate::{
     StepExecutionId,
 };
 
+/// Error returned when publishing through `SagaParticipantSupport`.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaSupportPublishError {
+    /// No `SagaChoreographyBus` has been attached to the support instance.
     #[error("saga bus is not attached")]
     BusNotAttached,
+    /// Strict publication to the attached bus failed.
     #[error("saga bus strict publish failed: {0}")]
     PublishFailed(#[from] SagaBusPublishError),
 }
 
+/// Durable tracking record for an accepted asynchronous forward workflow step.
 #[derive(Clone, Debug)]
 pub struct AcceptedWorkflowStep {
+    /// Saga context for the accepted step.
     pub context: SagaContext,
+    /// Stable identifier of the owning participant.
     pub participant_id: Box<str>,
+    /// Unique execution identifier for this accepted step.
     pub execution_id: StepExecutionId,
+    /// Timeout and expiration policy governing this accepted step.
     pub policy: AcceptedStepPolicy,
+    /// Original saga input bytes supplied to the step.
     pub saga_input: Vec<u8>,
+    /// Compensation payload bytes captured when the step was accepted.
     pub compensation_data: Vec<u8>,
+    /// Timestamp in milliseconds when the step was accepted.
     pub accepted_at_millis: u64,
+    /// Current idle deadline timestamp in milliseconds.
     pub deadline_at_millis: u64,
+    /// Hard deadline timestamp in milliseconds beyond which heartbeats cannot extend.
     pub hard_deadline_at_millis: u64,
 }
 
@@ -44,18 +57,26 @@ impl AcceptedWorkflowStep {
     }
 }
 
+/// Durable tracking record for an accepted asynchronous workflow compensation.
 #[derive(Clone, Debug)]
 pub struct AcceptedWorkflowCompensation {
+    /// Saga context for the accepted compensation.
     pub context: SagaContext,
+    /// Stable identifier of the owning participant.
     pub participant_id: Box<str>,
+    /// Unique execution identifier for this accepted compensation.
     pub execution_id: StepExecutionId,
+    /// Timeout and expiration policy governing this accepted compensation.
     pub policy: AcceptedStepPolicy,
     /// Original workflow input needed to rebuild participant-owned volatile projections.
     pub saga_input: Vec<u8>,
     /// Exact compensation input used when this accepted compensation was started.
     pub compensation_data: Vec<u8>,
+    /// Timestamp in milliseconds when the compensation was accepted.
     pub accepted_at_millis: u64,
+    /// Current idle deadline timestamp in milliseconds.
     pub deadline_at_millis: u64,
+    /// Hard deadline timestamp in milliseconds beyond which heartbeats cannot extend.
     pub hard_deadline_at_millis: u64,
 }
 
@@ -285,6 +306,7 @@ impl<S> SagaParticipantSupport<S>
 where
     S: ParticipantStore,
 {
+    /// Creates a new support instance and fails if the store's durable high-water mark cannot be read or validated.
     pub fn try_new(store: S) -> Result<Self, crate::JournalError> {
         let high_water = store.max_run_start_millis()?;
         SagaContext::observe_durable_high_water_millis(high_water)
@@ -306,6 +328,7 @@ where
         })
     }
 
+    /// Creates a new support instance, recording any high-water check failure for subsequent fail-closed admission.
     pub fn new(store: S) -> Self {
         let high_water_error = match store.max_run_start_millis() {
             Ok(high_water) => match SagaContext::observe_durable_high_water_millis(high_water) {
@@ -342,32 +365,39 @@ where
         }
     }
 
+    /// Sets the retention limit for non-quarantined terminal and orphan volatile entries (clamped to at least 1).
     #[must_use]
     pub fn with_latch_retention(mut self, limit: usize) -> Self {
         self.latch_retention_limit = limit.max(1);
         self
     }
 
+    /// Returns the retention limit for non-quarantined terminal and orphan volatile entries.
     pub fn latch_retention_limit(&self) -> usize {
         self.latch_retention_limit
     }
 
+    /// Returns a shared reference to the underlying participant store.
     pub fn store(&self) -> &S {
         &self.store
     }
 
+    /// Returns a mutable reference to the underlying participant store.
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
     }
 
+    /// Returns the attached choreography bus, if any.
     pub fn bus(&self) -> Option<&SagaChoreographyBus> {
         self.bus.as_ref()
     }
 
+    /// Returns the startup durable high-water check error, if one occurred.
     pub fn high_water_error(&self) -> Option<&str> {
         self.high_water_error.as_deref()
     }
 
+    /// Clears all volatile in-memory run tracking, queues, and active accepted indexes.
     pub fn clear_volatile_state(&mut self) {
         self.runs.clear();
         self.terminal_saga_order.clear();
@@ -860,6 +890,7 @@ where
         }
     }
 
+    /// Returns the volatile state entry for `(saga_type, saga_id)`, unless its in-flight async call was cancelled.
     pub fn saga_state_for_type(&self, saga_type: &str, saga_id: SagaId) -> Option<&SagaStateEntry> {
         if self.is_cancelled_in_flight(saga_type, saga_id) {
             return None;
@@ -868,6 +899,7 @@ where
             .and_then(|run| run.state.as_ref())
     }
 
+    /// Returns the count of volatile runs with a non-cancelled state entry.
     pub fn saga_state_count(&self) -> usize {
         self.runs
             .iter()
@@ -877,6 +909,7 @@ where
             .count()
     }
 
+    /// Returns the active accepted forward step for `(saga_type, saga_id)`, unless its in-flight async call was cancelled.
     pub fn accepted_step_for_type(
         &self,
         saga_type: &str,
@@ -889,6 +922,7 @@ where
             .and_then(|run| run.accepted_step.as_ref())
     }
 
+    /// Returns the active accepted compensation for `(saga_type, saga_id)`, unless its in-flight async call was cancelled.
     pub fn accepted_compensation_for_type(
         &self,
         saga_type: &str,
@@ -935,19 +969,23 @@ where
         }
     }
 
+    /// Stores choreography events recovered at startup to be drained and published later.
     pub fn with_startup_recovery_events(mut self, events: Vec<SagaChoreographyEvent>) -> Self {
         self.startup_recovery_events = events;
         self
     }
 
+    /// Takes and clears any queued startup recovery events.
     pub fn take_startup_recovery_events(&mut self) -> Vec<SagaChoreographyEvent> {
         std::mem::take(&mut self.startup_recovery_events)
     }
 
+    /// Returns a slice of queued startup recovery events.
     pub fn startup_recovery_events(&self) -> &[SagaChoreographyEvent] {
         &self.startup_recovery_events
     }
 
+    /// Returns the count of volatile runs that have a recorded start timestamp.
     pub fn run_started_at_count(&self) -> usize {
         self.runs
             .values()
@@ -955,10 +993,12 @@ where
             .count()
     }
 
+    /// Attaches the choreography bus used by `publish`.
     pub fn attach_bus(&mut self, bus: SagaChoreographyBus) {
         self.bus = Some(bus);
     }
 
+    /// Strictly publishes `event` to the attached choreography bus.
     #[must_use = "publish result must be checked for strict delivery failures"]
     pub fn publish(
         &self,
@@ -972,10 +1012,12 @@ where
         }
     }
 
+    /// Returns `true` if `(saga_type, saga_id)` currently has an active accepted forward step.
     pub fn has_accepted_workflow_step_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
         self.accepted_step_for_type(saga_type, saga_id).is_some()
     }
 
+    /// Returns `true` if `(saga_type, saga_id)` currently has an active accepted compensation.
     pub fn has_accepted_workflow_compensation_for_type(
         &self,
         saga_type: &str,
@@ -985,6 +1027,7 @@ where
             .is_some()
     }
 
+    /// Returns the count of active, non-cancelled accepted forward steps.
     pub fn accepted_workflow_step_count(&self) -> usize {
         self.runs
             .iter()
@@ -995,6 +1038,7 @@ where
             .count()
     }
 
+    /// Returns the count of active, non-cancelled accepted compensations.
     pub fn accepted_workflow_compensation_count(&self) -> usize {
         self.runs
             .iter()
@@ -1005,6 +1049,7 @@ where
             .count()
     }
 
+    /// Returns `true` if `execution_id` has been marked resolved for `(saga_type, saga_id)`.
     pub fn has_resolved_workflow_step_for_type(
         &self,
         saga_type: &str,
@@ -1015,15 +1060,18 @@ where
             .is_some_and(|run| run.resolved_steps.contains(execution_id))
     }
 
+    /// Returns the total count of resolved step execution identifiers tracked in memory.
     pub fn resolved_workflow_step_count(&self) -> usize {
         self.runs.values().map(|run| run.resolved_steps.len()).sum()
     }
 
+    /// Returns `true` if `(saga_type, saga_id)` is currently latched as terminal.
     pub fn is_terminal_latched_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
         self.run_state(saga_type, saga_id)
             .is_some_and(|run| run.terminal_latched)
     }
 
+    /// Returns the count of volatile runs currently latched as terminal.
     pub fn terminal_latched_count(&self) -> usize {
         self.runs
             .values()
@@ -1031,6 +1079,7 @@ where
             .count()
     }
 
+    /// Returns recorded upstream dependency completions for `(saga_type, saga_id)`, if non-empty and not cancelled.
     pub fn dependency_completions_for_type(
         &self,
         saga_type: &str,
@@ -1044,6 +1093,7 @@ where
             .map(|run| &run.dependency_completions)
     }
 
+    /// Returns `true` if downstream execution has already fired for `(saga_type, saga_id)`.
     pub fn has_dependency_fired_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
         if self.is_cancelled_in_flight(saga_type, saga_id) {
             return false;
@@ -1052,11 +1102,13 @@ where
             .is_some_and(|run| run.dependency_fired)
     }
 
+    /// Returns the recorded start timestamp in milliseconds for `(saga_type, saga_id)`, if present.
     pub fn run_started_at_for_type(&self, saga_type: &str, saga_id: SagaId) -> Option<u64> {
         self.run_state(saga_type, saga_id)
             .and_then(|run| run.run_started_at_millis)
     }
 
+    /// Returns the total number of volatile run entries currently tracked.
     pub fn volatile_run_count(&self) -> usize {
         self.runs.len()
     }
@@ -1098,18 +1150,23 @@ where
 
 /// Access trait for embedded first-class saga support.
 pub trait HasSagaParticipantSupport: Send + 'static {
+    /// Concrete participant store type owned by this participant.
     type Store: ParticipantStore;
 
+    /// Returns a shared reference to the embedded saga support state.
     fn saga_support(&self) -> &SagaParticipantSupport<Self::Store>;
+    /// Returns a mutable reference to the embedded saga support state.
     fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store>;
 }
 
 /// Convenience methods for participants that embed [`SagaParticipantSupport`].
 pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {
+    /// Attaches a choreography bus to the embedded saga support instance.
     fn attach_saga_bus(&mut self, bus: SagaChoreographyBus) {
         self.saga_support_mut().attach_bus(bus);
     }
 
+    /// Strictly publishes `event` through the embedded saga support bus.
     #[must_use = "publish result must be checked for strict delivery failures"]
     fn publish_saga_event(
         &self,
@@ -1118,6 +1175,7 @@ pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {
         self.saga_support().publish(event)
     }
 
+    /// Takes and clears any queued startup recovery events.
     fn take_startup_recovery_events(&mut self) -> Vec<SagaChoreographyEvent> {
         self.saga_support_mut().take_startup_recovery_events()
     }

@@ -49,54 +49,63 @@ impl Default for DeterministicContextBuilder {
 }
 
 impl DeterministicContextBuilder {
+    /// Sets the saga identifier.
     #[must_use]
     pub fn with_saga_id(mut self, saga_id: u64) -> Self {
         self.saga_id = saga_id;
         self
     }
 
+    /// Sets the saga type name.
     #[must_use]
     pub fn with_saga_type(mut self, saga_type: impl Into<String>) -> Self {
         self.saga_type = saga_type.into();
         self
     }
 
+    /// Sets the step name.
     #[must_use]
     pub fn with_step_name(mut self, step_name: impl Into<String>) -> Self {
         self.step_name = step_name.into();
         self
     }
 
+    /// Sets the correlation identifier.
     #[must_use]
     pub fn with_correlation_id(mut self, correlation_id: u64) -> Self {
         self.correlation_id = correlation_id;
         self
     }
 
+    /// Sets the causation identifier.
     #[must_use]
     pub fn with_causation_id(mut self, causation_id: u64) -> Self {
         self.causation_id = causation_id;
         self
     }
 
+    /// Sets the trace identifier.
     #[must_use]
     pub fn with_trace_id(mut self, trace_id: u64) -> Self {
         self.trace_id = trace_id;
         self
     }
 
+    /// Sets the saga start timestamp in milliseconds.
     #[must_use]
     pub fn with_started_at_millis(mut self, started_at_millis: u64) -> Self {
         self.started_at_millis = started_at_millis;
         self
     }
 
+    /// Sets the event timestamp in milliseconds.
     #[must_use]
     pub fn with_event_at_millis(mut self, event_at_millis: u64) -> Self {
         self.event_at_millis = event_at_millis;
         self
     }
 
+    /// Builds a `SagaContext` from the configured fields.
     #[must_use]
     pub fn build(self) -> SagaContext {
         SagaContext::from_parts(
@@ -115,10 +124,12 @@ impl DeterministicContextBuilder {
     }
 }
 
+/// Builds a `SagaStarted` choreography event.
 pub fn saga_started(context: SagaContext, payload: Vec<u8>) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaStarted { context, payload }
 }
 
+/// Builds a `StepCompleted` choreography event.
 pub fn step_completed(
     context: SagaContext,
     output: Vec<u8>,
@@ -128,6 +139,7 @@ pub fn step_completed(
     SagaChoreographyEvent::step_completed(context, output, saga_input, compensation_available)
 }
 
+/// Builds a `StepFailed` choreography event attributed to `"testkit"`.
 pub fn step_failed(
     context: SagaContext,
     error: impl Into<String>,
@@ -142,6 +154,7 @@ pub fn step_failed(
     }
 }
 
+/// Builds a `CompensationRequested` choreography event attributed to `"testkit"`.
 pub fn compensation_requested(
     context: SagaContext,
     failed_step: impl Into<String>,
@@ -277,10 +290,12 @@ pub struct SagaTestWorld {
 }
 
 impl SagaTestWorld {
+    /// Creates a test world using `SagaBusConfig::from_env()`.
     pub fn new() -> Self {
         Self::with_config(SagaBusConfig::from_env())
     }
 
+    /// Creates a test world using the provided bus configuration.
     pub fn with_config(config: SagaBusConfig) -> Self {
         let transcript_notify = Arc::new(tokio::sync::Notify::new());
         let (transcript_ref, transcript_handle) =
@@ -294,6 +309,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Initializes a debug-level tracing subscriber for tests once per process.
     pub fn init_test_logging() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
@@ -304,10 +320,12 @@ impl SagaTestWorld {
         });
     }
 
+    /// Returns a clone of the underlying choreography bus.
     pub fn bus(&self) -> SagaChoreographyBus {
         self.bus.clone()
     }
 
+    /// Starts capturing the event's saga type and strictly publishes `event`.
     pub fn try_publish(
         &self,
         event: SagaChoreographyEvent,
@@ -316,6 +334,7 @@ impl SagaTestWorld {
         self.bus.publish_strict(event)
     }
 
+    /// Starts capturing the event's saga type and publishes `event`, panicking on failure.
     pub fn publish(&self, event: SagaChoreographyEvent) -> PublishStats {
         let event_type = event.event_type();
         let saga_type = event.context().saga_type.clone();
@@ -327,6 +346,7 @@ impl SagaTestWorld {
         })
     }
 
+    /// Strictly publishes a `SagaStarted` event for `context` and `payload`.
     pub fn try_start_saga(
         &self,
         context: SagaContext,
@@ -335,10 +355,12 @@ impl SagaTestWorld {
         self.try_publish(saga_started(context, payload))
     }
 
+    /// Publishes a `SagaStarted` event for `context` and `payload`, panicking on failure.
     pub fn start_saga(&self, context: SagaContext, payload: Vec<u8>) -> PublishStats {
         self.publish(saga_started(context, payload))
     }
 
+    /// Starts capturing the policy's saga type and attaches a terminal resolver to the bus.
     pub fn attach_terminal_resolver(
         &self,
         policy: TerminalPolicy,
@@ -348,6 +370,7 @@ impl SagaTestWorld {
         self.bus.attach_terminal_resolver(policy, responder)
     }
 
+    /// Returns a snapshot of all captured choreography events.
     pub fn transcript(&self) -> Vec<SagaChoreographyEvent> {
         match self
             .transcript_ref
@@ -359,6 +382,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Returns captured choreography events filtered to `saga_id`.
     pub fn transcript_for_saga(&self, saga_id: SagaId) -> Vec<SagaChoreographyEvent> {
         self.transcript()
             .into_iter()
@@ -366,6 +390,7 @@ impl SagaTestWorld {
             .collect()
     }
 
+    /// Blocks until a captured event matches `predicate`, panicking after `timeout`.
     pub fn wait_for_event<P>(&self, predicate: P, timeout: Duration) -> SagaChoreographyEvent
     where
         P: Fn(&SagaChoreographyEvent) -> bool,
@@ -386,6 +411,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Blocks until `saga_id` emits a terminal event and returns its outcome.
     pub fn wait_for_terminal(&self, saga_id: SagaId, timeout: Duration) -> SagaTerminalOutcome {
         self.wait_for_event(
             |event| event.context().saga_id == saga_id && event.terminal_outcome().is_some(),
@@ -395,6 +421,7 @@ impl SagaTestWorld {
         .expect("terminal wait predicate must only match terminal events")
     }
 
+    /// Blocks until `saga_id` emits `StepAccepted` for `step_name`.
     pub fn wait_for_step_accepted(
         &self,
         saga_id: SagaId,
@@ -416,6 +443,7 @@ impl SagaTestWorld {
         )
     }
 
+    /// Completes an accepted step on `actor` and publishes the resulting event.
     pub fn complete_accepted_step<A>(
         &self,
         actor: &mut A,
@@ -433,6 +461,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Accepts a step on `actor` using `actor.now_millis()` and publishes `StepAccepted`.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_step<A>(
         &self,
@@ -460,6 +489,7 @@ impl SagaTestWorld {
         Ok(self.publish(accepted.step_accepted_event()))
     }
 
+    /// Completes an accepted compensation on `actor` without a participant or workflow wrapper and publishes the event.
     pub fn complete_accepted_compensation<A>(
         &self,
         actor: &mut A,
@@ -477,6 +507,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Completes an accepted compensation on a sync workflow actor and publishes the event.
     pub fn complete_accepted_workflow_compensation<A>(
         &self,
         actor: &mut A,
@@ -494,6 +525,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Completes an accepted compensation on an async workflow actor and publishes the event.
     pub fn complete_accepted_async_workflow_compensation<A>(
         &self,
         actor: &mut A,
@@ -511,6 +543,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Completes an accepted compensation on a sync participant and publishes the event.
     pub fn complete_accepted_participant_compensation<P>(
         &self,
         participant: &mut P,
@@ -528,6 +561,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Completes an accepted compensation on an async participant and publishes the event.
     pub fn complete_accepted_async_participant_compensation<P>(
         &self,
         participant: &mut P,
@@ -545,6 +579,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Fails an accepted compensation on `actor` and publishes the resulting event.
     pub fn fail_accepted_compensation<A>(
         &self,
         actor: &mut A,
@@ -562,6 +597,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Records progress for an accepted step at `now_millis` and publishes the renewal event.
     pub fn record_accepted_step_progress<A>(
         &self,
         actor: &mut A,
@@ -579,6 +615,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Records progress for an accepted compensation at `now_millis` and publishes the renewal event.
     pub fn record_accepted_compensation_progress<A>(
         &self,
         actor: &mut A,
@@ -596,6 +633,7 @@ impl SagaTestWorld {
         Ok(self.publish(event))
     }
 
+    /// Fails an accepted step on `actor` and publishes the resulting event.
     pub fn fail_accepted_step<A>(
         &self,
         actor: &mut A,
@@ -624,6 +662,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Asynchronously waits until a captured event matches `predicate`, panicking after `timeout`.
     pub async fn wait_for_event_async<P>(
         &self,
         predicate: P,
@@ -652,6 +691,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Asynchronously waits until `saga_id` emits a terminal event and returns its outcome.
     pub async fn wait_for_terminal_async(
         &self,
         saga_id: SagaId,
@@ -666,6 +706,7 @@ impl SagaTestWorld {
         .expect("terminal wait predicate must only match terminal events")
     }
 
+    /// Spawns and binds a synchronous participant using tell ingress and default spawn options.
     pub fn spawn_sync_participant<A, F>(
         &self,
         actor: A,
@@ -686,6 +727,7 @@ impl SagaTestWorld {
         )
     }
 
+    /// Spawns and binds a synchronous participant using tell ingress and explicit spawn options.
     pub fn spawn_sync_participant_with_opts<A, F>(
         &self,
         actor: A,
@@ -718,6 +760,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Spawns and binds a synchronous participant using channel ingress.
     pub fn spawn_sync_channel_participant<A, C>(
         &self,
         actor: A,
@@ -748,6 +791,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Spawns and binds a synchronous workflow actor using channel ingress and default spawn options.
     pub fn spawn_sync_workflow_channel_participant<A, C>(
         &self,
         actor: A,
@@ -771,6 +815,7 @@ impl SagaTestWorld {
         )
     }
 
+    /// Spawns and binds a synchronous workflow actor using channel ingress and explicit spawn options.
     pub fn spawn_sync_workflow_channel_participant_with_opts<A, C>(
         &self,
         actor: A,
@@ -807,6 +852,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Constructs, spawns, and binds a synchronous participant using tell ingress and default spawn options.
     pub fn spawn_sync_participant_args<A, Args, FMake, F>(
         &self,
         args: Args,
@@ -825,6 +871,7 @@ impl SagaTestWorld {
         self.spawn_sync_participant_with_opts(make(args), Default::default(), map_event)
     }
 
+    /// Constructs, spawns, and binds a synchronous participant using tell ingress and explicit spawn options.
     pub fn spawn_sync_participant_args_with_opts<A, Args, FMake, F>(
         &self,
         args: Args,
@@ -844,6 +891,7 @@ impl SagaTestWorld {
         self.spawn_sync_participant_with_opts(make(args), opts, map_event)
     }
 
+    /// Spawns and binds an asynchronous participant using tell ingress and default spawn options.
     pub async fn spawn_async_participant<A, F>(
         &self,
         actor: A,
@@ -865,6 +913,7 @@ impl SagaTestWorld {
         .await
     }
 
+    /// Spawns and binds an asynchronous participant using tell ingress and explicit spawn options.
     pub async fn spawn_async_participant_with_opts<A, F>(
         &self,
         actor: A,
@@ -898,6 +947,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Spawns and binds an asynchronous participant using channel ingress.
     pub async fn spawn_async_channel_participant<A, C>(
         &self,
         actor: A,
@@ -927,6 +977,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Spawns and binds an asynchronous workflow actor using channel ingress and default spawn options.
     pub async fn spawn_async_workflow_channel_participant<A, C>(
         &self,
         actor: A,
@@ -949,6 +1000,7 @@ impl SagaTestWorld {
         .await
     }
 
+    /// Spawns and binds an asynchronous workflow actor using channel ingress and explicit spawn options.
     pub async fn spawn_async_workflow_channel_participant_with_opts<A, C>(
         &self,
         actor: A,
@@ -984,6 +1036,7 @@ impl SagaTestWorld {
         }
     }
 
+    /// Constructs, spawns, and binds an asynchronous participant using tell ingress and default spawn options.
     pub async fn spawn_async_participant_args<A, Args, FMake, F>(
         &self,
         args: Args,
@@ -1003,6 +1056,7 @@ impl SagaTestWorld {
             .await
     }
 
+    /// Constructs, spawns, and binds an asynchronous participant using tell ingress and explicit spawn options.
     pub async fn spawn_async_participant_args_with_opts<A, Args, FMake, F>(
         &self,
         args: Args,
@@ -1074,6 +1128,7 @@ impl Default for SagaTestWorld {
     }
 }
 
+/// Handle owning a spawned synchronous participant actor and its bus subscriptions.
 pub struct SyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_sync::SyncActor,
@@ -1088,10 +1143,12 @@ impl<A> SyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_sync::SyncActor,
 {
+    /// Returns a clone of the actor reference.
     pub fn actor_ref(&self) -> icanact_core::local_sync::SyncActorRef<A> {
         self.actor_ref.clone()
     }
 
+    /// Unsubscribes from the bus and shuts down the actor.
     pub fn shutdown(mut self) {
         for subscription in self.subscriptions.drain(..) {
             self.bus.unsubscribe(subscription);
@@ -1116,6 +1173,7 @@ where
     }
 }
 
+/// Handle owning a spawned asynchronous participant actor and its bus subscriptions.
 pub struct AsyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_async::AsyncActor,
@@ -1130,10 +1188,12 @@ impl<A> AsyncSagaParticipantHandle<A>
 where
     A: icanact_core::local_async::AsyncActor,
 {
+    /// Returns a clone of the actor reference.
     pub fn actor_ref(&self) -> icanact_core::local_async::AsyncActorRef<A> {
         self.actor_ref.clone()
     }
 
+    /// Unsubscribes from the bus and awaits actor shutdown.
     pub async fn shutdown(mut self) {
         for subscription in self.subscriptions.drain(..) {
             self.bus.unsubscribe(subscription);
