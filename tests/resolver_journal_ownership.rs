@@ -5,14 +5,14 @@ use std::sync::Arc;
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {
-    struct Orders { saga_type: "orders", first_step: a, failure_authority: any (), required_steps: [a],
+    struct Orders { saga_type: "orders", first_step: a, failure_authority: any, success_criteria: all_of [a],
         overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
-        steps: { a => { participant: "a", depends_on: on_start () } } }
+        steps: { a => { participant: "a", depends_on: on_start } } }
 }
 define_saga_workflow_contract! {
-    struct Refunds { saga_type: "refunds", first_step: a, failure_authority: any (), required_steps: [a],
+    struct Refunds { saga_type: "refunds", first_step: a, failure_authority: any, success_criteria: all_of [a],
         overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
-        steps: { a => { participant: "a", depends_on: on_start () } } }
+        steps: { a => { participant: "a", depends_on: on_start } } }
 }
 
 /// Sharing used to be accepted while the journal was empty, and then blocked both

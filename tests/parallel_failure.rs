@@ -14,14 +14,14 @@ use icanact_saga_choreography::*;
 const T: &str = "parallel_failure";
 
 define_saga_workflow_contract! {
-    struct Parallel { saga_type: "parallel_failure", first_step: a, failure_authority: any (), required_steps: [a, b],
+    struct Parallel { saga_type: "parallel_failure", first_step: a, failure_authority: any, success_criteria: all_of [a, b],
         overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
-        steps: { a => { participant: "a", depends_on: on_start () }, b => { participant: "b", depends_on: on_start () } } }
+        steps: { a => { participant: "a", depends_on: on_start }, b => { participant: "b", depends_on: on_start } } }
 }
 define_saga_workflow_contract! {
-    struct Chain { saga_type: "parallel_failure", first_step: a, failure_authority: any (), required_steps: [c],
+    struct Chain { saga_type: "parallel_failure", first_step: a, failure_authority: any, success_criteria: all_of [c],
         overall_timeout_ms: 30_000, stalled_timeout_ms: 30_000,
-        steps: { a => { participant: "a", depends_on: on_start () }, b => { participant: "b", depends_on: after [a] }, c => { participant: "c", depends_on: after [b] } } }
+        steps: { a => { participant: "a", depends_on: on_start }, b => { participant: "b", depends_on: after [a] }, c => { participant: "c", depends_on: after [b] } } }
 }
 
 struct P<S: ParticipantStore> {
@@ -82,7 +82,9 @@ impl<S: ParticipantStore + Send + 'static> SyncActor for P<S> {
     fn handle_ask(&mut self, _: ()) {}
     fn handle_channel(&mut self, _: local_sync::ChannelId, m: Self::Channel) {
         if let SagaParticipantChannel::Saga(e) = m {
-            apply_sync_participant_saga_ingress(self, e, |_, _| {}, |e| println!("INVALID {e:?}"));
+            SagaIngress::sync_participant(self, e)
+                .on_invalid(|e| println!("INVALID {e:?}"))
+                .apply();
         }
     }
 }

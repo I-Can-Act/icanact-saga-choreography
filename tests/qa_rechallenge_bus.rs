@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync;
+use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
 use icanact_saga_choreography::*;
 
 macro_rules! contract {
@@ -122,7 +123,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], compensable)
+    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], compensable)
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -287,7 +288,7 @@ fn exact_confirmed_completion_after_reopen_of_successful_history_stays_successfu
         started(&ctx),
         step_completed(&ctx, "a", true),
         SagaChoreographyEvent::SagaCompleted {
-            context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
         },
     ] {
         journal.append(event).unwrap();
@@ -434,7 +435,7 @@ fn run_waiter_ignores_stale_terminal_history() {
     let rx = run_waiter(&bus, &later);
     // A replay of the old terminal is stale history, not the waiter's run.
     let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
-        context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
+        context: old.next_step(TERMINAL_RESOLVER_STEP),
     });
     assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
     // The waiter's own run does resolve it.
@@ -459,7 +460,7 @@ mod lmdb {
 
     fn saga_failed(ctx: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaFailed {
-            context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
+            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
             reason: "ordinary".into(),
             failure: None,
         }
@@ -480,17 +481,18 @@ mod lmdb {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context_for("qa_rc_any", 7_201, "a", 1_000_000);
         {
-            let journal = LmdbTerminalResolverJournal::open(dir.path()).unwrap();
+            let journal = LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_any").unwrap();
             journal.append(started(&ctx)).unwrap();
             journal.append(step_completed(&ctx, "a", true)).unwrap();
             journal
                 .append(SagaChoreographyEvent::SagaCompleted {
-                    context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
+                    context: ctx.next_step(TERMINAL_RESOLVER_STEP),
                 })
                 .unwrap();
-            assert!(journal.compact_terminal_detail().unwrap() > 0);
+            assert!(journal.compact_terminal_detail(256).unwrap() > 0);
         }
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_any").unwrap());
         let (bus, seen) = durable::<AnyOfContract, _>(journal);
         // The exact confirmed completion resent after the participant restart.
         bus.publish_strict(step_completed(&ctx, "a", true)).unwrap();
@@ -510,11 +512,13 @@ mod lmdb {
         // The very event a participant would redeliver (same trace identity).
         let known = step_completed(&ctx, "a", true);
         {
-            let journal = LmdbTerminalResolverJournal::open(dir.path()).unwrap();
+            let journal =
+                LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_owner_one").unwrap();
             failed_history(&journal, &ctx, &known);
-            journal.compact_terminal_detail().unwrap();
+            journal.compact_terminal_detail(256).unwrap();
         }
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_rc_owner_one").unwrap());
         let (bus, seen) = durable::<OwnerOneContract, _>(Arc::clone(&journal));
         // Exact replay of an effect the failed run already knew about.
         bus.publish_strict(known).unwrap();
@@ -536,7 +540,7 @@ mod lmdb {
             .unwrap()
             .iter()
             .any(|entry| is_quarantined(&entry.event))));
-        journal.compact_terminal_detail().unwrap();
+        journal.compact_terminal_detail(256).unwrap();
         assert!(
             journal
                 .read_all()

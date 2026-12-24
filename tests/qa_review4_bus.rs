@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
 use icanact_saga_choreography::*;
 
 macro_rules! contract {
@@ -96,7 +97,7 @@ mod lmdb {
 
     fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepCompleted {
-            context: ctx.next_step(step.into()),
+            context: ctx.next_step(step),
             output: vec![1],
             saga_input: vec![9],
             compensation_available: compensable,
@@ -106,7 +107,7 @@ mod lmdb {
 
     fn undo_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::CompensationCompleted {
-            context: ctx.next_step(step.into()),
+            context: ctx.next_step(step),
         }
     }
 
@@ -178,7 +179,7 @@ mod lmdb {
         bus.publish_strict(started(ctx)).unwrap();
         bus.publish_strict(step_completed(ctx, "a", true)).unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: ctx.next_step("b".into()),
+            context: ctx.next_step("b"),
             participant_id: "b".into(),
             error_code: None,
             error: "boom".into(),
@@ -207,16 +208,18 @@ mod lmdb {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context_for("qa_r4_rollback", 8_001, "a", 1_000_000);
         let waiter = {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
             let (bus, seen) = durable::<RollbackContract, _>(Arc::clone(&journal));
             drive_failed_parallel_rollback(&bus, &seen, &ctx);
-            assert!(journal.compact_terminal_detail().unwrap() > 0);
+            assert!(journal.compact_terminal_detail(256).unwrap() > 0);
             bus.release_waiter()
         };
         assert!(waiter.wait_timeout(LONG));
         // Two restarts: output must not be re-published on every restart.
         for restart in 0..2 {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
             let (bus, seen) = bus_for::<RollbackContract>();
             let waiter = bus.release_waiter();
             bus.attach_durable_terminal_resolver_for_contract::<RollbackContract, _>(
@@ -271,10 +274,11 @@ mod lmdb {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context_for("qa_r4_rollback", 8_002, "a", 1_000_000);
         let known_x = {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
             let (bus, seen) = durable::<RollbackContract, _>(Arc::clone(&journal));
             drive_failed_parallel_rollback(&bus, &seen, &ctx);
-            journal.compact_terminal_detail().unwrap();
+            journal.compact_terminal_detail(256).unwrap();
             // The exact journaled event a participant would redeliver.
             journal
                 .read_all()
@@ -287,7 +291,8 @@ mod lmdb {
                 })
                 .expect("compaction keeps the absorbed sibling's fingerprint")
         };
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
         let (bus, seen) = durable::<RollbackContract, _>(journal);
         // Known replay of the absorbed sibling is quiet.
         bus.publish_strict(known_x).unwrap();
@@ -308,16 +313,17 @@ mod lmdb {
         let old = context_for("qa_r4_rollback", 8_005, "a", 1_000_000);
         let successor = context_for("qa_r4_rollback", 8_005, "a", SagaContext::now_millis());
         {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
             let (bus, seen) = durable::<RollbackContract, _>(Arc::clone(&journal));
             drive_failed_parallel_rollback(&bus, &seen, &old);
-            journal.compact_terminal_detail().unwrap();
+            journal.compact_terminal_detail(256).unwrap();
             // WAL reservation, then old-run quarantine persisted before propagation
             // to the already-admitted successor: simulate the crash boundary.
             journal.append(started(&successor)).unwrap();
             journal
                 .append(SagaChoreographyEvent::SagaQuarantined {
-                    context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
+                    context: old.next_step(TERMINAL_RESOLVER_STEP),
                     reason: "late old-run uncertainty before propagation".into(),
                     step: "fresh".into(),
                     participant_id: "fresh".into(),
@@ -327,7 +333,8 @@ mod lmdb {
             drop(bus);
             assert!(release.wait_timeout(Duration::from_secs(5)));
         }
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
         let (bus, seen) = durable::<RollbackContract, _>(journal);
         assert!(wait_until(Duration::from_secs(2), || {
             seen.lock().unwrap().iter().any(|event| {
@@ -349,10 +356,11 @@ mod lmdb {
         let dir = tempfile::tempdir().unwrap();
         let old = context_for("qa_r4_rollback", 8_003, "a", 1_000_000);
         {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
             let (bus, seen) = durable::<RollbackContract, _>(Arc::clone(&journal));
             drive_failed_parallel_rollback(&bus, &seen, &old);
-            journal.compact_terminal_detail().unwrap();
+            journal.compact_terminal_detail(256).unwrap();
             bus.publish_strict(step_completed(&old, "fresh", true))
                 .unwrap();
             assert!(wait_until(Duration::from_secs(2), || count(
@@ -363,7 +371,8 @@ mod lmdb {
             drop(bus);
             assert!(released.wait_timeout(Duration::from_secs(5)));
         }
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
         let (bus, seen) = durable::<RollbackContract, _>(journal);
         // A different live run is an inbox barrier after recovery activation.
         let barrier = context_for("qa_r4_rollback", 8_004, "a", SagaContext::now_millis());
@@ -548,7 +557,8 @@ fn release_waiter_waits_for_bus_owned_subscriber_resource_destruction() {
 fn lmdb_can_be_reopened_after_observed_release() {
     let dir = tempfile::tempdir().unwrap();
     let bus = SagaChoreographyBus::new();
-    let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+    let journal =
+        Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback").unwrap());
     bus.attach_durable_terminal_resolver_for_contract::<RollbackContract, _>(
         "qa",
         Arc::clone(&journal),
@@ -565,5 +575,6 @@ fn lmdb_can_be_reopened_after_observed_release() {
         "only the application's handle remains"
     );
     drop(journal);
-    LmdbTerminalResolverJournal::open(dir.path()).expect("reopen after observed release");
+    LmdbTerminalResolverJournal::open(dir.path(), "qa_r4_rollback")
+        .expect("reopen after observed release");
 }

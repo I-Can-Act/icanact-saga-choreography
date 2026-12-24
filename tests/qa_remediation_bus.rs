@@ -7,18 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync::{self, SyncActor};
+use icanact_saga_choreography::resolver::{
+    TerminalResolverJournalEntry, TerminalResolverJournalError,
+};
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {
     struct BusContract {
         saga_type: "qa",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [b],
+        failure_authority: any,
+        success_criteria: all_of [b],
         overall_timeout_ms: 60_000,
         stalled_timeout_ms: 60_000,
         steps: {
-            a => { participant: "a", depends_on: on_start () },
+            a => { participant: "a", depends_on: on_start },
             b => { participant: "b", depends_on: after [a] }
         }
     }
@@ -88,7 +91,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step.into()), vec![1], vec![9], true)
+    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], true)
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -147,22 +150,24 @@ fn recovered_deadline_is_held_until_activation_then_delivered_once() {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
     let ctx = context(121, "a");
-    let accepted = accept_workflow_step(
-        &mut p,
-        ctx.clone(),
-        "a".into(),
-        StepExecutionId::new("recovered-external-effect"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_secs(1),
-            hard_timeout: Duration::from_secs(1),
-            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                requires_compensation: true,
+    let accepted = p
+        .accept_step(
+            ctx.clone(),
+            "a".into(),
+            StepExecutionId::new("recovered-external-effect"),
+            AcceptedStepPolicy {
+                idle_timeout: Duration::from_secs(1),
+                hard_timeout: Duration::from_secs(1),
+                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                    requires_compensation: true,
+                },
             },
-        },
-        vec![9],
-        vec![42],
-    )
-    .unwrap();
+            vec![9],
+            vec![42],
+            SagaContext::now_millis(),
+        )
+        .unwrap()
+        .step_accepted_event();
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
     journal.append(started(&ctx)).unwrap();
     journal.append(accepted).unwrap();
@@ -239,7 +244,7 @@ fn terminal_run_replay_is_rejected_before_fanout_across_bus_restart() {
     journal.append(started(&ctx)).unwrap();
     journal
         .append(SagaChoreographyEvent::SagaCompleted {
-            context: ctx.next_step("terminal".into()),
+            context: ctx.next_step("terminal"),
         })
         .unwrap();
 
@@ -272,7 +277,7 @@ fn unresolved_quarantine_blocks_reuse_of_the_saga_id() {
     journal.append(started(&ctx)).unwrap();
     journal
         .append(SagaChoreographyEvent::SagaQuarantined {
-            context: ctx.next_step("terminal".into()),
+            context: ctx.next_step("terminal"),
             reason: "operator review".into(),
             step: "a".into(),
             participant_id: "a".into(),
@@ -304,15 +309,18 @@ impl TerminalResolverJournal for ReadFailJournal {
     fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
         self.inner.max_run_start_millis()
     }
-    fn read_saga_bounded(
+    fn read_saga_for_type_bounded(
         &self,
+        saga_type: &str,
         saga_id: SagaId,
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.inner.read_saga_bounded(saga_id, max_entries)
+        self.inner
+            .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
     }
-    fn visit_unresolved_runs(
+    fn visit_unresolved_runs_for_saga_type(
         &self,
+        saga_type: &str,
         visitor: &mut dyn FnMut(
             &TerminalResolverJournalEntry,
         ) -> Result<(), TerminalResolverJournalError>,
@@ -320,13 +328,14 @@ impl TerminalResolverJournal for ReadFailJournal {
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(TerminalResolverJournalError::Storage("read down".into()));
         }
-        self.inner.visit_unresolved_runs(visitor)
+        self.inner
+            .visit_unresolved_runs_for_saga_type(saga_type, visitor)
     }
-    fn compact_terminal_detail_batched(
+    fn compact_terminal_detail(
         &self,
         batch_limit: usize,
     ) -> Result<usize, TerminalResolverJournalError> {
-        self.inner.compact_terminal_detail_batched(batch_limit)
+        self.inner.compact_terminal_detail(batch_limit)
     }
     fn prune_resolved_before(
         &self,
@@ -446,7 +455,7 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
             .unwrap()
             .try_send(SagaParticipantChannel::Saga(
                 SagaChoreographyEvent::StepStarted {
-                    context: ctx.next_step("a".into()),
+                    context: ctx.next_step("a"),
                 },
             ))
             .is_err()
@@ -524,7 +533,7 @@ fn partially_delivered_compensation_retains_reconciliation_evidence() {
     let err = p
         .bus
         .publish_strict(SagaChoreographyEvent::CompensationRequested {
-            context: ctx.next_step("resolver".into()),
+            context: ctx.next_step("resolver"),
             failed_step: "a".into(),
             reason: "rollback".into(),
             failure: SagaFailureDetails {
@@ -567,7 +576,7 @@ fn ingress_driven_recovery_output_is_held_until_activation_too() {
     bus.publish_strict(completed(&ctx, "b")).unwrap();
     // A later FIFO marker proves the resolver has finished handling completion.
     bus.publish_strict(SagaChoreographyEvent::StepStarted {
-        context: ctx.next_step("b".into()),
+        context: ctx.next_step("b"),
     })
     .unwrap();
     assert!(wait_until(Duration::from_secs(1), || journal
@@ -611,20 +620,22 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
         let mut participant = Accepter {
             saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         };
-        let mut accepted = accept_workflow_step(
-            &mut participant,
-            ctx.clone(),
-            "a".into(),
-            StepExecutionId::new(format!("historical-{id}")),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(10),
-                hard_timeout: Duration::from_millis(20),
-                timeout_outcome,
-            },
-            vec![9],
-            vec![42],
-        )
-        .unwrap();
+        let mut accepted = participant
+            .accept_step(
+                ctx.clone(),
+                "a".into(),
+                StepExecutionId::new(format!("historical-{id}")),
+                AcceptedStepPolicy {
+                    idle_timeout: Duration::from_millis(10),
+                    hard_timeout: Duration::from_millis(20),
+                    timeout_outcome,
+                },
+                vec![9],
+                vec![42],
+                SagaContext::now_millis(),
+            )
+            .unwrap()
+            .step_accepted_event();
         if let SagaChoreographyEvent::StepAccepted {
             context,
             deadline_at_millis,
@@ -640,7 +651,7 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
         let later = ctx.clone().with_event_timestamp_millis(past + 100);
         journal
             .append(SagaChoreographyEvent::StepStarted {
-                context: later.next_step("b".into()),
+                context: later.next_step("b"),
             })
             .unwrap();
         journal.append(completed(&later, "a")).unwrap();

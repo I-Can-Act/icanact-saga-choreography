@@ -7,18 +7,24 @@ use std::thread;
 use icanact_saga_choreography::durability::{
     RecoveryCollectionError, recover_participants_startup,
 };
+use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
+use icanact_saga_choreography::state::ParticipantAdmission;
+use icanact_saga_choreography::storage::{
+    JournalEntry, ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
+    StoreAdmission,
+};
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {
     struct OrdersLmdbContract {
         saga_type: "orders_lmdb",
         first_step: step_a,
-        failure_authority: any (),
-        required_steps: [step_a],
+        failure_authority: any,
+        success_criteria: all_of [step_a],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
-            step_a => { participant: "p-a", depends_on: on_start () }
+            step_a => { participant: "p-a", depends_on: on_start }
         }
     }
 }
@@ -27,12 +33,12 @@ define_saga_workflow_contract! {
     struct RefundsLmdbContract {
         saga_type: "refunds_lmdb",
         first_step: step_a,
-        failure_authority: any (),
-        required_steps: [step_a],
+        failure_authority: any,
+        success_criteria: all_of [step_a],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
-            step_a => { participant: "p-a", depends_on: on_start () }
+            step_a => { participant: "p-a", depends_on: on_start }
         }
     }
 }
@@ -49,8 +55,12 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
     // Seed with an explicit 64 MiB map size and verify concurrent late openers
     // (both participant and resolver handles) never trigger DBI open races or
     // close the environment while sibling handles are active.
-    let anchor =
-        LmdbParticipantStore::open_with_map_size(&base_path, "anchor", 64 * 1024 * 1024).unwrap();
+    let anchor = LmdbParticipantStore::open_with_options(
+        &base_path,
+        "anchor",
+        LmdbOpenOptions::new(64 * 1024 * 1024),
+    )
+    .unwrap();
 
     let barrier = Arc::new(Barrier::new(8));
     thread::scope(|scope| {
@@ -100,8 +110,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
             let path = base_path.clone();
             let gate = Arc::clone(&barrier);
             scope.spawn(move || {
-                let journal =
-                    LmdbTerminalResolverJournal::open_for_saga_type(&path, wf_type).unwrap();
+                let journal = LmdbTerminalResolverJournal::open(&path, wf_type).unwrap();
                 gate.wait();
                 for i in 0..40u64 {
                     let saga_id = SagaId::new((wf_idx as u64 + 10) * 1_000 + i + 1);
@@ -114,14 +123,14 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                         .unwrap();
                     journal
                         .append(SagaChoreographyEvent::SagaCompleted {
-                            context: ctx.next_step(TERMINAL_RESOLVER_STEP.into()),
+                            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
                         })
                         .unwrap();
                     if i % 10 == 0 {
-                        let _ = journal.compact_terminal_detail_batched(16).unwrap();
+                        let _ = journal.compact_terminal_detail(16).unwrap();
                     }
                 }
-                journal.compact_terminal_detail().unwrap();
+                journal.compact_terminal_detail(256).unwrap();
                 assert_eq!(journal.read_all().unwrap().len(), 40);
             });
         }
@@ -137,7 +146,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                         LmdbParticipantStore::open(&path, &format!("churn-{churn_idx}-{round}"))
                             .unwrap();
                     assert!(p.unresolved_saga_ids().unwrap().is_empty());
-                    let r = LmdbTerminalResolverJournal::open_for_saga_type(
+                    let r = LmdbTerminalResolverJournal::open(
                         &path,
                         &format!("churn_wf_{churn_idx}"),
                     )
@@ -160,8 +169,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
 
     drop(anchor);
     // Reopen cleanly after all handles dropped.
-    let reopened =
-        LmdbTerminalResolverJournal::open_for_saga_type(&base_path, "orders_lmdb").unwrap();
+    let reopened = LmdbTerminalResolverJournal::open(&base_path, "orders_lmdb").unwrap();
     assert_eq!(reopened.read_all().unwrap().len(), 40);
 }
 
@@ -191,10 +199,10 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
     let ctx_b = SagaContext::new_root(shared_id, "wf_beta", "shared_step");
 
     {
-        let store = LmdbParticipantStore::open_with_map_size(
+        let store = LmdbParticipantStore::open_with_options(
             dir.path(),
             "multi-wf-actor",
-            32 * 1024 * 1024,
+            LmdbOpenOptions::new(32 * 1024 * 1024),
         )
         .unwrap();
         // 1. wf_alpha admits and records open forward intent (seqs 1..=3).
@@ -254,9 +262,12 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
             .unwrap();
     }
 
-    let store =
-        LmdbParticipantStore::open_with_map_size(dir.path(), "multi-wf-actor", 32 * 1024 * 1024)
-            .unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        "multi-wf-actor",
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     let mut support = SagaParticipantSupport::new(store);
     let recovered = recover_participants_startup(
         &mut support,
@@ -281,22 +292,75 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
 
 #[test]
 fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
+    use heed::EnvOpenOptions;
+    use heed::types::{Bytes, Str};
+
     let dir = tempfile::tempdir().unwrap();
     let id = SagaId::new(99);
-    let store =
-        LmdbParticipantStore::open_with_map_size(dir.path(), "legacy-probe", 32 * 1024 * 1024)
-            .unwrap();
+    let participant = "legacy-probe";
+    let p_hex = hex_encode(participant);
+    {
+        let _store = LmdbParticipantStore::open_with_options(
+            dir.path(),
+            participant,
+            LmdbOpenOptions::new(32 * 1024 * 1024),
+        )
+        .unwrap();
+    }
 
-    // Append a legacy untyped execution row (`saga_type == ""`), then a typed run.
-    store
-        .append(
-            id,
-            ParticipantEvent::StepExecutionStarted {
+    // Inject a legacy untyped execution row (`saga_type == ""`) at sequence 1 and clear the
+    // cached flag so reopening discovers it and fails closed alongside the later typed run.
+    {
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .max_dbs(16)
+                .map_size(32 * 1024 * 1024)
+                .open(dir.path())
+                .unwrap()
+        };
+        let mut txn = env.write_txn().unwrap();
+        let meta = env
+            .open_database::<Str, Str>(&txn, Some("meta"))
+            .unwrap()
+            .unwrap();
+        let runs = env
+            .open_database::<Str, Bytes>(&txn, Some("participant_runs"))
+            .unwrap()
+            .unwrap();
+        let events = env
+            .open_database::<Str, Bytes>(&txn, Some("participant_events"))
+            .unwrap()
+            .unwrap();
+        let legacy_run = format!("{p_hex}:{:020}::00000000000000000000:", id.get());
+        let legacy_event = format!("{legacy_run}00000000000000000001");
+        let entry = JournalEntry {
+            sequence: 1,
+            event: ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
                 started_at_millis: 50,
             },
+            recorded_at_millis: 50,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&entry).unwrap();
+        runs.put(&mut txn, &legacy_run, &[]).unwrap();
+        events.put(&mut txn, &legacy_event, &bytes).unwrap();
+        meta.put(
+            &mut txn,
+            &format!("participant:{p_hex}:next_sequence"),
+            "2",
         )
         .unwrap();
+        meta.delete(&mut txn, &format!("participant:{p_hex}:has_legacy_untyped"))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        participant,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     let typed_ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
     store
         .append_for_run(
@@ -308,7 +372,6 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
             },
         )
         .unwrap();
-
     let actor = ProbeActor {
         saga: SagaParticipantSupport::new(store),
     };
@@ -333,16 +396,19 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
 #[test]
 fn slmdb03_tag17_reconciliation_evidence_survives_compaction_and_pruning() {
     let dir = tempfile::tempdir().unwrap();
-    let store =
-        LmdbParticipantStore::open_with_map_size(dir.path(), "tag17-guard", 32 * 1024 * 1024)
-            .unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        "tag17-guard",
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     let id = SagaId::new(515);
     let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
     store
         .admit_and_record_intent(&ctx, "forward", "saga_started")
         .unwrap();
     // Suppose an ordinary terminal was written, and then late tag-17 effect
-    // reconciliation evidence arrived via unscoped `append` before quarantine tombstone.
+    // reconciliation evidence arrived before quarantine tombstone.
     store
         .append_for_run(
             &ctx,
@@ -356,8 +422,8 @@ fn slmdb03_tag17_reconciliation_evidence_survives_compaction_and_pruning() {
         )
         .unwrap();
     store
-        .append(
-            id,
+        .append_for_run(
+            &ctx,
             ParticipantEvent::ParticipantEffectReconciliationEvidence {
                 context: ctx.clone(),
                 output: b"out".to_vec(),
@@ -405,24 +471,29 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
     #[cfg(not(unix))]
     let alias_db = real_db.clone();
 
-    let unscoped_1 = Arc::new(
-        LmdbTerminalResolverJournal::open_with_map_size(&real_db, 32 * 1024 * 1024).unwrap(),
+    let orders_1 = Arc::new(
+        LmdbTerminalResolverJournal::open_with_options(
+            &real_db,
+            "orders_lmdb",
+            LmdbOpenOptions::new(32 * 1024 * 1024),
+        )
+        .unwrap(),
     );
-    let unscoped_2 = Arc::new(LmdbTerminalResolverJournal::open(&alias_db).unwrap());
-    assert!(!Arc::ptr_eq(&unscoped_1, &unscoped_2));
+    let orders_2 = Arc::new(LmdbTerminalResolverJournal::open(&alias_db, "orders_lmdb").unwrap());
+    assert!(!Arc::ptr_eq(&orders_1, &orders_2));
 
     let bus = SagaChoreographyBus::new();
     bus.register_workflow_contract_provider::<OrdersLmdbContract>()
         .unwrap();
     bus.register_workflow_contract_provider::<RefundsLmdbContract>()
         .unwrap();
-    bus.attach_durable_terminal_resolver_for_contract::<OrdersLmdbContract, _>("r1", unscoped_1)
+    bus.attach_durable_terminal_resolver_for_contract::<OrdersLmdbContract, _>("r1", orders_1)
         .unwrap();
 
-    // Even though `unscoped_2` is a separate `Arc` opened through an alias path,
-    // it targets the exact same `(inode, "r:")` namespace and MUST be refused!
+    // Even though `orders_2` is a separate `Arc` opened through an alias path,
+    // it targets the exact same `(inode, "rt:...")` namespace and MUST be refused!
     let err = bus
-        .attach_durable_terminal_resolver_for_contract::<RefundsLmdbContract, _>("r2", unscoped_2)
+        .attach_durable_terminal_resolver_for_contract::<RefundsLmdbContract, _>("r2", orders_2)
         .unwrap_err();
     assert!(
         err.to_string()
@@ -430,10 +501,9 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
         "expected namespace collision refusal, got: {err}"
     );
 
-    // By contrast, a per-saga-type handle (`rt:{hex}:`) on the same directory succeeds!
-    let scoped_refunds = Arc::new(
-        LmdbTerminalResolverJournal::open_for_saga_type(&alias_db, "refunds_lmdb").unwrap(),
-    );
+    // By contrast, a separate per-saga-type handle (`rt:{hex}:`) on the same directory succeeds!
+    let scoped_refunds =
+        Arc::new(LmdbTerminalResolverJournal::open(&alias_db, "refunds_lmdb").unwrap());
     // And attempting to append a foreign `orders_lmdb` event directly into `scoped_refunds` fails closed!
     let foreign_ctx = SagaContext::new_root(SagaId::new(1), "orders_lmdb", "step_a");
     assert!(
@@ -450,6 +520,29 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
         scoped_refunds,
     )
     .unwrap();
+
+    // A directory containing legacy unscoped `"r:"` metadata must be refused by `open`.
+    let legacy_dir = dir.path().join("legacy_r");
+    {
+        use heed::EnvOpenOptions;
+        use heed::types::Str;
+        let _seed = LmdbParticipantStore::open(&legacy_dir, "seed").unwrap();
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .max_dbs(16)
+                .map_size(1024 * 1024 * 1024)
+                .open(&legacy_dir)
+                .unwrap()
+        };
+        let mut txn = env.write_txn().unwrap();
+        let meta = env
+            .open_database::<Str, Str>(&txn, Some("meta"))
+            .unwrap()
+            .unwrap();
+        meta.put(&mut txn, "resolver:r:next_sequence", "2").unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(LmdbTerminalResolverJournal::open(&legacy_dir, "orders_lmdb").is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +561,12 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
 
     // Overlong sibling run under same SagaId must not roll back valid `remove_processed`.
     let db_dir = dir.path().join("valid_db");
-    let store = LmdbParticipantStore::open_with_map_size(&db_dir, "p", 32 * 1024 * 1024).unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        &db_dir,
+        "p",
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     let id = SagaId::new(808);
     let short_run = SagaContext::new_root(id, "short_wf", "step_a");
     let max_type = "x".repeat(200);
@@ -505,8 +603,13 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
             .is_err()
     );
 
-    // `remove_processed` across `id` must cleanly delete from both runs!
-    store.remove_processed(id, uuid_marker).unwrap();
+    // `remove_processed_for_run` removes the marker for each scoped run cleanly!
+    store
+        .remove_processed_for_run(&short_run, uuid_marker)
+        .unwrap();
+    store
+        .remove_processed_for_run(&long_run, uuid_marker)
+        .unwrap();
     assert!(
         store
             .check_and_mark_for_run(&short_run, uuid_marker)
@@ -521,12 +624,17 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
     // High-water mark must remain monotonic across full pruning and reopen!
     let hw_before = store.max_run_start_millis().unwrap();
     assert!(hw_before >= long_run.saga_started_at_millis());
-    store.prune(id).unwrap();
+    store.prune_for_saga_type("short_wf", id).unwrap();
+    store.prune_for_saga_type(max_type.as_str(), id).unwrap();
     assert_eq!(store.max_run_start_millis().unwrap(), hw_before);
     drop(store);
 
-    let reopened =
-        LmdbParticipantStore::open_with_map_size(&db_dir, "p", 32 * 1024 * 1024).unwrap();
+    let reopened = LmdbParticipantStore::open_with_options(
+        &db_dir,
+        "p",
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     assert_eq!(reopened.max_run_start_millis().unwrap(), hw_before);
 }
 
@@ -656,7 +764,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
     assert!(store.compact_terminal_detail(256).unwrap() > 0);
 
     // Completed run compacts to exactly 1 fence row.
-    let ok_rows = store.read(ok_id).unwrap();
+    let ok_rows = store.read_for_saga_type("orders_lmdb", ok_id).unwrap();
     assert_eq!(ok_rows.len(), 1);
     assert!(matches!(
         ok_rows[0].event,
@@ -667,7 +775,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
     ));
 
     // Failed run preserves [CompensationCompleted, ParticipantTerminalRecorded(Failed)].
-    let fail_rows = store.read(fail_id).unwrap();
+    let fail_rows = store.read_for_saga_type("orders_lmdb", fail_id).unwrap();
     assert_eq!(fail_rows.len(), 2, "unexpected fail rows: {fail_rows:?}");
     assert!(matches!(
         fail_rows[0].event,
@@ -698,7 +806,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
     // (admit_event drops TerminalReplay for non-SagaQuarantined events; resend of
     // CompensationCompleted runs when ParticipantTerminalRecorded(Failed) is absent).
     let mut emitted = Vec::new();
-    apply_sync_participant_saga_ingress_with_hooks(
+    SagaIngress::sync_participant(
         &mut actor,
         SagaChoreographyEvent::CompensationRequested {
             context: fail_ctx.clone(),
@@ -707,18 +815,28 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
             failure: sample_failure("step_b"),
             steps_to_compensate: vec!["step_a".into()],
         },
-        |_, _| {},
-        |_| {},
-        |_, ev| emitted.push(ev.clone()),
-    );
+    )
+    .on_emitted(|_, ev| emitted.push(ev.clone()))
+    .detached()
+    .apply();
     assert_eq!(actor.compensate_calls, 0);
     assert!(emitted.is_empty());
 
     // Age pruning deletes all rows for both runs.
     let store = actor.saga.store();
     assert!(store.prune_resolved_before(u64::MAX, 256).unwrap() > 0);
-    assert!(store.read(ok_id).unwrap().is_empty());
-    assert!(store.read(fail_id).unwrap().is_empty());
+    assert!(
+        store
+            .read_for_saga_type("orders_lmdb", ok_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .read_for_saga_type("orders_lmdb", fail_id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -726,9 +844,12 @@ fn slmdb06_compact_terminal_detail_preserves_failed_undo_proof_and_resends_dupli
     assert_compact_preserves_failed_undo_and_compacts_completed(InMemoryParticipantStore::new());
 
     let dir = tempfile::tempdir().unwrap();
-    let store =
-        LmdbParticipantStore::open_with_map_size(dir.path(), "compact-proof", 32 * 1024 * 1024)
-            .unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        "compact-proof",
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     assert_compact_preserves_failed_undo_and_compacts_completed(store);
 }
 
@@ -755,11 +876,11 @@ fn assert_multibatch_compaction_holds_back_run_identity<S: ParticipantStore>(sto
         recorded_at_millis: ctx.saga_started_at_millis() + 300,
     });
     store.append_batch_for_run(&ctx, events).unwrap();
-    assert_eq!(store.read(id).unwrap().len(), 262);
+    assert_eq!(store.read_for_saga_type("orders_lmdb", id).unwrap().len(), 262);
 
     // Batch 1 deletes 256 rows (returns 1 compacted run), leaving ParticipantRunRecorded + 4 started + 1 terminal fence.
     assert_eq!(store.compact_terminal_detail(256).unwrap(), 1);
-    let mid = store.read(id).unwrap();
+    let mid = store.read_for_saga_type("orders_lmdb", id).unwrap();
     assert_eq!(mid.len(), 6);
     assert!(matches!(
         mid[0].event,
@@ -776,7 +897,7 @@ fn assert_multibatch_compaction_holds_back_run_identity<S: ParticipantStore>(sto
     // Batch 2 removes the remaining 5 deletable rows (including ParticipantRunRecorded).
     let store = actor.saga.store();
     assert_eq!(store.compact_terminal_detail(256).unwrap(), 1);
-    let final_rows = store.read(id).unwrap();
+    let final_rows = store.read_for_saga_type("orders_lmdb", id).unwrap();
     assert_eq!(final_rows.len(), 1);
     assert!(matches!(
         final_rows[0].event,
@@ -792,10 +913,10 @@ fn slmdb07_multibatch_detail_compaction_preserves_run_identity_until_final_batch
     assert_multibatch_compaction_holds_back_run_identity(InMemoryParticipantStore::new());
 
     let dir = tempfile::tempdir().unwrap();
-    let store = LmdbParticipantStore::open_with_map_size(
+    let store = LmdbParticipantStore::open_with_options(
         dir.path(),
         "multibatch-compact",
-        32 * 1024 * 1024,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
     )
     .unwrap();
     assert_multibatch_compaction_holds_back_run_identity(store);
@@ -824,9 +945,12 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
     );
 
     {
-        let store =
-            LmdbParticipantStore::open_with_map_size(dir.path(), participant, 32 * 1024 * 1024)
-                .unwrap();
+        let store = LmdbParticipantStore::open_with_options(
+            dir.path(),
+            participant,
+            LmdbOpenOptions::new(32 * 1024 * 1024),
+        )
+        .unwrap();
         let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
         store
             .admit_and_record_intent(&ctx, "forward", "saga_started")
@@ -851,8 +975,12 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
         txn.commit().unwrap();
     }
 
-    let store = LmdbParticipantStore::open_with_map_size(dir.path(), participant, 32 * 1024 * 1024)
-        .unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        participant,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
     // Pruning orders_lmdb clears its orphaned unresolved row while leaving refunds_lmdb intact.
     store.prune_for_saga_type("orders_lmdb", id).unwrap();
     drop(store);
@@ -874,9 +1002,13 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
         assert!(unresolved.get(&txn, &refunds_orphan).unwrap().is_some());
     }
 
-    let store = LmdbParticipantStore::open_with_map_size(dir.path(), participant, 32 * 1024 * 1024)
-        .unwrap();
-    store.prune(id).unwrap();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        participant,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
+    store.prune_for_saga_type("refunds_lmdb", id).unwrap();
     assert!(store.unresolved_saga_ids().unwrap().is_empty());
     drop(store);
 
@@ -908,9 +1040,12 @@ fn slmdb09_decode_indexed_entry_rejects_multibyte_utf8_split_without_panic() {
     let p_hex = hex_encode(participant);
 
     {
-        let store =
-            LmdbParticipantStore::open_with_map_size(dir.path(), participant, 32 * 1024 * 1024)
-                .unwrap();
+        let store = LmdbParticipantStore::open_with_options(
+            dir.path(),
+            participant,
+            LmdbOpenOptions::new(32 * 1024 * 1024),
+        )
+        .unwrap();
         let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
         store
             .admit_and_record_intent(&ctx, "forward", "saga_started")
@@ -940,15 +1075,23 @@ fn slmdb09_decode_indexed_entry_rejects_multibyte_utf8_split_without_panic() {
             .unwrap()
             .1
             .to_vec();
-        let bad_key = format!("{p_hex}:{:020}:é1234567890123456789", id.get());
+        let bad_key = format!(
+            "{p_hex}:{:020}:{}:é1234567890123456789",
+            id.get(),
+            hex_encode("orders_lmdb")
+        );
         assert!(!bad_key.is_char_boundary(bad_key.len() - 20));
         events.put(&mut txn, &bad_key, &sample_bytes).unwrap();
         txn.commit().unwrap();
     }
 
-    let store = LmdbParticipantStore::open_with_map_size(dir.path(), participant, 32 * 1024 * 1024)
-        .unwrap();
-    let err = store.read(id).unwrap_err();
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        participant,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
+    )
+    .unwrap();
+    let err = store.read_for_saga_type("orders_lmdb", id).unwrap_err();
     assert!(
         err.to_string().contains("malformed"),
         "expected malformed key error, got: {err}"
@@ -962,13 +1105,26 @@ fn slmdb10_pre_open_validation_rejects_tiny_map_size_before_creating_dir() {
     let missing_tiny = dir.path().join("no_dir_tiny");
     let missing_resolver = dir.path().join("no_dir_resolver");
 
-    assert!(LmdbParticipantStore::open_with_map_size(&missing_zero, "p", 0).is_err());
+    assert!(
+        LmdbParticipantStore::open_with_options(&missing_zero, "p", LmdbOpenOptions::new(0))
+            .is_err()
+    );
     assert!(!missing_zero.exists());
 
-    assert!(LmdbParticipantStore::open_with_map_size(&missing_tiny, "p", 4096).is_err());
+    assert!(
+        LmdbParticipantStore::open_with_options(&missing_tiny, "p", LmdbOpenOptions::new(4096))
+            .is_err()
+    );
     assert!(!missing_tiny.exists());
 
-    assert!(LmdbTerminalResolverJournal::open_with_map_size(&missing_resolver, 4096).is_err());
+    assert!(
+        LmdbTerminalResolverJournal::open_with_options(
+            &missing_resolver,
+            "orders_lmdb",
+            LmdbOpenOptions::new(4096),
+        )
+        .is_err()
+    );
     assert!(!missing_resolver.exists());
 }
 
@@ -980,10 +1136,10 @@ fn slmdb11_visit_unresolved_runs_rejects_corrupt_empty_resolver_unresolved_key()
     let dir = tempfile::tempdir().unwrap();
     let ns = format!("rt:{}:", hex_encode("orders_lmdb"));
     {
-        let _journal = LmdbTerminalResolverJournal::open_for_saga_type_with_map_size(
+        let _journal = LmdbTerminalResolverJournal::open_with_options(
             dir.path(),
             "orders_lmdb",
-            32 * 1024 * 1024,
+            LmdbOpenOptions::new(32 * 1024 * 1024),
         )
         .unwrap();
     }
@@ -1005,13 +1161,15 @@ fn slmdb11_visit_unresolved_runs_rejects_corrupt_empty_resolver_unresolved_key()
         txn.commit().unwrap();
     }
 
-    let journal = LmdbTerminalResolverJournal::open_for_saga_type_with_map_size(
+    let journal = LmdbTerminalResolverJournal::open_with_options(
         dir.path(),
         "orders_lmdb",
-        32 * 1024 * 1024,
+        LmdbOpenOptions::new(32 * 1024 * 1024),
     )
     .unwrap();
-    let err = journal.visit_unresolved_runs(&mut |_| Ok(())).unwrap_err();
+    let err = journal
+        .visit_unresolved_runs_for_saga_type("orders_lmdb", &mut |_| Ok(()))
+        .unwrap_err();
     assert!(
         !err.to_string().is_empty(),
         "expected corrupt resolver_unresolved key error"

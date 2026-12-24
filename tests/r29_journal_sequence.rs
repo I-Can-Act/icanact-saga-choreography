@@ -4,8 +4,12 @@ use std::path::Path;
 
 use heed::EnvOpenOptions;
 use heed::types::{Bytes, Str};
-use icanact_saga_choreography::LmdbParticipantStore;
-use icanact_saga_choreography::{ParticipantEvent, ParticipantStore, SagaId};
+use icanact_saga_choreography::storage::ParticipantEvent;
+use icanact_saga_choreography::{LmdbParticipantStore, ParticipantStore, SagaContext, SagaId};
+
+fn run_ctx(saga_id: u64) -> SagaContext {
+    SagaContext::new_root(SagaId::new(saga_id), "r29_wf", "worker")
+}
 
 fn event() -> ParticipantEvent {
     ParticipantEvent::StepExecutionStarted {
@@ -54,9 +58,9 @@ fn snapshot_rows(env: &heed::Env) -> Vec<(String, Vec<u8>)> {
 
 fn seeded(path: &Path) {
     let journal = LmdbParticipantStore::open(path, "worker").expect("open");
-    let saga = SagaId::new(7);
-    assert_eq!(journal.append(saga, event()).expect("append 1"), 1);
-    assert_eq!(journal.append(saga, event()).expect("append 2"), 2);
+    let ctx = run_ctx(7);
+    assert_eq!(journal.append_for_run(&ctx, event()).expect("append 1"), 1);
+    assert_eq!(journal.append_for_run(&ctx, event()).expect("append 2"), 2);
 }
 
 #[test]
@@ -77,7 +81,7 @@ fn journal_rejects_bad_sequence_metadata_without_overwriting_existing_row() {
         assert_eq!(before.len(), 2);
 
         let result = LmdbParticipantStore::open(&path, "worker")
-            .and_then(|journal| journal.append(SagaId::new(7), event()));
+            .and_then(|journal| journal.append_for_run(&run_ctx(7), event()));
         assert!(
             result.is_err(),
             "{corruption}: append must fail, got {result:?}"
@@ -106,7 +110,7 @@ fn journal_rejects_exhausted_sequence_space() {
     });
 
     let journal = LmdbParticipantStore::open(&path, "worker").expect("reopen");
-    let result = journal.append(SagaId::new(7), event());
+    let result = journal.append_for_run(&run_ctx(7), event());
     assert!(
         result.is_err(),
         "u64::MAX allocator must fail, got {result:?}"
@@ -119,5 +123,8 @@ fn journal_rejects_exhausted_sequence_space() {
 fn fresh_empty_journal_starts_at_one() {
     let temp = tempfile::tempdir().expect("tempdir");
     let journal = LmdbParticipantStore::open(&temp.path().join("journal"), "worker").expect("open");
-    assert_eq!(journal.append(SagaId::new(1), event()).expect("append"), 1);
+    assert_eq!(
+        journal.append_for_run(&run_ctx(1), event()).expect("append"),
+        1
+    );
 }

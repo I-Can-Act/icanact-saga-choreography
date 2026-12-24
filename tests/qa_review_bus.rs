@@ -8,18 +8,24 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use icanact_core::local_sync;
+use icanact_saga_choreography::resolver::{
+    TerminalResolverJournalEntry, TerminalResolverJournalError,
+};
+use icanact_saga_choreography::storage::{
+    ParticipantEvent, ParticipantTerminalKind, StoreAdmission,
+};
 use icanact_saga_choreography::*;
 
 define_saga_workflow_contract! {
     struct ReviewContract {
         saga_type: "qa_review",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [b],
+        failure_authority: any,
+        success_criteria: all_of [b],
         overall_timeout_ms: 60_000,
         stalled_timeout_ms: 60_000,
         steps: {
-            a => { participant: "a", depends_on: on_start () },
+            a => { participant: "a", depends_on: on_start },
             b => { participant: "b", depends_on: after [a] }
         }
     }
@@ -32,12 +38,12 @@ define_saga_workflow_contract! {
     struct OtherContract {
         saga_type: "other-type",
         first_step: a,
-        failure_authority: any (),
-        required_steps: [a],
+        failure_authority: any,
+        success_criteria: all_of [a],
         overall_timeout_ms: 60_000,
         stalled_timeout_ms: 60_000,
         steps: {
-            a => { participant: "a", depends_on: on_start () }
+            a => { participant: "a", depends_on: on_start }
         }
     }
 }
@@ -67,7 +73,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step.into()),
+        context: ctx.next_step(step),
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
@@ -156,27 +162,31 @@ impl TerminalResolverJournal for ProbeJournal {
         self.scans.fetch_add(1, Ordering::SeqCst);
         self.inner.read_all()
     }
-    fn read_saga_bounded(
+    fn read_saga_for_type_bounded(
         &self,
+        saga_type: &str,
         saga_id: SagaId,
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-        self.inner.read_saga_bounded(saga_id, max_entries)
+        self.inner
+            .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
     }
-    fn visit_unresolved_runs(
+    fn visit_unresolved_runs_for_saga_type(
         &self,
+        saga_type: &str,
         visitor: &mut dyn FnMut(
             &TerminalResolverJournalEntry,
         ) -> Result<(), TerminalResolverJournalError>,
     ) -> Result<(), TerminalResolverJournalError> {
         self.scans.fetch_add(1, Ordering::SeqCst);
-        self.inner.visit_unresolved_runs(visitor)
+        self.inner
+            .visit_unresolved_runs_for_saga_type(saga_type, visitor)
     }
-    fn compact_terminal_detail_batched(
+    fn compact_terminal_detail(
         &self,
         batch_limit: usize,
     ) -> Result<usize, TerminalResolverJournalError> {
-        self.inner.compact_terminal_detail_batched(batch_limit)
+        self.inner.compact_terminal_detail(batch_limit)
     }
     fn prune_resolved_before(
         &self,
@@ -453,7 +463,7 @@ fn terminal_history(id: u64, t0: u64) -> (Arc<ProbeJournal>, SagaContext) {
     journal
         .inner
         .append(SagaChoreographyEvent::SagaFailed {
-            context: ctx.next_step("resolver".into()),
+            context: ctx.next_step("resolver"),
             reason: "ordinary".into(),
             failure: None,
         })
@@ -468,7 +478,7 @@ fn non_start_replay_for_terminal_run_is_dropped_after_cache_loss() {
     let before = journal.inner.read_all().unwrap().len();
     // Would make a fresh resolver state emit a contradictory terminal failure.
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step("a".into()),
+        context: ctx.next_step("a"),
         participant_id: "a".into(),
         error: "late".into(),
         error_code: None,
@@ -550,7 +560,7 @@ fn old_terminal_does_not_resolve_later_run_waiter_or_outcome() {
     );
     // A late replay of the old run's terminal must not resolve the new waiter.
     let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
-        context: first.next_step("resolver".into()),
+        context: first.next_step("resolver"),
         reason: "stale".into(),
         failure: None,
     });
@@ -608,8 +618,9 @@ fn unreadable_history_fails_attach_so_no_start_can_be_admitted() {
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             Err(TerminalResolverJournalError::Storage("read down".into()))
         }
-        fn visit_unresolved_runs(
+        fn visit_unresolved_runs_for_saga_type(
             &self,
+            _: &str,
             _: &mut dyn FnMut(
                 &TerminalResolverJournalEntry,
             ) -> Result<(), TerminalResolverJournalError>,
@@ -619,18 +630,20 @@ fn unreadable_history_fails_attach_so_no_start_can_be_admitted() {
         fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
             self.0.max_run_start_millis()
         }
-        fn read_saga_bounded(
+        fn read_saga_for_type_bounded(
             &self,
+            saga_type: &str,
             saga_id: SagaId,
             max_entries: usize,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.0.read_saga_bounded(saga_id, max_entries)
+            self.0
+                .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
         }
-        fn compact_terminal_detail_batched(
+        fn compact_terminal_detail(
             &self,
             batch_limit: usize,
         ) -> Result<usize, TerminalResolverJournalError> {
-            self.0.compact_terminal_detail_batched(batch_limit)
+            self.0.compact_terminal_detail(batch_limit)
         }
         fn prune_resolved_before(
             &self,
@@ -662,7 +675,7 @@ fn a_known_completed_effect_replay_does_not_quarantine_healthy_terminal_history(
     journal
         .inner
         .append(SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("resolver".into()),
+            context: c.next_step("resolver"),
         })
         .unwrap();
     let (bus, seen) = durable_bus(Arc::clone(&journal));
@@ -685,7 +698,7 @@ fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
         let (bus, seen) = durable_bus(journal);
         let event = if explicit_quarantine {
             SagaChoreographyEvent::SagaQuarantined {
-                context: old.next_step("a".into()),
+                context: old.next_step("a"),
                 reason: "old uncertainty".into(),
                 step: "a".into(),
                 participant_id: "a".into(),
@@ -782,13 +795,21 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
 
 #[test]
 fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
-    let (journal, old) = terminal_history(6_005, 1_000_000);
-    let (bus, _) = durable_bus(journal);
-    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
-        context: old.next_step(TERMINAL_RESOLVER_STEP.into()),
-        reason: "old failure".into(),
-        failure: None,
-    });
+    let journal = Arc::new(ProbeJournal::default());
+    let (bus, seen) = durable_bus(journal);
+    let old = context_at(6_005, "a", 1_000_000);
+    bus.publish_strict(started(&old)).unwrap();
+    bus.publish_strict(SagaChoreographyEvent::StepFailed {
+        context: old.next_step("a"),
+        participant_id: "a".into(),
+        error_code: None,
+        error: "old failure".into(),
+        requires_compensation: false,
+    })
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        count(&seen, is_failed) == 1
+    }));
     let successor = context_at(old.saga_id().get(), "a", 2_000_000);
     bus.publish_strict(started(&successor)).unwrap();
     assert!(
@@ -912,11 +933,16 @@ fn invalid_start_settles_both_preregistered_waiters_without_diagnostic_delivery(
 
 #[test]
 fn waiter_ttl_expires_and_cancel_releases_both_registration_kinds() {
-    let bus = SagaChoreographyBus::with_waiter_ttl(Duration::from_millis(100));
+    let bus = SagaChoreographyBus::with_config(
+        SagaBusConfig::default().with_waiter_ttl(Duration::from_millis(100)),
+    );
     let ctx = context_at(9_101, "a", SagaContext::now_millis());
     let run = waiter(&bus, &ctx);
-    // Expiry drops the delegated handle; it does not fabricate a saga failure.
-    assert!(run.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+    // Expiry replies with Err(SagaReplyError::Expired); it does not fabricate a saga failure.
+    assert!(matches!(
+        run.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Ok(Err(SagaReplyError::Expired))
+    ));
     assert!(!bus.cancel_terminal_reply_for_run(&ctx));
     assert!(bus.take_terminal_outcome_for_run(&ctx).is_none());
 
@@ -968,14 +994,18 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
         participant_id: "a".into(),
     })
     .unwrap();
-    bus.publish_strict(SagaChoreographyEvent::SagaCompleted {
-        context: completed.next_step(TERMINAL_RESOLVER_STEP.into()),
-    })
-    .unwrap();
-    bus.publish_strict(SagaChoreographyEvent::SagaFailed {
-        context: failed.next_step(TERMINAL_RESOLVER_STEP.into()),
-        reason: "ordinary".into(),
-        failure: None,
+    bus.publish_strict(step_completed(completed, "b", false))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || matches!(
+        bus.publish_strict(started(completed)),
+        Err(ref err) if err.to_string().contains("terminal saga run replay")
+    )));
+    bus.publish_strict(SagaChoreographyEvent::StepFailed {
+        context: failed.next_step("a"),
+        participant_id: "a".into(),
+        error_code: None,
+        error: "ordinary".into(),
+        requires_compensation: false,
     })
     .unwrap();
     assert!(wait_until(Duration::from_secs(2), || matches!(
@@ -1029,8 +1059,8 @@ fn record_closed_store(store: &impl ParticipantStore, ctx: &SagaContext) {
         StoreAdmission::Admitted
     );
     store
-        .append(
-            ctx.saga_id(),
+        .append_for_run(
+            ctx,
             ParticipantEvent::ParticipantTerminalRecorded {
                 saga_type: ctx.saga_type().into(),
                 saga_started_at_millis: ctx.saga_started_at_millis(),
@@ -1096,19 +1126,26 @@ fn closed_memory_history_seeds_run_allocator() {
             "participant-evicted" => {
                 let store = InMemoryParticipantStore::with_capacity(0, 2);
                 record_closed_store(&store, &ctx);
-                assert!(store.read(ctx.saga_id()).unwrap().is_empty());
+                assert!(
+                    store
+                        .read_for_saga_type(ctx.saga_type(), ctx.saga_id())
+                        .unwrap()
+                        .is_empty()
+                );
                 assert_fresh_store_run(store, old);
             }
             "participant-deleted" => {
                 let store = InMemoryParticipantStore::new();
                 record_closed_store(&store, &ctx);
-                store.prune(ctx.saga_id()).unwrap();
+                store
+                    .prune_for_saga_type(ctx.saga_type(), ctx.saga_id())
+                    .unwrap();
                 assert_fresh_store_run(store, old);
             }
             "memory-pruned" => {
                 let journal = InMemoryTerminalResolverJournal::default();
                 record_closed_journal(&journal, &ctx);
-                journal.compact_terminal_detail().unwrap();
+                journal.compact_terminal_detail(256).unwrap();
                 journal.prune_resolved_before(u64::MAX, 256).unwrap();
                 assert!(journal.read_all().unwrap().is_empty());
                 assert_fresh_journal_run(journal, old);
@@ -1118,7 +1155,12 @@ fn closed_memory_history_seeds_run_allocator() {
                 record_closed_store(&store, &ctx);
                 store.compact_terminal_detail(256).unwrap();
                 store.prune_resolved_before(u64::MAX, 256).unwrap();
-                assert!(store.read(ctx.saga_id()).unwrap().is_empty());
+                assert!(
+                    store
+                        .read_for_saga_type(ctx.saga_type(), ctx.saga_id())
+                        .unwrap()
+                        .is_empty()
+                );
                 assert_fresh_store_run(store, old);
             }
             _ => unreachable!(),
@@ -1182,10 +1224,10 @@ fn lmdb_restart_seeds_allocator_from_closed_and_pruned_history() {
                     store.prune_resolved_before(u64::MAX, 256).unwrap();
                 }
             } else {
-                let journal = LmdbTerminalResolverJournal::open(&root).unwrap();
+                let journal = LmdbTerminalResolverJournal::open(&root, TYPE).unwrap();
                 record_closed_journal(&journal, &ctx);
                 if compact || prune {
-                    journal.compact_terminal_detail().unwrap();
+                    journal.compact_terminal_detail(256).unwrap();
                 }
                 if prune {
                     journal.prune_resolved_before(u64::MAX, 256).unwrap();
@@ -1204,7 +1246,10 @@ fn lmdb_restart_seeds_allocator_from_closed_and_pruned_history() {
             if participant {
                 assert_fresh_store_run(LmdbParticipantStore::open(&root, "a").unwrap(), old);
             } else {
-                assert_fresh_journal_run(LmdbTerminalResolverJournal::open(&root).unwrap(), old);
+                assert_fresh_journal_run(
+                    LmdbTerminalResolverJournal::open(&root, TYPE).unwrap(),
+                    old,
+                );
             }
         }
         return;
