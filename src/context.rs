@@ -292,8 +292,8 @@ impl SagaContext {
 
     /// Construct an explicit saga context with caller-specified fields (for deterministic replay/recovery).
     ///
-    /// Does not advance the process-global run-start token counter; callers hydrating durable
-    /// stores must use [`Self::observe_durable_high_water_millis`] instead.
+    /// Does not advance the process-global run-start token counter; crate-owned durable store
+    /// loaders advance high-water tokens during store initialization.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
