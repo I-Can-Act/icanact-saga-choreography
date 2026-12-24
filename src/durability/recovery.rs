@@ -1,17 +1,18 @@
 //! Startup recovery, hydration, and panic-quarantine helpers.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use super::{
-    ActiveSagaExecutionPhase, DEFAULT_RECOVERY_SAGA_TYPE, PANIC_QUARANTINE_PUBLISH_KEY,
-    PANIC_QUARANTINE_REASON_PREFIX, RecoveryCollectionError, RecoveryDecision,
-    compensation_accepted_event, executing_state_from_context, step_accepted_event,
+    ActiveSagaExecutionPhase, PANIC_QUARANTINE_PUBLISH_KEY, PANIC_QUARANTINE_REASON_PREFIX,
+    RecoveryCollectionError, RecoveryDecision, compensation_accepted_event,
+    executing_state_from_context, step_accepted_event,
 };
-use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep, scope_key};
+use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 use crate::{
     AcceptedStepPolicy, AcceptedStepTimeoutOutcome, JournalEntry, JournalError, ParticipantEvent,
     ParticipantForwardOutcome, ParticipantStore, ParticipantTerminalKind, SagaChoreographyEvent,
-    SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry, StepExecutionId,
+    SagaContext, SagaId, SagaParticipantSupport, SagaStateEntry,
 };
 
 pub fn panic_quarantine_reason(phase: ActiveSagaExecutionPhase, message: &str) -> Box<str> {
@@ -36,21 +37,19 @@ pub fn panic_message_from_payload(payload: &(dyn std::any::Any + Send)) -> Box<s
     }
 }
 
+/// Returns the panic quarantine reason from the journal, detecting it even when
+/// followed by `ParticipantTerminalRecorded { outcome: Quarantined }`.
 pub fn panic_quarantine_reason_from_entries(entries: &[JournalEntry]) -> Option<Box<str>> {
-    let last = entries.last()?;
-    let ParticipantEvent::Quarantined { reason, .. } = &last.event else {
-        return None;
-    };
-    if is_panic_quarantine_reason(reason.as_ref()) {
-        Some(reason.clone())
-    } else {
-        None
-    }
+    let run = current_run(entries);
+    run.entries.iter().rev().find_map(|entry| match &entry.event {
+        ParticipantEvent::Quarantined { reason, .. }
+            if is_panic_quarantine_reason(reason.as_ref()) =>
+        {
+            Some(reason.clone())
+        }
+        _ => None,
+    })
 }
-
-/// Upper bound for terminal fences hydrated into the in-memory cache at startup.
-/// The durable journal stays authoritative; this only warms the cache.
-const HYDRATED_TERMINAL_FENCE_LIMIT: usize = 4096;
 
 /// The latest participant run recorded in a saga journal.
 pub(super) struct CurrentRun<'a> {
@@ -77,8 +76,6 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
             } => Some((saga_type.as_ref(), *saga_started_at_millis)),
             _ => None,
         },
-        // Journals without a run record may still carry an explicit identity: a
-        // terminal tombstone or any context-bearing row names its exact run.
         None => entries.iter().rev().find_map(|entry| match &entry.event {
             ParticipantEvent::ParticipantTerminalRecorded {
                 saga_type,
@@ -94,7 +91,8 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
             | ParticipantEvent::AcceptedStepRecorded { context, .. }
             | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
             | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. } => {
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
+            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
                 Some((context.saga_type.as_ref(), context.saga_started_at_millis))
             }
             _ => None,
@@ -120,84 +118,628 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
     }
 }
 
-fn hydrate_run_fence<S>(
+fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
+    left.saga_id == right.saga_id
+        && left.saga_type == right.saga_type
+        && left.saga_started_at_millis == right.saga_started_at_millis
+        && left.step_name == right.step_name
+}
+
+pub(super) enum AcceptedCompensationScan {
+    Pending(AcceptedWorkflowCompensation),
+    Completed {
+        accepted: AcceptedWorkflowCompensation,
+        completed_at_millis: u64,
+    },
+    Failed {
+        accepted: AcceptedWorkflowCompensation,
+        error: Box<str>,
+        is_ambiguous: bool,
+        failed_at_millis: u64,
+    },
+    None,
+}
+
+/// Single-pass journal snapshot replacing separate scans for accepted steps,
+/// accepted compensations, compensation requests, rejection proofs, undo acks,
+/// reconciliation evidence, and progress uncertainty.
+pub(super) struct RunSnapshot<'a> {
+    pub(super) panic_quarantine_reason: Option<&'a str>,
+    pub(super) latest_quarantine_reason: Option<&'a str>,
+    pub(super) has_quarantined: bool,
+    pub(super) latest_reconciliation: Option<(&'a SagaContext, &'a str)>,
+    pub(super) has_reconciliation: bool,
+    pub(super) accepted_comp: AcceptedCompensationScan,
+    pub(super) accepted_step: Option<AcceptedWorkflowStep>,
+    pub(super) accepted_step_failure_req_comp: Option<(Box<str>, u64)>,
+    pub(super) rejected_accepted_step: Option<(AcceptedWorkflowStep, Box<str>, u64)>,
+    pub(super) latest_comp_request: Option<SagaChoreographyEvent>,
+    pub(super) unstarted_comp_request: Option<SagaChoreographyEvent>,
+    pub(super) completed_effect_at_request: Option<(Vec<u8>, Vec<u8>, u64)>,
+    pub(super) rejected_without_effect: bool,
+    pub(super) intent_open: bool,
+    pub(super) result_unconfirmed: bool,
+    pub(super) undo_open: bool,
+    pub(super) undo_requested: bool,
+    pub(super) confirmed: Option<&'a ParticipantForwardOutcome>,
+    pub(super) last_context: Option<(&'a SagaContext, Option<&'a str>)>,
+    pub(super) undo_ack_request: Option<&'a SagaContext>,
+    pub(super) undo_ack_started: bool,
+    pub(super) undo_ack_completed: bool,
+    pub(super) undo_ack_invalidated: bool,
+    pub(super) last_event_terminal_no_action: bool,
+}
+
+impl<'a> RunSnapshot<'a> {
+    pub(super) fn scan(
+        entries: &'a [JournalEntry],
+        identity: Option<(&'a str, u64)>,
+        target_step: Option<&str>,
+    ) -> Self {
+        let mut snap = Self {
+            panic_quarantine_reason: None,
+            latest_quarantine_reason: None,
+            has_quarantined: false,
+            latest_reconciliation: None,
+            has_reconciliation: false,
+            accepted_comp: AcceptedCompensationScan::None,
+            accepted_step: None,
+            accepted_step_failure_req_comp: None,
+            rejected_accepted_step: None,
+            latest_comp_request: None,
+            unstarted_comp_request: None,
+            completed_effect_at_request: None,
+            rejected_without_effect: false,
+            intent_open: false,
+            result_unconfirmed: false,
+            undo_open: false,
+            undo_requested: false,
+            confirmed: None,
+            last_context: None,
+            undo_ack_request: None,
+            undo_ack_started: false,
+            undo_ack_completed: false,
+            undo_ack_invalidated: false,
+            last_event_terminal_no_action: false,
+        };
+
+        let mut comp_pending: Option<AcceptedWorkflowCompensation> = None;
+        let mut completed_effect: Option<(Vec<u8>, Vec<u8>, u64)> = None;
+        let mut rej_accepted = false;
+        let mut rej_dirty = false;
+        let mut rej_poisoned = false;
+        let mut rej_step_pending: Option<AcceptedWorkflowStep> = None;
+        let mut rej_step_dirty = false;
+
+        for entry in entries {
+            snap.last_event_terminal_no_action = matches!(
+                entry.event,
+                ParticipantEvent::CompensationCompleted { .. }
+                    | ParticipantEvent::StepExecutionFailed {
+                        requires_compensation: false,
+                        ..
+                    }
+            );
+            match &entry.event {
+                ParticipantEvent::AcceptedDeadlineRenewed {
+                    context,
+                    execution_id,
+                    is_compensation,
+                    deadline_at_millis,
+                    ..
+                } => {
+                    snap.last_context = Some((context, None));
+                    if *is_compensation {
+                        if let Some(pending) = comp_pending.as_mut()
+                            && same_run_context(&pending.context, context)
+                            && pending.execution_id == *execution_id
+                        {
+                            pending.deadline_at_millis = pending
+                                .deadline_at_millis
+                                .max((*deadline_at_millis).min(pending.hard_deadline_at_millis));
+                        }
+                    } else if let Some(pending) = snap.accepted_step.as_mut()
+                        && same_run_context(&pending.context, context)
+                        && pending.execution_id == *execution_id
+                    {
+                        pending.deadline_at_millis = pending
+                            .deadline_at_millis
+                            .max((*deadline_at_millis).min(pending.hard_deadline_at_millis));
+                    }
+                }
+                ParticipantEvent::StepExecutionStarted { .. } => {
+                    snap.intent_open = true;
+                    snap.result_unconfirmed = false;
+                    snap.confirmed = None;
+                    completed_effect = None;
+                    snap.rejected_without_effect = false;
+                    snap.rejected_accepted_step = None;
+                    if snap.undo_ack_completed {
+                        snap.undo_ack_invalidated = true;
+                    }
+                }
+                ParticipantEvent::AcceptedStepRecorded {
+                    context,
+                    participant_id,
+                    execution_id,
+                    idle_timeout_millis,
+                    hard_timeout_millis,
+                    timeout_outcome,
+                    saga_input,
+                    compensation_data,
+                    accepted_at_millis,
+                    deadline_at_millis,
+                    hard_deadline_at_millis,
+                } => {
+                    snap.last_context = Some((context, Some(participant_id.as_ref())));
+                    let accepted = AcceptedWorkflowStep {
+                        context: context.clone(),
+                        participant_id: participant_id.clone(),
+                        execution_id: execution_id.clone(),
+                        policy: AcceptedStepPolicy {
+                            idle_timeout: Duration::from_millis(*idle_timeout_millis),
+                            hard_timeout: Duration::from_millis(*hard_timeout_millis),
+                            timeout_outcome: timeout_outcome.clone(),
+                        },
+                        saga_input: saga_input.clone(),
+                        compensation_data: compensation_data.clone(),
+                        accepted_at_millis: *accepted_at_millis,
+                        deadline_at_millis: *deadline_at_millis,
+                        hard_deadline_at_millis: *hard_deadline_at_millis,
+                    };
+                    snap.intent_open = false;
+                    snap.accepted_step_failure_req_comp = None;
+                    snap.accepted_step = Some(accepted.clone());
+                    rej_step_pending = Some(accepted);
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = false;
+                    if let Some(run) = identity {
+                        if context.saga_type.as_ref() != run.0
+                            || context.saga_started_at_millis != run.1
+                        {
+                            rej_poisoned = true;
+                        } else {
+                            snap.rejected_without_effect = false;
+                            rej_accepted = true;
+                        }
+                    }
+                }
+                ParticipantEvent::StepExecutionCompleted {
+                    output,
+                    compensation_data,
+                    completed_at_millis,
+                } => {
+                    snap.intent_open = false;
+                    snap.result_unconfirmed = true;
+                    snap.confirmed = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    completed_effect = Some((
+                        output.clone(),
+                        compensation_data.clone(),
+                        *completed_at_millis,
+                    ));
+                    snap.rejected_without_effect = false;
+                    rej_dirty = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    if snap.undo_ack_completed {
+                        snap.undo_ack_invalidated = true;
+                    }
+                }
+                ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
+                    snap.last_context = Some((&outcome.context, None));
+                    snap.intent_open = false;
+                    snap.result_unconfirmed = false;
+                    snap.confirmed = Some(outcome);
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    completed_effect = Some((
+                        outcome.output.clone(),
+                        outcome.compensation_data.clone(),
+                        outcome.recorded_at_millis,
+                    ));
+                    snap.rejected_without_effect = false;
+                    rej_dirty = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    if snap.undo_ack_completed {
+                        snap.undo_ack_invalidated = true;
+                    }
+                }
+                ParticipantEvent::StepExecutionFailed {
+                    error,
+                    requires_compensation,
+                    failed_at_millis,
+                } => {
+                    snap.intent_open = false;
+                    if *requires_compensation {
+                        snap.accepted_step_failure_req_comp =
+                            Some((error.clone(), *failed_at_millis));
+                        snap.rejected_without_effect = false;
+                        rej_dirty = true;
+                        rej_step_pending = None;
+                        snap.rejected_accepted_step = None;
+                        rej_step_dirty = true;
+                    } else {
+                        snap.accepted_step = None;
+                        snap.accepted_step_failure_req_comp = None;
+                        if rej_accepted && !rej_dirty && !rej_poisoned {
+                            snap.rejected_without_effect = true;
+                        }
+                        rej_accepted = false;
+                        if !rej_step_dirty
+                            && let Some(acc) = rej_step_pending.take()
+                        {
+                            snap.rejected_accepted_step =
+                                Some((acc, error.clone(), *failed_at_millis));
+                        }
+                    }
+                }
+                ParticipantEvent::CompensationRequestRecorded {
+                    context,
+                    failed_step,
+                    reason,
+                    failure,
+                    steps_to_compensate,
+                    requested_at_millis,
+                } => {
+                    snap.last_context = Some((context, None));
+                    snap.undo_requested = true;
+                    comp_pending = None;
+                    snap.accepted_comp = AcceptedCompensationScan::None;
+                    let mut req_ctx = context.clone();
+                    req_ctx.event_timestamp_millis = *requested_at_millis;
+                    let req = SagaChoreographyEvent::CompensationRequested {
+                        context: req_ctx,
+                        failed_step: failed_step.clone(),
+                        reason: reason.clone(),
+                        failure: failure.clone(),
+                        steps_to_compensate: steps_to_compensate.clone(),
+                    };
+                    snap.latest_comp_request = Some(req.clone());
+                    snap.unstarted_comp_request = Some(req);
+                    snap.completed_effect_at_request = completed_effect.clone();
+                    if let Some(step) = target_step
+                        && steps_to_compensate
+                            .first()
+                            .is_some_and(|head| head.as_ref() == step)
+                    {
+                        snap.undo_ack_request = Some(context);
+                        snap.undo_ack_started = false;
+                        snap.undo_ack_completed = false;
+                    }
+                }
+                ParticipantEvent::CompensationStarted { .. } => {
+                    snap.undo_requested = true;
+                    snap.undo_open = true;
+                    snap.confirmed = None;
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    rej_poisoned = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    if snap.undo_ack_request.is_some() {
+                        snap.undo_ack_started = true;
+                        snap.undo_ack_completed = false;
+                    }
+                }
+                ParticipantEvent::AcceptedCompensationRecorded {
+                    context,
+                    participant_id,
+                    execution_id,
+                    saga_input,
+                    compensation_data,
+                    idle_timeout_millis,
+                    hard_timeout_millis,
+                    accepted_at_millis,
+                    deadline_at_millis,
+                    hard_deadline_at_millis,
+                } => {
+                    snap.last_context = Some((context, Some(participant_id.as_ref())));
+                    snap.undo_requested = true;
+                    snap.undo_open = true;
+                    snap.confirmed = None;
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    rej_poisoned = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    snap.undo_ack_invalidated = true;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    comp_pending = Some(AcceptedWorkflowCompensation {
+                        context: context.clone(),
+                        participant_id: participant_id.clone(),
+                        execution_id: execution_id.clone(),
+                        policy: AcceptedStepPolicy {
+                            idle_timeout: Duration::from_millis(*idle_timeout_millis),
+                            hard_timeout: Duration::from_millis(*hard_timeout_millis),
+                            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                        },
+                        saga_input: saga_input.clone(),
+                        compensation_data: compensation_data.clone(),
+                        accepted_at_millis: *accepted_at_millis,
+                        deadline_at_millis: *deadline_at_millis,
+                        hard_deadline_at_millis: *hard_deadline_at_millis,
+                    });
+                    snap.accepted_comp = AcceptedCompensationScan::None;
+                }
+                ParticipantEvent::CompensationCompleted {
+                    completed_at_millis,
+                } => {
+                    snap.undo_requested = true;
+                    snap.undo_open = false;
+                    snap.intent_open = false;
+                    snap.result_unconfirmed = false;
+                    snap.confirmed = None;
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    rej_dirty = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    if snap.undo_ack_started || (!rej_poisoned && snap.rejected_without_effect) {
+                        snap.undo_ack_completed = true;
+                    }
+                    snap.accepted_comp = match comp_pending.take() {
+                        Some(accepted) => AcceptedCompensationScan::Completed {
+                            accepted,
+                            completed_at_millis: *completed_at_millis,
+                        },
+                        None => AcceptedCompensationScan::None,
+                    };
+                }
+                ParticipantEvent::CompensationFailed {
+                    error,
+                    is_ambiguous,
+                    failed_at_millis,
+                } => {
+                    snap.undo_requested = true;
+                    snap.undo_open = true;
+                    snap.confirmed = None;
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    rej_poisoned = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    snap.undo_ack_invalidated = true;
+                    snap.accepted_comp = match comp_pending.take() {
+                        Some(accepted) => AcceptedCompensationScan::Failed {
+                            accepted,
+                            error: error.clone(),
+                            is_ambiguous: *is_ambiguous,
+                            failed_at_millis: *failed_at_millis,
+                        },
+                        None => AcceptedCompensationScan::None,
+                    };
+                }
+                ParticipantEvent::Quarantined {
+                    reason,
+                    quarantined_at_millis,
+                } => {
+                    snap.has_quarantined = true;
+                    snap.latest_quarantine_reason = Some(reason.as_ref());
+                    if is_panic_quarantine_reason(reason.as_ref()) {
+                        snap.panic_quarantine_reason = Some(reason.as_ref());
+                    }
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    rej_poisoned = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    snap.undo_ack_invalidated = true;
+                    snap.accepted_comp = match comp_pending.take() {
+                        Some(accepted) => AcceptedCompensationScan::Failed {
+                            accepted,
+                            error: reason.clone(),
+                            is_ambiguous: true,
+                            failed_at_millis: *quarantined_at_millis,
+                        },
+                        None => AcceptedCompensationScan::None,
+                    };
+                }
+                ParticipantEvent::ParticipantReconciliationEvidence {
+                    context, reason, ..
+                }
+                | ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                    context,
+                    reason,
+                    ..
+                } => {
+                    snap.last_context = Some((context, None));
+                    snap.has_reconciliation = true;
+                    snap.latest_reconciliation = Some((context, reason.as_ref()));
+                    snap.unstarted_comp_request = None;
+                    snap.completed_effect_at_request = None;
+                    snap.accepted_step = None;
+                    snap.accepted_step_failure_req_comp = None;
+                    comp_pending = None;
+                    snap.accepted_comp = AcceptedCompensationScan::None;
+                    rej_poisoned = true;
+                    rej_step_pending = None;
+                    snap.rejected_accepted_step = None;
+                    rej_step_dirty = true;
+                    snap.undo_ack_invalidated = true;
+                }
+                ParticipantEvent::ParticipantTerminalRecorded { outcome, .. } => {
+                    if *outcome == ParticipantTerminalKind::Quarantined {
+                        snap.has_quarantined = true;
+                    }
+                    rej_poisoned = true;
+                    snap.undo_ack_invalidated = true;
+                }
+                ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
+                    snap.last_context = Some((context, None));
+                }
+                ParticipantEvent::ParticipantRunRecorded { .. }
+                | ParticipantEvent::StepTriggered { .. } => {}
+            }
+        }
+
+        if let Some(pending) = comp_pending {
+            snap.accepted_comp = AcceptedCompensationScan::Pending(pending);
+        }
+        if rej_poisoned {
+            snap.rejected_without_effect = false;
+        }
+        snap
+    }
+
+    pub(super) fn uncertainty(&self) -> Option<&'static str> {
+        if self.intent_open {
+            Some("startup recovery found a forward execution intent with unknown outcome")
+        } else if self.result_unconfirmed {
+            Some("startup recovery found an unconfirmed forward result (declared dispatch unknown)")
+        } else if self.undo_open {
+            Some("startup recovery found an undo intent with unknown outcome")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn confirmed_clean(&self) -> Option<&'a ParticipantForwardOutcome> {
+        if self.uncertainty().is_some() || self.undo_requested {
+            return None;
+        }
+        self.confirmed
+    }
+
+    pub(super) fn proven_undo_ack(
+        &self,
+        identity: Option<(&str, u64)>,
+        saga_type: &str,
+        step_name: &str,
+    ) -> Option<SagaChoreographyEvent> {
+        let (run_type, run_started) = identity?;
+        if self.undo_ack_invalidated || !self.undo_ack_completed {
+            return None;
+        }
+        let request = self.undo_ack_request?;
+        (request.saga_type.as_ref() == saga_type
+            && request.saga_type.as_ref() == run_type
+            && request.saga_started_at_millis == run_started)
+            .then(|| SagaChoreographyEvent::CompensationCompleted {
+                context: request.next_step(step_name.into()),
+            })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn recover_accepted_workflow_step_from_entries(
+    entries: &[JournalEntry],
+) -> Option<AcceptedWorkflowStep> {
+    RunSnapshot::scan(entries, None, None).accepted_step
+}
+
+#[cfg(test)]
+pub(super) fn scan_accepted_compensation_from_entries(
+    entries: &[JournalEntry],
+) -> AcceptedCompensationScan {
+    RunSnapshot::scan(entries, None, None).accepted_comp
+}
+
+/// True only for durable, exact-run evidence that the forward step was
+/// definitively rejected with no effect and nothing since could make an undo or a
+/// reconciliation necessary. Missing evidence is never rejection.
+pub(crate) fn no_effect_rejection_proven(evidence: &crate::ParticipantRunEvidence) -> bool {
+    evidence.forward_definitively_rejected
+        && !evidence.forward_intent_open
+        && !evidence.accepted_forward_pending
+        && !evidence.forward_result_recorded
+        && evidence.forward_outcome.is_none()
+        && !evidence.undo_intent_open
+        && !evidence.undo_completed
+        && !evidence.needs_reconciliation
+        && !evidence.quarantined
+}
+
+#[must_use]
+pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecision {
+    if entries.is_empty() {
+        return RecoveryDecision::TerminalNoAction;
+    }
+    let run = current_run(entries);
+    let snap = RunSnapshot::scan(run.entries, run.identity, None);
+    if snap.panic_quarantine_reason.is_some() {
+        return RecoveryDecision::ReplayPanicQuarantine;
+    }
+    if run.terminal.is_some()
+        || snap.has_quarantined
+        || snap.has_reconciliation
+        || snap.last_event_terminal_no_action
+    {
+        return RecoveryDecision::TerminalNoAction;
+    }
+    if let AcceptedCompensationScan::Pending(accepted) = &snap.accepted_comp {
+        return if now_ms <= accepted.deadline_at_millis
+            && now_ms <= accepted.hard_deadline_at_millis
+        {
+            RecoveryDecision::Continue
+        } else {
+            RecoveryDecision::QuarantineStale
+        };
+    }
+    if let Some(accepted) = &snap.accepted_step {
+        return if now_ms <= accepted.deadline_at_millis
+            && now_ms <= accepted.hard_deadline_at_millis
+        {
+            RecoveryDecision::Continue
+        } else {
+            RecoveryDecision::QuarantineStale
+        };
+    }
+    if snap.uncertainty().is_some() {
+        RecoveryDecision::QuarantineStale
+    } else {
+        RecoveryDecision::Continue
+    }
+}
+
+fn hydrate_run_fence<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     saga_type: &str,
     saga_id: SagaId,
     started_at_millis: u64,
     terminal: Option<ParticipantTerminalKind>,
-) where
-    S: ParticipantStore,
-{
-    let key = scope_key(saga_type, saga_id);
+) {
     support
-        .saga_run_started_at
-        .insert(key.clone(), started_at_millis);
-    let Some(outcome) = terminal else {
-        return;
-    };
-    let is_quarantined = outcome == ParticipantTerminalKind::Quarantined;
-    let inserted = support.terminal_sagas.insert(key.clone());
-    if is_quarantined {
-        if !inserted {
-            support.terminal_saga_order.retain(|entry| entry != &key);
-        }
-        return;
-    }
-    if inserted {
-        support.terminal_saga_order.push_back(key);
-        while support.terminal_saga_order.len() > HYDRATED_TERMINAL_FENCE_LIMIT {
-            let Some(evicted) = support.terminal_saga_order.pop_front() else {
-                break;
-            };
-            support.terminal_sagas.remove(&evicted);
-            support.saga_run_started_at.remove(&evicted);
-        }
+        .ensure_run_state(saga_type, saga_id)
+        .run_started_at_millis = Some(started_at_millis);
+    if let Some(outcome) = terminal {
+        support.latch_terminal_scope(
+            saga_type,
+            saga_id,
+            outcome == ParticipantTerminalKind::Quarantined,
+        );
     }
 }
 
-/// Restores accepted work into `support` for one saga type.
-///
-/// A run whose undo state is missing does not stop the others: every run is
-/// visited, then the first [`RecoveryCollectionError::MissingCompensationState`]
-/// is returned.
-pub fn recover_accepted_workflow_steps_for_saga_type<S: ParticipantStore>(
-    support: &mut SagaParticipantSupport<S>,
-    step_name: &str,
-    saga_type: &str,
-) -> Result<(), RecoveryCollectionError> {
-    let ids = support
-        .store
-        .unresolved_saga_ids()
-        .map_err(RecoveryCollectionError::ListSagas)?;
-    let now = SagaContext::now_millis();
-    let mut missing = None;
-    for saga_id in ids {
-        let entries = support
-            .store
-            .read_for_saga_type(saga_type, saga_id)
-            .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
-        match hydrate_recovered_run(support, saga_id, &entries, step_name, saga_type, now) {
-            Err(error @ RecoveryCollectionError::MissingCompensationState { .. }) => {
-                missing.get_or_insert(error);
-            }
-            other => other?,
-        }
-    }
-    support.prune_orphan_run_markers();
-    missing.map_or(Ok(()), Err)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn hydrate_recovered_run<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     saga_id: SagaId,
     all_entries: &[JournalEntry],
+    run: &CurrentRun<'_>,
+    snap: &RunSnapshot<'_>,
     step_name: &str,
     saga_type: &str,
     now_millis: u64,
 ) -> Result<(), RecoveryCollectionError> {
-    let key = scope_key(saga_type, saga_id);
-    let run = current_run(all_entries);
     if let Some((run_type, run_started)) = run.identity
         && run_type == saga_type
     {
@@ -209,7 +751,7 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     if let Some((run_type, run_started)) = run.identity
         && run_type == saga_type
     {
-        let seen: std::collections::HashSet<Box<str>> = all_entries
+        let seen: HashSet<Box<str>> = all_entries
             .iter()
             .filter_map(|entry| match &entry.event {
                 ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. }
@@ -222,32 +764,25 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             })
             .collect();
         if !seen.is_empty() {
-            support.dependency_completions.insert(key.clone(), seen);
+            support
+                .ensure_run_state(saga_type, saga_id)
+                .dependency_completions = seen;
+            support.track_orphan_candidate(saga_type, saga_id);
         }
     }
-    let entries = run.entries;
-    if entries.iter().any(|entry| {
-        matches!(
-            entry.event,
-            ParticipantEvent::ParticipantReconciliationEvidence { .. }
-                | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-        )
-    }) {
+    if snap.has_reconciliation || snap.has_quarantined {
         return Ok(());
     }
-    if let Some(request) = recover_unstarted_compensation_request_from_entries(entries)
+    if let Some(request) = &snap.unstarted_comp_request
         && request.context().saga_type.as_ref() == saga_type
-        && compensation_request_targets_step(&request, step_name)
-        && recover_accepted_workflow_step_from_entries(entries).is_none()
+        && compensation_request_targets_step(request, step_name)
+        && snap.accepted_step.is_none()
     {
-        if run
-            .identity
-            .is_some_and(|identity| rejected_without_effect_in_entries(entries, identity))
-        {
+        if snap.rejected_without_effect {
             return Ok(());
         }
         let Some((output, compensation_data, completed_at_millis)) =
-            recover_completed_step_effect_for_unstarted_compensation(entries)
+            &snap.completed_effect_at_request
         else {
             return Err(RecoveryCollectionError::MissingCompensationState { saga_id });
         };
@@ -256,15 +791,11 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         }
         let mut context = request.context().clone();
         context.step_name = step_name.into();
-        let state = executing_state_from_context(&context, "step_recovered", completed_at_millis)
-            .complete(output, compensation_data, completed_at_millis);
-        support
-            .saga_states
-            .insert(key.clone(), SagaStateEntry::Completed(state));
+        let state = executing_state_from_context(&context, "step_recovered", *completed_at_millis)
+            .complete(output.clone(), compensation_data.clone(), *completed_at_millis);
+        support.ensure_run_state(saga_type, saga_id).state = Some(SagaStateEntry::Completed(state));
     }
-    if let AcceptedCompensationScan::Pending(accepted) =
-        scan_accepted_compensation_from_entries(entries)
-    {
+    if let AcceptedCompensationScan::Pending(accepted) = &snap.accepted_comp {
         if accepted.context.saga_type.as_ref() != saga_type
             || accepted.context.step_name.as_ref() != step_name
             || accepted.deadline_at_millis < now_millis
@@ -278,19 +809,15 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             accepted.accepted_at_millis,
         )
         .start_compensation(accepted.accepted_at_millis);
-        support
-            .saga_states
-            .insert(key.clone(), SagaStateEntry::Compensating(state));
-        support
-            .accepted_workflow_compensations
-            .insert(key, accepted);
+        let run_state = support.ensure_run_state(saga_type, saga_id);
+        run_state.state = Some(SagaStateEntry::Compensating(state));
+        run_state.accepted_compensation = Some(accepted.clone());
         return Ok(());
     }
-    if let Some(accepted) = recover_accepted_workflow_step_from_entries(entries) {
+    if let Some(accepted) = &snap.accepted_step {
         let expired = accepted.deadline_at_millis < now_millis
             || accepted.hard_deadline_at_millis < now_millis;
-        let failed_requiring_compensation =
-            accepted_step_failure_requiring_compensation(entries).is_some();
+        let failed_requiring_compensation = snap.accepted_step_failure_req_comp.is_some();
         let retain_expired_for_compensation = expired
             && !accepted.compensation_data.is_empty()
             && (failed_requiring_compensation
@@ -314,22 +841,15 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             "step_accepted",
             accepted.accepted_at_millis,
         );
-        support
-            .saga_states
-            .insert(key.clone(), SagaStateEntry::Executing(state));
-        support
-            .accepted_workflow_steps
-            .insert(key.clone(), accepted);
+        let run_state = support.ensure_run_state(saga_type, saga_id);
+        run_state.state = Some(SagaStateEntry::Executing(state));
+        run_state.accepted_step = Some(accepted.clone());
         if forward_execution_resolved {
-            support
-                .resolved_workflow_steps
-                .entry(key)
-                .or_default()
-                .insert(execution_id);
+            run_state.resolved_steps.insert(execution_id);
         }
         return Ok(());
     }
-    if let Some(outcome) = RunProgress::scan(entries).confirmed_clean()
+    if let Some(outcome) = snap.confirmed_clean()
         && outcome.context.saga_type.as_ref() == saga_type
         && outcome.context.step_name.as_ref() == step_name
     {
@@ -339,253 +859,11 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             outcome.compensation_data.clone(),
             at,
         );
-        support
-            .saga_states
-            .insert(key.clone(), SagaStateEntry::Completed(state));
-        support.dependency_fired.insert(key);
+        let run_state = support.ensure_run_state(saga_type, saga_id);
+        run_state.state = Some(SagaStateEntry::Completed(state));
+        run_state.dependency_fired = true;
     }
     Ok(())
-}
-
-fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
-    left.saga_id == right.saga_id
-        && left.saga_type == right.saga_type
-        && left.saga_started_at_millis == right.saga_started_at_millis
-        && left.step_name == right.step_name
-}
-
-struct RecordedAcceptedStep<'a> {
-    context: &'a SagaContext,
-    participant_id: &'a str,
-    execution_id: &'a StepExecutionId,
-    idle_timeout_millis: u64,
-    hard_timeout_millis: u64,
-    timeout_outcome: &'a AcceptedStepTimeoutOutcome,
-    saga_input: &'a [u8],
-    compensation_data: &'a [u8],
-    accepted_at_millis: u64,
-    deadline_at_millis: u64,
-    hard_deadline_at_millis: u64,
-}
-
-impl RecordedAcceptedStep<'_> {
-    fn into_accepted(self) -> AcceptedWorkflowStep {
-        AcceptedWorkflowStep {
-            context: self.context.clone(),
-            participant_id: self.participant_id.into(),
-            execution_id: self.execution_id.clone(),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(self.idle_timeout_millis),
-                hard_timeout: Duration::from_millis(self.hard_timeout_millis),
-                timeout_outcome: self.timeout_outcome.clone(),
-            },
-            saga_input: self.saga_input.to_vec(),
-            compensation_data: self.compensation_data.to_vec(),
-            accepted_at_millis: self.accepted_at_millis,
-            deadline_at_millis: self.deadline_at_millis,
-            hard_deadline_at_millis: self.hard_deadline_at_millis,
-        }
-    }
-}
-
-pub(super) enum AcceptedCompensationScan {
-    Pending(AcceptedWorkflowCompensation),
-    Completed {
-        accepted: AcceptedWorkflowCompensation,
-        completed_at_millis: u64,
-    },
-    Failed {
-        accepted: AcceptedWorkflowCompensation,
-        error: Box<str>,
-        is_ambiguous: bool,
-        failed_at_millis: u64,
-    },
-    None,
-}
-
-pub(super) fn scan_accepted_compensation_from_entries(
-    entries: &[JournalEntry],
-) -> AcceptedCompensationScan {
-    let mut accepted: Option<AcceptedWorkflowCompensation> = None;
-    let mut result = AcceptedCompensationScan::None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::AcceptedDeadlineRenewed {
-                context,
-                execution_id,
-                is_compensation,
-                deadline_at_millis,
-                ..
-            } => {
-                if *is_compensation
-                    && let Some(pending) = accepted.as_mut()
-                    && same_run_context(&pending.context, context)
-                    && pending.execution_id == *execution_id
-                {
-                    pending.deadline_at_millis = pending
-                        .deadline_at_millis
-                        .max((*deadline_at_millis).min(pending.hard_deadline_at_millis));
-                }
-            }
-            ParticipantEvent::CompensationRequestRecorded { .. } => {
-                accepted = None;
-                result = AcceptedCompensationScan::None;
-            }
-            ParticipantEvent::AcceptedCompensationRecorded {
-                context,
-                participant_id,
-                execution_id,
-                saga_input,
-                compensation_data,
-                idle_timeout_millis,
-                hard_timeout_millis,
-                accepted_at_millis,
-                deadline_at_millis,
-                hard_deadline_at_millis,
-            } => {
-                accepted = Some(AcceptedWorkflowCompensation {
-                    context: context.clone(),
-                    participant_id: participant_id.clone(),
-                    execution_id: execution_id.clone(),
-                    policy: AcceptedStepPolicy {
-                        idle_timeout: Duration::from_millis(*idle_timeout_millis),
-                        hard_timeout: Duration::from_millis(*hard_timeout_millis),
-                        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                    },
-                    saga_input: saga_input.clone(),
-                    compensation_data: compensation_data.clone(),
-                    accepted_at_millis: *accepted_at_millis,
-                    deadline_at_millis: *deadline_at_millis,
-                    hard_deadline_at_millis: *hard_deadline_at_millis,
-                });
-                result = AcceptedCompensationScan::None;
-            }
-            ParticipantEvent::CompensationCompleted {
-                completed_at_millis,
-            } => {
-                result = match accepted.take() {
-                    Some(acc) => AcceptedCompensationScan::Completed {
-                        accepted: acc,
-                        completed_at_millis: *completed_at_millis,
-                    },
-                    None => AcceptedCompensationScan::None,
-                };
-            }
-            ParticipantEvent::CompensationFailed {
-                error,
-                is_ambiguous,
-                failed_at_millis,
-            } => {
-                result = match accepted.take() {
-                    Some(acc) => AcceptedCompensationScan::Failed {
-                        accepted: acc,
-                        error: error.clone(),
-                        is_ambiguous: *is_ambiguous,
-                        failed_at_millis: *failed_at_millis,
-                    },
-                    None => AcceptedCompensationScan::None,
-                };
-            }
-            ParticipantEvent::Quarantined {
-                reason,
-                quarantined_at_millis,
-            } => {
-                result = match accepted.take() {
-                    Some(acc) => AcceptedCompensationScan::Failed {
-                        accepted: acc,
-                        error: reason.clone(),
-                        is_ambiguous: true,
-                        failed_at_millis: *quarantined_at_millis,
-                    },
-                    None => AcceptedCompensationScan::None,
-                };
-            }
-            ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
-                accepted = None;
-                result = AcceptedCompensationScan::None;
-            }
-            _ => {}
-        }
-    }
-    match accepted {
-        Some(pending) => AcceptedCompensationScan::Pending(pending),
-        None => result,
-    }
-}
-
-fn recover_compensation_request_from_entries(
-    entries: &[JournalEntry],
-) -> Option<SagaChoreographyEvent> {
-    let mut request = None;
-    for entry in entries {
-        if let ParticipantEvent::CompensationRequestRecorded {
-            context,
-            failed_step,
-            reason,
-            failure,
-            steps_to_compensate,
-            requested_at_millis,
-        } = &entry.event
-        {
-            let mut context = context.clone();
-            context.event_timestamp_millis = *requested_at_millis;
-            request = Some(SagaChoreographyEvent::CompensationRequested {
-                context,
-                failed_step: failed_step.clone(),
-                reason: reason.clone(),
-                failure: failure.clone(),
-                steps_to_compensate: steps_to_compensate.clone(),
-            });
-        }
-    }
-    request
-}
-
-fn recover_unstarted_compensation_request_from_entries(
-    entries: &[JournalEntry],
-) -> Option<SagaChoreographyEvent> {
-    let mut request = None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
-            ParticipantEvent::CompensationRequestRecorded {
-                context,
-                failed_step,
-                reason,
-                failure,
-                steps_to_compensate,
-                requested_at_millis,
-            } => {
-                let mut context = context.clone();
-                context.event_timestamp_millis = *requested_at_millis;
-                request = Some(SagaChoreographyEvent::CompensationRequested {
-                    context,
-                    failed_step: failed_step.clone(),
-                    reason: reason.clone(),
-                    failure: failure.clone(),
-                    steps_to_compensate: steps_to_compensate.clone(),
-                });
-            }
-            ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => request = None,
-            ParticipantEvent::AcceptedDeadlineRenewed { .. }
-            | ParticipantEvent::ParticipantRunRecorded { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            | ParticipantEvent::StepTriggered { .. }
-            | ParticipantEvent::StepExecutionStarted { .. }
-            | ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::StepExecutionFailed { .. }
-            | ParticipantEvent::AcceptedStepRecorded { .. } => {}
-        }
-    }
-    request
 }
 
 fn compensation_request_targets_step(request: &SagaChoreographyEvent, step_name: &str) -> bool {
@@ -598,543 +876,6 @@ fn compensation_request_targets_step(request: &SagaChoreographyEvent, step_name:
             .is_some_and(|requested_step| requested_step.as_ref() == step_name),
         _ => false,
     }
-}
-
-fn recover_completed_step_effect_for_unstarted_compensation(
-    entries: &[JournalEntry],
-) -> Option<(Vec<u8>, Vec<u8>, u64)> {
-    let mut completed = None;
-    let mut effect_at_request = None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
-            // A proof-only completion (no raw row) still names the materialised effect.
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                completed = Some((
-                    outcome.output.clone(),
-                    outcome.compensation_data.clone(),
-                    outcome.recorded_at_millis,
-                ));
-            }
-            ParticipantEvent::StepExecutionStarted { .. } => completed = None,
-            ParticipantEvent::StepExecutionCompleted {
-                output,
-                compensation_data,
-                completed_at_millis,
-            } => {
-                completed = Some((
-                    output.clone(),
-                    compensation_data.clone(),
-                    *completed_at_millis,
-                ));
-            }
-            ParticipantEvent::CompensationRequestRecorded { .. } => {
-                effect_at_request = completed.clone();
-            }
-            ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
-                effect_at_request = None
-            }
-            ParticipantEvent::AcceptedDeadlineRenewed { .. }
-            | ParticipantEvent::ParticipantRunRecorded { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            | ParticipantEvent::StepTriggered { .. }
-            | ParticipantEvent::StepExecutionFailed { .. }
-            | ParticipantEvent::AcceptedStepRecorded { .. } => {}
-        }
-    }
-    effect_at_request
-}
-
-/// True only for durable, exact-run evidence that the forward step was
-/// definitively rejected with no effect and nothing since could make an undo or a
-/// reconciliation necessary. Missing evidence is never rejection. This asserts safe
-/// rejection, not physical remote cancellation.
-pub(crate) fn no_effect_rejection_proven(evidence: &crate::ParticipantRunEvidence) -> bool {
-    evidence.forward_definitively_rejected
-        && !evidence.forward_intent_open
-        && !evidence.accepted_forward_pending
-        && !evidence.forward_result_recorded
-        && evidence.forward_outcome.is_none()
-        && !evidence.undo_intent_open
-        && !evidence.undo_completed
-        && !evidence.needs_reconciliation
-        && !evidence.quarantined
-}
-
-/// Entry-level mirror of the rejection marker for startup recovery, which has no
-/// actor. Deliberately conservative: any real result, compensating failure, undo
-/// activity, reconciliation, quarantine or foreign-run row yields `false`.
-/// Owned requests and a no-op completion proof do not clear a rejection.
-fn rejected_without_effect_in_entries(entries: &[JournalEntry], run: (&str, u64)) -> bool {
-    let mut accepted = false;
-    let mut rejected = false;
-    let mut dirty = false;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::AcceptedStepRecorded { context, .. } => {
-                if context.saga_type.as_ref() != run.0 || context.saga_started_at_millis != run.1 {
-                    return false;
-                }
-                rejected = false;
-                accepted = true;
-            }
-            ParticipantEvent::StepExecutionStarted { .. } => rejected = false,
-            ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: true,
-                ..
-            } => {
-                rejected = false;
-                dirty = true;
-            }
-            ParticipantEvent::StepExecutionFailed {
-                requires_compensation: false,
-                ..
-            } => {
-                if accepted && !dirty {
-                    rejected = true;
-                }
-                accepted = false;
-            }
-            ParticipantEvent::CompensationCompleted { .. } => dirty = true,
-            ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. } => return false,
-            _ => {}
-        }
-    }
-    rejected
-}
-
-/// The acknowledgement of an owned undo that is durably complete, if (and only
-/// if) the history is unambiguous: the retained request names this step and the
-/// run identity, the undo started and completed, and nothing after it reopened
-/// forward work, failed the undo, quarantined, or retained reconciliation
-/// evidence. The accepted-compensation protocol has its own recovery path.
-fn recover_proven_undo_acknowledgement(
-    entries: &[JournalEntry],
-    identity: Option<(&str, u64)>,
-    saga_type: &str,
-    step_name: &str,
-) -> Option<SagaChoreographyEvent> {
-    let (run_type, run_started) = identity?;
-    // A no-op completion (definitively rejected forward step) has no undo intent.
-    let no_effect = rejected_without_effect_in_entries(entries, (run_type, run_started));
-    let mut request: Option<&SagaContext> = None;
-    let mut started = false;
-    let mut completed = false;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::CompensationRequestRecorded {
-                context,
-                steps_to_compensate,
-                ..
-            } => {
-                if steps_to_compensate
-                    .first()
-                    .is_some_and(|step| step.as_ref() == step_name)
-                {
-                    request = Some(context);
-                    started = false;
-                    completed = false;
-                }
-            }
-            ParticipantEvent::CompensationStarted { .. } if request.is_some() => {
-                started = true;
-                completed = false;
-            }
-            ParticipantEvent::CompensationCompleted { .. } if started || no_effect => {
-                completed = true;
-            }
-            ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. } => return None,
-            ParticipantEvent::StepExecutionStarted { .. }
-            | ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-                if completed =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    let request = request?;
-    (completed
-        && request.saga_type.as_ref() == saga_type
-        && request.saga_type.as_ref() == run_type
-        && request.saga_started_at_millis == run_started)
-        .then(|| SagaChoreographyEvent::CompensationCompleted {
-            context: request.next_step(step_name.into()),
-        })
-}
-
-pub(super) fn recover_accepted_workflow_step_from_entries(
-    entries: &[JournalEntry],
-) -> Option<AcceptedWorkflowStep> {
-    let mut accepted: Option<AcceptedWorkflowStep> = None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::AcceptedDeadlineRenewed {
-                context,
-                execution_id,
-                is_compensation,
-                deadline_at_millis,
-                ..
-            } => {
-                if !*is_compensation
-                    && let Some(pending) = accepted.as_mut()
-                    && same_run_context(&pending.context, context)
-                    && pending.execution_id == *execution_id
-                {
-                    pending.deadline_at_millis = pending
-                        .deadline_at_millis
-                        .max((*deadline_at_millis).min(pending.hard_deadline_at_millis));
-                }
-            }
-
-            // The strict proof is the sole record of an authoritative completion.
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { .. } => accepted = None,
-            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
-            ParticipantEvent::AcceptedStepRecorded {
-                context,
-                participant_id,
-                execution_id,
-                idle_timeout_millis,
-                hard_timeout_millis,
-                timeout_outcome,
-                saga_input,
-                compensation_data,
-                accepted_at_millis,
-                deadline_at_millis,
-                hard_deadline_at_millis,
-            } => {
-                accepted = Some(
-                    RecordedAcceptedStep {
-                        context,
-                        participant_id,
-                        execution_id,
-                        idle_timeout_millis: *idle_timeout_millis,
-                        hard_timeout_millis: *hard_timeout_millis,
-                        timeout_outcome,
-                        saga_input,
-                        compensation_data,
-                        accepted_at_millis: *accepted_at_millis,
-                        deadline_at_millis: *deadline_at_millis,
-                        hard_deadline_at_millis: *hard_deadline_at_millis,
-                    }
-                    .into_accepted(),
-                );
-            }
-            ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: false,
-                ..
-            }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
-                accepted = None;
-            }
-            ParticipantEvent::ParticipantRunRecorded { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            | ParticipantEvent::StepTriggered { .. }
-            | ParticipantEvent::StepExecutionStarted { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: true,
-                ..
-            }
-            | ParticipantEvent::CompensationRequestRecorded { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. } => {}
-        }
-    }
-    accepted
-}
-
-fn infer_timeout_code(reason: &str) -> Option<Box<str>> {
-    if reason.contains(" hard timeout") {
-        Some("hard".into())
-    } else if reason.contains(" idle timeout") {
-        Some("idle".into())
-    } else {
-        None
-    }
-}
-
-/// Reconstructs an already-persisted definitive rejection (`StepExecutionFailed { requires_compensation: false }`)
-/// for an accepted step so startup recovery replays it idempotently without re-appending.
-fn recover_rejected_accepted_step_failure_from_entries(
-    entries: &[JournalEntry],
-) -> Option<(AcceptedWorkflowStep, Box<str>, u64)> {
-    let mut accepted: Option<AcceptedWorkflowStep> = None;
-    let mut rejected: Option<(AcceptedWorkflowStep, Box<str>, u64)> = None;
-    let mut dirty = false;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::AcceptedStepRecorded {
-                context,
-                participant_id,
-                execution_id,
-                idle_timeout_millis,
-                hard_timeout_millis,
-                timeout_outcome,
-                saga_input,
-                compensation_data,
-                accepted_at_millis,
-                deadline_at_millis,
-                hard_deadline_at_millis,
-            } => {
-                accepted = Some(
-                    RecordedAcceptedStep {
-                        context,
-                        participant_id,
-                        execution_id,
-                        idle_timeout_millis: *idle_timeout_millis,
-                        hard_timeout_millis: *hard_timeout_millis,
-                        timeout_outcome,
-                        saga_input,
-                        compensation_data,
-                        accepted_at_millis: *accepted_at_millis,
-                        deadline_at_millis: *deadline_at_millis,
-                        hard_deadline_at_millis: *hard_deadline_at_millis,
-                    }
-                    .into_accepted(),
-                );
-                rejected = None;
-                dirty = false;
-            }
-            ParticipantEvent::StepExecutionStarted { .. } => {
-                rejected = None;
-            }
-            ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: true,
-                ..
-            }
-            | ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. }
-            | ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
-                accepted = None;
-                rejected = None;
-                dirty = true;
-            }
-            ParticipantEvent::StepExecutionFailed {
-                error,
-                requires_compensation: false,
-                failed_at_millis,
-            } => {
-                if !dirty && let Some(acc) = accepted.take() {
-                    rejected = Some((acc, error.clone(), *failed_at_millis));
-                }
-            }
-            _ => {}
-        }
-    }
-    rejected
-}
-
-fn accepted_step_failure_requiring_compensation(
-    entries: &[JournalEntry],
-) -> Option<(Box<str>, u64)> {
-    let mut failure = None;
-    for entry in entries {
-        match &entry.event {
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { .. } => failure = None,
-            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
-            ParticipantEvent::AcceptedStepRecorded { .. } => {
-                failure = None;
-            }
-            ParticipantEvent::StepExecutionFailed {
-                error,
-                requires_compensation: true,
-                failed_at_millis,
-            } => {
-                failure = Some((error.clone(), *failed_at_millis));
-            }
-            ParticipantEvent::StepExecutionCompleted { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: false,
-                ..
-            }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::CompensationFailed { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. } => {
-                failure = None;
-            }
-            ParticipantEvent::AcceptedDeadlineRenewed { .. }
-            | ParticipantEvent::ParticipantRunRecorded { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            | ParticipantEvent::StepTriggered { .. }
-            | ParticipantEvent::StepExecutionStarted { .. }
-            | ParticipantEvent::CompensationRequestRecorded { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. } => {}
-        }
-    }
-    failure
-}
-
-pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecision {
-    let Some(last) = entries.last() else {
-        return RecoveryDecision::TerminalNoAction;
-    };
-    if matches!(
-        &last.event,
-        ParticipantEvent::Quarantined { reason, .. } if is_panic_quarantine_reason(reason.as_ref())
-    ) {
-        return RecoveryDecision::ReplayPanicQuarantine;
-    }
-    let terminal = matches!(
-        last.event,
-        ParticipantEvent::CompensationCompleted { .. }
-            | ParticipantEvent::Quarantined { .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-            | ParticipantEvent::StepExecutionFailed {
-                requires_compensation: false,
-                ..
-            }
-    );
-    if terminal {
-        return RecoveryDecision::TerminalNoAction;
-    }
-    if matches!(
-        &last.event,
-        ParticipantEvent::AcceptedStepRecorded {
-            hard_deadline_at_millis,
-            ..
-        }
-        | ParticipantEvent::AcceptedCompensationRecorded {
-            hard_deadline_at_millis,
-            ..
-        } if now_ms <= *hard_deadline_at_millis
-    ) {
-        return RecoveryDecision::Continue;
-    }
-    if RunProgress::scan(entries).uncertainty().is_some() {
-        RecoveryDecision::QuarantineStale
-    } else {
-        RecoveryDecision::Continue
-    }
-}
-
-/// Journal-derived progress of one participant run, used by startup recovery.
-#[derive(Default)]
-struct RunProgress<'a> {
-    intent_open: bool,
-    result_unconfirmed: bool,
-    undo_open: bool,
-    undo_requested: bool,
-    confirmed: Option<&'a ParticipantForwardOutcome>,
-}
-
-impl<'a> RunProgress<'a> {
-    fn scan(entries: &'a [JournalEntry]) -> Self {
-        let mut progress = Self::default();
-        for entry in entries {
-            match &entry.event {
-                ParticipantEvent::StepExecutionStarted { .. } => {
-                    progress.intent_open = true;
-                    progress.result_unconfirmed = false;
-                    progress.confirmed = None;
-                }
-                ParticipantEvent::AcceptedStepRecorded { .. } => {
-                    progress.intent_open = false;
-                }
-                ParticipantEvent::StepExecutionCompleted { .. } => {
-                    progress.intent_open = false;
-                    progress.result_unconfirmed = true;
-                    progress.confirmed = None;
-                }
-                ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                    progress.intent_open = false;
-                    progress.result_unconfirmed = false;
-                    progress.confirmed = Some(outcome);
-                }
-                ParticipantEvent::StepExecutionFailed { .. } => progress.intent_open = false,
-                ParticipantEvent::CompensationRequestRecorded { .. } => {
-                    progress.undo_requested = true;
-                }
-                ParticipantEvent::CompensationStarted { .. }
-                | ParticipantEvent::AcceptedCompensationRecorded { .. }
-                | ParticipantEvent::CompensationFailed { .. } => {
-                    progress.undo_requested = true;
-                    progress.undo_open = true;
-                    progress.confirmed = None;
-                }
-                ParticipantEvent::CompensationCompleted { .. } => {
-                    progress.undo_requested = true;
-                    progress.undo_open = false;
-                    progress.intent_open = false;
-                    progress.result_unconfirmed = false;
-                    progress.confirmed = None;
-                }
-                _ => {}
-            }
-        }
-        progress
-    }
-
-    /// Why startup must quarantine this run, if it must.
-    fn uncertainty(&self) -> Option<&'static str> {
-        if self.intent_open {
-            Some("startup recovery found a forward execution intent with unknown outcome")
-        } else if self.result_unconfirmed {
-            Some("startup recovery found an unconfirmed forward result (declared dispatch unknown)")
-        } else if self.undo_open {
-            Some("startup recovery found an undo intent with unknown outcome")
-        } else {
-            None
-        }
-    }
-
-    /// A confirmed forward proof with nothing else pending, safe to resend or hydrate.
-    fn confirmed_clean(&self) -> Option<&'a ParticipantForwardOutcome> {
-        if self.uncertainty().is_some() || self.undo_requested {
-            return None;
-        }
-        self.confirmed
-    }
-}
-
-pub fn collect_startup_recovery_events<S: ParticipantStore>(
-    journal: &S,
-    step_name: &str,
-) -> Result<Vec<SagaChoreographyEvent>, RecoveryCollectionError> {
-    collect_startup_recovery_events_for_saga_type(journal, step_name, DEFAULT_RECOVERY_SAGA_TYPE)
-}
-
-pub fn collect_startup_recovery_events_for_saga_type<S: ParticipantStore>(
-    journal: &S,
-    step_name: &str,
-    saga_type: &str,
-) -> Result<Vec<SagaChoreographyEvent>, RecoveryCollectionError> {
-    collect_startup_recovery_events_for_saga_type_inner(journal, saga_type, step_name, true)
 }
 
 fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
@@ -1155,105 +896,78 @@ fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
         | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
             Some(context.saga_type.as_ref())
         }
-        ParticipantEvent::StepTriggered { .. }
-        | ParticipantEvent::StepExecutionStarted { .. }
-        | ParticipantEvent::StepExecutionCompleted { .. }
-        | ParticipantEvent::StepExecutionFailed { .. }
-        | ParticipantEvent::CompensationStarted { .. }
-        | ParticipantEvent::CompensationCompleted { .. }
-        | ParticipantEvent::CompensationFailed { .. }
-        | ParticipantEvent::Quarantined { .. } => None,
+        _ => None,
     })
 }
 
-fn collect_startup_recovery_events_for_saga_type_inner<S: ParticipantStore>(
-    store: &S,
-    saga_type: &str,
+fn infer_timeout_code(reason: &str) -> Option<Box<str>> {
+    if reason.contains(" hard timeout") {
+        Some("hard".into())
+    } else if reason.contains(" idle timeout") {
+        Some("idle".into())
+    } else {
+        None
+    }
+}
+
+fn recovery_context_from_snapshot(
+    snap: &RunSnapshot<'_>,
+    saga_id: SagaId,
     step_name: &str,
-    allow_untyped_recovery: bool,
+    saga_type: &str,
+    started_at: u64,
+    now: u64,
+) -> (SagaContext, Box<str>) {
+    if let Some((stored, pid)) = snap.last_context {
+        let mut ctx = stored.clone();
+        ctx.step_name = step_name.into();
+        ctx.event_timestamp_millis = now;
+        let participant_id: Box<str> = pid.unwrap_or(step_name).into();
+        (ctx, participant_id)
+    } else {
+        (
+            SagaContext::from_parts(
+                saga_id,
+                saga_type,
+                step_name,
+                saga_id.get(),
+                saga_id.get(),
+                saga_id.get(),
+                0,
+                0,
+                [0; 32],
+                started_at,
+                now,
+            ),
+            step_name.into(),
+        )
+    }
+}
+
+/// Atomic single-pass startup recovery + volatile hydration for one `(step_name, saga_type)`.
+///
+/// Writes any expired `StepExecutionFailed(false)` before hydrating `support` so volatile
+/// accepted state is never left populated for an expired rejected step, and does NOT consume
+/// `PANIC_QUARANTINE_PUBLISH_KEY` (use [`recover_and_publish_participant_startup`] when
+/// publishing directly to an attached bus).
+pub fn recover_participant_startup_for_saga_type<S: ParticipantStore>(
+    support: &mut SagaParticipantSupport<S>,
+    step_name: &str,
+    saga_type: &str,
 ) -> Result<Vec<SagaChoreographyEvent>, RecoveryCollectionError> {
-    let ids = store
-        .unresolved_saga_ids()
-        .map_err(RecoveryCollectionError::ListSagas)?;
-    let now = SagaContext::now_millis();
-    let mut out = Vec::new();
-    for saga_id in ids {
-        let entries = store
-            .read_for_saga_type(saga_type, saga_id)
-            .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
-        let (recovered, _wrote) = collect_recovered_run(
-            store,
-            saga_id,
-            &entries,
-            step_name,
-            saga_type,
-            allow_untyped_recovery,
-            now,
-        )?;
-        out.extend(recovered);
-    }
-    Ok(out)
+    recover_participants_startup(support, &[(step_name, saga_type)])
 }
 
-fn filter_entries_for_saga_type(entries: &[JournalEntry], target_type: &str) -> Vec<JournalEntry> {
-    let mut active: Option<(&str, u64)> = None;
-    let mut active_closed = false;
-    let mut filtered = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if let ParticipantEvent::ParticipantRunRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        } = &entry.event
-        {
-            active = Some((saga_type.as_ref(), *saga_started_at_millis));
-            active_closed = false;
-        }
-        let entry_type = match &entry.event {
-            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
-                Some(outcome.context.saga_type.as_ref())
-            }
-            ParticipantEvent::ParticipantRunRecorded { saga_type, .. }
-            | ParticipantEvent::ParticipantTerminalRecorded { saga_type, .. } => {
-                Some(saga_type.as_ref())
-            }
-            ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
-            | ParticipantEvent::CompensationRequestRecorded { context, .. }
-            | ParticipantEvent::AcceptedStepRecorded { context, .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
-            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. }
-            | ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
-                Some(context.saga_type.as_ref())
-            }
-            ParticipantEvent::CompensationCompleted { .. } if active.is_none() || active_closed => {
-                crate::state_ext::compacted_failed_tombstone_owner(entries, index)
-                    .map(|(saga_type, _)| saga_type)
-                    .or_else(|| active.map(|(saga_type, _)| saga_type))
-            }
-            _ => active.map(|(saga_type, _)| saga_type),
-        };
-        if let ParticipantEvent::ParticipantTerminalRecorded {
-            saga_type,
-            saga_started_at_millis,
-            ..
-        } = &entry.event
-            && active == Some((saga_type.as_ref(), *saga_started_at_millis))
-        {
-            active_closed = true;
-        }
-        if entry_type == Some(target_type) {
-            filtered.push(entry.clone());
-        }
-    }
-    filtered
-}
-
-/// Recover every registered participant in one unresolved-index pass and one read per saga.
-pub fn collect_startup_recovery_events_for_participants<S: ParticipantStore>(
+/// Atomic single-pass startup recovery + volatile hydration for all registered participants
+/// sharing one store, sampling `now` once and performing one unresolved-index scan.
+///
+/// Does NOT consume `PANIC_QUARANTINE_PUBLISH_KEY`; callers that publish directly to an
+/// attached bus should use [`recover_and_publish_participant_startup`].
+pub fn recover_participants_startup<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     registrations: &[(&str, &str)],
 ) -> Result<Vec<SagaChoreographyEvent>, RecoveryCollectionError> {
+    support.reconcile_cancelled_async();
     let ids = support
         .store
         .unresolved_saga_ids()
@@ -1261,43 +975,33 @@ pub fn collect_startup_recovery_events_for_participants<S: ParticipantStore>(
     let now = SagaContext::now_millis();
     let mut out = Vec::new();
     for saga_id in ids {
-        let all_entries = support
-            .store
-            .read(saga_id)
-            .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
-        if !all_entries.is_empty()
-            && (recorded_saga_type(&all_entries).is_none()
-                || crate::state_ext::has_legacy_untyped_entries(&all_entries))
-        {
-            return Err(unidentified_run_error(saga_id, "startup history"));
-        }
         for &(step_name, saga_type) in registrations {
-            let entries = filter_entries_for_saga_type(&all_entries, saga_type);
+            let mut entries = support
+                .store
+                .read_for_saga_type(saga_type, saga_id)
+                .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
             if entries.is_empty() {
                 continue;
             }
-            let (recovered, wrote) = collect_recovered_run(
-                &support.store,
-                saga_id,
-                &entries,
-                step_name,
-                saga_type,
-                false,
-                now,
-            )?;
+            if recorded_saga_type(&entries).is_none()
+                || crate::state_ext::has_legacy_untyped_entries(&entries)
+            {
+                return Err(unidentified_run_error(saga_id, "startup history"));
+            }
+            let (recovered, wrote_event) =
+                collect_recovered_run(&support.store, saga_id, &entries, step_name, saga_type, now)?;
             out.extend(recovered);
-            let hydrate_entries = if wrote {
-                support
-                    .store
-                    .read_for_saga_type(saga_type, saga_id)
-                    .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?
-            } else {
-                entries
-            };
+            if let Some(written) = wrote_event {
+                entries.push(written);
+            }
+            let run = current_run(&entries);
+            let snap = RunSnapshot::scan(run.entries, run.identity, Some(step_name));
             match hydrate_recovered_run(
                 support,
                 saga_id,
-                &hydrate_entries,
+                &entries,
+                &run,
+                &snap,
                 step_name,
                 saga_type,
                 now,
@@ -1309,6 +1013,59 @@ pub fn collect_startup_recovery_events_for_participants<S: ParticipantStore>(
     }
     support.prune_orphan_run_markers();
     Ok(out)
+}
+
+/// Recovers all registered participants, hydrates volatile state, and strictly publishes
+/// recovered events to the attached bus, consuming `PANIC_QUARANTINE_PUBLISH_KEY` only
+/// when quarantine replay is actually delivered.
+pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
+    support: &mut SagaParticipantSupport<S>,
+    registrations: &[(&str, &str)],
+) -> Result<usize, RecoveryCollectionError> {
+    let Some(bus) = support.bus.clone() else {
+        return Err(RecoveryCollectionError::BusNotAttached);
+    };
+    let events = recover_participants_startup(support, registrations)?;
+    let mut published = 0usize;
+    for event in events {
+        let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+        let ctx = event.context().clone();
+        if is_quarantine {
+            let should_emit = support
+                .store
+                .check_and_mark_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                .map_err(|source| RecoveryCollectionError::MarkDedupe {
+                    saga_id: ctx.saga_id,
+                    source,
+                })?;
+            if !should_emit {
+                continue;
+            }
+        }
+        match bus.publish_strict(event) {
+            Ok(stats) => {
+                if is_quarantine && stats.delivered == 0 {
+                    let _ = support
+                        .store
+                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY);
+                } else {
+                    published = published.saturating_add(1);
+                }
+            }
+            Err(error) => {
+                if is_quarantine {
+                    let _ = support
+                        .store
+                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY);
+                }
+                return Err(RecoveryCollectionError::PublishRecovery {
+                    saga_id: ctx.saga_id,
+                    error: format!("{error:?}").into(),
+                });
+            }
+        }
+    }
+    Ok(published)
 }
 
 fn missing_comp_request_quarantine(
@@ -1329,41 +1086,39 @@ fn collect_recovered_run<S: ParticipantStore>(
     all_entries: &[JournalEntry],
     step_name: &str,
     saga_type: &str,
-    allow_untyped_recovery: bool,
     now: u64,
-) -> Result<(Vec<SagaChoreographyEvent>, bool), RecoveryCollectionError> {
+) -> Result<(Vec<SagaChoreographyEvent>, Option<JournalEntry>), RecoveryCollectionError> {
     let mut out = Vec::new();
-    if all_entries.is_empty() {
-        return Ok((out, false));
-    }
     match recorded_saga_type(all_entries) {
-        Some(recorded) if recorded != saga_type => return Ok((out, false)),
-        None if !allow_untyped_recovery => return Ok((out, false)),
-        Some(_) | None => {}
+        Some(recorded) if recorded != saga_type => return Ok((out, None)),
+        None => return Ok((out, None)),
+        Some(_) => {}
     }
     let run = current_run(all_entries);
     if run.terminal.is_some() {
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    let entries = run.entries;
-    if let Some((context, reason)) = entries.iter().rev().find_map(|entry| match &entry.event {
-        ParticipantEvent::ParticipantReconciliationEvidence {
-            context, reason, ..
-        }
-        | ParticipantEvent::ParticipantEffectReconciliationEvidence {
-            context, reason, ..
-        } if context.saga_type.as_ref() == saga_type => Some((context, reason)),
-        _ => None,
-    }) {
+    let snap = RunSnapshot::scan(run.entries, run.identity, Some(step_name));
+    if let Some((context, reason)) = snap.latest_reconciliation
+        && context.saga_type.as_ref() == saga_type
+    {
+        let mut ctx = context.clone();
+        ctx.step_name = step_name.into();
+        ctx.event_timestamp_millis = now;
+        let participant_id: Box<str> = snap
+            .last_context
+            .and_then(|(_, pid)| pid)
+            .unwrap_or(step_name)
+            .into();
         out.push(SagaChoreographyEvent::SagaQuarantined {
-            context: context.next_step(step_name.into()),
-            reason: reason.clone(),
+            context: ctx,
+            reason: reason.into(),
             step: step_name.into(),
-            participant_id: step_name.into(),
+            participant_id,
         });
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    match scan_accepted_compensation_from_entries(entries) {
+    match snap.accepted_comp {
         AcceptedCompensationScan::Failed {
             accepted,
             error,
@@ -1372,12 +1127,12 @@ fn collect_recovered_run<S: ParticipantStore>(
         } if accepted.context.saga_type.as_ref() == saga_type
             && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = recover_compensation_request_from_entries(entries) else {
+            let Some(request) = snap.latest_comp_request else {
                 out.push(missing_comp_request_quarantine(
                     accepted,
                     "failed accepted compensation recovery missing durable compensation request",
                 ));
-                return Ok((out, false));
+                return Ok((out, None));
             };
             let mut context = accepted.context;
             context.event_timestamp_millis = failed_at_millis;
@@ -1388,7 +1143,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 error,
                 is_ambiguous,
             });
-            return Ok((out, false));
+            return Ok((out, None));
         }
         AcceptedCompensationScan::Completed {
             accepted,
@@ -1396,29 +1151,29 @@ fn collect_recovered_run<S: ParticipantStore>(
         } if accepted.context.saga_type.as_ref() == saga_type
             && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = recover_compensation_request_from_entries(entries) else {
+            let Some(request) = snap.latest_comp_request else {
                 out.push(missing_comp_request_quarantine(
                     accepted,
                     "completed accepted compensation recovery missing durable compensation request",
                 ));
-                return Ok((out, false));
+                return Ok((out, None));
             };
             let mut context = accepted.context;
             context.event_timestamp_millis = completed_at_millis;
             out.push(request);
             out.push(SagaChoreographyEvent::CompensationCompleted { context });
-            return Ok((out, false));
+            return Ok((out, None));
         }
         AcceptedCompensationScan::Pending(accepted)
             if accepted.context.saga_type.as_ref() == saga_type
                 && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = recover_compensation_request_from_entries(entries) else {
+            let Some(request) = snap.latest_comp_request else {
                 out.push(missing_comp_request_quarantine(
                     accepted,
                     "accepted compensation recovery missing durable compensation request",
                 ));
-                return Ok((out, false));
+                return Ok((out, None));
             };
             out.push(request);
             out.push(compensation_accepted_event(
@@ -1429,62 +1184,64 @@ fn collect_recovered_run<S: ParticipantStore>(
             {
                 out.push(timeout_event);
             }
-            return Ok((out, false));
+            return Ok((out, None));
         }
         _ => {}
     }
-    if let Some(ack) =
-        recover_proven_undo_acknowledgement(entries, run.identity, saga_type, step_name)
-    {
+    if let Some(ack) = snap.proven_undo_ack(run.identity, saga_type, step_name) {
         out.push(ack);
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    if let Some(request) = recover_unstarted_compensation_request_from_entries(entries)
+    if let Some(request) = snap.unstarted_comp_request.as_ref()
         && request.context().saga_type.as_ref() == saga_type
-        && compensation_request_targets_step(&request, step_name)
+        && compensation_request_targets_step(request, step_name)
     {
-        let accepted_effect = recover_accepted_workflow_step_from_entries(entries)
+        let accepted_effect = snap
+            .accepted_step
+            .as_ref()
             .is_some_and(|accepted| !accepted.compensation_data.is_empty());
-        let completed_effect = recover_completed_step_effect_for_unstarted_compensation(entries)
+        let completed_effect = snap
+            .completed_effect_at_request
+            .as_ref()
             .is_some_and(|(_, compensation_data, _)| !compensation_data.is_empty());
         let no_effect_rejection = run.identity.is_some_and(|identity| {
             request.context().saga_type.as_ref() == identity.0
                 && request.context().saga_started_at_millis == identity.1
-                && rejected_without_effect_in_entries(entries, identity)
+                && snap.rejected_without_effect
         });
         if !accepted_effect && !completed_effect && !no_effect_rejection {
             out.push(SagaChoreographyEvent::SagaQuarantined {
                 context: request.context().clone(),
                 reason: "unstarted compensation recovery missing durable compensation state".into(),
                 step: request.context().step_name.clone(),
-                participant_id: request.context().step_name.clone(),
+                participant_id: snap
+                    .last_context
+                    .and_then(|(_, pid)| pid)
+                    .unwrap_or(step_name)
+                    .into(),
             });
-            return Ok((out, false));
+            return Ok((out, None));
         }
-        out.push(request);
-        return Ok((out, false));
+        out.push(request.clone());
+        return Ok((out, None));
     }
-    if let Some(accepted) = recover_accepted_workflow_step_from_entries(entries)
+    if let Some(accepted) = snap.accepted_step.as_ref()
         && accepted.context.saga_type.as_ref() == saga_type
         && accepted.context.step_name.as_ref() == step_name
     {
-        if let Some((error, failed_at_millis)) =
-            accepted_step_failure_requiring_compensation(entries)
-        {
-            // The immediately following durable StepFailed is authoritative. This
-            // recovery-only hydration must not race that failure with a stale timeout.
+        if let Some((error, failed_at_millis)) = snap.accepted_step_failure_req_comp.clone() {
             out.push(step_accepted_event(
-                &accepted,
+                accepted,
                 accepted.context.clone(),
                 false,
             ));
             out.push(startup_accepted_step_failure_event(
-                &accepted,
+                accepted,
                 None,
                 error,
                 failed_at_millis,
             ));
-            return Ok((out, false));
+            return Ok((out, None));
         }
         if let Some(timeout_event) = startup_accepted_step_timeout_event(accepted.clone(), now) {
             if let SagaChoreographyEvent::StepFailed {
@@ -1495,21 +1252,20 @@ fn collect_recovered_run<S: ParticipantStore>(
                 ..
             } = timeout_event
             {
-                // The immediately following durable StepFailed is authoritative.
                 out.push(step_accepted_event(
-                    &accepted,
+                    accepted,
                     accepted.context.clone(),
                     false,
                 ));
                 out.push(startup_accepted_step_failure_event(
-                    &accepted,
+                    accepted,
                     error_code,
                     error,
                     context.event_timestamp_millis,
                 ));
-                return Ok((out, false));
+                return Ok((out, None));
             }
-            let mut wrote = false;
+            let mut wrote_entry = None;
             if let SagaChoreographyEvent::StepFailed {
                 context,
                 error,
@@ -1517,117 +1273,97 @@ fn collect_recovered_run<S: ParticipantStore>(
                 ..
             } = &timeout_event
             {
-                journal
-                    .append_for_run(
-                        &accepted.context,
-                        ParticipantEvent::StepExecutionFailed {
-                            error: error.clone(),
-                            requires_compensation: false,
-                            failed_at_millis: context.event_timestamp_millis,
-                        },
-                    )
+                let failed_event = ParticipantEvent::StepExecutionFailed {
+                    error: error.clone(),
+                    requires_compensation: false,
+                    failed_at_millis: context.event_timestamp_millis,
+                };
+                let seq = journal
+                    .append_for_run(&accepted.context, failed_event.clone())
                     .map_err(|source| RecoveryCollectionError::PersistRecovery {
                         saga_id,
                         source,
                     })?;
-                wrote = true;
+                wrote_entry = Some(JournalEntry {
+                    sequence: seq,
+                    recorded_at_millis: context.event_timestamp_millis,
+                    event: failed_event,
+                });
             }
             out.push(timeout_event);
-            return Ok((out, wrote));
+            return Ok((out, wrote_entry));
         }
         out.push(step_accepted_event(
-            &accepted,
+            accepted,
             accepted.context.clone(),
             true,
         ));
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    if let Some((accepted, error, failed_at_millis)) =
-        recover_rejected_accepted_step_failure_from_entries(entries)
+    if let Some((accepted, error, failed_at_millis)) = snap.rejected_accepted_step.as_ref()
         && accepted.context.saga_type.as_ref() == saga_type
         && accepted.context.step_name.as_ref() == step_name
     {
-        let mut context = accepted.context;
-        context.event_timestamp_millis = failed_at_millis;
+        let mut context = accepted.context.clone();
+        context.event_timestamp_millis = *failed_at_millis;
         out.push(SagaChoreographyEvent::StepFailed {
             context,
-            participant_id: accepted.participant_id,
-            error_code: infer_timeout_code(&error),
-            error,
+            participant_id: accepted.participant_id.clone(),
+            error_code: infer_timeout_code(error),
+            error: error.clone(),
             requires_compensation: false,
         });
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    if let Some(outcome) = RunProgress::scan(entries).confirmed_clean()
+    if let Some(outcome) = snap.confirmed_clean()
         && outcome.context.saga_type.as_ref() == saga_type
         && outcome.context.step_name.as_ref() == step_name
     {
         out.push(outcome.completion_event());
-        return Ok((out, false));
+        return Ok((out, None));
     }
-    // Replay unpublished non-panic quarantine events when no terminal tombstone exists yet.
-    if let Some(last) = entries.last()
-        && let ParticipantEvent::Quarantined { reason, .. } = &last.event
-        && !is_panic_quarantine_reason(reason.as_ref())
-    {
-        let Some((_, started_at)) = &run.identity else {
+    if let Some(reason) = snap.panic_quarantine_reason {
+        let Some((_, started_at)) = run.identity else {
+            return Err(unidentified_run_error(saga_id, "panic quarantine"));
+        };
+        let (run_ctx, participant_id) =
+            recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: run_ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
+        return Ok((out, None));
+    }
+    if let Some(reason) = snap.latest_quarantine_reason {
+        let Some((_, started_at)) = run.identity else {
             return Err(unidentified_run_error(saga_id, "quarantine"));
         };
-        let mut run_ctx = recovery_context_for_saga_type(saga_id, step_name, saga_type);
-        run_ctx.saga_started_at_millis = *started_at;
-        let should_emit = journal
-            .check_and_mark_for_run(&run_ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-            .map_err(|source| RecoveryCollectionError::MarkDedupe { saga_id, source })?;
-        if should_emit {
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context: run_ctx,
-                reason: reason.clone(),
-                step: step_name.into(),
-                participant_id: step_name.into(),
-            });
-        }
-        return Ok((out, false));
+        let (run_ctx, participant_id) =
+            recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: run_ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
+        return Ok((out, None));
     }
-    match classify_recovery(entries, now) {
-        RecoveryDecision::QuarantineStale => {
-            let Some((_, started_at)) = &run.identity else {
-                return Err(unidentified_run_error(saga_id, "unresolved execution/undo"));
-            };
-            let mut context = recovery_context_for_saga_type(saga_id, step_name, saga_type);
-            context.saga_started_at_millis = *started_at;
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context,
-                reason: RunProgress::scan(entries)
-                    .uncertainty()
-                    .unwrap_or("startup recovery found unresolved execution/undo")
-                    .into(),
-                step: step_name.into(),
-                participant_id: step_name.into(),
-            });
-        }
-        RecoveryDecision::ReplayPanicQuarantine => {
-            let Some((_, started_at)) = &run.identity else {
-                return Err(unidentified_run_error(saga_id, "panic quarantine"));
-            };
-            let mut run_ctx = recovery_context_for_saga_type(saga_id, step_name, saga_type);
-            run_ctx.saga_started_at_millis = *started_at;
-            let should_emit = journal
-                .check_and_mark_for_run(&run_ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-                .map_err(|source| RecoveryCollectionError::MarkDedupe { saga_id, source })?;
-            if should_emit {
-                let reason = panic_quarantine_reason_from_entries(entries)
-                    .unwrap_or_else(|| Box::<str>::from("panic quarantined during execution"));
-                out.push(SagaChoreographyEvent::SagaQuarantined {
-                    context: run_ctx,
-                    reason,
-                    step: step_name.into(),
-                    participant_id: step_name.into(),
-                });
-            }
-        }
-        RecoveryDecision::Continue | RecoveryDecision::TerminalNoAction => {}
+    if let Some(uncertainty) = snap.uncertainty() {
+        let Some((_, started_at)) = run.identity else {
+            return Err(unidentified_run_error(saga_id, "unresolved execution/undo"));
+        };
+        let (context, participant_id) =
+            recovery_context_from_snapshot(&snap, saga_id, step_name, saga_type, started_at, now);
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context,
+            reason: uncertainty.into(),
+            step: step_name.into(),
+            participant_id,
+        });
     }
-    Ok((out, false))
+    Ok((out, None))
 }
 
 fn unidentified_run_error(saga_id: SagaId, what: &str) -> RecoveryCollectionError {
@@ -1681,27 +1417,6 @@ fn startup_accepted_compensation_timeout_event(
         )
         .into(),
     })
-}
-
-fn recovery_context_for_saga_type(
-    saga_id: SagaId,
-    step_name: &str,
-    saga_type: &str,
-) -> SagaContext {
-    let now = SagaContext::now_millis();
-    SagaContext {
-        saga_id,
-        saga_type: saga_type.into(),
-        step_name: step_name.into(),
-        correlation_id: saga_id.get(),
-        causation_id: saga_id.get(),
-        trace_id: saga_id.get(),
-        step_index: 0,
-        attempt: 0,
-        initiator_peer_id: [0; 32],
-        saga_started_at_millis: now,
-        event_timestamp_millis: now,
-    }
 }
 
 fn startup_accepted_step_timeout_event(
