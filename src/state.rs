@@ -529,3 +529,8 @@ impl SagaStateEntry {
         }
     }
 }
+
+pub use crate::state_ext::{ParticipantAdmission, ParticipantRunEvidence, SagaStateStoreError};
+pub use crate::support::{
+    AcceptedWorkflowCompensation, AcceptedWorkflowStep, SagaScopeKey, SagaSupportPublishError,
+};

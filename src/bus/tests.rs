@@ -20,15 +20,6 @@ macro_rules! delegate_journal {
             self.$field.max_run_start_millis()
         }
     };
-    (@method $field:tt read_saga_bounded) => {
-        fn read_saga_bounded(
-            &self,
-            saga_id: SagaId,
-            max_entries: usize,
-        ) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError> {
-            self.$field.read_saga_bounded(saga_id, max_entries)
-        }
-    };
     (@method $field:tt read_saga_for_type_bounded) => {
         fn read_saga_for_type_bounded(
             &self,
@@ -38,16 +29,6 @@ macro_rules! delegate_journal {
         ) -> Result<Vec<crate::TerminalResolverJournalEntry>, crate::TerminalResolverJournalError> {
             self.$field
                 .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
-        }
-    };
-    (@method $field:tt visit_unresolved_runs) => {
-        fn visit_unresolved_runs(
-            &self,
-            visitor: &mut dyn FnMut(
-                &crate::TerminalResolverJournalEntry,
-            ) -> Result<(), crate::TerminalResolverJournalError>,
-        ) -> Result<(), crate::TerminalResolverJournalError> {
-            self.$field.visit_unresolved_runs(visitor)
         }
     };
     (@method $field:tt visit_unresolved_runs_for_saga_type) => {
@@ -63,11 +44,11 @@ macro_rules! delegate_journal {
         }
     };
     (@method $field:tt maintenance) => {
-        fn compact_terminal_detail_batched(
+        fn compact_terminal_detail(
             &self,
             batch_limit: usize,
         ) -> Result<usize, crate::TerminalResolverJournalError> {
-            self.$field.compact_terminal_detail_batched(batch_limit)
+            self.$field.compact_terminal_detail(batch_limit)
         }
         fn prune_resolved_before(
             &self,
@@ -204,7 +185,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
             self.0.append(event)
         }
-        delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+        delegate_journal!(0: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
     }
 
     #[test]
@@ -376,7 +357,7 @@ mod tests {
                 "injected resolver journal failure".into(),
             ))
         }
-        delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+        delegate_journal!(0: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
     }
 
     #[test]
@@ -1883,7 +1864,7 @@ mod tests {
         ));
         let mut unresolved = Vec::new();
         journal
-            .visit_unresolved_runs(&mut |entry| {
+            .visit_unresolved_runs_for_saga_type(ctx.saga_type.as_ref(), &mut |entry| {
                 unresolved.push(entry.clone());
                 Ok(())
             })
@@ -2247,17 +2228,6 @@ mod admission_tests {
             self.history_scans.fetch_add(1, Ordering::SeqCst);
             self.inner.read_all()
         }
-        fn read_saga_bounded(
-            &self,
-            saga_id: SagaId,
-            max_entries: usize,
-        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            if self.fail_lookup.load(Ordering::SeqCst) {
-                return Err(TerminalResolverJournalError::Storage("lookup down".into()));
-            }
-            self.inner.read_saga_bounded(saga_id, max_entries)
-        }
         fn read_saga_for_type_bounded(
             &self,
             saga_type: &str,
@@ -2270,15 +2240,6 @@ mod admission_tests {
             }
             self.inner
                 .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
-        }
-        fn visit_unresolved_runs(
-            &self,
-            visitor: &mut dyn FnMut(
-                &TerminalResolverJournalEntry,
-            ) -> Result<(), TerminalResolverJournalError>,
-        ) -> Result<(), TerminalResolverJournalError> {
-            self.history_scans.fetch_add(1, Ordering::SeqCst);
-            self.inner.visit_unresolved_runs(visitor)
         }
         fn visit_unresolved_runs_for_saga_type(
             &self,
@@ -2797,7 +2758,8 @@ mod admission_tests {
         let dir = tempfile::tempdir().unwrap();
         let base = SagaContext::now_millis();
         {
-            let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+            let journal =
+                Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "adm_chain").unwrap());
             let (bus, seen) = bus_with::<Chain>(
                 Some(Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>),
                 limits(2, 1_000),
@@ -2811,9 +2773,10 @@ mod admission_tests {
                 );
                 thread::sleep(Duration::from_millis(30));
             }
-            assert!(journal.compact_terminal_detail().unwrap() > 0);
+            assert!(journal.compact_terminal_detail(256).unwrap() > 0);
         }
-        let journal = Arc::new(LmdbTerminalResolverJournal::open(dir.path()).unwrap());
+        let journal =
+            Arc::new(LmdbTerminalResolverJournal::open(dir.path(), "adm_chain").unwrap());
         let (bus, seen) = bus_with::<Chain>(
             Some(Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>),
             limits(2, 1_000),
@@ -2941,7 +2904,7 @@ mod admission_tests {
                 }
                 self.inner.append(event)
             }
-            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
         struct Unpark(Arc<ParkJournal>);
         impl Drop for Unpark {
@@ -3134,7 +3097,7 @@ mod admission_tests {
         assert!(
             wait_until(Duration::from_secs(3), || journal
                 .inner
-                .read_saga(active.saga_id)
+                .read_saga_for_type_bounded(&active.saga_type, active.saga_id, usize::MAX)
                 .unwrap()
                 .iter()
                 .any(|entry| active_quarantined(&entry.event))),
@@ -3204,7 +3167,7 @@ mod admission_tests {
         assert!(
             journal
                 .inner
-                .read_saga(affected.saga_id)
+                .read_saga_for_type_bounded(&affected.saga_type, affected.saga_id, usize::MAX)
                 .unwrap()
                 .iter()
                 .any(|entry| { is_quarantined(&entry.event) }),
@@ -3672,7 +3635,7 @@ mod admission_tests {
                 }
                 self.inner.append(event)
             }
-            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
         let journal = Arc::new(SelectiveJournal {
             inner: InMemoryTerminalResolverJournal::default(),
@@ -4128,11 +4091,11 @@ mod wave1b_tests {
         struct Workflow {
             saga_type: "wave1b",
             first_step: a,
-            failure_authority: any (),
-            required_steps: [a],
+            failure_authority: any,
+            success_criteria: all_of [a],
             overall_timeout_ms: 30_000,
             stalled_timeout_ms: 10_000,
-            steps: { a => { participant: "a", depends_on: on_start () } }
+            steps: { a => { participant: "a", depends_on: on_start } }
         }
     }
 
@@ -4206,7 +4169,7 @@ mod wave1b_tests {
                     "injected".into(),
                 ))
             }
-            delegate_journal!(0: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(0: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
         for case in 0..6 {
             let bus = SagaChoreographyBus::new();
@@ -4352,7 +4315,7 @@ mod wave1b_tests {
             }
         }
         impl TerminalResolverJournal for Journal {
-            delegate_journal!(inner: append, max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(inner: append, max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
         let bus = SagaChoreographyBus::new();
         let (tx, rx) = mpsc::channel();
@@ -4600,17 +4563,6 @@ mod streaming_attach_tests {
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
             panic!("resolver attach must stream, never read_all")
         }
-        fn visit_unresolved_runs(
-            &self,
-            visitor: &mut dyn FnMut(
-                &TerminalResolverJournalEntry,
-            ) -> Result<(), TerminalResolverJournalError>,
-        ) -> Result<(), TerminalResolverJournalError> {
-            self.inner.visit_unresolved_runs(&mut |entry| {
-                self.visits.fetch_add(1, Ordering::SeqCst);
-                visitor(entry)
-            })
-        }
         fn visit_unresolved_runs_for_saga_type(
             &self,
             saga_type: &str,
@@ -4624,7 +4576,7 @@ mod streaming_attach_tests {
                     visitor(entry)
                 })
         }
-        delegate_journal!(inner: max_run_start_millis, append, read_saga_bounded, read_saga_for_type_bounded, maintenance);
+        delegate_journal!(inner: max_run_start_millis, append, read_saga_for_type_bounded, maintenance);
     }
 
     fn context(id: u64) -> SagaContext {
@@ -4739,7 +4691,7 @@ mod streaming_attach_tests {
     fn lmdb_resolver_attach_skips_5000_resolved_runs() {
         let dir = tempfile::tempdir().unwrap();
         exercise(
-            crate::LmdbTerminalResolverJournal::open(dir.path()).unwrap(),
+            crate::LmdbTerminalResolverJournal::open(dir.path(), "order_lifecycle").unwrap(),
             5_000,
         );
     }
@@ -4754,16 +4706,6 @@ mod streaming_attach_tests {
             {
                 panic!("must not mask streaming storage errors")
             }
-            fn visit_unresolved_runs(
-                &self,
-                _: &mut dyn FnMut(
-                    &TerminalResolverJournalEntry,
-                ) -> Result<(), TerminalResolverJournalError>,
-            ) -> Result<(), TerminalResolverJournalError> {
-                Err(TerminalResolverJournalError::Storage(
-                    "injected streaming failure".into(),
-                ))
-            }
             fn visit_unresolved_runs_for_saga_type(
                 &self,
                 _: &str,
@@ -4775,7 +4717,7 @@ mod streaming_attach_tests {
                     "injected streaming failure".into(),
                 ))
             }
-            delegate_journal!(0: max_run_start_millis, append, read_saga_bounded, read_saga_for_type_bounded, maintenance);
+            delegate_journal!(0: max_run_start_millis, append, read_saga_for_type_bounded, maintenance);
         }
         let bus = SagaChoreographyBus::new();
         let err = bus
@@ -5122,7 +5064,7 @@ mod wave3_tests {
             fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
                 Ok(u64::MAX)
             }
-            delegate_journal!(0: append, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(0: append, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
         let err = bus
             .attach_durable_terminal_resolver_for_contract::<W3Chain, _>(
@@ -5305,7 +5247,7 @@ mod wave3_tests {
                 }
                 self.inner.append(event)
             }
-            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -5475,7 +5417,7 @@ mod wave3_tests {
                 self.max_batch_len.fetch_max(events.len(), Ordering::SeqCst);
                 self.inner.append_batch(events)
             }
-            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_bounded, read_saga_for_type_bounded, visit_unresolved_runs, visit_unresolved_runs_for_saga_type, maintenance);
+            delegate_journal!(inner: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
         }
 
         let journal = Arc::new(BatchCountingJournal::default());

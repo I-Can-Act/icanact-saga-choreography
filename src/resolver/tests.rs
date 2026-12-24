@@ -3689,7 +3689,7 @@ fn pb06_5_try_new_and_clamp_anchors_to_now() {
     invalid.overall_timeout = Duration::ZERO;
     assert_eq!(
         TerminalResolver::try_new(invalid).unwrap_err(),
-        crate::TerminalPolicyError::ZeroOverallTimeout
+        crate::resolver::TerminalPolicyError::ZeroOverallTimeout
     );
 
     let mut policy = open_position_policy(Duration::from_millis(100));

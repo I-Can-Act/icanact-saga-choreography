@@ -10,6 +10,10 @@ use crate::{
 
 use icanact_core::{ActorId, ActorIdError};
 
+fn format_participant_id(raw: &str) -> Box<str> {
+    Box::from(raw)
+}
+
 /// Trait for actors that participate in choreography-based sagas.
 ///
 /// Actors implementing this trait handle saga events alongside their
@@ -76,10 +80,7 @@ pub trait SagaParticipant {
     /// Framework internals should prefer this when constructing events that
     /// carry participant identity to avoid repeating ad-hoc conversion logic.
     fn participant_id_owned(&self) -> Box<str> {
-        match self.participant_actor_id() {
-            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
-            Err(_) => self.participant_id().to_string().into_boxed_str(),
-        }
+        format_participant_id(self.participant_id())
     }
 
     /// Which saga types this participant joins
@@ -160,10 +161,7 @@ pub trait SagaWorkflowParticipant<A>: Send + Sync + 'static {
 
     /// Owned participant identity for event payloads.
     fn participant_id_owned(&self) -> Box<str> {
-        match self.participant_actor_id() {
-            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
-            Err(_) => self.participant_id().to_string().into_boxed_str(),
-        }
+        format_participant_id(self.participant_id())
     }
 
     /// Which saga types this workflow participant joins.
@@ -219,13 +217,19 @@ pub trait SagaWorkflowParticipant<A>: Send + Sync + 'static {
 /// Access trait for actors that register distinct workflow-scoped participant contracts.
 pub trait HasSagaWorkflowParticipants: Sized + Send + 'static {
     fn saga_workflows() -> &'static [&'static dyn SagaWorkflowParticipant<Self>];
+
+    fn checked_saga_types() -> Result<Vec<&'static str>, crate::SagaBindError> {
+        crate::binding::checked_unique_saga_types::<Self>(
+            Self::saga_workflows().iter().map(|w| w.saga_types()),
+        )
+    }
 }
 
 /// Explicit opt-in for routing saga choreography events through an actor's public `Tell` command.
 ///
 /// Most actors should prefer internal channel ingress with [`SagaParticipantChannel`](crate::SagaParticipantChannel)
 /// so saga events stay on the choreography/control plane and are then handled by
-/// `apply_*_participant_saga_ingress`.
+/// [`SagaIngress`](crate::SagaIngress).
 ///
 /// Implement this trait only when saga events are intentionally part of the actor's public command
 /// surface, and the actor's `Tell` type has a dedicated internal saga event variant.
@@ -249,10 +253,7 @@ pub trait AsyncSagaParticipant {
     }
 
     fn participant_id_owned(&self) -> Box<str> {
-        match self.participant_actor_id() {
-            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
-            Err(_) => self.participant_id().to_string().into_boxed_str(),
-        }
+        format_participant_id(self.participant_id())
     }
 
     fn saga_types(&self) -> &[&'static str];
@@ -309,10 +310,7 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
     }
 
     fn participant_id_owned(&self) -> Box<str> {
-        match self.participant_actor_id() {
-            Ok(actor_id) => actor_id.as_str().to_string().into_boxed_str(),
-            Err(_) => self.participant_id().to_string().into_boxed_str(),
-        }
+        format_participant_id(self.participant_id())
     }
 
     fn saga_types(&self) -> &[&'static str];
@@ -356,6 +354,12 @@ pub trait AsyncSagaWorkflowParticipant<A>: Send + Sync + 'static {
 /// Access trait for actors that register distinct async workflow-scoped participant contracts.
 pub trait HasAsyncSagaWorkflowParticipants: Sized + Send + 'static {
     fn async_saga_workflows() -> &'static [&'static dyn AsyncSagaWorkflowParticipant<Self>];
+
+    fn checked_saga_types() -> Result<Vec<&'static str>, crate::SagaBindError> {
+        crate::binding::checked_unique_saga_types::<Self>(
+            Self::async_saga_workflows().iter().map(|w| w.saga_types()),
+        )
+    }
 }
 
 /// Dependency specification - when does this step execute?

@@ -60,16 +60,15 @@ fn accepted_deadlines(
     )
 }
 
-fn build_accepted_step<A: SagaStateExt>(
-    actor: &A,
+fn build_accepted_step(
     context: SagaContext,
     participant_id: Box<str>,
     execution_id: StepExecutionId,
     policy: AcceptedStepPolicy,
     saga_input: Vec<u8>,
     compensation_data: Vec<u8>,
+    accepted_at_millis: u64,
 ) -> AcceptedWorkflowStep {
-    let accepted_at_millis = actor.now_millis();
     let mut accepted_context = context;
     accepted_context.event_timestamp_millis = accepted_at_millis;
     let (_, _, deadline_at_millis, hard_deadline_at_millis) =
@@ -84,6 +83,326 @@ fn build_accepted_step<A: SagaStateExt>(
         accepted_at_millis,
         deadline_at_millis,
         hard_deadline_at_millis,
+    }
+}
+
+/// Scoped handle for resolving or heartbeating one accepted forward step.
+pub struct AcceptedStepHandle<'a, A: SagaStateExt> {
+    actor: &'a mut A,
+    saga_type: &'a str,
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+}
+
+impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
+    pub(crate) fn new(
+        actor: &'a mut A,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+    ) -> Self {
+        Self {
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+        }
+    }
+
+    #[must_use = "accepted step completion event must be published or handled"]
+    pub fn complete(
+        self,
+        completion: AcceptedStepCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        complete_accepted_step(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_and_publish(
+        self,
+        completion: AcceptedStepCompletion,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            complete_accepted_step(actor, self.saga_type, self.saga_id, exec, completion)
+        })
+    }
+
+    #[must_use = "accepted step failure event must be published or handled"]
+    pub fn fail(
+        self,
+        failure: AcceptedStepFailure,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        fail_accepted_step(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            failure,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn fail_and_publish(
+        self,
+        failure: AcceptedStepFailure,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            fail_accepted_step(actor, self.saga_type, self.saga_id, exec, failure)
+        })
+    }
+
+    #[must_use = "accepted step progress event must be published or handled"]
+    pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        record_accepted_step_progress(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            now_millis,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            record_accepted_step_progress(actor, self.saga_type, self.saga_id, exec, now_millis)
+        })
+    }
+}
+
+/// Scoped handle for resolving or heartbeating one accepted compensation.
+pub struct AcceptedCompensationHandle<'a, A: SagaStateExt> {
+    actor: &'a mut A,
+    saga_type: &'a str,
+    saga_id: SagaId,
+    execution_id: StepExecutionId,
+}
+
+impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
+    pub(crate) fn new(
+        actor: &'a mut A,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: StepExecutionId,
+    ) -> Self {
+        Self {
+            actor,
+            saga_type,
+            saga_id,
+            execution_id,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(crate) fn complete_raw(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        complete_accepted_compensation_for_type(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_participant(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: SagaParticipant,
+    {
+        complete_accepted_participant_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_participant_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: SagaParticipant,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |p, exec| {
+            complete_accepted_participant_compensation(
+                p,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_async_participant(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: AsyncSagaParticipant,
+    {
+        complete_accepted_async_participant_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_async_participant_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: AsyncSagaParticipant,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |p, exec| {
+            complete_accepted_async_participant_compensation(
+                p,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_workflow(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: HasSagaWorkflowParticipants,
+    {
+        complete_accepted_workflow_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_workflow_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: HasSagaWorkflowParticipants,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            complete_accepted_workflow_compensation(
+                actor,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    #[must_use = "accepted compensation completion event must be published or handled"]
+    pub fn complete_async_workflow(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    where
+        A: HasAsyncSagaWorkflowParticipants,
+    {
+        complete_accepted_async_workflow_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            completion,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn complete_async_workflow_and_publish(
+        self,
+        completion: AcceptedCompensationCompletion,
+    ) -> Result<PublishStats, AcceptedStepError>
+    where
+        A: HasAsyncSagaWorkflowParticipants,
+    {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            complete_accepted_async_workflow_compensation(
+                actor,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                completion,
+            )
+        })
+    }
+
+    #[must_use = "accepted compensation failure event must be published or handled"]
+    pub fn fail(
+        self,
+        failure: AcceptedCompensationFailure,
+    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        fail_accepted_compensation(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            failure,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn fail_and_publish(
+        self,
+        failure: AcceptedCompensationFailure,
+    ) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            fail_accepted_compensation(actor, self.saga_type, self.saga_id, exec, failure)
+        })
+    }
+
+    #[must_use = "accepted compensation progress event must be published or handled"]
+    pub fn progress(self, now_millis: u64) -> Result<SagaChoreographyEvent, AcceptedStepError> {
+        record_accepted_compensation_progress(
+            self.actor,
+            self.saga_type,
+            self.saga_id,
+            self.execution_id,
+            now_millis,
+        )
+    }
+
+    #[must_use = "publish result must be checked for delivery errors"]
+    pub fn progress_and_publish(self, now_millis: u64) -> Result<PublishStats, AcceptedStepError> {
+        run_and_publish(self.actor, self.saga_id, self.execution_id, |actor, exec| {
+            record_accepted_compensation_progress(
+                actor,
+                self.saga_type,
+                self.saga_id,
+                exec,
+                now_millis,
+            )
+        })
     }
 }
 
@@ -253,8 +572,8 @@ fn persist_quarantine_batch<A: SagaStateExt>(
     );
 }
 
-#[must_use = "accepted step event must be published or handled"]
-pub fn accept_workflow_step<A>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_workflow_step_at<A>(
     actor: &mut A,
     context: SagaContext,
     participant_id: Box<str>,
@@ -262,7 +581,8 @@ pub fn accept_workflow_step<A>(
     policy: AcceptedStepPolicy,
     saga_input: Vec<u8>,
     compensation_data: Vec<u8>,
-) -> Result<SagaChoreographyEvent, AcceptedStepError>
+    now_millis: u64,
+) -> Result<AcceptedWorkflowStep, AcceptedStepError>
 where
     A: SagaStateExt,
 {
@@ -300,13 +620,13 @@ where
         });
     }
     let accepted_step = build_accepted_step(
-        actor,
         context,
         participant_id,
         execution_id.clone(),
         policy,
         saga_input,
         compensation_data,
+        now_millis,
     );
     let state = executing_state_from_context(
         &accepted_step.context,
@@ -322,12 +642,11 @@ where
         ));
     }
 
-    let event = step_accepted_event(&accepted_step, accepted_step.context.clone(), true);
     let support = actor.saga_support_mut();
     support.ensure_run_state(&saga_type, saga_id).state = Some(SagaStateEntry::Executing(state));
-    support.set_accepted_step(&saga_type, saga_id, accepted_step);
+    support.set_accepted_step(&saga_type, saga_id, accepted_step.clone());
 
-    Ok(event)
+    Ok(accepted_step)
 }
 
 /// Single-read durable admission for the public low-level accept. Consults the journal
@@ -407,14 +726,15 @@ where
     // fence (never the bounded cache alone) may refuse the acceptance.
     ensure_run_non_terminal(actor, &context, &execution_id)?;
 
+    let now_millis = actor.now_millis();
     let accepted_step = build_accepted_step(
-        actor,
         context,
         participant_id,
         execution_id.clone(),
         policy,
         saga_input,
         compensation_data,
+        now_millis,
     );
     if let Err(source) = record_accepted_step_batch(actor, &accepted_step, false, false) {
         quarantine_accepted_metadata_failure(actor, &accepted_step, &source);
@@ -432,8 +752,7 @@ where
     Ok(event)
 }
 
-#[must_use = "accepted step completion event must be published or handled"]
-pub fn complete_accepted_step<A>(
+fn complete_accepted_step<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -554,22 +873,6 @@ where
     run.resolved_steps.insert(execution_id);
 
     Ok(outcome.completion_event())
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_step_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedStepCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        complete_accepted_step(actor, saga_type, saga_id, exec, completion)
-    })
 }
 
 /// Failed result persistence retains every available byte and a durable quarantine.
@@ -724,8 +1027,7 @@ fn record_accepted_step_failure<A: SagaStateExt>(
     })
 }
 
-#[must_use = "accepted step failure event must be published or handled"]
-pub fn fail_accepted_step<A>(
+fn fail_accepted_step<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -760,22 +1062,6 @@ where
         failure.requires_compensation,
         failure.failed_at_millis,
     )
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn fail_accepted_step_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    failure: AcceptedStepFailure,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        fail_accepted_step(actor, saga_type, saga_id, exec, failure)
-    })
 }
 
 pub(crate) fn accept_started_workflow_compensation<A>(
@@ -899,8 +1185,7 @@ where
     Ok(event)
 }
 
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_workflow_compensation<A>(
+fn complete_accepted_workflow_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -930,24 +1215,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_workflow_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt + HasSagaWorkflowParticipants,
-{
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        complete_accepted_workflow_compensation(actor, saga_type, saga_id, exec, completion)
-    })
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_async_workflow_compensation<A>(
+fn complete_accepted_async_workflow_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -977,24 +1245,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_async_workflow_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt + HasAsyncSagaWorkflowParticipants,
-{
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        complete_accepted_async_workflow_compensation(actor, saga_type, saga_id, exec, completion)
-    })
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_participant_compensation<P>(
+fn complete_accepted_participant_compensation<P>(
     participant: &mut P,
     saga_type: &str,
     saga_id: SagaId,
@@ -1015,24 +1266,7 @@ where
     )
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_participant_compensation_and_publish<P>(
-    participant: &mut P,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    P: SagaStateExt + SagaParticipant,
-{
-    run_and_publish(participant, saga_id, execution_id, |p, exec| {
-        complete_accepted_participant_compensation(p, saga_type, saga_id, exec, completion)
-    })
-}
-
-#[must_use = "accepted compensation completion event must be published or handled"]
-pub fn complete_accepted_async_participant_compensation<P>(
+fn complete_accepted_async_participant_compensation<P>(
     participant: &mut P,
     saga_type: &str,
     saga_id: SagaId,
@@ -1051,22 +1285,6 @@ where
         completion,
         |p, ctx| p.on_compensation_completed(ctx),
     )
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn complete_accepted_async_participant_compensation_and_publish<P>(
-    participant: &mut P,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    completion: AcceptedCompensationCompletion,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    P: SagaStateExt + AsyncSagaParticipant,
-{
-    run_and_publish(participant, saga_id, execution_id, |p, exec| {
-        complete_accepted_async_participant_compensation(p, saga_type, saga_id, exec, completion)
-    })
 }
 
 fn ensure_compensation_pending(
@@ -1124,8 +1342,7 @@ where
     Ok(SagaChoreographyEvent::CompensationCompleted { context })
 }
 
-#[must_use = "accepted compensation failure event must be published or handled"]
-pub fn fail_accepted_compensation<A>(
+fn fail_accepted_compensation<A>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1204,22 +1421,6 @@ where
     })
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn fail_accepted_compensation_and_publish<A>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    failure: AcceptedCompensationFailure,
-) -> Result<PublishStats, AcceptedStepError>
-where
-    A: SagaStateExt,
-{
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        fail_accepted_compensation(actor, saga_type, saga_id, exec, failure)
-    })
-}
-
 fn accepted_compensation_from_volatile<A>(
     actor: &A,
     saga_type: &str,
@@ -1250,8 +1451,7 @@ where
 }
 
 /// Persist the renewed idle deadline before returning a choreography heartbeat.
-#[must_use = "accepted step progress event must be published or handled"]
-pub fn record_accepted_step_progress<A: SagaStateExt>(
+fn record_accepted_step_progress<A: SagaStateExt>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1262,22 +1462,8 @@ pub fn record_accepted_step_progress<A: SagaStateExt>(
     record_accepted_progress_inner(actor, saga_type, saga_id, execution_id, now_millis, false)
 }
 
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn record_accepted_step_progress_and_publish<A: SagaStateExt>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    now_millis: u64,
-) -> Result<PublishStats, AcceptedStepError> {
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        record_accepted_step_progress(actor, saga_type, saga_id, exec, now_millis)
-    })
-}
-
 /// Persist the renewed idle deadline before returning a choreography heartbeat.
-#[must_use = "accepted compensation progress event must be published or handled"]
-pub fn record_accepted_compensation_progress<A: SagaStateExt>(
+fn record_accepted_compensation_progress<A: SagaStateExt>(
     actor: &mut A,
     saga_type: &str,
     saga_id: SagaId,
@@ -1286,19 +1472,6 @@ pub fn record_accepted_compensation_progress<A: SagaStateExt>(
 ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
     actor.saga_support_mut().reconcile_cancelled_async();
     record_accepted_progress_inner(actor, saga_type, saga_id, execution_id, now_millis, true)
-}
-
-#[must_use = "publish result must be checked for delivery errors"]
-pub fn record_accepted_compensation_progress_and_publish<A: SagaStateExt>(
-    actor: &mut A,
-    saga_type: &str,
-    saga_id: SagaId,
-    execution_id: StepExecutionId,
-    now_millis: u64,
-) -> Result<PublishStats, AcceptedStepError> {
-    run_and_publish(actor, saga_id, execution_id, |actor, exec| {
-        record_accepted_compensation_progress(actor, saga_type, saga_id, exec, now_millis)
-    })
 }
 
 struct AcceptedProgressSnapshot {
@@ -1540,8 +1713,7 @@ where
     }
 }
 
-#[must_use]
-pub fn poll_accepted_step_timeouts<A>(actor: &mut A, now_millis: u64) -> Vec<SagaChoreographyEvent>
+pub(crate) fn poll_accepted_step_timeouts<A>(actor: &mut A, now_millis: u64) -> Vec<SagaChoreographyEvent>
 where
     A: SagaStateExt,
 {
@@ -1601,8 +1773,7 @@ where
     out
 }
 
-#[must_use]
-pub fn poll_accepted_compensation_timeouts<A>(
+pub(crate) fn poll_accepted_compensation_timeouts<A>(
     actor: &mut A,
     now_millis: u64,
 ) -> Vec<SagaChoreographyEvent>

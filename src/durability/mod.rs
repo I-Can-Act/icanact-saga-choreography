@@ -8,45 +8,30 @@ mod tests;
 
 use std::time::Duration;
 
-use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 use crate::{
     Executing, JournalError, SagaChoreographyEvent, SagaContext, SagaId, SagaParticipantState,
     SagaStateEntry,
 };
 
-#[cfg(any(test, feature = "test-harness"))]
-pub(crate) use accepted::complete_accepted_compensation_for_type;
 pub(crate) use accepted::{
-    accept_started_workflow_compensation, accept_started_workflow_step,
-    mark_matching_accepted_step_failed,
+    accept_started_workflow_compensation, accept_started_workflow_step, accept_workflow_step_at,
+    mark_matching_accepted_step_failed, poll_accepted_compensation_timeouts,
+    poll_accepted_step_timeouts,
 };
-pub use accepted::{
-    accept_workflow_step, complete_accepted_async_participant_compensation,
-    complete_accepted_async_participant_compensation_and_publish,
-    complete_accepted_async_workflow_compensation,
-    complete_accepted_async_workflow_compensation_and_publish,
-    complete_accepted_participant_compensation,
-    complete_accepted_participant_compensation_and_publish, complete_accepted_step,
-    complete_accepted_step_and_publish, complete_accepted_workflow_compensation,
-    complete_accepted_workflow_compensation_and_publish, fail_accepted_compensation,
-    fail_accepted_compensation_and_publish, fail_accepted_step, fail_accepted_step_and_publish,
-    poll_accepted_compensation_timeouts, poll_accepted_step_timeouts,
-    record_accepted_compensation_progress, record_accepted_compensation_progress_and_publish,
-    record_accepted_step_progress, record_accepted_step_progress_and_publish,
-};
+pub use accepted::{AcceptedCompensationHandle, AcceptedStepHandle};
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
 pub use ingress::{
-    apply_async_participant_saga_ingress, apply_async_participant_saga_ingress_with_hooks,
-    apply_async_workflow_participant_saga_ingress,
-    apply_async_workflow_participant_saga_ingress_with_hooks, apply_sync_participant_saga_ingress,
-    apply_sync_participant_saga_ingress_with_hooks, apply_sync_workflow_participant_saga_ingress,
-    apply_sync_workflow_participant_saga_ingress_with_hooks, publish_active_saga_panic_quarantine,
-    run_async_participant_phase_with_panic_quarantine,
-    run_async_workflow_participant_phase_with_panic_quarantine,
-    run_participant_phase_with_panic_quarantine,
-    run_workflow_participant_phase_with_panic_quarantine,
+    AsyncParticipantIngress, AsyncWorkflowIngress, SagaIngress, SyncParticipantIngress,
+    SyncWorkflowIngress, publish_active_saga_panic_quarantine, run_async_phase_quarantined,
+    run_phase_quarantined,
 };
+
+pub use crate::errors::{
+    AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
+    AcceptedStepFailure, AcceptedStepPolicyError,
+};
+pub use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 
 pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
@@ -78,7 +63,7 @@ pub(super) fn executing_state_from_context(
     .start_execution(at_millis)
 }
 
-pub(super) fn step_accepted_event(
+pub(crate) fn step_accepted_event(
     accepted: &AcceptedWorkflowStep,
     context: SagaContext,
     timeouts_enabled: bool,
@@ -111,6 +96,7 @@ pub(super) fn compensation_accepted_event(
 pub const PANIC_QUARANTINE_REASON_PREFIX: &str = "panic_during_active_";
 pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
 
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryCollectionError {
     #[error("failed to list sagas for recovery: {0}")]

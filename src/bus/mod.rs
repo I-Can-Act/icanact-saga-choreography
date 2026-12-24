@@ -870,6 +870,7 @@ fn required_path_description(
     labels.join(",")
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SagaBusPublishError {
     #[error("terminal waiter registry full")]
@@ -913,7 +914,8 @@ pub enum SagaBusPublishError {
 
 /// Typed error returned by [`SagaChoreographyBus`] setup, registration,
 /// subscription, and terminal resolver lifecycle operations.
-#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaBusSetupError {
     #[error("{0}")]
     InvalidContract(#[from] crate::workflow_contract::SagaContractError),
@@ -970,163 +972,6 @@ pub enum SagaBusSetupError {
     #[error("terminal watchdog spawn failed: {0}")]
     WatchdogUnavailable(Box<str>),
 }
-
-impl Clone for SagaBusSetupError {
-    fn clone(&self) -> Self {
-        match self {
-            Self::InvalidContract(err) => Self::InvalidContract(err.clone()),
-            Self::InvalidPolicy(err) => Self::InvalidPolicy(*err),
-            Self::InvalidTopic(msg) => Self::InvalidTopic(msg.clone()),
-            Self::InvalidSubscription(msg) => Self::InvalidSubscription(msg.clone()),
-            Self::UndeclaredWorkflowStep {
-                saga_type,
-                step_name,
-            } => Self::UndeclaredWorkflowStep {
-                saga_type: saga_type.clone(),
-                step_name: step_name.clone(),
-            },
-            Self::StepDependencyMismatch {
-                saga_type,
-                step_name,
-                participant_id,
-                expected,
-                actual,
-            } => Self::StepDependencyMismatch {
-                saga_type: saga_type.clone(),
-                step_name: step_name.clone(),
-                participant_id: participant_id.clone(),
-                expected: *expected,
-                actual: *actual,
-            },
-            Self::UnknownBoundSteps {
-                saga_type,
-                unknown_steps,
-            } => Self::UnknownBoundSteps {
-                saga_type: saga_type.clone(),
-                unknown_steps: unknown_steps.clone(),
-            },
-            Self::MissingRequiredStep { saga_type, step } => Self::MissingRequiredStep {
-                saga_type: saga_type.clone(),
-                step: step.clone(),
-            },
-            Self::ConflictingPolicy { saga_type, detail } => Self::ConflictingPolicy {
-                saga_type: saga_type.clone(),
-                detail: detail.clone(),
-            },
-            Self::JournalError(err) => Self::JournalError(match err {
-                crate::TerminalResolverJournalError::Storage(msg) => {
-                    crate::TerminalResolverJournalError::Storage(msg.clone())
-                }
-                crate::TerminalResolverJournalError::SequenceExhausted => {
-                    crate::TerminalResolverJournalError::SequenceExhausted
-                }
-            }),
-            Self::OversizedHistory(msg) => Self::OversizedHistory(msg.clone()),
-            Self::ResolverNotAttached { saga_type } => Self::ResolverNotAttached {
-                saga_type: saga_type.clone(),
-            },
-            Self::ActivationFailed { saga_type, action } => Self::ActivationFailed {
-                saga_type: saga_type.clone(),
-                action,
-            },
-            Self::WatchdogUnavailable(msg) => Self::WatchdogUnavailable(msg.clone()),
-        }
-    }
-}
-
-impl PartialEq for SagaBusSetupError {
-    fn eq(&self, other: &Self) -> bool {
-        use crate::TerminalResolverJournalError as JErr;
-        match (self, other) {
-            (Self::InvalidContract(a), Self::InvalidContract(b)) => a == b,
-            (Self::InvalidPolicy(a), Self::InvalidPolicy(b)) => a == b,
-            (Self::InvalidTopic(a), Self::InvalidTopic(b)) => a == b,
-            (Self::InvalidSubscription(a), Self::InvalidSubscription(b)) => a == b,
-            (
-                Self::UndeclaredWorkflowStep {
-                    saga_type: a1,
-                    step_name: a2,
-                },
-                Self::UndeclaredWorkflowStep {
-                    saga_type: b1,
-                    step_name: b2,
-                },
-            ) => a1 == b1 && a2 == b2,
-            (
-                Self::StepDependencyMismatch {
-                    saga_type: a1,
-                    step_name: a2,
-                    participant_id: a3,
-                    expected: a4,
-                    actual: a5,
-                },
-                Self::StepDependencyMismatch {
-                    saga_type: b1,
-                    step_name: b2,
-                    participant_id: b3,
-                    expected: b4,
-                    actual: b5,
-                },
-            ) => a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4 && a5 == b5,
-            (
-                Self::UnknownBoundSteps {
-                    saga_type: a1,
-                    unknown_steps: a2,
-                },
-                Self::UnknownBoundSteps {
-                    saga_type: b1,
-                    unknown_steps: b2,
-                },
-            ) => a1 == b1 && a2 == b2,
-            (
-                Self::MissingRequiredStep {
-                    saga_type: a1,
-                    step: a2,
-                },
-                Self::MissingRequiredStep {
-                    saga_type: b1,
-                    step: b2,
-                },
-            ) => a1 == b1 && a2 == b2,
-            (
-                Self::ConflictingPolicy {
-                    saga_type: a1,
-                    detail: a2,
-                },
-                Self::ConflictingPolicy {
-                    saga_type: b1,
-                    detail: b2,
-                },
-            ) => a1 == b1 && a2 == b2,
-            (Self::JournalError(a), Self::JournalError(b)) => matches!(
-                (a, b),
-                (JErr::SequenceExhausted, JErr::SequenceExhausted)
-            ) || match (a, b) {
-                (JErr::Storage(x), JErr::Storage(y)) => x == y,
-                _ => false,
-            },
-            (Self::OversizedHistory(a), Self::OversizedHistory(b)) => a == b,
-            (
-                Self::ResolverNotAttached { saga_type: a },
-                Self::ResolverNotAttached { saga_type: b },
-            ) => a == b,
-            (
-                Self::ActivationFailed {
-                    saga_type: a1,
-                    action: a2,
-                },
-                Self::ActivationFailed {
-                    saga_type: b1,
-                    action: b2,
-                },
-            ) => a1 == b1 && a2 == b2,
-            (Self::WatchdogUnavailable(a), Self::WatchdogUnavailable(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for SagaBusSetupError {}
 
 impl SagaChoreographyBus {
     pub fn new() -> Self {
@@ -1887,19 +1732,13 @@ impl SagaChoreographyBus {
         self.subscribe_workflow_step_with_contract_fn(saga_type, step_name, None, None, f)
     }
 
-    /// Subscribes a live workflow-step role with optional participant metadata
-    /// and dependency declaration validated against the registered contract.
-    pub fn subscribe_workflow_step_with_contract_fn<F>(
-        &self,
+    fn validate_workflow_route_locked(
+        state: &BusState,
         saga_type: &str,
         step_name: &str,
         participant_id: Option<&str>,
         depends_on: Option<DependencySpec>,
-        f: F,
-    ) -> Result<FirehoseSubscription, SagaBusSetupError>
-    where
-        F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
-    {
+    ) -> Result<(), SagaBusSetupError> {
         if saga_type.is_empty() || step_name.is_empty() {
             return Err(SagaBusSetupError::InvalidTopic(
                 "saga_type and step_name must be non-empty".into(),
@@ -1907,7 +1746,6 @@ impl SagaChoreographyBus {
         }
         crate::workflow_contract::validate_saga_topic(saga_type)
             .map_err(|reason| SagaBusSetupError::InvalidTopic(reason.into()))?;
-        let mut state = self.write_state();
         if let Some(contract) = state.workflow_contracts_by_saga_type.get(saga_type) {
             let Some(contract_step) = contract.steps.iter().find(|s| s.step_name == step_name)
             else {
@@ -1930,6 +1768,79 @@ impl SagaChoreographyBus {
                 });
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_workflow_route(
+        &self,
+        saga_type: &str,
+        step_name: &str,
+        participant_id: Option<&str>,
+        depends_on: Option<DependencySpec>,
+    ) -> Result<(), SagaBusSetupError> {
+        let state = self.read_state();
+        Self::validate_workflow_route_locked(&state, saga_type, step_name, participant_id, depends_on)
+    }
+
+    /// Starts a fluent builder to attach this bus, spawn a sync actor, and bind its routes.
+    pub fn spawn_sync<A>(&self, actor: A) -> crate::binding::SyncSpawnBuilder<'_, A>
+    where
+        A: icanact_core::local_sync::SyncActor + crate::HasSagaParticipantSupport + Send + 'static,
+    {
+        crate::binding::SyncSpawnBuilder::new(self, actor)
+    }
+
+    /// Starts a fluent builder to attach this bus, spawn an async actor, and bind its routes.
+    pub fn spawn_async<A>(&self, actor: A) -> crate::binding::AsyncSpawnBuilder<'_, A>
+    where
+        A: icanact_core::local_async::AsyncActor + crate::HasSagaParticipantSupport + Send + 'static,
+    {
+        crate::binding::AsyncSpawnBuilder::new(self, actor)
+    }
+
+    /// Starts a fluent builder to bind routes for a pre-spawned sync actor ref.
+    pub fn bind_sync<'a, A>(
+        &'a self,
+        actor_ref: &'a icanact_core::local_sync::SyncActorRef<A>,
+    ) -> crate::binding::SyncBindBuilder<'a, A>
+    where
+        A: icanact_core::local_sync::SyncActor + Send + 'static,
+    {
+        crate::binding::SyncBindBuilder::new(self, actor_ref)
+    }
+
+    /// Starts a fluent builder to bind routes for a pre-spawned async actor ref.
+    pub fn bind_async<'a, A>(
+        &'a self,
+        actor_ref: &'a icanact_core::local_async::AsyncActorRef<A>,
+    ) -> crate::binding::AsyncBindBuilder<'a, A>
+    where
+        A: icanact_core::local_async::AsyncActor + Send + 'static,
+    {
+        crate::binding::AsyncBindBuilder::new(self, actor_ref)
+    }
+
+    /// Subscribes a live workflow-step role with optional participant metadata
+    /// and dependency declaration validated against the registered contract.
+    pub fn subscribe_workflow_step_with_contract_fn<F>(
+        &self,
+        saga_type: &str,
+        step_name: &str,
+        participant_id: Option<&str>,
+        depends_on: Option<DependencySpec>,
+        f: F,
+    ) -> Result<FirehoseSubscription, SagaBusSetupError>
+    where
+        F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
+    {
+        let mut state = self.write_state();
+        Self::validate_workflow_route_locked(
+            &state,
+            saga_type,
+            step_name,
+            participant_id,
+            depends_on,
+        )?;
         let role_name: Arc<str> = Arc::from(step_name);
         let sub = self
             .inner

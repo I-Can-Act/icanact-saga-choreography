@@ -16,6 +16,7 @@ use crate::{
     SagaContext, SagaId,
 };
 
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SagaStateStoreError {
     #[error("journal store: {0}")]
@@ -517,6 +518,77 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
                     .is_some_and(|e| !e.is_terminal())
             })
             .count()
+    }
+
+    /// Durably accepts responsibility for a forward step and returns the recorded state.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_step(
+        &mut self,
+        context: SagaContext,
+        participant_id: Box<str>,
+        execution_id: crate::StepExecutionId,
+        policy: crate::AcceptedStepPolicy,
+        saga_input: Vec<u8>,
+        compensation_data: Vec<u8>,
+        now_millis: u64,
+    ) -> Result<crate::support::AcceptedWorkflowStep, crate::AcceptedStepError>
+    where
+        Self: Sized,
+    {
+        crate::durability::accept_workflow_step_at(
+            self,
+            context,
+            participant_id,
+            execution_id,
+            policy,
+            saga_input,
+            compensation_data,
+            now_millis,
+        )
+    }
+
+    /// Returns a scoped handle for completing, failing, or heartbeating an accepted forward step.
+    fn accepted_step<'a>(
+        &'a mut self,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: crate::StepExecutionId,
+    ) -> crate::durability::AcceptedStepHandle<'a, Self>
+    where
+        Self: Sized,
+    {
+        crate::durability::AcceptedStepHandle::new(self, saga_type, saga_id, execution_id)
+    }
+
+    /// Returns a scoped handle for completing, failing, or heartbeating an accepted compensation.
+    fn accepted_compensation<'a>(
+        &'a mut self,
+        saga_type: &'a str,
+        saga_id: SagaId,
+        execution_id: crate::StepExecutionId,
+    ) -> crate::durability::AcceptedCompensationHandle<'a, Self>
+    where
+        Self: Sized,
+    {
+        crate::durability::AcceptedCompensationHandle::new(self, saga_type, saga_id, execution_id)
+    }
+
+    /// Evaluates deadlines for all active accepted forward steps at `now_millis`.
+    #[must_use]
+    fn poll_accepted_step_timeouts(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent>
+    where
+        Self: Sized,
+    {
+        crate::durability::poll_accepted_step_timeouts(self, now_millis)
+    }
+
+    /// Evaluates deadlines for all active accepted compensations at `now_millis`.
+    #[must_use]
+    fn poll_accepted_compensation_timeouts(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent>
+    where
+        Self: Sized,
+    {
+        crate::durability::poll_accepted_compensation_timeouts(self, now_millis)
     }
 }
 
@@ -1623,7 +1695,7 @@ mod tests {
 
     #[test]
     fn completion_requires_quarantine_for_unresolved_undo_and_quarantined_state() {
-        let mut evidence = crate::ParticipantRunEvidence {
+        let mut evidence = crate::state::ParticipantRunEvidence {
             undo_required: true,
             ..Default::default()
         };

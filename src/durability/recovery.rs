@@ -724,7 +724,7 @@ pub(crate) fn no_effect_rejection_proven_borrowed(
 }
 
 #[allow(dead_code)]
-pub(crate) fn no_effect_rejection_proven(evidence: &crate::ParticipantRunEvidence) -> bool {
+pub(crate) fn no_effect_rejection_proven(evidence: &crate::state::ParticipantRunEvidence) -> bool {
     evidence.forward_definitively_rejected
         && !evidence.forward_intent_open
         && !evidence.accepted_forward_pending

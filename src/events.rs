@@ -177,7 +177,7 @@ pub enum SagaChoreographyEvent {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SagaTerminalOutcome {
     Completed {
         context: SagaContext,
@@ -195,7 +195,7 @@ pub enum SagaTerminalOutcome {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SagaReplyTo {
     pub responder: Box<str>,
     pub outcome: SagaTerminalOutcome,

@@ -11,12 +11,24 @@ use crate::journal::{
 use heed::types::{Bytes, Str};
 use heed::{Database, Env, EnvOpenOptions};
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmdbMaintenanceConfig {
     pub compact_interval: Duration,
     pub runs_per_batch: usize,
 }
 
+impl LmdbMaintenanceConfig {
+    #[must_use]
+    pub fn new(compact_interval: Duration, runs_per_batch: usize) -> Self {
+        Self {
+            compact_interval,
+            runs_per_batch,
+        }
+    }
+}
+
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmdbOpenOptions {
     pub map_size_bytes: usize,
@@ -39,6 +51,15 @@ impl Default for LmdbOpenOptions {
 }
 
 impl LmdbOpenOptions {
+    #[must_use]
+    pub fn new(map_size_bytes: usize) -> Self {
+        Self {
+            map_size_bytes,
+            max_readers: None,
+            maintenance: None,
+        }
+    }
+
     #[must_use]
     pub fn with_map_size_bytes(mut self, map_size_bytes: usize) -> Self {
         self.map_size_bytes = map_size_bytes;
@@ -413,6 +434,7 @@ impl LmdbEnvOwner {
         Self::acquire_inner(path, None, None, true, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_schema_with_map_size(
         path: &Path,
         map_size_bytes: usize,
@@ -1445,9 +1467,6 @@ impl IndexedStore {
         self._maintenance_token = Some(token);
         Ok(())
     }
-    pub fn saga_prefix(&self, saga_id: u64) -> String {
-        format!("{}{saga_id:020}:", self.namespace)
-    }
     pub fn saga_type_prefix(&self, saga_type: &str, saga_id: u64) -> String {
         format!("{}{saga_id:020}:{}:", self.namespace, hex(saga_type))
     }
@@ -1959,10 +1978,10 @@ mod wave1c_tests {
             .build();
         store.admit_and_record_intent(&c, "x", "start").unwrap();
         store
-            .append(
-                c.saga_id,
+            .append_for_run(
+                &c,
                 ParticipantEvent::ParticipantTerminalRecorded {
-                    saga_type: c.saga_type,
+                    saga_type: c.saga_type.clone(),
                     saga_started_at_millis: c.saga_started_at_millis,
                     outcome: ParticipantTerminalKind::Completed,
                     reason: "done".into(),
@@ -2052,7 +2071,7 @@ mod wave1c_tests {
             txn.commit().unwrap();
             drop(owner);
             assert!(LmdbParticipantStore::open(dir.path(), "a").is_err());
-            assert!(LmdbTerminalResolverJournal::open(dir.path()).is_err());
+            assert!(LmdbTerminalResolverJournal::open(dir.path(), "wf").is_err());
             let owner = LmdbEnvOwner::acquire(dir.path()).unwrap();
             let txn = owner.env().read_txn().unwrap();
             let meta = owner
@@ -2374,10 +2393,10 @@ mod wave1c_tests {
             .build();
         store.admit_and_record_intent(&c, "d1", "trigger").unwrap();
         store
-            .append(
-                c.saga_id,
+            .append_for_run(
+                &c,
                 ParticipantEvent::ParticipantTerminalRecorded {
-                    saga_type: c.saga_type,
+                    saga_type: c.saga_type.clone(),
                     saga_started_at_millis: c.saga_started_at_millis,
                     outcome: ParticipantTerminalKind::Completed,
                     reason: "ok".into(),
@@ -2386,10 +2405,22 @@ mod wave1c_tests {
             )
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while store.read(c.saga_id).unwrap().len() > 1 && std::time::Instant::now() < deadline {
+        while store
+            .read_for_saga_type(&c.saga_type, c.saga_id)
+            .unwrap()
+            .len()
+            > 1
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
+            1
+        );
         drop(store);
         assert!(heed::env_closing_event(dir.path().canonicalize().unwrap()).is_none());
     }
@@ -2481,11 +2512,20 @@ mod wave1c_tests {
                 .unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while store.read(good.saga_id).unwrap().len() > 1 && std::time::Instant::now() < deadline {
+        while store
+            .read_for_saga_type(&good.saga_type, good.saga_id)
+            .unwrap()
+            .len()
+            > 1
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(
-            store.read(good.saga_id).unwrap().len(),
+            store
+                .read_for_saga_type(&good.saga_type, good.saga_id)
+                .unwrap()
+                .len(),
             1,
             "healthy run behind poison pill must still be compacted"
         );

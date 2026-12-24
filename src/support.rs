@@ -14,6 +14,7 @@ use crate::{
     StepExecutionId,
 };
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaSupportPublishError {
     #[error("saga bus is not attached")]
@@ -33,6 +34,14 @@ pub struct AcceptedWorkflowStep {
     pub accepted_at_millis: u64,
     pub deadline_at_millis: u64,
     pub hard_deadline_at_millis: u64,
+}
+
+impl AcceptedWorkflowStep {
+    /// Builds the `StepAccepted` choreography event corresponding to this accepted step.
+    #[must_use]
+    pub fn step_accepted_event(&self) -> SagaChoreographyEvent {
+        crate::durability::step_accepted_event(self, self.context.clone(), true)
+    }
 }
 
 #[derive(Clone, Debug)]

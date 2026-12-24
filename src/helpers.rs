@@ -81,7 +81,7 @@ impl Who {
 }
 
 /// Shared non-IO metadata and observer hooks across sync/async participant adapters.
-trait ParticipantHooks<A> {
+pub(crate) trait ParticipantHooks<A> {
     fn who(&self, actor: &A) -> Who;
     fn depends_on(&self, actor: &A) -> DependencySpec;
     fn matches_saga_type(&self, actor: &A, saga_type: &str) -> bool;
@@ -91,7 +91,7 @@ trait ParticipantHooks<A> {
     fn on_compensation_completed(&self, actor: &mut A, context: &SagaContext);
 }
 
-trait SyncExec<A>: ParticipantHooks<A> {
+pub(crate) trait SyncExec<A>: ParticipantHooks<A> {
     fn execute_step(
         &self,
         actor: &mut A,
@@ -111,7 +111,7 @@ trait SyncExec<A>: ParticipantHooks<A> {
     ) -> Result<CompensationOutput, CompensationError>;
 }
 
-trait AsyncExec<A>: ParticipantHooks<A> {
+pub(crate) trait AsyncExec<A>: ParticipantHooks<A> {
     fn execute_step<'a>(
         &'a self,
         actor: &'a mut A,
@@ -131,10 +131,12 @@ trait AsyncExec<A>: ParticipantHooks<A> {
     ) -> SagaBoxFuture<'a, Result<CompensationOutput, CompensationError>>;
 }
 
-struct SelfSyncParticipant;
-struct WorkflowSyncAdapter<A: 'static>(&'static dyn SagaWorkflowParticipant<A>);
-struct SelfAsyncParticipant;
-struct WorkflowAsyncAdapter<A: 'static>(&'static dyn AsyncSagaWorkflowParticipant<A>);
+pub(crate) struct SelfSyncParticipant;
+pub(crate) struct WorkflowSyncAdapter<A: 'static>(pub(crate) &'static dyn SagaWorkflowParticipant<A>);
+pub(crate) struct SelfAsyncParticipant;
+pub(crate) struct WorkflowAsyncAdapter<A: 'static>(
+    pub(crate) &'static dyn AsyncSagaWorkflowParticipant<A>,
+);
 
 macro_rules! impl_self_hooks {
     ($adapter:ident, $trait:ident, $who:ident) => {
@@ -694,7 +696,7 @@ where
     resume_unwind(panic_payload);
 }
 
-fn handle_sync_step_core<A, Ad, F, S>(
+pub(crate) fn handle_sync_step_core<A, Ad, F, S>(
     actor: &mut A,
     adapter: &Ad,
     event: SagaChoreographyEvent,
@@ -829,6 +831,7 @@ where
     terminal
 }
 
+#[cfg(any(test, feature = "test-harness"))]
 pub(crate) fn handle_saga_event_core<P, F, S>(
     participant: &mut P,
     event: SagaChoreographyEvent,
@@ -853,21 +856,6 @@ pub(crate) fn handle_saga_event_with_emit<P, F>(
     F: FnMut(SagaChoreographyEvent),
 {
     handle_saga_event_core(participant, event, emit, publish_start);
-}
-
-pub(crate) fn handle_workflow_saga_event_with_emit<A, F, S>(
-    actor: &mut A,
-    workflow: &'static dyn SagaWorkflowParticipant<A>,
-    event: SagaChoreographyEvent,
-    emit: F,
-    start: S,
-) -> bool
-where
-    A: SagaStateExt + crate::HasSagaWorkflowParticipants,
-    F: FnMut(SagaChoreographyEvent),
-    S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
-{
-    handle_sync_step_core(actor, &WorkflowSyncAdapter(workflow), event, emit, start)
 }
 
 fn catch_build<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::thread::Result<R> {
@@ -902,7 +890,7 @@ macro_rules! run_guarded_async {
     }};
 }
 
-async fn handle_async_step_core<A, Ad, F, S>(
+pub(crate) async fn handle_async_step_core<A, Ad, F, S>(
     actor: &mut A,
     adapter: &Ad,
     event: SagaChoreographyEvent,
@@ -1036,35 +1024,6 @@ where
     };
     dispatch_notification(actor, adapter, &context, notification);
     terminal
-}
-
-pub(crate) async fn handle_async_saga_event_core<P, F, S>(
-    participant: &mut P,
-    event: SagaChoreographyEvent,
-    emit: F,
-    start: S,
-) -> bool
-where
-    P: AsyncSagaParticipant + SagaStateExt,
-    F: FnMut(SagaChoreographyEvent),
-    S: FnMut(&mut P, SagaChoreographyEvent) -> Result<(), Box<str>>,
-{
-    handle_async_step_core(participant, &SelfAsyncParticipant, event, emit, start).await
-}
-
-pub(crate) async fn handle_async_workflow_saga_event_with_emit<A, F, S>(
-    actor: &mut A,
-    workflow: &'static dyn AsyncSagaWorkflowParticipant<A>,
-    event: SagaChoreographyEvent,
-    emit: F,
-    start: S,
-) -> bool
-where
-    A: SagaStateExt + crate::HasAsyncSagaWorkflowParticipants,
-    F: FnMut(SagaChoreographyEvent),
-    S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
-{
-    handle_async_step_core(actor, &WorkflowAsyncAdapter(workflow), event, emit, start).await
 }
 
 struct CompensationRequest {
@@ -3286,13 +3245,6 @@ mod tests {
             inject_concurrent_rejection_once: AtomicUsize,
         }
         impl ParticipantStore for CountingStore {
-            fn append(&self, id: SagaId, ev: ParticipantEvent) -> Result<u64, crate::JournalError> {
-                self.inner.append(id, ev)
-            }
-            fn read(&self, id: SagaId) -> Result<Vec<JournalEntry>, crate::JournalError> {
-                self.reads.fetch_add(1, Ordering::Relaxed);
-                self.inner.read(id)
-            }
             fn read_for_saga_type(
                 &self,
                 st: &str,
@@ -3304,21 +3256,26 @@ mod tests {
             fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
                 self.inner.list_sagas()
             }
-            fn prune(&self, id: SagaId) -> Result<(), crate::JournalError> {
-                self.inner.prune(id)
-            }
-            fn check_and_mark(&self, id: SagaId, key: &str) -> Result<bool, crate::JournalError> {
-                self.inner.check_and_mark(id, key)
-            }
-            fn remove_processed(&self, id: SagaId, key: &str) -> Result<(), crate::JournalError> {
-                self.inner.remove_processed(id, key)
-            }
-            fn append_batch(
+            fn prune_for_saga_type(
                 &self,
+                st: &str,
                 id: SagaId,
-                events: Vec<ParticipantEvent>,
-            ) -> Result<Vec<u64>, crate::JournalError> {
-                self.inner.append_batch(id, events)
+            ) -> Result<(), crate::JournalError> {
+                self.inner.prune_for_saga_type(st, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                key: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.check_and_mark_for_run(c, key)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                key: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.remove_processed_for_run(c, key)
             }
             fn append_for_run(
                 &self,
@@ -3451,7 +3408,8 @@ mod tests {
         // Concurrent StepExecutionFailed(false) triggers conflict fallback and blocks undo.
         let mut ctx2 = ctx;
         ctx2.saga_id = SagaId::new(2);
-        let accepted_ev = crate::durability::accept_workflow_step(
+        let now = p.now_millis();
+        let accepted_ev = crate::SagaStateExt::accept_step(
             &mut p,
             ctx2.clone(),
             "risk_check".into(),
@@ -3463,6 +3421,7 @@ mod tests {
             },
             vec![1],
             vec![9],
+            now,
         )
         .unwrap();
         let _ = accepted_ev;
@@ -3568,40 +3527,36 @@ mod tests {
             inner: InMemoryParticipantStore,
         }
         impl ParticipantStore for EffectFailStore {
-            fn append(
-                &self,
-                id: SagaId,
-                event: ParticipantEvent,
-            ) -> Result<u64, crate::JournalError> {
-                if matches!(
-                    event,
-                    ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
-                ) {
-                    return Err(crate::JournalError::Storage("proof write failed".into()));
-                }
-                self.inner.append(id, event)
-            }
-            fn read(&self, id: SagaId) -> Result<Vec<JournalEntry>, crate::JournalError> {
-                self.inner.read(id)
-            }
             fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
                 self.inner.list_sagas()
             }
-            fn prune(&self, id: SagaId) -> Result<(), crate::JournalError> {
-                self.inner.prune(id)
-            }
-            fn check_and_mark(&self, id: SagaId, key: &str) -> Result<bool, crate::JournalError> {
-                self.inner.check_and_mark(id, key)
-            }
-            fn remove_processed(&self, id: SagaId, key: &str) -> Result<(), crate::JournalError> {
-                self.inner.remove_processed(id, key)
-            }
-            fn append_batch(
+            fn prune_for_saga_type(
                 &self,
+                st: &str,
                 id: SagaId,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.prune_for_saga_type(st, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                key: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.check_and_mark_for_run(c, key)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                key: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.remove_processed_for_run(c, key)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
                 events: Vec<ParticipantEvent>,
             ) -> Result<Vec<u64>, crate::JournalError> {
-                self.inner.append_batch(id, events)
+                self.inner.append_batch_for_run(c, events)
             }
             fn admit_and_record_intent(
                 &self,

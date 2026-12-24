@@ -55,6 +55,7 @@ impl AcceptedStepPolicy {
     }
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepPolicyError {
     #[error("accepted step idle timeout must be at least 1ms")]
@@ -84,6 +85,7 @@ pub struct AcceptedStepFailure {
     pub requires_compensation: bool,
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcceptedStepError {
     #[error("step execution {execution_id} for saga {saga_id} is already accepted")]
@@ -202,31 +204,16 @@ pub enum EffectDispatchOutcome {
 
 /// Effect dispatch failure. Both variants fail closed: the step must not be
 /// reported as successfully completed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EffectDispatchError {
     /// The participant has no durable dispatch implementation (the default).
+    #[error("no durable dispatch implemented for effect `{effect}`")]
     Unsupported { effect: Box<str> },
     /// Dispatch failed; `ambiguous` means the effect may have been handed off.
+    #[error("effect dispatch failed (ambiguous={ambiguous}): {reason}")]
     Failed { reason: Box<str>, ambiguous: bool },
 }
-
-impl std::fmt::Display for EffectDispatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unsupported { effect } => {
-                write!(f, "no durable dispatch implemented for effect `{effect}`")
-            }
-            Self::Failed { reason, ambiguous } => {
-                write!(
-                    f,
-                    "effect dispatch failed (ambiguous={ambiguous}): {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for EffectDispatchError {}
 
 /// Output from compensation execution.
 #[derive(Clone, Debug)]
@@ -257,6 +244,7 @@ pub struct AcceptedCompensationFailure {
 }
 
 /// Error from step execution
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StepError {
     /// Permanent error - fail saga without compensation
@@ -281,6 +269,7 @@ impl StepError {
 }
 
 /// Error from compensation execution
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompensationError {
     /// Ambiguous state - compensation may or may not have applied

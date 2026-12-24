@@ -44,6 +44,7 @@ pub struct JournalEntry {
 }
 
 /// Errors that can occur during journal operations.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
     /// A storage-layer error occurred.
@@ -97,7 +98,10 @@ mod wave1c_tests {
             }
         });
         assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 3);
+        assert_eq!(
+            store.read_for_saga_type(&c.saga_type, c.saga_id).unwrap().len(),
+            3
+        );
     }
     #[test]
     fn memory_concurrent_admission_has_one_winner() {
@@ -132,21 +136,36 @@ mod wave1c_tests {
     #[test]
     fn lmdb_map_full_rolls_back_marker_rows_and_sequence() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            lmdb::LmdbParticipantStore::open_with_map_size(dir.path(), "a", 1024 * 1024).unwrap();
+        let store = lmdb::LmdbParticipantStore::open_with_options(
+            dir.path(),
+            "a",
+            lmdb::LmdbOpenOptions::new(1024 * 1024),
+        )
+        .unwrap();
         let c = context(1);
         assert!(
             store
                 .admit_and_record_intent(&c, "x", &"x".repeat(2 * 1024 * 1024))
                 .is_err()
         );
-        assert!(store.read(c.saga_id).unwrap().is_empty());
+        assert!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .is_empty()
+        );
         assert!(store.unresolved_saga_ids().unwrap().is_empty());
         assert_eq!(
             store.admit_and_record_intent(&c, "x", "start").unwrap(),
             StoreAdmission::Admitted
         );
-        assert_eq!(store.read(c.saga_id).unwrap()[0].sequence, 1);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()[0]
+                .sequence,
+            1
+        );
     }
     #[test]
     fn memory_fifo_default_caps_4096_runs_and_quarantine_dominates() {
@@ -154,20 +173,20 @@ mod wave1c_tests {
         let pinned = context(10000);
         admit(&store, &pinned);
         store
-            .append(
-                pinned.saga_id,
+            .append_for_run(
+                &pinned,
                 terminal(&pinned, ParticipantTerminalKind::Completed),
             )
             .unwrap();
         store
-            .append(
-                pinned.saga_id,
+            .append_for_run(
+                &pinned,
                 terminal(&pinned, ParticipantTerminalKind::Quarantined),
             )
             .unwrap();
         store
-            .append(
-                pinned.saga_id,
+            .append_for_run(
+                &pinned,
                 terminal(&pinned, ParticipantTerminalKind::Failed),
             )
             .unwrap();
@@ -175,12 +194,22 @@ mod wave1c_tests {
             let c = context(id);
             admit(&store, &c);
             store
-                .append(c.saga_id, terminal(&c, ParticipantTerminalKind::Completed))
+                .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Completed))
                 .unwrap();
         }
         assert_eq!(store.list_sagas().unwrap().len(), 4097);
-        assert!(store.read(SagaId::new(0)).unwrap().is_empty());
-        assert!(store.read(SagaId::new(1)).unwrap().is_empty());
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(1))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(store.unresolved_saga_ids().unwrap(), vec![pinned.saga_id]);
         assert!(matches!(
             admit(&store, &pinned),
@@ -196,10 +225,16 @@ mod wave1c_tests {
         let c = context(1);
         assert_eq!(admit(&store, &c), StoreAdmission::Admitted);
         assert_eq!(admit(&store, &c), StoreAdmission::Duplicate);
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 3);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(store.unresolved_saga_ids().unwrap(), vec![c.saga_id]);
         store
-            .append(c.saga_id, terminal(&c, ParticipantTerminalKind::Completed))
+            .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Completed))
             .unwrap();
         assert!(store.unresolved_saga_ids().unwrap().is_empty());
         assert!(matches!(admit(&store, &c), StoreAdmission::Rejected(_)));
@@ -213,8 +248,8 @@ mod wave1c_tests {
             admit(&store, &c);
             if id != 0 {
                 store
-                    .append(
-                        c.saga_id,
+                    .append_for_run(
+                        &c,
                         terminal(
                             &c,
                             if id == 1 {
@@ -227,9 +262,24 @@ mod wave1c_tests {
                     .unwrap();
             }
         }
-        assert!(!store.read(SagaId::new(0)).unwrap().is_empty());
-        assert!(!store.read(SagaId::new(1)).unwrap().is_empty());
-        assert!(store.read(SagaId::new(2)).unwrap().is_empty());
+        assert!(
+            !store
+                .read_for_saga_type("order_lifecycle", SagaId::new(0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .read_for_saga_type("order_lifecycle", SagaId::new(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(2))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(store.prune_resolved_before(11, 1).unwrap(), 1);
         assert_eq!(store.compact_terminal_detail(256).unwrap(), 1);
     }
@@ -243,7 +293,12 @@ mod wave1c_tests {
                 .admit_and_record_intent(&context(2), "x", "start")
                 .is_err()
         );
-        assert!(store.read(SagaId::new(2)).unwrap().is_empty());
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(2))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -252,16 +307,22 @@ mod wave1c_tests {
         for id in 0..257 {
             let c = context(id);
             store
-                .append(c.saga_id, terminal(&c, ParticipantTerminalKind::Completed))
+                .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Completed))
                 .unwrap();
         }
         let c = context(300);
         admit(&store, &c);
         store
-            .append(c.saga_id, terminal(&c, ParticipantTerminalKind::Completed))
+            .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Completed))
             .unwrap();
         while store.compact_terminal_detail(256).unwrap() != 0 {}
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn maintenance_preserves_exact_run(store: &impl ParticipantStore) {
@@ -269,8 +330,8 @@ mod wave1c_tests {
         admit(store, &c);
         for _ in 0..600 {
             store
-                .append(
-                    c.saga_id,
+                .append_for_run(
+                    &c,
                     ParticipantEvent::StepExecutionStarted {
                         attempt: 1,
                         started_at_millis: 1,
@@ -279,18 +340,30 @@ mod wave1c_tests {
                 .unwrap();
         }
         store
-            .append(c.saga_id, terminal(&c, ParticipantTerminalKind::Failed))
+            .append_for_run(&c, terminal(&c, ParticipantTerminalKind::Failed))
             .unwrap();
         let mut newer = c.clone();
         newer.saga_started_at_millis += 1;
         assert_eq!(admit(store, &newer), StoreAdmission::Admitted);
-        let before = store.read(c.saga_id).unwrap().len();
+        let before = store
+            .read_for_saga_type(&c.saga_type, c.saga_id)
+            .unwrap()
+            .len();
         assert_eq!(store.compact_terminal_detail(usize::MAX).unwrap(), 1);
-        let after = store.read(c.saga_id).unwrap().len();
+        let after = store
+            .read_for_saga_type(&c.saga_type, c.saga_id)
+            .unwrap()
+            .len();
         assert_eq!(before - after, 256);
         assert_eq!(store.prune_resolved_before(10, 256).unwrap(), 0);
         while store.prune_resolved_before(11, 1).unwrap() != 0 {}
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 3);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(admit(store, &newer), StoreAdmission::Duplicate);
         assert_eq!(store.unresolved_saga_ids().unwrap(), vec![c.saga_id]);
     }
@@ -315,7 +388,7 @@ mod wave1c_tests {
         let dir = tempfile::tempdir().unwrap();
         let a = LmdbParticipantStore::open(dir.path(), "a").unwrap();
         let b = LmdbParticipantStore::open(dir.path(), "b").unwrap();
-        let resolver = LmdbTerminalResolverJournal::open(dir.path()).unwrap();
+        let resolver = LmdbTerminalResolverJournal::open(dir.path(), "order_lifecycle").unwrap();
         let c = context(1);
         assert_eq!(admit(&a, &c), StoreAdmission::Admitted);
         assert_eq!(admit(&b, &c), StoreAdmission::Admitted);
@@ -325,7 +398,11 @@ mod wave1c_tests {
             a.admit_and_record_intent(&context(2), "x", "start")
                 .is_err()
         );
-        assert!(a.read(SagaId::new(2)).unwrap().is_empty());
+        assert!(
+            a.read_for_saga_type("order_lifecycle", SagaId::new(2))
+                .unwrap()
+                .is_empty()
+        );
         a.seed_next_sequence_for_test(4);
         assert_eq!(
             a.admit_and_record_intent(&context(2), "x", "start")
@@ -408,9 +485,15 @@ mod wave1c_tests {
             store.read_for_saga_type("wf_b", b.saga_id).unwrap().len(),
             4
         );
+    }
+
+    #[test]
+    fn memory_multi_workflow_admission_and_run_scoping() {
+        let store = InMemoryParticipantStore::new();
+        exercise_multi_workflow_isolation(&store);
         // Unidentified legacy history on a saga_id still blocks admission for every workflow.
         store
-            .append(
+            .append_raw_untyped_for_test(
                 SagaId::new(77),
                 ParticipantEvent::StepExecutionStarted {
                     attempt: 1,
@@ -419,22 +502,30 @@ mod wave1c_tests {
             )
             .unwrap();
         assert_eq!(
-            admit(store, &typed_context("wf_a", 77, 100)),
+            admit(&store, &typed_context("wf_a", 77, 100)),
             StoreAdmission::Rejected(ParticipantAdmission::LegacyHistory)
         );
-    }
-
-    #[test]
-    fn memory_multi_workflow_admission_and_run_scoping() {
-        exercise_multi_workflow_isolation(&InMemoryParticipantStore::new());
     }
 
     #[cfg(feature = "lmdb")]
     #[test]
     fn lmdb_multi_workflow_admission_and_run_scoping() {
         let dir = tempfile::tempdir().unwrap();
-        exercise_multi_workflow_isolation(
-            &lmdb::LmdbParticipantStore::open(dir.path(), "w").unwrap(),
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "w").unwrap();
+        exercise_multi_workflow_isolation(&store);
+        // Unidentified legacy history on a saga_id still blocks admission for every workflow.
+        store
+            .append_raw_untyped_for_test(
+                SagaId::new(77),
+                ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            admit(&store, &typed_context("wf_a", 77, 100)),
+            StoreAdmission::Rejected(ParticipantAdmission::LegacyHistory)
         );
     }
 
@@ -449,12 +540,15 @@ mod wave1c_tests {
         );
         let done = context(3);
         store
-            .append(
-                done.saga_id,
-                terminal(&done, ParticipantTerminalKind::Completed),
-            )
+            .append_for_run(&done, terminal(&done, ParticipantTerminalKind::Completed))
             .unwrap();
-        assert_eq!(store.read(done.saga_id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .read_for_saga_type(&done.saga_type, done.saga_id)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.unresolved_saga_ids().unwrap(), vec![SagaId::new(1)]);
     }
 
@@ -470,15 +564,43 @@ mod wave1c_tests {
             {
                 *recorded_at_millis = at;
             }
-            store.append(c.saga_id, event).unwrap();
+            store.append_for_run(&c, event).unwrap();
         }
         // Capacity 2 evicts id=2 (fence_at=10) even though id=1 (fence_at=50) was inserted first.
-        assert!(store.read(SagaId::new(2)).unwrap().is_empty());
-        assert_eq!(store.read(SagaId::new(1)).unwrap().len(), 1);
-        assert_eq!(store.read(SagaId::new(3)).unwrap().len(), 1);
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(2))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(3))
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.prune_resolved_before(40, 10).unwrap(), 1);
-        assert!(store.read(SagaId::new(3)).unwrap().is_empty());
-        assert_eq!(store.read(SagaId::new(1)).unwrap().len(), 1);
+        assert!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(3))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .read_for_saga_type("order_lifecycle", SagaId::new(1))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn exercise_long_dedupe_keys(store: &impl ParticipantStore) {
@@ -653,7 +775,7 @@ mod wave1c_tests {
         assert_eq!(a.list_sagas().unwrap(), vec![c.saga_id]);
         // Append an untyped row on a fresh saga_id through handle `b`; handle `a` must observe it via meta.
         let untyped_id = SagaId::new(802);
-        b.append(
+        b.append_raw_untyped_for_test(
             untyped_id,
             ParticipantEvent::StepExecutionStarted {
                 attempt: 1,
@@ -682,12 +804,6 @@ mod wave1c_tests {
         assert!(
             store
                 .append_batch_for_run(&target, Vec::new())
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            store
-                .append_batch(target.saga_id, Vec::new())
                 .unwrap()
                 .is_empty()
         );
@@ -749,47 +865,18 @@ mod wave1c_tests {
                 .is_err()
         );
 
-        // append_batch rejects cross-saga context and empty saga_type events.
         assert!(
             store
-                .append_batch(
-                    target.saga_id,
-                    vec![ParticipantEvent::ParticipantDependencyCompletedRecorded {
-                        context: foreign_saga.clone(),
-                        recorded_at_millis: 1,
-                    }],
-                )
-                .is_err()
+                .read_for_saga_type(&target.saga_type, target.saga_id)
+                .unwrap()
+                .is_empty()
         );
         assert!(
             store
-                .append_batch(
-                    target.saga_id,
-                    vec![ParticipantEvent::ParticipantRunRecorded {
-                        saga_type: "".into(),
-                        saga_started_at_millis: 100,
-                        recorded_at_millis: 1,
-                    }],
-                )
-                .is_err()
+                .read_for_saga_type(&foreign_saga.saga_type, foreign_saga.saga_id)
+                .unwrap()
+                .is_empty()
         );
-        assert!(
-            store
-                .append_batch(
-                    target.saga_id,
-                    vec![ParticipantEvent::ParticipantTerminalRecorded {
-                        saga_type: "".into(),
-                        saga_started_at_millis: 100,
-                        outcome: ParticipantTerminalKind::Completed,
-                        reason: "bad".into(),
-                        recorded_at_millis: 1,
-                    }],
-                )
-                .is_err()
-        );
-
-        assert!(store.read(target.saga_id).unwrap().is_empty());
-        assert!(store.read(foreign_saga.saga_id).unwrap().is_empty());
     }
 
     #[test]
@@ -872,9 +959,20 @@ mod wave1c_tests {
         }
         assert_eq!(store.prune_resolved_before(11, 1).unwrap(), 1);
         // 256-item budget cannot delete all 300 dedupe markers + 1 terminal fence in one call.
-        assert_eq!(store.read(c.saga_id).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.prune_resolved_before(11, 1).unwrap(), 1);
-        assert!(store.read(c.saga_id).unwrap().is_empty());
+        assert!(
+            store
+                .read_for_saga_type(&c.saga_type, c.saga_id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -895,78 +993,12 @@ pub trait ParticipantStore: Send + Sync + 'static {
         Ok(0)
     }
 
-    /// Appends a new event to the journal for the specified SAGA.
-    ///
-    /// Events are assigned monotonically increasing sequence numbers
-    /// and timestamped with the current system time.
-    ///
-    /// # Arguments
-    ///
-    /// * `saga_id` - The unique identifier of the SAGA this event belongs to
-    /// * `event` - The participant event to record
-    ///
-    /// # Returns
-    ///
-    /// The sequence number assigned to this event on success, or a
-    /// [`JournalError`] on failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JournalError::Storage`] if the underlying storage fails
-    /// to persist the event.
-    fn append(&self, saga_id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError>;
-
-    /// Reads all journal entries for a specific SAGA.
-    ///
-    /// Entries are returned in the order they were recorded (by sequence number).
-    ///
-    /// # Arguments
-    ///
-    /// * `saga_id` - The unique identifier of the SAGA to read events for
-    ///
-    /// # Returns
-    ///
-    /// A vector of [`JournalEntry`] instances representing all recorded events,
-    /// or an empty vector if no events exist for this SAGA.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JournalError::Storage`] if the underlying storage fails
-    /// to read the events.
-    fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError>;
-
     /// Lists all SAGA IDs that have at least one journal entry.
     ///
     /// This is useful for recovery scenarios where you need to identify
     /// all SAGAs that may need to be resumed.
-    ///
-    /// # Returns
-    ///
-    /// A vector of [`SagaId`] instances for all SAGAs with recorded events.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JournalError::Storage`] if the underlying storage fails.
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError>;
 
-    /// Deletes all journal entries for a specific SAGA.
-    ///
-    /// Destructive administrative primitive: deletion removes replay protection
-    /// and unresolved evidence. Never use it for automatic terminal cleanup;
-    /// preserve an audited replacement fence before deliberate archival/deletion.
-    fn prune(&self, saga_id: SagaId) -> Result<(), JournalError>;
-
-    fn check_and_mark(&self, saga_id: SagaId, key: &str) -> Result<bool, JournalError>;
-    fn remove_processed(&self, saga_id: SagaId, key: &str) -> Result<(), JournalError>;
-    fn mark_processed(&self, saga_id: SagaId, key: &str) -> Result<(), JournalError> {
-        self.check_and_mark(saga_id, key).map(|_| ())
-    }
-
-    fn append_batch(
-        &self,
-        saga_id: SagaId,
-        events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, JournalError>;
     fn admit_and_record_intent(
         &self,
         context: &SagaContext,
@@ -983,20 +1015,20 @@ pub trait ParticipantStore: Send + Sync + 'static {
         batch_limit: usize,
     ) -> Result<usize, JournalError>;
 
+    /// Appends a single event scoped to the exact run identified by `context`.
     fn append_for_run(
         &self,
         context: &SagaContext,
         event: ParticipantEvent,
-    ) -> Result<u64, JournalError> {
-        self.append(context.saga_id, event)
-    }
+    ) -> Result<u64, JournalError>;
+
+    /// Atomically appends a batch of events scoped to the exact run identified by `context`.
     fn append_batch_for_run(
         &self,
         context: &SagaContext,
         events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, JournalError> {
-        self.append_batch(context.saga_id, events)
-    }
+    ) -> Result<Vec<u64>, JournalError>;
+
     /// Atomically appends `events` for `context` iff the exact run's latest sequence
     /// equals `expected_last_seq`. Returns `Ok(Some(sequences))` on commit, or
     /// `Ok(None)` when the run changed concurrently or the store uses the default
@@ -1009,23 +1041,22 @@ pub trait ParticipantStore: Send + Sync + 'static {
     ) -> Result<Option<Vec<u64>>, JournalError> {
         Ok(None)
     }
+
+    /// Reads all journal entries for `(saga_type, saga_id)` in sequence order.
     fn read_for_saga_type(
         &self,
-        _saga_type: &str,
+        saga_type: &str,
         saga_id: SagaId,
-    ) -> Result<Vec<JournalEntry>, JournalError> {
-        self.read(saga_id)
-    }
-    fn prune_for_saga_type(&self, _saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
-        self.prune(saga_id)
-    }
+    ) -> Result<Vec<JournalEntry>, JournalError>;
+
+    /// Destructive administrative primitive removing all entries for `(saga_type, saga_id)`.
+    fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError>;
+
     fn check_and_mark_for_run(
         &self,
         context: &SagaContext,
         key: &str,
-    ) -> Result<bool, JournalError> {
-        self.check_and_mark(context.saga_id, key)
-    }
+    ) -> Result<bool, JournalError>;
     fn is_processed_for_run(
         &self,
         _context: &SagaContext,
@@ -1040,34 +1071,15 @@ pub trait ParticipantStore: Send + Sync + 'static {
         &self,
         context: &SagaContext,
         key: &str,
-    ) -> Result<(), JournalError> {
-        self.remove_processed(context.saga_id, key)
-    }
+    ) -> Result<(), JournalError>;
 }
 
 impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
     fn max_run_start_millis(&self) -> Result<u64, JournalError> {
         (**self).max_run_start_millis()
     }
-
-    fn append(&self, id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError> {
-        (**self).append(id, event)
-    }
-    fn read(&self, id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
-        (**self).read(id)
-    }
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         (**self).list_sagas()
-    }
-    fn prune(&self, id: SagaId) -> Result<(), JournalError> {
-        (**self).prune(id)
-    }
-    fn append_batch(
-        &self,
-        id: SagaId,
-        events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, JournalError> {
-        (**self).append_batch(id, events)
     }
     fn admit_and_record_intent(
         &self,
@@ -1085,12 +1097,6 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
     }
     fn prune_resolved_before(&self, cutoff: u64, limit: usize) -> Result<usize, JournalError> {
         (**self).prune_resolved_before(cutoff, limit)
-    }
-    fn check_and_mark(&self, id: SagaId, key: &str) -> Result<bool, JournalError> {
-        (**self).check_and_mark(id, key)
-    }
-    fn remove_processed(&self, id: SagaId, key: &str) -> Result<(), JournalError> {
-        (**self).remove_processed(id, key)
     }
     fn append_for_run(
         &self,
@@ -1707,41 +1713,26 @@ impl InMemoryParticipantStore {
         debug_assert_eq!(state.next, next);
         Ok(sequences)
     }
+    #[cfg(test)]
+    fn append_raw_untyped_for_test(
+        &self,
+        saga_id: SagaId,
+        event: ParticipantEvent,
+    ) -> Result<u64, JournalError> {
+        Ok(Self::batch(&mut *self.state()?, saga_id, None, vec![event])?[0])
+    }
 }
 impl ParticipantStore for InMemoryParticipantStore {
     fn max_run_start_millis(&self) -> Result<u64, JournalError> {
         Ok(self.state()?.max_run_start_millis)
     }
 
-    fn append(&self, saga_id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError> {
-        Ok(self.append_batch(saga_id, vec![event])?[0])
-    }
     fn append_for_run(
         &self,
         context: &SagaContext,
         event: ParticipantEvent,
     ) -> Result<u64, JournalError> {
         Ok(self.append_batch_for_run(context, vec![event])?[0])
-    }
-    fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
-        let state = self.state()?;
-        let mut run_groups: Vec<(u64, &RunKey, Vec<JournalEntry>)> = state
-            .by_saga
-            .get(&saga_id.get())
-            .into_iter()
-            .flatten()
-            .filter_map(|key| {
-                let run = &state.runs[key];
-                let first_seq = run.rows.keys().next().copied()?;
-                let entries: Vec<JournalEntry> = run.rows.values().cloned().collect();
-                Some((first_seq, key, entries))
-            })
-            .collect();
-        run_groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        Ok(run_groups
-            .into_iter()
-            .flat_map(|(_, _, entries)| entries)
-            .collect())
     }
     fn read_for_saga_type(
         &self,
@@ -1771,18 +1762,6 @@ impl ParticipantStore for InMemoryParticipantStore {
             .map(SagaId::new)
             .collect())
     }
-    fn prune(&self, saga_id: SagaId) -> Result<(), JournalError> {
-        let mut state = self.state()?;
-        let keys = state
-            .by_saga
-            .get(&saga_id.get())
-            .cloned()
-            .unwrap_or_default();
-        for key in keys {
-            state.remove(&key);
-        }
-        Ok(())
-    }
     fn prune_for_saga_type(&self, saga_type: &str, saga_id: SagaId) -> Result<(), JournalError> {
         let mut state = self.state()?;
         let keys: Vec<_> = state
@@ -1799,22 +1778,6 @@ impl ParticipantStore for InMemoryParticipantStore {
         Ok(())
     }
 
-    fn check_and_mark(&self, saga_id: SagaId, marker: &str) -> Result<bool, JournalError> {
-        validate_dedupe_key_len(marker)?;
-        let mut state = self.state()?;
-        let key = state
-            .by_saga
-            .get(&saga_id.get())
-            .and_then(|keys| keys.iter().max_by_key(|k| (k.2, &k.1)))
-            .cloned()
-            .ok_or_else(|| storage("marker requires durable run evidence"))?;
-        Ok(state
-            .runs
-            .get_mut(&key)
-            .unwrap()
-            .dedupe
-            .insert(marker.into()))
-    }
     fn check_and_mark_for_run(
         &self,
         context: &SagaContext,
@@ -1849,21 +1812,6 @@ impl ParticipantStore for InMemoryParticipantStore {
             .get(&context_key(context))
             .is_some_and(|run| run.dedupe.contains(marker)))
     }
-    fn remove_processed(&self, saga_id: SagaId, marker: &str) -> Result<(), JournalError> {
-        if marker.len() > MAX_DEDUPE_KEY_BYTES {
-            return Ok(());
-        }
-        let mut state = self.state()?;
-        let keys = state
-            .by_saga
-            .get(&saga_id.get())
-            .cloned()
-            .unwrap_or_default();
-        for key in keys {
-            state.runs.get_mut(&key).unwrap().dedupe.remove(marker);
-        }
-        Ok(())
-    }
     fn remove_processed_for_run(
         &self,
         context: &SagaContext,
@@ -1880,16 +1828,6 @@ impl ParticipantStore for InMemoryParticipantStore {
             run.dedupe.remove(marker);
         }
         Ok(())
-    }
-    fn append_batch(
-        &self,
-        saga_id: SagaId,
-        events: Vec<ParticipantEvent>,
-    ) -> Result<Vec<u64>, JournalError> {
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
-        Self::batch(&mut *self.state()?, saga_id, None, events)
     }
     fn append_batch_for_run(
         &self,
@@ -2059,16 +1997,6 @@ pub mod lmdb {
                 None,
             )
         }
-        pub fn open_with_map_size(
-            path: &Path,
-            participant_key: &str,
-            map_size_bytes: usize,
-        ) -> Result<Self, JournalError> {
-            Self::validate_participant_key(participant_key)?;
-            let owner = LmdbEnvOwner::acquire_schema_with_map_size(path, map_size_bytes)
-                .map_err(storage)?;
-            Self::with_owner(participant_key, owner, None)
-        }
         pub fn open_with_options(
             path: &Path,
             participant_key: &str,
@@ -2158,62 +2086,6 @@ pub mod lmdb {
                 self.has_legacy_untyped.store(true, Ordering::Release);
             }
         }
-        fn latest_run_for_saga(
-            &self,
-            txn: &heed::RoTxn<'_>,
-            saga_id: SagaId,
-        ) -> Result<Option<(RunKey, String)>, JournalError> {
-            let mut latest: Option<(RunKey, String)> = None;
-            for row in self
-                .db
-                .runs
-                .prefix_iter(txn, &self.db.saga_prefix(saga_id.get()))
-                .map_err(storage)?
-            {
-                let (key, _) = row.map_err(storage)?;
-                let parsed = parse_run(&self.db.namespace, key).map_err(storage)?;
-                if latest
-                    .as_ref()
-                    .is_none_or(|(best, _)| (parsed.2, &parsed.1) > (best.2, &best.1))
-                {
-                    latest = Some((parsed, key.to_owned()));
-                }
-            }
-            Ok(latest)
-        }
-        fn read_grouped_for_saga(
-            &self,
-            saga_id: SagaId,
-        ) -> Result<Vec<JournalEntry>, JournalError> {
-            let txn = self.db.env.read_txn().map_err(storage)?;
-            let prefix = self.db.saga_prefix(saga_id.get());
-            let mut groups: BTreeMap<RunKey, Vec<JournalEntry>> = BTreeMap::new();
-            let mut scratch = rkyv::util::AlignedVec::<16>::new();
-            for row in self.db.rows.prefix_iter(&txn, &prefix).map_err(storage)? {
-                let (key, bytes) = row.map_err(storage)?;
-                let (run_id, entry) = decode_indexed_entry(
-                    &self.db.namespace,
-                    saga_id,
-                    key,
-                    bytes,
-                    Some(&mut scratch),
-                )?;
-                groups.entry(run_id).or_default().push(entry);
-            }
-            let mut ordered: Vec<(u64, RunKey, Vec<JournalEntry>)> = groups
-                .into_iter()
-                .filter_map(|(run_id, mut entries)| {
-                    entries.sort_by_key(|e| e.sequence);
-                    let first_seq = entries.first()?.sequence;
-                    Some((first_seq, run_id, entries))
-                })
-                .collect();
-            ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            Ok(ordered
-                .into_iter()
-                .flat_map(|(_, _, entries)| entries)
-                .collect())
-        }
         fn prune_prefix(&self, prefix: &str) -> Result<(), JournalError> {
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let runs = self
@@ -2243,23 +2115,15 @@ pub mod lmdb {
         fn batch(
             &self,
             txn: &mut heed::RwTxn<'_>,
-            saga_id: SagaId,
-            initial_key: Option<(RunKey, Option<RunSummary>)>,
+            initial_key: (RunKey, Option<RunSummary>),
             events: Vec<ParticipantEvent>,
             ev_keys: Vec<Option<RunKey>>,
         ) -> Result<(Vec<u64>, bool), JournalError> {
             let first = self.db.next(txn, events.len()).map_err(storage)?;
-            let (mut current, mut known_initial) = match initial_key {
-                Some((key, summary)) => {
-                    let known = summary.map(|s| (run_key(&self.db.namespace, &key), s));
-                    (key, known)
-                }
-                None => (
-                    self.latest_run_for_saga(txn, saga_id)?
-                        .map(|(key, _)| key)
-                        .unwrap_or_else(|| (saga_id.get(), "".into(), 0)),
-                    None,
-                ),
+            let (mut current, mut known_initial) = {
+                let (key, summary) = initial_key;
+                let known = summary.map(|s| (run_key(&self.db.namespace, &key), s));
+                (key, known)
             };
             let mut sequences = Vec::with_capacity(events.len());
             // Accumulate per-run summary updates and high-water token once per transaction.
@@ -2330,6 +2194,21 @@ pub mod lmdb {
             Ok((sequences, saw_legacy))
         }
         #[cfg(test)]
+        pub(super) fn append_raw_untyped_for_test(
+            &self,
+            saga_id: SagaId,
+            event: ParticipantEvent,
+        ) -> Result<u64, JournalError> {
+            let events = vec![event];
+            let ev_keys = validate_batch_events(saga_id, None, &events)?;
+            let mut txn = self.db.env.write_txn().map_err(storage)?;
+            let (sequences, saw_legacy) =
+                self.batch(&mut txn, ((saga_id.get(), "".into(), 0), None), events, ev_keys)?;
+            txn.commit().map_err(storage)?;
+            self.mark_legacy_committed(saw_legacy);
+            Ok(sequences[0])
+        }
+        #[cfg(test)]
         pub(super) fn seed_next_sequence_for_test(&self, value: u64) {
             let mut txn = self.db.env.write_txn().unwrap();
             self.db
@@ -2348,18 +2227,12 @@ pub mod lmdb {
             self.db.max_run_start_millis().map_err(storage)
         }
 
-        fn append(&self, saga_id: SagaId, event: ParticipantEvent) -> Result<u64, JournalError> {
-            Ok(self.append_batch(saga_id, vec![event])?[0])
-        }
         fn append_for_run(
             &self,
             context: &SagaContext,
             event: ParticipantEvent,
         ) -> Result<u64, JournalError> {
             Ok(self.append_batch_for_run(context, vec![event])?[0])
-        }
-        fn read(&self, saga_id: SagaId) -> Result<Vec<JournalEntry>, JournalError> {
-            self.read_grouped_for_saga(saga_id)
         }
         fn read_for_saga_type(
             &self,
@@ -2415,9 +2288,6 @@ pub mod lmdb {
             }
             Ok(ids)
         }
-        fn prune(&self, saga_id: SagaId) -> Result<(), JournalError> {
-            self.prune_prefix(&self.db.saga_prefix(saga_id.get()))
-        }
         fn prune_for_saga_type(
             &self,
             saga_type: &str,
@@ -2426,35 +2296,6 @@ pub mod lmdb {
             self.prune_prefix(&self.db.saga_type_prefix(saga_type, saga_id.get()))
         }
 
-        fn check_and_mark(&self, saga_id: SagaId, marker: &str) -> Result<bool, JournalError> {
-            validate_dedupe_key_len(marker)?;
-            let (cached_run, cached_key) = {
-                let rtxn = self.db.env.read_txn().map_err(storage)?;
-                let (_, run) = self
-                    .latest_run_for_saga(&rtxn, saga_id)?
-                    .ok_or_else(|| storage("marker requires durable run evidence"))?;
-                let key = dedupe_key(&run, marker).map_err(storage)?;
-                if self.dedupe.get(&rtxn, &key).map_err(storage)?.is_some() {
-                    return Ok(false);
-                }
-                (run, key)
-            };
-            let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let (_, run) = self
-                .latest_run_for_saga(&txn, saga_id)?
-                .ok_or_else(|| storage("marker requires durable run evidence"))?;
-            let key = if run == cached_run {
-                cached_key
-            } else {
-                dedupe_key(&run, marker).map_err(storage)?
-            };
-            if self.dedupe.get(&txn, &key).map_err(storage)?.is_some() {
-                return Ok(false);
-            }
-            self.dedupe.put(&mut txn, &key, &[]).map_err(storage)?;
-            txn.commit().map_err(storage)?;
-            Ok(true)
-        }
         fn is_processed_for_run(
             &self,
             context: &SagaContext,
@@ -2503,25 +2344,6 @@ pub mod lmdb {
             txn.commit().map_err(storage)?;
             Ok(true)
         }
-        fn remove_processed(&self, saga_id: SagaId, marker: &str) -> Result<(), JournalError> {
-            if marker.len() > MAX_DEDUPE_KEY_BYTES {
-                return Ok(());
-            }
-            let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let runs = self
-                .db
-                .runs
-                .prefix_iter(&txn, &self.db.saga_prefix(saga_id.get()))
-                .map_err(storage)?
-                .map(|row| row.map(|(key, _)| key.to_owned()))
-                .collect::<heed::Result<Vec<_>>>()
-                .map_err(storage)?;
-            for run in runs {
-                let key = dedupe_key(&run, marker).map_err(storage)?;
-                self.dedupe.delete(&mut txn, &key).map_err(storage)?;
-            }
-            txn.commit().map_err(storage)
-        }
         fn remove_processed_for_run(
             &self,
             context: &SagaContext,
@@ -2539,21 +2361,6 @@ pub mod lmdb {
             self.dedupe.delete(&mut txn, &key).map_err(storage)?;
             txn.commit().map_err(storage)
         }
-        fn append_batch(
-            &self,
-            saga_id: SagaId,
-            events: Vec<ParticipantEvent>,
-        ) -> Result<Vec<u64>, JournalError> {
-            if events.is_empty() {
-                return Ok(Vec::new());
-            }
-            let ev_keys = validate_batch_events(saga_id, None, &events)?;
-            let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let (sequences, saw_legacy) = self.batch(&mut txn, saga_id, None, events, ev_keys)?;
-            txn.commit().map_err(storage)?;
-            self.mark_legacy_committed(saw_legacy);
-            Ok(sequences)
-        }
         fn append_batch_for_run(
             &self,
             context: &SagaContext,
@@ -2569,7 +2376,7 @@ pub mod lmdb {
             let ev_keys = validate_batch_events(context.saga_id, Some(&expected), &events)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let (sequences, saw_legacy) =
-                self.batch(&mut txn, context.saga_id, Some((expected, None)), events, ev_keys)?;
+                self.batch(&mut txn, (expected, None), events, ev_keys)?;
             txn.commit().map_err(storage)?;
             self.mark_legacy_committed(saw_legacy);
             Ok(sequences)
@@ -2600,7 +2407,7 @@ pub mod lmdb {
                 return Ok(Some(Vec::new()));
             }
             let (sequences, saw_legacy) =
-                self.batch(&mut txn, context.saga_id, Some((expected, None)), events, ev_keys)?;
+                self.batch(&mut txn, (expected, None), events, ev_keys)?;
             txn.commit().map_err(storage)?;
             self.mark_legacy_committed(saw_legacy);
             Ok(Some(sequences))
@@ -2691,8 +2498,7 @@ pub mod lmdb {
             let ev_keys = validate_batch_events(c.saga_id, Some(&run_id), &intent_events)?;
             let (_, saw_legacy) = self.batch(
                 &mut txn,
-                c.saga_id,
-                Some((run_id, existing_summary)),
+                (run_id, existing_summary),
                 intent_events,
                 ev_keys,
             )?;

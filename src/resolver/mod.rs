@@ -7,6 +7,13 @@ use crate::{
     SagaContext, SagaFailureDetails, SagaId, SagaWorkflowStepContract, StepExecutionId,
 };
 
+pub use crate::resolver_journal::{
+    InMemoryTerminalResolverJournal, TerminalResolverJournal, TerminalResolverJournalEntry,
+    TerminalResolverJournalError,
+};
+#[cfg(feature = "lmdb")]
+pub use crate::resolver_journal::lmdb::LmdbTerminalResolverJournal;
+
 pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
 const DEFAULT_TERMINAL_LATCH_RETENTION: usize = 4096;
 
@@ -211,6 +218,7 @@ impl TerminalPolicy {
 }
 
 /// Reasons a [`TerminalPolicy`] can never resolve (or resolves vacuously).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalPolicyError {
     #[error("AllOf success criteria has no steps")]

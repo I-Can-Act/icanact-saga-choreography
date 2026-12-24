@@ -33,6 +33,7 @@ pub struct SagaWorkflowStepContract {
 }
 
 /// Validation error returned when a saga workflow contract or policy is malformed.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaContractError {
     #[error("{0}")]
@@ -378,6 +379,7 @@ pub(crate) fn workflow_satisfiable_with(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn workflow_satisfiable(
     steps: &[SagaWorkflowStepContract],
     criteria: &SuccessCriteria,
@@ -466,7 +468,6 @@ fn detect_dependency_cycle(
 macro_rules! define_saga_workflow_contract {
     // Internal helper arms (no root-namespace __saga_contract_* pollution)
     (@check_dep $enum_name:ident, on_start) => {};
-    (@check_dep $enum_name:ident, on_start ()) => {};
     (@check_dep $enum_name:ident, after [$dep:ident $(,)?]) => {
         let _ = $enum_name::$dep;
     };
@@ -480,9 +481,6 @@ macro_rules! define_saga_workflow_contract {
     (@dep_spec on_start) => {
         $crate::DependencySpec::OnSagaStart
     };
-    (@dep_spec on_start ()) => {
-        $crate::DependencySpec::OnSagaStart
-    };
     (@dep_spec after [$dep:ident $(,)?]) => {
         $crate::DependencySpec::After(::core::stringify!($dep))
     };
@@ -494,7 +492,6 @@ macro_rules! define_saga_workflow_contract {
     };
 
     (@check_auth $enum_name:ident, any) => {};
-    (@check_auth $enum_name:ident, any ()) => {};
     (@check_auth $enum_name:ident, only_steps [$($step:ident),+ $(,)?]) => {
         $(let _ = $enum_name::$step;)+
     };
@@ -503,9 +500,6 @@ macro_rules! define_saga_workflow_contract {
     };
 
     (@auth any) => {
-        $crate::FailureAuthority::AnyParticipant
-    };
-    (@auth any ()) => {
         $crate::FailureAuthority::AnyParticipant
     };
     (@auth only_steps [$($step:ident),+ $(,)?]) => {{
@@ -553,46 +547,7 @@ macro_rules! define_saga_workflow_contract {
         $vis:vis struct $name:ident {
             saga_type: $saga_type:literal,
             first_step: $first_step:ident,
-            failure_authority: $failure_authority:ident $( ( $($fa_parens:tt)* ) )? $( [ $($fa_brackets:tt)* ] )?,
-            required_steps: [$($required_step:ident),+ $(,)?],
-            overall_timeout_ms: $overall_timeout_ms:expr,
-            stalled_timeout_ms: $stalled_timeout_ms:expr,
-            steps: {
-                $(
-                    $step:ident => {
-                        participant: $participant_id:expr,
-                        depends_on: $depends_on:ident $( ( $($dep_parens:tt)* ) )? $( [ $($dep_brackets:tt)* ] )? $(,)?
-                    }
-                ),+ $(,)?
-            } $(,)?
-        }
-    ) => {
-        $crate::define_saga_workflow_contract! {
-            $(#[$meta])*
-            $vis struct $name {
-                saga_type: $saga_type,
-                first_step: $first_step,
-                failure_authority: $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?,
-                success_criteria: all_of [$($required_step),+],
-                overall_timeout_ms: $overall_timeout_ms,
-                stalled_timeout_ms: $stalled_timeout_ms,
-                steps: {
-                    $(
-                        $step => {
-                            participant: $participant_id,
-                            depends_on: $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?
-                        }
-                    ),+
-                }
-            }
-        }
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident {
-            saga_type: $saga_type:literal,
-            first_step: $first_step:ident,
-            failure_authority: $failure_authority:ident $( ( $($fa_parens:tt)* ) )? $( [ $($fa_brackets:tt)* ] )?,
+            failure_authority: $failure_authority:ident $( [ $($fa_brackets:tt)* ] )?,
             success_criteria: $criteria_kind:ident $criteria_arg:tt,
             overall_timeout_ms: $overall_timeout_ms:expr,
             stalled_timeout_ms: $stalled_timeout_ms:expr,
@@ -600,7 +555,7 @@ macro_rules! define_saga_workflow_contract {
                 $(
                     $step:ident => {
                         participant: $participant_id:expr,
-                        depends_on: $depends_on:ident $( ( $($dep_parens:tt)* ) )? $( [ $($dep_brackets:tt)* ] )? $(,)?
+                        depends_on: $depends_on:ident $( [ $($dep_brackets:tt)* ] )? $(,)?
                     }
                 ),+ $(,)?
             } $(,)?
@@ -616,9 +571,9 @@ macro_rules! define_saga_workflow_contract {
             }
             let _ = __ContractStep::$first_step;
             $crate::define_saga_workflow_contract!(@check_criteria __ContractStep, $criteria_kind $criteria_arg);
-            $crate::define_saga_workflow_contract!(@check_auth __ContractStep, $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?);
+            $crate::define_saga_workflow_contract!(@check_auth __ContractStep, $failure_authority $( [ $($fa_brackets)* ] )?);
             $(
-                $crate::define_saga_workflow_contract!(@check_dep __ContractStep, $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?);
+                $crate::define_saga_workflow_contract!(@check_dep __ContractStep, $depends_on $( [ $($dep_brackets)* ] )?);
             )+
         };
 
@@ -637,7 +592,7 @@ macro_rules! define_saga_workflow_contract {
                         $crate::SagaWorkflowStepContract {
                             step_name: ::core::stringify!($step),
                             participant_id: $participant_id,
-                            depends_on: $crate::define_saga_workflow_contract!(@dep_spec $depends_on $( ( $($dep_parens)* ) )? $( [ $($dep_brackets)* ] )?),
+                            depends_on: $crate::define_saga_workflow_contract!(@dep_spec $depends_on $( [ $($dep_brackets)* ] )?),
                         },
                     )+
                 ]
@@ -647,7 +602,7 @@ macro_rules! define_saga_workflow_contract {
                 $crate::TerminalPolicy::new(
                     Self::saga_type().into(),
                     ::std::format!("{}/default", Self::saga_type()).into(),
-                    $crate::define_saga_workflow_contract!(@auth $failure_authority $( ( $($fa_parens)* ) )? $( [ $($fa_brackets)* ] )?),
+                    $crate::define_saga_workflow_contract!(@auth $failure_authority $( [ $($fa_brackets)* ] )?),
                     $crate::define_saga_workflow_contract!(@criteria $criteria_kind $criteria_arg),
                     {
                         let ms: u64 = $overall_timeout_ms;
@@ -1181,7 +1136,7 @@ mod tests {
                 stalled_timeout_ms: 5_000,
                 steps: {
                     a => { participant: "pa", depends_on: on_start, },
-                    b => { participant: "pb", depends_on: on_start (), },
+                    b => { participant: "pb", depends_on: on_start, },
                 },
             }
         }
@@ -1189,12 +1144,12 @@ mod tests {
             struct AnyOfContract {
                 saga_type: "wf_any_of",
                 first_step: a,
-                failure_authority: any (),
+                failure_authority: any,
                 success_criteria: any_of [a, b],
                 overall_timeout_ms: 10_000,
                 stalled_timeout_ms: 5_000,
                 steps: {
-                    a => { participant: "pa", depends_on: on_start () },
+                    a => { participant: "pa", depends_on: on_start },
                     b => { participant: "pb", depends_on: on_start }
                 }
             }
