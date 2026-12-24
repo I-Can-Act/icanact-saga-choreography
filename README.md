@@ -4,10 +4,11 @@ Choreography-based saga coordination for `icanact-core` actors.
 
 ## What It Provides
 
-- Saga event model (`SagaChoreographyEvent`)
+- Saga event model (`SagaChoreographyEvent`, `SagaReplyError`, `SagaContext::{try_new_root, try_from_parts}`)
 - Participant traits (`SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant`)
-- Embedded participant-local saga state (`SagaParticipantSupport<S>`)
-- Ingress helpers and terminal resolver
+- Embedded participant-local saga state (`SagaParticipantSupport<S>`) and scoped accepted handles (`SagaStateExt`)
+- Fluent managed ingress (`SagaIngress`), fluent spawning/binding builders (`bus.spawn_*` / `bus.bind_*`), and authenticated terminal resolver (`PublishOrigin::Resolver`)
+- Public submodules (`binding`, `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, `prelude`) and curated crate-root exports
 - Contract-driven startup hardening for workflow safety
 
 ## Startup Contract Gate (Required)
@@ -15,12 +16,13 @@ Choreography-based saga coordination for `icanact-core` actors.
 Before publishing `SagaStarted`, register all of the following on the saga bus:
 
 1. workflow contract (`register_workflow_contract_provider`)
-2. durable terminal resolver/policy (`attach_durable_terminal_resolver_for_contract` in production)
-3. participant step bindings (strict workflow binding or `subscribe_workflow_step_fn`)
+2. durable terminal resolver/policy (`attach_durable_terminal_resolver_for_contract` in production; returns `Result<(), SagaBusSetupError>`)
+3. participant step bindings (`bus.spawn_sync` / `bus.spawn_async` / `bus.bind_sync` / `bus.bind_async`, or `subscribe_workflow_step_fn`)
 4. resolver recovery activation (`activate_terminal_resolver_recovery_for_contract`)
 
 Registering a workflow contract alone is not enough; `attach_terminal_resolver*` must succeed.
-Incomplete startup wiring rejects starts before business fanout; contract diagnostics
+Incomplete startup wiring publishes a diagnostic `SagaFailed` and makes `publish_strict` return
+`Err(SagaBusPublishError::AdmissionRejected)` before business fanout; contract diagnostics
 must not overwrite an existing owner's durable terminal/quarantine fence. A live delivery
 shortfall quarantines because some owners may already have received the start.
 
@@ -41,9 +43,9 @@ define_saga_workflow_contract! {
     pub struct OpenPositionContract {
         saga_type: "open_position",
         first_step: risk_check,
-        // `failure_authority: any` is also supported as bare syntax alongside `on_start`.
+        // `failure_authority: any` is also supported alongside `on_start`.
         failure_authority: deny_steps [risk_check],
-        required_steps: [create_order],
+        success_criteria: all_of [create_order],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
@@ -55,17 +57,21 @@ define_saga_workflow_contract! {
 
 let bus = SagaChoreographyBus::new();
 bus.register_workflow_contract_provider::<OpenPositionContract>()?;
-let journal = Arc::new(LmdbTerminalResolverJournal::open(Path::new(
-    "./runtime/open-position-resolver",
-))?);
-let _resolver = bus.attach_durable_terminal_resolver_for_contract::<
-    OpenPositionContract,
-    _,
->("resolver", journal)?;
+let journal = Arc::new(LmdbTerminalResolverJournal::open(
+    Path::new("./runtime/open-position-resolver"),
+    "open_position",
+)?);
+bus.attach_durable_terminal_resolver_for_contract::<OpenPositionContract, _>(
+    "resolver",
+    journal,
+)?;
 
-// Low-level step route registration; in real applications prefer
-// `bind_sync_workflow_participant_*_strict` / `bind_async_workflow_participant_*_strict`
-// or `spawn_and_bind_*`, which bind the actor and register the step route in one step.
+// Low-level step route registration; in real applications prefer the fluent builders:
+// - `bus.spawn_sync(actor).channel::<C>("saga", 32).bind_workflow()` (or `spawn_async`):
+//   pre-validates contract steps/`depends_on`, attaches the bus automatically before `on_start`,
+//   spawns the actor, and registers the live step routes.
+// - `bus.bind_sync(&actor_ref).channel::<C>("saga", 32).bind_workflow()` (or `bind_async`):
+//   subscribes a pre-spawned actor that has ALREADY called `actor.attach_saga_bus(bus.clone())`.
 bus.subscribe_workflow_step_fn("open_position", "risk_check", |_event| true)?;
 bus.subscribe_workflow_step_fn("open_position", "create_order", |_event| true)?;
 bus.activate_terminal_resolver_recovery_for_contract::<OpenPositionContract>()?;
@@ -80,19 +86,27 @@ Activation is deliberately separate from attachment for durable resolvers: call 
 after every participant binding is live, so recovered compensation requests cannot be
 lost during startup. Non-durable attachment starts out activated (there is no durable
 history to hold). Use `detach_terminal_resolver` as the supported resolver removal
-path: it stops the resolver and its watchdog, does not resolve waiters, and new starts
-for the saga type fail closed until a replacement is attached (and, for durable
-resolvers, recovery is activated).
+path: it stops the resolver and its watchdog, guards concurrent reattachment during
+teardown, does not resolve waiters, and new starts for the saga type fail closed until
+a replacement is attached (and, for durable resolvers, recovery is activated).
 
-Startup order is: attach resolver -> recover/hydrate & bind participants (`recover_participant_startup_for_saga_type` / `recover_participants_startup`, or `recover_and_publish_participant_startup` when publishing directly) -> activate recovery -> accept
+Startup order is: attach resolver -> recover/hydrate & bind participants (`durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup`, or `durability::recover_and_publish_participant_startup` when publishing directly) -> activate recovery -> accept
 new starts. Shared LMDB schema v4 supports multiple participants and multiple per-workflow
-`LmdbTerminalResolverJournal::open_for_saga_type` handles in one LMDB directory. Under
-resolver overload, `SagaStarted` backpressure refuses new starts before journaling or
-fanout. Terminal and quarantine state is durably fenced so restarts do not repeat
-managed terminal ingress side effects (managed ingress fences stale or replayed
-terminal side-effect hooks; arbitrary application hooks must still be idempotent); rollback is serialized in reverse order; effect dispatch is explicit and
-fails closed by default; terminal retention needs capacity/compaction maintenance
-(quarantines are never auto-pruned). The library does not promise exactly-once effects:
+`LmdbTerminalResolverJournal::open(path, saga_type)` (and `open_with_options(path, saga_type, options)`)
+handles (`"rt:{hex(saga_type)}:"` exclusively) in one LMDB directory; legacy unscoped `"r:"`
+history is refused on open. Under resolver overload, `SagaStarted` backpressure refuses new starts
+before journaling or fanout; `SagaBusConfig` exposes per-bus `resolver_mailbox_capacity` and
+`waiter_capacity` alongside admission and retention settings. Terminal authority is authenticated
+by internal `PublishOrigin::Resolver` (external callers cannot forge `TERMINAL_RESOLVER_STEP` to
+emit ordinary terminals or bypass pre-activation/known-run quarantine checks). Route incoming events
+through `SagaIngress::sync_participant(self, event).apply()` (or `sync_workflow` /
+`async_participant` / `async_workflow`). Terminal and quarantine state is durably fenced so
+restarts do not repeat managed terminal ingress side effects (managed ingress fences stale or
+replayed terminal side-effect hooks; arbitrary application hooks must still be idempotent);
+rollback is serialized in reverse order; effect dispatch is explicit and fails closed by default;
+terminal retention needs capacity/compaction maintenance (`LmdbMaintenanceConfig` background
+compaction with poison-pill isolation, or fail-closed foreground `compact_terminal_detail(batch_limit)`;
+quarantines are never auto-pruned). The library does not promise exactly-once effects:
 use stable external idempotency keys and reconciliation. See
 [docs/operations.md](docs/operations.md).
 

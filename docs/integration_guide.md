@@ -19,26 +19,31 @@ To make an actor saga-capable:
 1. embed `SagaParticipantSupport<Store>` in the actor
 2. implement `HasSagaParticipantSupport`
 3. implement `SagaParticipant`
-4. route incoming `SagaChoreographyEvent` messages through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)` (or the `*_workflow_participant_saga_ingress` variants)
+4. route incoming `SagaChoreographyEvent` messages through `SagaIngress::sync_participant(self, event).apply()` or `SagaIngress::async_participant(self, event).apply()` (or `SagaIngress::sync_workflow` / `SagaIngress::async_workflow`)
 5. attach the bus to the embedded support (`saga.attach_bus(bus.clone())`, or
    `SagaParticipantSupportExt::attach_saga_bus`) before the actor can receive saga
-   events. The 4-argument managed ingress helpers **fail closed** (quarantining non-terminal
-   ingress locally without executing business logic) when no bus is attached; the
-   5-argument `*_with_hooks` variants support detached observer/hook mode.
-   `SagaTestWorld::spawn_*` and `spawn_and_bind_*` attach the bus automatically; the
-   `bind_*` subscription helpers cannot do it for a running actor.
+   events. By default, `SagaIngress` **fails closed** (quarantining non-terminal ingress
+   locally without executing business logic) when no bus is attached; chain `.detached()`
+   for detached observer/hook mode.
+   `bus.spawn_sync` / `bus.spawn_async` and `SagaTestWorld::spawn_*` attach the bus
+   automatically before `on_start`; `bus.bind_sync` / `bus.bind_async` bind pre-spawned
+   actors and require that `actor.attach_saga_bus(bus.clone())` was already called.
 
 To make a workflow startup-safe (required for non-test runtime):
 
 1. declare a `SagaWorkflowContract` for each `saga_type`
 2. register the contract on startup (`register_workflow_contract_provider`)
-3. attach terminal resolver/policy for that contract
+3. attach terminal resolver/policy for that contract (`attach_durable_terminal_resolver_for_contract`, returns `Result<(), SagaBusSetupError>`)
 4. register bound participant steps before any `SagaStarted`
 5. activate resolver recovery after participant hydration/binding is live
 
-Missing wiring rejects `SagaStarted` before business fanout. A refused start must not
-poison an existing owner; a live delivery shortfall quarantines possible delivered work.
-`register_workflow_contract_provider` does not implicitly attach a resolver; resolver attachment must succeed explicitly.
+Missing wiring publishes a diagnostic `SagaFailed` and returns
+`Err(SagaBusPublishError::AdmissionRejected)` from `publish_strict` before business fanout.
+A refused start must not poison an existing owner; a live delivery shortfall quarantines possible
+delivered work. `register_workflow_contract_provider` does not implicitly attach a resolver;
+resolver attachment must succeed explicitly. Common actor imports are bundled in
+`icanact_saga_choreography::prelude::*`, alongside focused submodules (`binding`, `contracts`,
+`durability`, `resolver`, `storage`, `state`, `testkit`).
 
 ## Generic Example Workflow
 
@@ -143,12 +148,12 @@ define_saga_workflow_contract! {
     pub struct ExampleWorkflowContract {
         saga_type: "example_workflow",
         first_step: step_a,
-        failure_authority: any (),
-        required_steps: [step_c],
+        failure_authority: any,
+        success_criteria: all_of [step_c],
         overall_timeout_ms: 30_000,
         stalled_timeout_ms: 10_000,
         steps: {
-            step_a => { participant: "step-a", depends_on: on_start () },
+            step_a => { participant: "step-a", depends_on: on_start },
             step_b => { participant: "step-b", depends_on: after [step_a] },
             step_c => { participant: "step-c", depends_on: after [step_b] }
         }
@@ -157,17 +162,17 @@ define_saga_workflow_contract! {
 
 let bus = SagaChoreographyBus::new();
 bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
-let resolver_journal = Arc::new(LmdbTerminalResolverJournal::open(Path::new(
-    "./runtime/example-workflow-resolver",
-))?);
-let _resolver =
-    bus.attach_durable_terminal_resolver_for_contract::<ExampleWorkflowContract, _>(
-        "terminal-resolver",
-        resolver_journal,
-    )?;
+let resolver_journal = Arc::new(LmdbTerminalResolverJournal::open(
+    Path::new("./runtime/example-workflow-resolver"),
+    "example_workflow",
+)?);
+bus.attach_durable_terminal_resolver_for_contract::<ExampleWorkflowContract, _>(
+    "terminal-resolver",
+    resolver_journal,
+)?;
 
-// Low-level step route registration; prefer `bind_*_workflow_participant_*_strict`
-// or `spawn_and_bind_*` to bind real actors and register step routes together:
+// Low-level step route registration; prefer the fluent `bus.spawn_*` / `bus.bind_*`
+// builders to bind real actors and register step routes together:
 bus.subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
 bus.subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
 bus.subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
@@ -175,25 +180,24 @@ bus.activate_terminal_resolver_recovery_for_contract::<ExampleWorkflowContract>(
 ```
 
 For actors implementing `HasSagaWorkflowParticipants` (sync) or
-`HasAsyncSagaWorkflowParticipants` (async, with `AsyncSagaWorkflowParticipant`), prefer:
+`HasAsyncSagaWorkflowParticipants` (async, with `AsyncSagaWorkflowParticipant`), prefer the
+fluent spawning and binding builders on `SagaChoreographyBus`:
 
-- `bind_sync_workflow_participant_channel_strict(...)`
-- `bind_sync_workflow_participant_channel_lazy_strict(...)`
-- `bind_sync_workflow_participant_tell_strict(...)` (requires `impl AllowsSagaTellIngress for MyActor {}`)
-- `bind_async_workflow_participant_channel_strict(...)`
-- `bind_async_workflow_participant_channel_lazy_strict(...)`
-- `bind_async_workflow_participant_tell_strict(...)` (requires `impl AllowsSagaTellIngress for MyActor {}`)
+- Spawn + auto-attach bus + pre-validate contract steps/`depends_on` + subscribe:
+  - `bus.spawn_sync(actor).channel::<C>("saga", 32).bind_workflow()?` (add `.lazy()` or `.mode(ChannelMode::Lazy)` for lazy channel registration, `.spawn_opts(opts)` for spawn options)
+  - `bus.spawn_sync(actor).tell(MyCmd::SagaEvent).bind_workflow()?` (requires `impl AllowsSagaTellIngress for MyActor {}`)
+  - `bus.spawn_async(actor).channel::<C>("saga", 32).bind_workflow().await?`
+  - `bus.spawn_async(actor).tell(MyCmd::SagaEvent).bind_workflow().await?`
+  - (Each `spawn_*` builder also exposes `.bind_participant()` for single-participant actors, with full contract step/`depends_on` verification.)
+- Bind a pre-spawned actor ref (must ALREADY have called `actor.attach_saga_bus(bus.clone())`):
+  - `bus.bind_sync(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
+  - `bus.bind_async(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
+  - (`.bind_workflow()` calls `Has[Async]SagaWorkflowParticipants::checked_saga_types()` and validates steps/`depends_on()`; `.bind_participant(&[...])` validates `saga_type` topics only.)
 
-These bind the subscriber path and count as live coverage of their workflow steps. The
-plain `bind_*_participant_*` helpers only observe events and never cover a step. The strict helpers do
-not attach the bus to the actor's embedded support; the actor must do that itself
-(step 5 above) or ingress output cannot be republished. Alternatively, prefer the
-`spawn_and_bind_*` helpers, which attach the bus to `actor.saga_support_mut()` before
-spawning and binding the actor in one step.
-Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
+All of these register live workflow-step coverage. Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
 Production restart recovery requires the durable resolver attachment above. The
 non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolated tests.
-Activate recovery only after strict participant binding is complete; attachment retains
+Activate recovery only after participant binding is complete; attachment retains
 unpublished recovery output until that explicit boundary.
 
 Required order: attach resolver -> bind/hydrate participants -> activate recovery -> only then
@@ -229,7 +233,7 @@ For runtime publishing paths, prefer `publish_strict(...)` so partial delivery i
 - `StepOutput::Completed` is proven by one strict journal append; `CompletedWithEffect`
   persists result/compensation, calls `dispatch_effect`, then records proof after durable handoff.
   A declared effect with no undo is irreversible: later failure needs reconciliation.
-- `fail_accepted_step(..., requires_compensation=false)` (or `fail_accepted_step_and_publish`) and `FailStep(false)` assert a
+- `actor.accepted_step(saga_type, saga_id, exec_id).fail(AcceptedStepFailure { requires_compensation: false, .. })` (or `.fail_and_publish(...)`) and `FailStep(false)` assert a
   safe/no-undo remote contract, not physical cancellation. Use compensation or
   `QuarantineSaga` when late remote effects are possible. During rollback, only an
   unrequested potential queue obligation is removed. An already-owned request for exact-run
@@ -250,33 +254,38 @@ For runtime publishing paths, prefer `publish_strict(...)` so partial delivery i
 
 Saga choreography is async by nature. A sync actor or async actor can participate in the same workflow because the bus carries choreography events, not runtime-specific calls.
 
-Participants whose `execute_step(...)` dispatches external work should return `StepOutput::Accepted { execution_id, policy, compensation_data }`. The normal ingress helper durably records acceptance and publishes `StepAccepted`; the participant then resolves later with the `(saga_type, saga_id)`-scoped `complete_accepted_step(...)` / `complete_accepted_step_and_publish(...)` or `fail_accepted_step(...)` / `fail_accepted_step_and_publish(...)`. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path.
+Participants whose `execute_step(...)` dispatches external work should return `StepOutput::Accepted { execution_id, policy, compensation_data }`. `SagaIngress` durably records acceptance and publishes `StepAccepted`; the participant then resolves later through the scoped handle on `SagaStateExt`:
 
-Accepted steps carry an `AcceptedStepPolicy`: resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `record_accepted_step_progress(...)` (or use `record_accepted_step_progress_and_publish(...)`) on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. Poll local expiries with `poll_accepted_step_timeouts(...)` and `poll_accepted_compensation_timeouts(...)`. On restart, persisted accepted-step metadata is recovered atomically by `recover_participant_startup_for_saga_type` / `recover_participants_startup` / `recover_and_publish_participant_startup`, and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
+- `actor.accepted_step(saga_type, saga_id, exec_id).complete(completion)` / `.complete_and_publish(completion)`
+- `actor.accepted_step(saga_type, saga_id, exec_id).fail(failure)` / `.fail_and_publish(failure)`
+- `actor.accepted_step(saga_type, saga_id, exec_id).progress(now_millis)` / `.progress_and_publish(now_millis)`
 
-When compensation dispatch is also asynchronous, return `CompensationOutput::Accepted { execution_id, policy }` from `compensate_step(...)`. Resolve actors with the `(saga_type, saga_id)`-scoped helpers (each also has an `*_and_publish` variant): `complete_accepted_workflow_compensation(...)`, `complete_accepted_async_workflow_compensation(...)`, `complete_accepted_participant_compensation(...)`, or `complete_accepted_async_participant_compensation(...)`; use `record_accepted_compensation_progress[_and_publish](...)` for heartbeats and `fail_accepted_compensation[_and_publish](...)` for failure. The completion helpers invoke the matching participant completion hook after durable resolution. Accepted compensation is durable across participant restart. Its idle or hard timeout quarantines the saga because an unresolved external release is ambiguous; the resolver never reports rollback complete before authoritative confirmation.
+For low-level direct acceptance outside `execute_step`, use `actor.accept_step(context, participant_id, execution_id, policy, saga_input, compensation_data, now_millis)`. If an `*_and_publish` call committed durably but bus publication fails, it returns `Err(AcceptedStepError::PublishFailed { saga_id, execution_id, event, source })` carrying the exact event to retry publishing. Sync actors usually resolve from a later tell/ask handler. Async actors usually resolve after awaited I/O in their native async handler. Originators can also be sync or async; they only need a bus handle and must publish `SagaStarted` through the normal choreography path (constructing validated contexts via `SagaContext::try_new_root` / `SagaContext::try_from_parts`, enforcing `MAX_OBSERVABLE_RUN_START_MILLIS`).
+
+Accepted steps carry an `AcceptedStepPolicy`: resettable `idle_timeout`, non-resettable `hard_timeout`, and `timeout_outcome`. Participant support persists the original saga input and compensation data before publishing `StepAccepted`; application code must not hand-build lifecycle events. Publish the event returned by `.progress(now_millis)` (or use `.progress_and_publish(now_millis)`) on each progress heartbeat; participant-local idle deadline refresh alone does not refresh resolver state. Terminal resolver enforces the per-step deadline. Poll local expiries with `actor.poll_accepted_step_timeouts(now_millis)` and `actor.poll_accepted_compensation_timeouts(now_millis)`. On restart, persisted accepted-step metadata is recovered atomically by `durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup` / `durability::recover_and_publish_participant_startup`, and an expired deadline emits the configured outcome instead of generic stale-saga recovery.
+
+When compensation dispatch is also asynchronous, return `CompensationOutput::Accepted { execution_id, policy }` from `compensate_step(...)`. Resolve actors through `actor.accepted_compensation(saga_type, saga_id, exec_id)` (each completion method also has an `*_and_publish` variant): `.complete_workflow(...)`, `.complete_async_workflow(...)`, `.complete_participant(...)`, or `.complete_async_participant(...)`; use `.progress(now_millis)` / `.progress_and_publish(now_millis)` for heartbeats and `.fail(failure)` / `.fail_and_publish(failure)` for failure. The completion methods invoke the matching participant completion hook after durable resolution. Accepted compensation is durable across participant restart. Its idle or hard timeout quarantines the saga because an unresolved external release is ambiguous; the resolver never reports rollback complete before authoritative confirmation.
 
 In tests, use `SagaTestWorld::accept_step(...)` with the original saga input and compensation data, `record_accepted_step_progress(...)`, `wait_for_step_accepted(saga_id, step_name, ...)`, `complete_accepted_step(...)`, `fail_accepted_step(...)`, and the accepted-compensation completion/failure helpers instead of hand-building lifecycle events.
 
 ## Routing Saga Events
 
-When your actor receives a saga event inside its normal actor command handling, pass it through the ingress helper rather than calling low-level event handlers (for example `handle_saga_event_with_emit(...)`) directly. The ingress helper is the runtime-facing path because it validates emitted transitions and republishes emitted choreography events through the attached bus.
+When your actor receives a saga event inside its normal actor command or channel handling, pass it through `SagaIngress`. It validates emitted transitions, enforces bus attachment by default, publishes `StepStarted` strictly before business execution, and republishes emitted choreography events through the attached bus.
 
 ```rust
 use icanact_saga_choreography::{
-    SagaChoreographyEvent, SagaParticipant, SagaStateExt,
-    apply_sync_participant_saga_ingress,
+    SagaChoreographyEvent, SagaIngress, SagaParticipant, SagaStateExt,
 };
 
 fn on_saga_event(
     actor: &mut (impl SagaParticipant + SagaStateExt),
     event: SagaChoreographyEvent,
 ) {
-    apply_sync_participant_saga_ingress(actor, event, |_actor, _incoming| {}, |_invalid| {});
+    SagaIngress::sync_participant(actor, event).apply();
 }
 ```
 
-For async participants, use `apply_async_participant_saga_ingress(...)` (or `apply_async_workflow_participant_saga_ingress(...)` for `AsyncSagaWorkflowParticipant` actors) with the same hook shape. All 4-argument ingress helpers fail closed when no bus is attached; use `*_with_hooks` only when intentionally running detached with custom emit/invalid hooks. For `CompletedWithEffect`, implement `dispatch_effect` on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or `AsyncSagaWorkflowParticipant`.
+For async participants, use `SagaIngress::async_participant(actor, event).apply().await` (or `SagaIngress::sync_workflow` / `SagaIngress::async_workflow` for workflow-scoped actors). Chain `.on_terminal(...)`, `.on_emitted(...)`, or `.on_invalid(...)` to attach hooks, and `.detached()` only when intentionally running without an attached bus (for unit tests or hook-driven routing). For custom execution outside `SagaIngress`, wrap phases with `durability::run_phase_quarantined` / `durability::run_async_phase_quarantined`. For `CompletedWithEffect`, implement `dispatch_effect` on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or `AsyncSagaWorkflowParticipant`.
 
 ## E2E Test Example
 
@@ -287,8 +296,8 @@ use std::time::Duration;
 
 use icanact_core::local_sync::{self, SyncActor};
 use icanact_saga_choreography::{
-    apply_sync_participant_saga_ingress, DeterministicContextBuilder, SagaChoreographyEvent,
-    SagaTestWorld,
+    AllowsSagaTellIngress, DeterministicContextBuilder, SagaChoreographyEvent, SagaIngress,
+    SagaParticipantChannel, SagaTestWorld,
 };
 
 enum MyCmd {
@@ -296,19 +305,24 @@ enum MyCmd {
     Snapshot,
 }
 
+// Required only when routing saga events through `Tell` (`world.spawn_sync_participant` /
+// `.tell(...)`). Prefer channel ingress (`world.spawn_sync_channel_participant`) when saga
+// events should stay off the actor's public command surface.
+impl AllowsSagaTellIngress for MyActor {}
+
 impl SyncActor for MyActor {
     type Contract = local_sync::contract::TellAsk;
     type Tell = MyCmd;
     type Ask = ();
     type Reply = MySnapshot;
-    type Channel = icanact_saga_choreography::SagaParticipantChannel<()>;
+    type Channel = SagaParticipantChannel<()>;
     type PubSub = ();
     type Broadcast = ();
 
     fn handle_tell(&mut self, msg: Self::Tell) {
         match msg {
             MyCmd::SagaEvent(event) => {
-                apply_sync_participant_saga_ingress(self, event, |_actor, _incoming| {}, |_invalid| {});
+                SagaIngress::sync_participant(self, event).apply();
             }
             MyCmd::Snapshot => {}
         }
@@ -322,15 +336,14 @@ impl SyncActor for MyActor {
 let world = SagaTestWorld::new();
 let bus = world.bus();
 bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
-let _resolver =
-    bus.attach_terminal_resolver_for_contract::<ExampleWorkflowContract>("testkit")?;
-// Low-level step route registration; use `bind_*_workflow_participant_*_strict(...)`
-// (plus `impl AllowsSagaTellIngress for MyActor {}` if using `Tell` ingress) or
-// `world.spawn_sync_participant(...)` for real participant wiring.
-bus.subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
+bus.attach_terminal_resolver_for_contract::<ExampleWorkflowContract>("testkit")?;
+// `world.spawn_sync_participant` attaches the bus, validates `step_a`'s contract
+// step/`depends_on`, spawns `MyActor`, and registers the live `step_a` route.
+let actor = world.spawn_sync_participant(MyActor::default(), MyCmd::SagaEvent);
+// Only unwired peer steps in this single-actor schematic need stub routes; in real
+// E2E tests, spawn the actual participant actors for `step_b` and `step_c` instead.
 bus.subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
 bus.subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
-let actor = world.spawn_sync_participant(MyActor::default(), MyCmd::SagaEvent);
 
 let ctx = DeterministicContextBuilder::default()
     .with_saga_id(7)

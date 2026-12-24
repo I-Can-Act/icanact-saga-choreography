@@ -19,12 +19,17 @@ The key idea is simple: actors already represent service boundaries, so saga par
 
 At saga start, framework enforcement is fail-fast:
 
-- Missing terminal policy for the saga type: immediate `SagaFailed`.
-- Missing workflow contract for the saga type: immediate `SagaFailed`.
-- `SagaStarted.context.step_name` does not match contract `first_step`: immediate `SagaFailed`.
-- Binding must leave the workflow satisfiable (`workflow_satisfiable`: every required path or satisfiable `AnyOf`/`Quorum` branch is bound and reachable from `on_start`), and each participant's declared `depends_on()` must match its `SagaWorkflowContract` step definition in either registration order (contract-first or bind-first). Unsatisfiable starts fail with `missing_steps=...`.
+- Missing terminal policy for the saga type: publishes a diagnostic `SagaFailed` and makes `publish_strict` return `Err(SagaBusPublishError::AdmissionRejected)`.
+- Missing workflow contract for the saga type: publishes a diagnostic `SagaFailed` and makes `publish_strict` return `Err(SagaBusPublishError::AdmissionRejected)`.
+- `SagaStarted.context.step_name` does not match contract `first_step`: publishes a diagnostic `SagaFailed` and makes `publish_strict` return `Err(SagaBusPublishError::AdmissionRejected)`.
+- Binding must leave the workflow satisfiable (`workflow_satisfiable`: every required path or satisfiable `AnyOf`/`Quorum` branch is bound and reachable from `on_start`). Unsatisfiable starts fail with `missing_steps=...` (publishing a diagnostic `SagaFailed` and returning `Err(SagaBusPublishError::AdmissionRejected)` from `publish_strict`). Contract step-name and `depends_on()` verification runs in either registration order (contract-first or bind-first) on the paths that carry participant metadata:
+  - `bus.spawn_sync(actor)...bind_workflow()` and `bus.spawn_sync(actor)...bind_participant()` (plus `spawn_async` equivalents)
+  - `bus.bind_sync(&actor_ref)...bind_workflow()` and `bus.bind_async(&actor_ref)...bind_workflow()`
+  - `bus.subscribe_workflow_step_with_contract_fn` whenever `depends_on` is `Some(...)`
+  By contrast, `bus.bind_sync(&actor_ref)...bind_participant(saga_types)` / `bus.bind_async(&actor_ref)...bind_participant(saga_types)` take only `saga_types: &[&str]` (no actor instance) and validate topics only; `bus.subscribe_workflow_step_fn` passes `depends_on: None`.
 - Live start-event fanout that fails `workflow_satisfiable` (or overflows the delivery receipt) quarantines the run with `SagaQuarantined`, because an effect owner may already have received the start. A pre-fanout ownership refusal does not fabricate a foreign failure/quarantine; `publish_strict` instead returns `Err(SagaBusPublishError::AdmissionRejected)` and `publish_best_effort` returns empty stats.
-- Invalid workflow contracts are rejected at registration (duplicate steps, undeclared dependencies, cycles, required terminal steps missing, or undeclared `failure_authority` steps).
+- Invalid workflow contracts are rejected at registration (duplicate steps, undeclared dependencies, empty dependency groups, cycles, required terminal steps missing, or undeclared `failure_authority` steps).
+- Ordinary terminal events (`SagaCompleted`, `SagaFailed`) are authenticated by internal `PublishOrigin::Resolver`: public publish entrypoints always pass `PublishOrigin::External`, so external callers cannot forge `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or bypass pre-activation (`activated`) and `known_run` quarantine checks.
 
 This prevents runtime “partial wiring” where a saga starts and then stalls waiting for steps that can never run.
 
@@ -54,17 +59,18 @@ flowchart LR
 
 | Area | Framework (`icanact-saga-choreography`) | Actor Implementation |
 |---|---|---|
-| Identity and context | `SagaId`, `SagaContext` | Populate context at saga start and across steps |
-| State model | Typestate containers and transitions (`Idle`, `Executing`, `Completed`, etc.) plus `SagaParticipantSupport<S>` | Embed one `saga` field on the actor |
-| Events | `SagaChoreographyEvent`, `ParticipantEvent` | Publish/consume events for the saga type |
-| Execution contract | `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant` traits | Implement `execute_step`, `compensate_step`, and dependencies |
-| Workflow contract | `SagaWorkflowContract`, `validate_workflow_contract`, `define_saga_workflow_contract!` | Declare stable saga graph (`first_step`, step dependencies, terminal criteria) |
-| Start gating | Saga bus enforces registered contract + terminal policy + `workflow_satisfiable` bound steps + matching `depends_on()` before accepting `SagaStarted` | Ensure startup registers all required contracts/bindings |
-| State access contract | `HasSagaParticipantSupport` + blanket `SagaStateExt` | Expose the embedded `saga` field |
-| Persistence contract | `ParticipantStore` trait (events and dedupe markers), plus provided `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`) | Choose a provided backend or implement the trait for a custom store |
-| Runtime helpers | `apply_sync_participant_saga_ingress`, `apply_async_participant_saga_ingress`, `apply_sync_workflow_participant_saga_ingress`, `apply_async_workflow_participant_saga_ingress` (and `*_with_hooks`), strict workflow binding helpers (`bind_*_workflow_participant_*_strict`), `spawn_and_bind_*` (`handle_*_saga_event_with_emit` are `pub(crate)` internal protocol core) | Wire ingress helpers into actor message handling and bind workflow participants strictly |
+| Identity and context | `SagaId`, `SagaContext` (`try_new_root`, `try_from_parts`, `MAX_OBSERVABLE_RUN_START_MILLIS` ceiling, `SagaContextError`) | Populate validated context at saga start and across steps |
+| State model | Typestate containers and transitions (`state` module: `Idle`, `Triggered`, `Executing`, `Completed`, etc.) plus `SagaParticipantSupport<S>` | Embed one `saga` field on the actor |
+| Events | `SagaChoreographyEvent`, `ParticipantEvent`, typed `SagaReplyError` (`SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>`) | Publish/consume events for the saga type |
+| Execution contract | `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant`, `Has[Async]SagaWorkflowParticipants::checked_saga_types()` | Implement `execute_step`, `compensate_step`, and dependencies |
+| Workflow contract | `contracts` module: `SagaWorkflowContract`, `validate_workflow_contract`, `define_saga_workflow_contract!` (`on_start`, `any`, `success_criteria`) | Declare stable saga graph (`first_step`, step dependencies, terminal criteria) |
+| Start gating | Saga bus enforces registered contract + terminal policy + `workflow_satisfiable` bound steps + matching `depends_on()` (on metadata-bearing bind/spawn paths) before accepting `SagaStarted`; `attach_*_terminal_resolver*` returns `Result<(), SagaBusSetupError>` | Ensure startup registers all required contracts/bindings and activates recovery |
+| State access contract | `HasSagaParticipantSupport` + blanket `SagaStateExt` (including scoped `accept_step`, `accepted_step`, `accepted_compensation`, `poll_accepted_*_timeouts`) | Expose the embedded `saga` field |
+| Persistence contract | `storage` module: scoped-only `ParticipantStore` (`append_for_run`, `append_batch_for_run`, `append_batch_for_run_if_unchanged`, `read_for_saga_type`, `prune_for_saga_type`, `check_and_mark_for_run`, `compact_terminal_detail`, `prune_resolved_before`), `InMemoryParticipantStore`, `LmdbParticipantStore` (feature `lmdb`, `LmdbMaintenanceConfig`) | Choose a provided backend or implement the trait for a custom store |
+| Runtime helpers | `durability::SagaIngress` (`sync_participant`, `sync_workflow`, `async_participant`, `async_workflow`, `.detached()`, `.on_terminal`, `.on_emitted`, `.on_invalid`, `.apply()`), unified panic quarantine (`durability::run_phase_quarantined` / `run_async_phase_quarantined`), fluent `bus.spawn_sync` / `bus.spawn_async` / `bus.bind_sync` / `bus.bind_async` builders, `prelude` bundle | Wire `SagaIngress` into actor message handling and spawn/bind participants via fluent builders |
+| Terminal resolution | `resolver` module: `TerminalResolver` (including `evict_reconciled_quarantine`), `TerminalResolverJournal` (`append_batch`, `compact_terminal_detail(batch_limit)`), `LmdbTerminalResolverJournal::open(path, saga_type)` | Attach one journal per saga type; reconcile quarantines explicitly |
 | Observability | `tracing` events, participant/terminal hooks | Collect traces and export metrics from the hooks |
-| E2E test harness | `SagaTestWorld`, transcript capture, terminal waits | Spawn real actors and assert through actor refs, transcript, and shared stores |
+| E2E test harness | `testkit` module (feature `test-harness`): `SagaTestWorld`, transcript capture, terminal waits | Spawn real actors and assert through actor refs, transcript, and shared stores |
 
 ## Participant State Machine
 
@@ -119,10 +125,10 @@ sequenceDiagram
 3. Implement `HasSagaParticipantSupport` for the actor. `SagaStateExt` is then derived automatically.
 4. Implement `SagaParticipant` for business behavior:
    step identity, forward execution, compensation, and dependencies.
-5. Add a saga event variant to the actor command enum and route it through `apply_sync_participant_saga_ingress(...)` or `apply_async_participant_saga_ingress(...)`.
-6. On startup, register the workflow contract and attach one durable terminal resolver journal per saga type.
-7. Bind participants so the workflow is satisfiable (`workflow_satisfiable`):
-   use strict workflow bind helpers for `HasSagaWorkflowParticipants` / `HasAsyncSagaWorkflowParticipants` (which also verify `depends_on()` against the contract), otherwise `subscribe_workflow_step_fn` / `subscribe_workflow_step_with_contract_fn`.
+5. Add a saga event channel (or command variant) and route it through `SagaIngress::sync_participant(self, event).apply()` / `SagaIngress::async_participant(self, event).apply()` (or `sync_workflow` / `async_workflow`).
+6. On startup, register the workflow contract and attach one durable terminal resolver journal per saga type (`attach_durable_terminal_resolver_for_contract` returns `Result<(), SagaBusSetupError>`).
+7. Spawn or bind participants so the workflow is satisfiable (`workflow_satisfiable`):
+   use `bus.spawn_sync(actor)` / `bus.spawn_async(actor)` (which attach the bus automatically and enforce contract step/`depends_on()` checks for both `.bind_workflow()` and `.bind_participant()`), or `bus.bind_sync(&actor_ref)` / `bus.bind_async(&actor_ref)` for pre-spawned actors that already called `actor.attach_saga_bus(bus.clone())` (`.bind_workflow()` enforces step/`depends_on()` checks; `.bind_participant(saga_types)` validates topics only), or `subscribe_workflow_step_fn` / `subscribe_workflow_step_with_contract_fn`.
 8. Activate terminal-resolver recovery for each contract after all participant bindings are live.
 9. Start sagas by publishing `SagaStarted` with context step name exactly equal to contract `first_step`.
 10. Run atomic startup recovery/hydration via `durability::recover_participant_startup_for_saga_type`, `durability::recover_participants_startup`, or `durability::recover_and_publish_participant_startup`, and expose stats/admin commands.
@@ -149,10 +155,10 @@ sequenceDiagram
   disjoint `"h:"` + SHA-256 base64url suffix.
 - Shared LMDB schema **4** uses `{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
   participant keys and supports multiple per-workflow
-  `LmdbTerminalResolverJournal::open_for_saga_type` handles (`rt:{hex(saga_type)}:`) in
-  one LMDB directory; older schemas are refused fail-closed on open. Opening an unscoped
-  `"r:"` handle when `"rt:"` history exists (or opening `"rt:"` for a `saga_type` with
-  existing unscoped `"r:"` history) is refused to prevent split-brain. Map sizes are
+  `LmdbTerminalResolverJournal::open(path, saga_type)` (and
+  `open_with_options(path, saga_type, options)`) handles (`rt:{hex(saga_type)}:`
+  exclusively) in one LMDB directory; older schemas and legacy unscoped `"r:"` resolver
+  history are refused fail-closed on open to prevent split-brain. Map sizes are
   validated against OS page size (`>= max(8192, page_size)` and a multiple of page size),
   and `env.clear_stale_readers()` runs on environment open.
 - In this repository, in-memory implementations are available for tests/examples.
@@ -175,7 +181,9 @@ sequenceDiagram
 - Reverse compensation is serialized with a single owner; terminal failure is published only after all owed compensation completes, otherwise the saga is quarantined.
 - Effect dispatch is explicit and fails closed by default. Retained terminal records need capacity/compaction maintenance. Durable cache reclamation can release reloadable failed fingerprints without forgetting full-run authority; complete per-ID reloads preserve protected history. Active/quarantined and ephemeral ownership remain irreducible costs.
 - Last-public-bus drop moves lifecycle shutdown onto a dedicated cleanup thread (falling back to inline cleanup if the thread cannot be spawned), which unsubscribes resolver subscriptions, shuts down resolver/state actors and answers pending terminal waiters with an error. `release_waiter().wait_timeout(Duration)` observes actual bus-owned resource destruction; wait only off-actor/off-callback. It holds no journal/lifecycle ownership and does not resolve sagas, cancel external work or close application-owned journal clones.
-- `detach_terminal_resolver(saga_type)` is the supported resolver removal path: it unsubscribes the resolver and stops its actor and watchdog (returning `false` if none was attached), does not resolve in-flight waiters, and new starts for the type fail closed until a replacement resolver is attached and, for durable resolvers, recovery is activated.
+- `detach_terminal_resolver(saga_type)` is the supported resolver removal path: it unsubscribes the resolver and stops its actor and watchdog (returning `false` if none was attached), holds a detach guard refusing concurrent reattachment for the same `saga_type` or journal/namespace until teardown finishes, does not resolve in-flight waiters, and new starts for the type fail closed until a replacement resolver is attached and, for durable resolvers, recovery is activated.
+- `SagaBusConfig` keeps its fields private and exposes getters/`with_*` builders including `resolver_mailbox_capacity` (`SAGA_RESOLVER_MAILBOX_CAPACITY`) and `waiter_capacity` (`SAGA_WAITER_CAPACITY`). Waiters receive typed `SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>` outcomes.
+- After out-of-band operator reconciliation, `TerminalResolver::evict_reconciled_quarantine(saga_id)` explicitly removes only a quarantined run while leaving active and ordinary-terminal runs untouched.
 - Resolver write failure fences live resolver/admission state before quarantine loopback. After activation, a capacity-bounded exact-run queue retries at most eight pending fences per watchdog tick, without further evidence or deadline expiry. A pending fence precedes later retained evidence; successfully appended/validated restored fences need no redundant synthetic row. Until append succeeds, retry is not crash durability or a shutdown flush; failed/unrepresented storage still requires application-owned evidence/reconciliation.
 - Known-run participant/delivery quarantine resolves full-run and correctly bound legacy waiters. Pre-activation replies are held then resolved without replaying ingress; ordinary terminal replies still require resolver authority.
 - Bus delivery may be lost or duplicated; handle strict publication errors. There is no exactly-once external-effect guarantee. Use stable idempotency keys and reconciliation; see [operations.md](operations.md).

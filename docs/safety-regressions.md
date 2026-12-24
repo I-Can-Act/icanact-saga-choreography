@@ -483,3 +483,90 @@ tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit
   `checked_*_workflow_saga_types`, `complete_accepted_*_and_publish`, and
   `recover_and_publish_participant_startup` (`src/binding.rs`, `src/durability/tests.rs`,
   `tests/qa_v2_adversarial_regressions.rs`).
+
+## Adversarial QA v3 remediation coverage
+
+The QA v3 remediation and zero-legacy consolidation pass addresses `PB-01`..`PB-12`,
+`PERF-01`..`PERF-04`, `SIMP-01`..`SIMP-04`, and `API-01`..`API-04`. Dedicated
+cross-subsystem regressions live in `tests/qa_v3_adversarial_regressions.rs` alongside
+the subsystem unit suites in `src/bus/tests.rs`, `src/binding.rs`,
+`src/durability/tests.rs`, `src/helpers.rs`, `src/journal.rs`, `src/lmdb_owner.rs`,
+`src/resolver/tests.rs`, `src/resolver_journal.rs`, `src/context.rs`, `src/events.rs`,
+and `src/workflow_contract.rs`:
+
+- **PB-01 (authenticated resolver origin):** internal `PublishOrigin::Resolver` prevents
+  external callers from forging `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or
+  bypass pre-activation/known-run quarantine checks
+  (`src/bus/tests.rs::pb01_spoofed_terminal_resolver_step_external_publish_is_rejected`,
+  `tests/qa_v3_adversarial_regressions.rs`).
+- **PB-02 (run-token ceiling & typed reply errors):** `SagaContext::{try_new_root, try_from_parts}`
+  with `MAX_OBSERVABLE_RUN_START_MILLIS` ceiling and `SagaContextError`, plus typed
+  `SagaReplyError` (`SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>`)
+  (`src/context.rs`, `src/events.rs`, `tests/qa_v3_adversarial_regressions.rs`).
+- **PB-03 (recovery panic replay & expired quarantine persistence):** tombstoned
+  quarantine replay preserving `participant_id`, duplicate recovery registration refusal,
+  and durable quarantine writes for expired `QuarantineSaga` accepted steps and
+  compensations (`src/durability/tests.rs::pb03_*`,
+  `tests/qa_v3_adversarial_regressions.rs`).
+- **PB-04 (cross-run quarantine fencing & escalation parity):** older-run quarantine
+  fencing, post-failure escalation parity, directional cross-run quarantine, coherent
+  volatile fencing, and dropping untouched admission markers
+  (`src/bus/tests.rs::pb04_*`, `src/resolver/tests.rs::pb04_3_*`,
+  `src/helpers.rs::pb04_2_and_pb08_2_*`, `src/durability/accepted.rs`, `src/support.rs`).
+- **PB-05 (detach guard & attach high-water check):** `DetachGuard` blocks concurrent
+  reattachment/policy wiring during teardown and validates durable high-water marks on
+  attach (`src/bus/tests.rs::pb05_detach_guard_blocks_reattach_and_policy_wiring_and_high_water`).
+- **PB-06 (DAG, rollback, renewal & timeout soundness):** accepted unauthorized timeout
+  unwinnable-DAG detection, external `CompensationRequested` queue cleanup and anchor
+  renewal, post-terminal `StepFailed`/`CompensationFailed` and premature
+  `CompensationCompleted`, `AnyOf`/`Quorum` guard against uncompensated failed siblings,
+  conflicting execution IDs/immutable renewals, `TerminalPolicy::try_new`, and
+  `clamp_anchors_to_now` (`src/resolver/tests.rs::pb06_1_*`..`pb06_5_*`).
+- **PB-07 (waiter preservation & `r:`/`rt:` reopen safety):** duplicate/replay
+  `SagaStarted` preserves live waiters, and scoped-only `LmdbTerminalResolverJournal::open(path, saga_type)`
+  refuses legacy unscoped `"r:"` history (`src/bus/tests.rs`, `src/resolver_journal.rs`).
+- **PB-08 (async cancellation & drop-panic containment):** dropped async phase marks
+  active slot cancelled, and quarantine subscriber drop panics never abort the process
+  (`src/durability/tests.rs::pb08_1_*`, `src/bus/tests.rs::pb08_*`,
+  `src/helpers.rs::pb04_2_and_pb08_2_*`).
+- **PB-09 (watchdog, pending-fence & ingress slot hygiene):** watchdog wake outside
+  admission lock, unqueued pending-fence flag, transactional `complete_resident`,
+  coalesced `poll_pending` tells, ingress slot abandonment at inflight limit, and
+  `fill_ready` returning `Enqueued` when a subsequent buffered slot fails
+  (`src/bus/tests.rs::pb09_*`).
+- **PB-10 (accepted lifecycle `PublishFailed` & detached guard):**
+  `AcceptedStepError::PublishFailed { saga_id, execution_id, event, source }` returns
+  durably committed events on publish failure, plus detached-bus and
+  `mark_matching_accepted_step_failed` guards (`src/durability/tests.rs::pb10_*`).
+- **PB-11 (scoped `ParticipantStore` identity validation):** event-key run-identity
+  matching, empty `saga_type` rejection, and scoped-only store traits
+  (`src/journal.rs::wave1c_tests::exercise_pb11_1_event_key_and_empty_saga_type_validation`).
+- **PB-12 (LMDB maintenance & poison-pill isolation):** `LmdbMaintenanceConfig`
+  background compaction with `PoisonRunTracker` skip-set isolation (logging once at
+  `warn`, retrying after 16 idle ticks at `debug`), fail-closed foreground compaction and
+  pruning, run-header holdback across multi-batch compaction, and aligned rkyv scratch
+  helpers (`src/lmdb_owner.rs`, `src/journal.rs`, `src/resolver_journal.rs`).
+- **PERF-01 (atomic live-compensation fast path):** single-path fast check with
+  concurrent rejection fallback (`src/helpers.rs::perf01_*`).
+- **PERF-02 (resolver `append_batch`):** commits event and derived terminal atomically
+  in one transaction (`src/bus/tests.rs::perf02b_*`, `src/resolver_journal.rs`).
+- **PERF-03 (terminal step-tracking release & explicit eviction):** frees step-tracking
+  sets at terminal and adds `TerminalResolver::evict_reconciled_quarantine`
+  (`src/resolver/tests.rs::perf03a_*`).
+- **PERF-04 (lock-free quarantine mirror & `BTreeSet` deadline index):** quarantine
+  mirror avoids blocking on admission lock, and deadline index polls only due runs while
+  skipping stale latch generations (`src/bus/tests.rs::perf04_*`,
+  `src/resolver/tests.rs::perf04b_*`).
+- **SIMP-01..SIMP-04 (unified primitives & modular layout):** unified run analyzer and
+  quarantine helpers, single fluent `SagaIngress` builder, post-failure escalation matrix
+  helper (`src/resolver/tests.rs::simp03_*`), and public submodule organization (`binding`,
+  `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, `prelude`).
+- **API-01..API-04 (zero-legacy fluent APIs & doc alignment):** fluent `bus.spawn_*` /
+  `bus.bind_*` builders (replacing 18 deleted free functions; `checked_saga_types()` on
+  `Has[Async]SagaWorkflowParticipants`), scoped `SagaStateExt` accepted handles,
+  canonical `define_saga_workflow_contract!` (`on_start`, `any`, `success_criteria`),
+  scoped-only `LmdbTerminalResolverJournal::open(path, saga_type)`, private
+  `SagaBusConfig` fields with `resolver_mailbox_capacity` / `waiter_capacity`, and
+  resolution of the five verified documentation contradictions across `README.md`,
+  `docs/architecture.md`, `docs/integration_guide.md`, and `docs/operations.md`
+  (`ReadmeDoctests`, `tests/qa_v3_adversarial_regressions.rs`).
