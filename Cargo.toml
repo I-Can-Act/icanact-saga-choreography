@@ -41,6 +41,11 @@ name = "qa_v3_adversarial_regressions"
 path = "tests/qa_v3_adversarial_regressions.rs"
 required-features = ["lmdb", "test-harness"]
 
+[[test]]
+name = "qa_v4_adversarial_regressions"
+path = "tests/qa_v4_adversarial_regressions.rs"
+required-features = ["lmdb", "test-harness"]
+
 [dependencies]
 # Core dependencies
 # Pin the reviewed actor-core contract so dependents use one actor type identity.

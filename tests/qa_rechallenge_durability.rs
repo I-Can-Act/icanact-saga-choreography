@@ -259,13 +259,14 @@ impl SagaWorkflowParticipant<Actor> for AcceptFail {
         actor.calls += 1;
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("ext-1"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: actor.accepted_idle_timeout,
-                hard_timeout: Duration::from_secs(3600),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                actor.accepted_idle_timeout,
+                Duration::from_secs(3600),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             // Potential compensation bytes: metadata, not a materialised effect.
             compensation_data: b"release".to_vec(),
         })
@@ -297,13 +298,14 @@ impl SagaWorkflowParticipant<Actor> for AcceptBare {
         actor.calls += 1;
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("ext-9"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(3600),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: Vec::new(),
         })
     }

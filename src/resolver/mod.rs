@@ -202,24 +202,28 @@ impl TerminalPolicy {
     }
 
     /// Returns a copy of this policy with an updated overall timeout.
+    #[must_use]
     pub fn with_overall_timeout(mut self, overall_timeout: Duration) -> Self {
         self.overall_timeout = overall_timeout;
         self
     }
 
     /// Returns a copy of this policy with an updated stalled timeout.
+    #[must_use]
     pub fn with_stalled_timeout(mut self, stalled_timeout: Duration) -> Self {
         self.stalled_timeout = stalled_timeout;
         self
     }
 
     /// Returns a copy of this policy with an updated failure authority rule.
+    #[must_use]
     pub fn with_failure_authority(mut self, failure_authority: FailureAuthority) -> Self {
         self.failure_authority = failure_authority;
         self
     }
 
     /// Returns a copy of this policy borrowing static workflow step descriptors.
+    #[must_use]
     pub fn with_workflow_steps(
         mut self,
         workflow_steps: &'static [SagaWorkflowStepContract],
@@ -229,6 +233,7 @@ impl TerminalPolicy {
     }
 
     /// Returns a copy of this policy owning workflow step descriptors.
+    #[must_use]
     pub fn with_owned_workflow_steps(
         mut self,
         workflow_steps: Vec<SagaWorkflowStepContract>,
@@ -271,11 +276,13 @@ pub enum TerminalPolicyError {
     /// `saga_type` failed topic validation with the given reason.
     #[error("invalid saga_type: {0}")]
     InvalidSagaType(&'static str),
+    /// Attached `workflow_steps` graph failed structural validation.
+    #[error("invalid workflow graph: {0}")]
+    InvalidWorkflowGraph(&'static str),
 }
 
 impl TerminalPolicy {
-    /// Rejects policies that are vacuous or can never be satisfied.
-    pub fn validate(&self) -> Result<(), TerminalPolicyError> {
+    pub(crate) fn validate_core(&self) -> Result<(), TerminalPolicyError> {
         crate::workflow_contract::validate_saga_topic(&self.saga_type)
             .map_err(TerminalPolicyError::InvalidSagaType)?;
         match &self.success_criteria {
@@ -306,6 +313,21 @@ impl TerminalPolicy {
         }
         if self.stalled_timeout < Duration::from_millis(1) {
             return Err(TerminalPolicyError::ZeroStalledTimeout);
+        }
+        Ok(())
+    }
+
+    /// Rejects policies that are vacuous, have malformed/cyclic workflow graphs,
+    /// or can never be satisfied.
+    pub fn validate(&self) -> Result<(), TerminalPolicyError> {
+        self.validate_core()?;
+        if !self.workflow_steps.is_empty() {
+            crate::workflow_contract::validate_step_graph(
+                &self.workflow_steps,
+                &self.success_criteria,
+                &self.failure_authority,
+            )
+            .map_err(|err| TerminalPolicyError::InvalidWorkflowGraph(err.reason()))?;
         }
         Ok(())
     }
@@ -346,6 +368,8 @@ enum ResolutionPhase {
     RollingBack {
         /// First failure of record; later failures never replace it.
         failure: SagaFailureDetails,
+        /// Whether the primary failure itself declared `requires_compensation = true`.
+        primary_requires_compensation: bool,
         /// Ordered rollback obligations with at most one active undo wave.
         plan: RollbackPlan,
     },
@@ -364,6 +388,7 @@ struct SagaResolutionState {
     completed_steps: HashSet<Box<str>>,
     failed_steps: HashSet<Box<str>>,
     compensable_steps: Vec<Box<str>>,
+    compensable_steps_set: HashSet<Box<str>>,
     /// Steps that completed with a declared effect and no compensation handler.
     irreversible_effect_steps: HashSet<Box<str>>,
     started_compensation_steps: HashSet<Box<str>>,
@@ -453,6 +478,7 @@ impl SagaResolutionState {
             completed_steps: HashSet::new(),
             failed_steps: HashSet::new(),
             compensable_steps: Vec::new(),
+            compensable_steps_set: HashSet::new(),
             irreversible_effect_steps: HashSet::new(),
             started_compensation_steps: HashSet::new(),
             completed_compensation_steps: HashSet::new(),
@@ -505,6 +531,29 @@ impl SagaResolutionState {
         }
     }
 
+    fn has_compensable_step(&self, step: &str) -> bool {
+        self.compensable_steps_set.contains(step)
+    }
+
+    fn add_compensable_step(&mut self, step: Box<str>) -> bool {
+        if self.compensable_steps_set.insert(step.clone()) {
+            self.compensable_steps.push(step);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_compensable_step(&mut self, step: &str) -> bool {
+        if self.compensable_steps_set.remove(step) {
+            self.compensable_steps
+                .retain(|candidate| candidate.as_ref() != step);
+            true
+        } else {
+            false
+        }
+    }
+
     fn has_seen_execution(&self, step: &str, execution_id: &StepExecutionId) -> bool {
         self.seen_accepted_executions
             .get(step)
@@ -520,6 +569,12 @@ impl SagaResolutionState {
         }
         self.seen_accepted_executions
             .insert(Box::from(step), vec![execution_id.clone()]);
+    }
+
+    fn has_seen_comp_execution(&self, step: &str, execution_id: &StepExecutionId) -> bool {
+        self.seen_accepted_comp_executions
+            .get(step)
+            .is_some_and(|ids| ids.contains(execution_id))
     }
 
     fn record_seen_comp_execution(&mut self, step: &str, execution_id: &StepExecutionId) {
@@ -545,6 +600,7 @@ impl SagaResolutionState {
         if !keep_post_failure_evidence {
             self.completed_steps = HashSet::new();
             self.compensable_steps = Vec::new();
+            self.compensable_steps_set = HashSet::new();
             self.irreversible_effect_steps = HashSet::new();
             self.completed_compensation_steps = HashSet::new();
             self.accepted_participants = HashMap::new();
@@ -622,6 +678,7 @@ pub struct TerminalResolver {
     terminal_latched_set: HashSet<SagaId>,
     next_latch_gen: u64,
     terminal_latch_retention: usize,
+    last_poll_millis: Option<u64>,
 }
 
 impl TerminalResolver {
@@ -649,6 +706,7 @@ impl TerminalResolver {
             terminal_latched_set: HashSet::new(),
             next_latch_gen: 0,
             terminal_latch_retention: latch_retention.max(1),
+            last_poll_millis: None,
         }
     }
 
@@ -997,7 +1055,7 @@ impl TerminalResolver {
                 event,
                 |step| {
                     state.completed_steps.contains(step)
-                        && (state.compensable_steps.iter().any(|s| s.as_ref() == step)
+                        && (state.has_compensable_step(step)
                             || state.completed_compensation_steps.contains(step))
                 },
                 |step| state.irreversible_effect_steps.contains(step),
@@ -1114,18 +1172,21 @@ impl TerminalResolver {
     ) -> Vec<SagaChoreographyEvent> {
         let state = self.states.get_mut(&saga_id).expect("active saga state");
         let mut out = Vec::new();
-        let mut made_progress = false;
 
-        match event {
+        let flow = match event {
             SagaChoreographyEvent::SagaStarted { .. } => {
                 if state.saga_started_seen {
-                    return out;
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    let progress = state.started_steps.is_empty()
+                        && state.completed_steps.is_empty()
+                        && state.failed_steps.is_empty()
+                        && state.accepted_steps.is_empty();
+                    state.saga_started_seen = true;
+                    ActiveEventFlow::Continue {
+                        made_progress: progress,
+                    }
                 }
-                made_progress = state.started_steps.is_empty()
-                    && state.completed_steps.is_empty()
-                    && state.failed_steps.is_empty()
-                    && state.accepted_steps.is_empty();
-                state.saga_started_seen = true;
             }
             SagaChoreographyEvent::StepStarted { context } => {
                 let step = &context.step_name;
@@ -1133,10 +1194,13 @@ impl TerminalResolver {
                     && !state.completed_steps.contains(step)
                     && !state.failed_steps.contains(step);
                 if !is_new {
-                    return out;
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    state.started_steps.insert(step.clone());
+                    ActiveEventFlow::Continue {
+                        made_progress: true,
+                    }
                 }
-                state.started_steps.insert(step.clone());
-                made_progress = true;
             }
             SagaChoreographyEvent::StepAccepted {
                 context,
@@ -1147,290 +1211,35 @@ impl TerminalResolver {
                 timeouts_enabled,
                 timeout_outcome,
                 compensation_available,
-            } => {
-                let step_name = context.step_name.clone();
-                if state.rollback_owns(&step_name) {
-                    return out;
-                }
-                if state.is_rolling_back()
-                    && (state.completed_compensation_steps.contains(&step_name)
-                        || state.completed_steps.contains(&step_name)
-                        || state.failed_steps.contains(&step_name))
-                {
-                    if state.has_seen_execution(&step_name, execution_id) {
-                        return out;
-                    }
-                    state
-                        .accepted_participants
-                        .entry(step_name.clone())
-                        .or_insert_with(|| participant_id.clone());
-                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                        context: terminal_context(context),
-                        reason: format!(
-                            "new accepted execution_id arrived during rollback for settled step={step_name}: execution_id={execution_id}"
-                        )
-                        .into(),
-                        step: step_name,
-                        participant_id: participant_id.clone(),
-                    });
-                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                    return out;
-                }
-                if state.completed_steps.contains(&step_name)
-                    || state.failed_steps.contains(&step_name)
-                {
-                    return out;
-                }
-                if let Some(prev) = state.accepted_steps.get(&step_name)
-                    && prev.execution_id != *execution_id
-                {
-                    let existing_exec = prev.execution_id.clone();
-                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                        context: terminal_context(context),
-                        reason: format!(
-                            "conflicting concurrent accepted execution_id for step={step_name}: existing={existing_exec} incoming={execution_id}"
-                        )
-                        .into(),
-                        step: step_name,
-                        participant_id: participant_id.clone(),
-                    });
-                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                    return out;
-                }
-                state
-                    .accepted_participants
-                    .entry(step_name.clone())
-                    .or_insert_with(|| participant_id.clone());
-                state.record_seen_execution(&step_name, execution_id);
-                state.started_steps.insert(step_name.clone());
-                if *compensation_available
-                    && !state
-                        .compensable_steps
-                        .iter()
-                        .any(|candidate| candidate == &step_name)
-                {
-                    state.compensable_steps.push(step_name.clone());
-                    if state.is_rolling_back() {
-                        // Late owned effect: it joins the remaining rollback.
-                        state.last_context = context.clone();
-                        state.last_progress_at_millis =
-                            state.last_progress_at_millis.max(now_millis);
-                        adopt_late_effect(state, &step_name, context, &mut out);
-                        return out;
-                    }
-                }
-                match state.accepted_steps.get_mut(&step_name) {
-                    Some(prev) => {
-                        let rearmed = !prev.timeouts_enabled && *timeouts_enabled;
-                        let capped_deadline =
-                            (*deadline_at_millis).min(prev.hard_deadline_at_millis);
-                        let strictly_extended = capped_deadline > prev.deadline_at_millis;
-                        if capped_deadline >= prev.deadline_at_millis {
-                            prev.participant_id = participant_id.clone();
-                            if !matches!(
-                                prev.timeout_outcome,
-                                AcceptedStepTimeoutOutcome::QuarantineSaga
-                            ) {
-                                prev.timeout_outcome = timeout_outcome.clone();
-                            }
-                        }
-                        prev.timeouts_enabled |= *timeouts_enabled;
-                        prev.deadline_at_millis = prev.deadline_at_millis.max(capped_deadline);
-                        if !strictly_extended && !rearmed {
-                            return out;
-                        }
-                        made_progress = true;
-                    }
-                    None => {
-                        state.accepted_steps.insert(
-                            step_name,
-                            AcceptedStepResolverState {
-                                participant_id: participant_id.clone(),
-                                execution_id: execution_id.clone(),
-                                deadline_at_millis: *deadline_at_millis,
-                                hard_deadline_at_millis: *hard_deadline_at_millis,
-                                timeouts_enabled: *timeouts_enabled,
-                                timeout_outcome: timeout_outcome.clone(),
-                            },
-                        );
-                        made_progress = true;
-                    }
-                }
-            }
+            } => handle_step_accepted(
+                state,
+                StepAcceptedInput {
+                    context,
+                    participant_id,
+                    execution_id,
+                    deadline_at_millis: *deadline_at_millis,
+                    hard_deadline_at_millis: *hard_deadline_at_millis,
+                    timeouts_enabled: *timeouts_enabled,
+                    timeout_outcome,
+                    compensation_available: *compensation_available,
+                },
+                now_millis,
+                &mut out,
+            ),
             SagaChoreographyEvent::StepCompleted {
                 context,
                 compensation_available,
                 has_declared_effect,
                 ..
-            } => {
-                let step_name = context.step_name.clone();
-                if state.rollback_owns(&step_name) {
-                    if !*compensation_available && *has_declared_effect {
-                        state.accepted_steps.remove(step_name.as_ref());
-                        state.completed_steps.insert(step_name.clone());
-                        state.irreversible_effect_steps.insert(step_name.clone());
-                        state
-                            .compensable_steps
-                            .retain(|candidate| candidate != &step_name);
-                        out.push(SagaChoreographyEvent::SagaQuarantined {
-                            context: terminal_context(context),
-                            reason: format!(
-                                "step={step_name} completed with an irreversible declared effect during rollback"
-                            )
-                            .into(),
-                            step: step_name.clone(),
-                            participant_id: participant_for(state, &step_name),
-                        });
-                        state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                    } else if state.completed_steps.insert(step_name) {
-                        state.last_context = context.clone();
-                        state.last_progress_at_millis =
-                            state.last_progress_at_millis.max(now_millis);
-                        return out;
-                    } else {
-                        return out;
-                    }
-                } else if state.failed_steps.contains(&step_name) {
-                    if !*compensation_available && !*has_declared_effect {
-                        return out;
-                    }
-                    let first_completion = !state.completed_steps.contains(&step_name);
-                    if !first_completion && !state.is_rolling_back() {
-                        return out;
-                    }
-                    state.accepted_steps.remove(step_name.as_ref());
-                    state.started_steps.insert(step_name.clone());
-                    state.completed_steps.insert(step_name.clone());
-                    made_progress = first_completion;
-                    match &state.phase {
-                        ResolutionPhase::Forward { .. } => {
-                            if *compensation_available
-                                && !state.compensable_steps.contains(&step_name)
-                            {
-                                state.compensable_steps.push(step_name.clone());
-                            } else if *has_declared_effect {
-                                state.irreversible_effect_steps.insert(step_name.clone());
-                            }
-                            out.push(SagaChoreographyEvent::SagaQuarantined {
-                                context: terminal_context(context),
-                                reason: format!(
-                                    "step={step_name} completed with effect after reporting failure"
-                                )
-                                .into(),
-                                step: step_name.clone(),
-                                participant_id: participant_for(state, &step_name),
-                            });
-                            state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                        }
-                        ResolutionPhase::RollingBack { .. } => {
-                            if !handle_step_completed_during_rollback(
-                                state,
-                                &step_name,
-                                context,
-                                *compensation_available,
-                                *has_declared_effect,
-                                first_completion,
-                                true,
-                                &mut out,
-                            ) {
-                                return out;
-                            }
-                        }
-                        ResolutionPhase::Terminal { .. } => return out,
-                    }
-                } else {
-                    let first_completion = !state.completed_steps.contains(&step_name);
-                    if !first_completion {
-                        let newly_compensable = *compensation_available
-                            && !state.compensable_steps.contains(&step_name)
-                            && !state.completed_compensation_steps.contains(&step_name);
-                        let newly_irreversible = !*compensation_available
-                            && *has_declared_effect
-                            && !state.irreversible_effect_steps.contains(&step_name);
-                        if !newly_compensable && !newly_irreversible {
-                            return out;
-                        }
-                    }
-                    made_progress = true;
-                    state.accepted_steps.remove(step_name.as_ref());
-                    state.started_steps.insert(step_name.clone());
-                    state.completed_steps.insert(step_name.clone());
-
-                    match &state.phase {
-                        ResolutionPhase::RollingBack { .. } => {
-                            if !handle_step_completed_during_rollback(
-                                state,
-                                &step_name,
-                                context,
-                                *compensation_available,
-                                *has_declared_effect,
-                                first_completion,
-                                false,
-                                &mut out,
-                            ) {
-                                return out;
-                            }
-                        }
-                        ResolutionPhase::Forward { held_failure, .. } => {
-                            let held_is_none = held_failure.is_none();
-                            if *compensation_available {
-                                if !state.compensable_steps.contains(&step_name)
-                                    && !state.completed_compensation_steps.contains(&step_name)
-                                {
-                                    state.compensable_steps.push(step_name);
-                                }
-                            } else {
-                                state
-                                    .compensable_steps
-                                    .retain(|candidate| candidate != &step_name);
-                                if *has_declared_effect {
-                                    state.irreversible_effect_steps.insert(step_name);
-                                }
-                            }
-                            // A failure of record absorbs later forward success.
-                            if held_is_none
-                                && self
-                                    .policy
-                                    .success_criteria
-                                    .is_satisfied(&state.completed_steps)
-                            {
-                                if let Some(failed_step) =
-                                    uncompensated_failed_step(state).map(Box::from)
-                                {
-                                    let failure = match &mut state.phase {
-                                        ResolutionPhase::Forward {
-                                            pending_failed_compensation,
-                                            ..
-                                        } => pending_failed_compensation
-                                            .take()
-                                            .filter(|f| f.step_name == failed_step),
-                                        _ => None,
-                                    }
-                                    .unwrap_or_else(|| SagaFailureDetails {
-                                        step_name: failed_step.clone(),
-                                        participant_id: participant_for(state, &failed_step),
-                                        error_code: None,
-                                        error_message: format!(
-                                            "uncompensated failed step={failed_step} prevented saga completion"
-                                        )
-                                        .into(),
-                                        at_millis: context.event_timestamp_millis,
-                                    });
-                                    let reason = failure.error_message.clone();
-                                    begin_rollback(state, failure, reason, None, now_millis);
-                                    advance_rollback(state, context, None, None, &mut out);
-                                } else {
-                                    out.push(SagaChoreographyEvent::SagaCompleted {
-                                        context: terminal_context(context),
-                                    });
-                                    state.enter_terminal(ParticipantTerminalKind::Completed);
-                                }
-                            }
-                        }
-                        ResolutionPhase::Terminal { .. } => return out,
-                    }
-                }
-            }
+            } => handle_step_completed(
+                &self.policy,
+                state,
+                context,
+                *compensation_available,
+                *has_declared_effect,
+                now_millis,
+                &mut out,
+            ),
             SagaChoreographyEvent::StepFailed {
                 context,
                 participant_id,
@@ -1438,7 +1247,7 @@ impl TerminalResolver {
                 error,
                 requires_compensation,
             } => {
-                made_progress = apply_step_failure(
+                let progress = apply_step_failure(
                     &self.policy,
                     state,
                     StepFailureInput {
@@ -1451,8 +1260,12 @@ impl TerminalResolver {
                     },
                     &mut out,
                 );
-                if !made_progress {
-                    return out;
+                if !progress {
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    ActiveEventFlow::Continue {
+                        made_progress: true,
+                    }
                 }
             }
             SagaChoreographyEvent::CompensationStarted { context } => {
@@ -1468,9 +1281,12 @@ impl TerminalResolver {
                         .started_compensation_steps
                         .insert(context.step_name.clone())
                 {
-                    return out;
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    ActiveEventFlow::Continue {
+                        made_progress: true,
+                    }
                 }
-                made_progress = true;
             }
             SagaChoreographyEvent::CompensationAccepted {
                 context,
@@ -1478,88 +1294,43 @@ impl TerminalResolver {
                 execution_id,
                 deadline_at_millis,
                 hard_deadline_at_millis,
-            } => {
-                let is_active_owner = matches!(
-                    &state.phase,
-                    ResolutionPhase::RollingBack { plan, .. } if plan.is_requested(&context.step_name)
-                );
-                if !is_active_owner
-                    || state
-                        .completed_compensation_steps
-                        .contains(&context.step_name)
-                {
-                    return out;
-                }
-                if let Some(prev) = state.accepted_compensations.get(&context.step_name)
-                    && prev.execution_id != *execution_id
-                {
-                    let existing_exec = prev.execution_id.clone();
-                    let step = context.step_name.clone();
-                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                        context: terminal_context(context),
-                        reason: format!(
-                            "conflicting concurrent accepted execution_id for compensation step={step}: existing={existing_exec} incoming={execution_id}"
-                        )
-                        .into(),
-                        step,
-                        participant_id: participant_id.clone(),
-                    });
-                    state.enter_terminal(ParticipantTerminalKind::Quarantined);
-                    return out;
-                }
-                state.record_seen_comp_execution(&context.step_name, execution_id);
-                match state.accepted_compensations.get_mut(&context.step_name) {
-                    Some(prev) => {
-                        let capped_deadline =
-                            (*deadline_at_millis).min(prev.hard_deadline_at_millis);
-                        let strictly_extended = capped_deadline > prev.deadline_at_millis;
-                        if capped_deadline >= prev.deadline_at_millis {
-                            prev.participant_id = participant_id.clone();
-                        }
-                        prev.deadline_at_millis = prev.deadline_at_millis.max(capped_deadline);
-                        if !strictly_extended {
-                            return out;
-                        }
-                        made_progress = true;
-                    }
-                    None => {
-                        state.accepted_compensations.insert(
-                            context.step_name.clone(),
-                            AcceptedCompensationResolverState {
-                                participant_id: participant_id.clone(),
-                                execution_id: execution_id.clone(),
-                                deadline_at_millis: *deadline_at_millis,
-                                hard_deadline_at_millis: *hard_deadline_at_millis,
-                            },
-                        );
-                        made_progress = true;
-                    }
-                }
-            }
+            } => handle_compensation_accepted(
+                state,
+                context,
+                participant_id,
+                execution_id,
+                *deadline_at_millis,
+                *hard_deadline_at_millis,
+                &mut out,
+            ),
             SagaChoreographyEvent::CompensationCompleted { context } => {
                 let is_active_owner = matches!(
                     &state.phase,
                     ResolutionPhase::RollingBack { plan, .. } if plan.owns(&context.step_name)
                 );
                 if !is_active_owner {
-                    return out;
-                }
-                state
-                    .accepted_compensations
-                    .remove(context.step_name.as_ref());
-                let newly_completed = state
-                    .completed_compensation_steps
-                    .insert(context.step_name.clone());
-                if !newly_completed {
-                    return out;
-                }
-                made_progress = true;
-                if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-                    plan.requested
-                        .retain(|step| step.as_ref() != context.step_name.as_ref());
-                    plan.queue
-                        .retain(|step| step.as_ref() != context.step_name.as_ref());
-                    advance_rollback(state, context, None, None, &mut out);
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    state
+                        .accepted_compensations
+                        .remove(context.step_name.as_ref());
+                    let newly_completed = state
+                        .completed_compensation_steps
+                        .insert(context.step_name.clone());
+                    if !newly_completed {
+                        ActiveEventFlow::EarlyReturn
+                    } else {
+                        if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
+                            plan.requested
+                                .retain(|step| step.as_ref() != context.step_name.as_ref());
+                            plan.queue
+                                .retain(|step| step.as_ref() != context.step_name.as_ref());
+                            advance_rollback(state, context, None, None, &mut out);
+                        }
+                        ActiveEventFlow::Continue {
+                            made_progress: true,
+                        }
+                    }
                 }
             }
             SagaChoreographyEvent::CompensationFailed {
@@ -1577,6 +1348,9 @@ impl TerminalResolver {
                     participant_id: participant_id.clone(),
                 });
                 state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                ActiveEventFlow::Continue {
+                    made_progress: false,
+                }
             }
             SagaChoreographyEvent::CompensationRequested {
                 context,
@@ -1584,45 +1358,15 @@ impl TerminalResolver {
                 reason,
                 steps_to_compensate,
                 ..
-            } => {
-                let mut changed = false;
-                if !state.is_rolling_back() {
-                    // Adopt an externally issued request via begin_rollback so
-                    // queued steps drop forward accepted timeouts and rollback
-                    // receives its own budget (without pulling anchors backward).
-                    let primary_failure = state
-                        .primary_failure()
-                        .cloned()
-                        .unwrap_or_else(|| failure.clone());
-                    let anchor = state.overall_anchor_millis.max(now_millis);
-                    begin_rollback(state, primary_failure, reason.clone(), None, anchor);
-                    changed = true;
-                }
-                for step in steps_to_compensate {
-                    if state.accepted_steps.remove(step.as_ref()).is_some() {
-                        changed = true;
-                    }
-                    if state.completed_compensation_steps.contains(step) {
-                        continue;
-                    }
-                    if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-                        let before_len = plan.queue.len();
-                        plan.queue.retain(|queued| queued != step);
-                        if plan.queue.len() != before_len {
-                            changed = true;
-                        }
-                        if !plan.requested.contains(step) {
-                            plan.requested.push(step.clone());
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    return out;
-                }
-                made_progress = true;
-                advance_rollback(state, context, None, None, &mut out);
-            }
+            } => handle_compensation_requested(
+                state,
+                context,
+                failure,
+                reason,
+                steps_to_compensate,
+                now_millis,
+                &mut out,
+            ),
             SagaChoreographyEvent::SagaCompleted { .. }
             | SagaChoreographyEvent::SagaFailed { .. }
             | SagaChoreographyEvent::SagaQuarantined { .. } => {
@@ -1631,8 +1375,14 @@ impl TerminalResolver {
                 if let Some(kind) = event.terminal_kind() {
                     state.enter_terminal(kind);
                 }
+                ActiveEventFlow::Continue {
+                    made_progress: false,
+                }
             }
-        }
+        };
+        let ActiveEventFlow::Continue { made_progress } = flow else {
+            return out;
+        };
 
         state.last_context = event.context().clone();
         if made_progress {
@@ -1658,6 +1408,10 @@ impl TerminalResolver {
     }
 
     fn poll_timeouts_at(&mut self, now_millis: u64) -> Vec<SagaChoreographyEvent> {
+        if self.last_poll_millis.is_some_and(|prev| now_millis < prev) {
+            self.clamp_anchors_to_now(now_millis);
+        }
+        self.last_poll_millis = Some(now_millis);
         if self.deadline_index.is_empty() || now_millis == 0 {
             return Vec::new();
         }
@@ -1822,6 +1576,489 @@ fn earliest_armed_deadline(policy: &TerminalPolicy, state: &SagaResolutionState)
     Some(earliest)
 }
 
+enum ActiveEventFlow {
+    EarlyReturn,
+    Continue { made_progress: bool },
+}
+
+struct StepAcceptedInput<'a> {
+    context: &'a SagaContext,
+    participant_id: &'a str,
+    execution_id: &'a StepExecutionId,
+    deadline_at_millis: u64,
+    hard_deadline_at_millis: u64,
+    timeouts_enabled: bool,
+    timeout_outcome: &'a AcceptedStepTimeoutOutcome,
+    compensation_available: bool,
+}
+
+/// Applies a renewal to an accepted deadline, clamping against `hard_deadline`.
+/// Returns `(accepted_or_extended, strictly_extended)`.
+fn apply_accepted_deadline_renewal(
+    current_deadline: &mut u64,
+    hard_deadline: u64,
+    incoming_deadline: u64,
+) -> (bool, bool) {
+    let capped_deadline = incoming_deadline.min(hard_deadline);
+    let accepted_or_extended = capped_deadline >= *current_deadline;
+    let strictly_extended = capped_deadline > *current_deadline;
+    *current_deadline = (*current_deadline).max(capped_deadline);
+    (accepted_or_extended, strictly_extended)
+}
+
+fn handle_step_accepted(
+    state: &mut SagaResolutionState,
+    input: StepAcceptedInput<'_>,
+    now_millis: u64,
+    out: &mut Vec<SagaChoreographyEvent>,
+) -> ActiveEventFlow {
+    let step_name = input.context.step_name.clone();
+    let rollback_owned = state.rollback_owns(&step_name);
+    let settled_during_rollback =
+        state.is_rolling_back() && state.completed_compensation_steps.contains(&step_name);
+    let settled_forward =
+        state.completed_steps.contains(&step_name) || state.failed_steps.contains(&step_name);
+    if rollback_owned || settled_during_rollback || settled_forward {
+        if state.has_seen_execution(&step_name, input.execution_id) {
+            return ActiveEventFlow::EarlyReturn;
+        }
+        state
+            .accepted_participants
+            .entry(step_name.clone())
+            .or_insert_with(|| input.participant_id.into());
+        let reason = if rollback_owned {
+            format!(
+                "new accepted execution_id arrived for rollback-owned step={step_name}: execution_id={}",
+                input.execution_id
+            )
+        } else if state.is_rolling_back() {
+            format!(
+                "new accepted execution_id arrived during rollback for settled step={step_name}: execution_id={}",
+                input.execution_id
+            )
+        } else {
+            format!(
+                "new accepted execution_id arrived for settled step={step_name}: execution_id={}",
+                input.execution_id
+            )
+        };
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(input.context),
+            reason: reason.into(),
+            step: step_name,
+            participant_id: input.participant_id.into(),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return ActiveEventFlow::EarlyReturn;
+    }
+    if let Some(prev) = state.accepted_steps.get(&step_name)
+        && prev.execution_id != *input.execution_id
+    {
+        let existing_exec = prev.execution_id.clone();
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(input.context),
+            reason: format!(
+                "conflicting concurrent accepted execution_id for step={step_name}: existing={existing_exec} incoming={}",
+                input.execution_id
+            )
+            .into(),
+            step: step_name,
+            participant_id: input.participant_id.into(),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return ActiveEventFlow::EarlyReturn;
+    }
+    state
+        .accepted_participants
+        .entry(step_name.clone())
+        .or_insert_with(|| input.participant_id.into());
+    state.record_seen_execution(&step_name, input.execution_id);
+    state.started_steps.insert(step_name.clone());
+    if input.compensation_available
+        && state.add_compensable_step(step_name.clone())
+        && state.is_rolling_back()
+    {
+        // Late owned effect: it joins the remaining rollback.
+        state.last_context = input.context.clone();
+        state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
+        adopt_late_effect(state, &step_name, input.context, out);
+        return ActiveEventFlow::EarlyReturn;
+    }
+    match state.accepted_steps.get_mut(&step_name) {
+        Some(prev) => {
+            let rearmed = !prev.timeouts_enabled && input.timeouts_enabled;
+            let (accepted_or_extended, strictly_extended) = apply_accepted_deadline_renewal(
+                &mut prev.deadline_at_millis,
+                prev.hard_deadline_at_millis,
+                input.deadline_at_millis,
+            );
+            if accepted_or_extended {
+                prev.participant_id = input.participant_id.into();
+                if !matches!(
+                    prev.timeout_outcome,
+                    AcceptedStepTimeoutOutcome::QuarantineSaga
+                ) {
+                    prev.timeout_outcome = input.timeout_outcome.clone();
+                }
+            }
+            prev.timeouts_enabled |= input.timeouts_enabled;
+            if !strictly_extended && !rearmed {
+                ActiveEventFlow::EarlyReturn
+            } else {
+                ActiveEventFlow::Continue {
+                    made_progress: true,
+                }
+            }
+        }
+        None => {
+            state.accepted_steps.insert(
+                step_name,
+                AcceptedStepResolverState {
+                    participant_id: input.participant_id.into(),
+                    execution_id: input.execution_id.clone(),
+                    deadline_at_millis: input.deadline_at_millis,
+                    hard_deadline_at_millis: input.hard_deadline_at_millis,
+                    timeouts_enabled: input.timeouts_enabled,
+                    timeout_outcome: input.timeout_outcome.clone(),
+                },
+            );
+            ActiveEventFlow::Continue {
+                made_progress: true,
+            }
+        }
+    }
+}
+
+fn handle_step_completed(
+    policy: &TerminalPolicy,
+    state: &mut SagaResolutionState,
+    context: &SagaContext,
+    compensation_available: bool,
+    has_declared_effect: bool,
+    now_millis: u64,
+    out: &mut Vec<SagaChoreographyEvent>,
+) -> ActiveEventFlow {
+    let step_name = context.step_name.clone();
+    if state.rollback_owns(&step_name) {
+        if !compensation_available && has_declared_effect {
+            state.accepted_steps.remove(step_name.as_ref());
+            state.completed_steps.insert(step_name.clone());
+            state.irreversible_effect_steps.insert(step_name.clone());
+            state.remove_compensable_step(&step_name);
+            out.push(SagaChoreographyEvent::SagaQuarantined {
+                context: terminal_context(context),
+                reason: format!(
+                    "step={step_name} completed with an irreversible declared effect during rollback"
+                )
+                .into(),
+                step: step_name.clone(),
+                participant_id: participant_for(state, &step_name),
+            });
+            state.enter_terminal(ParticipantTerminalKind::Quarantined);
+            ActiveEventFlow::Continue {
+                made_progress: false,
+            }
+        } else if state.completed_steps.insert(step_name) {
+            state.last_context = context.clone();
+            state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
+            ActiveEventFlow::EarlyReturn
+        } else {
+            ActiveEventFlow::EarlyReturn
+        }
+    } else if state.failed_steps.contains(&step_name) {
+        if !compensation_available && !has_declared_effect {
+            return ActiveEventFlow::EarlyReturn;
+        }
+        let first_completion = !state.completed_steps.contains(&step_name);
+        if !first_completion && !state.is_rolling_back() {
+            return ActiveEventFlow::EarlyReturn;
+        }
+        state.accepted_steps.remove(step_name.as_ref());
+        state.started_steps.insert(step_name.clone());
+        state.completed_steps.insert(step_name.clone());
+        match &state.phase {
+            ResolutionPhase::Forward { .. } => {
+                if compensation_available {
+                    state.add_compensable_step(step_name.clone());
+                } else if has_declared_effect {
+                    state.irreversible_effect_steps.insert(step_name.clone());
+                }
+                out.push(SagaChoreographyEvent::SagaQuarantined {
+                    context: terminal_context(context),
+                    reason: format!(
+                        "step={step_name} completed with effect after reporting failure"
+                    )
+                    .into(),
+                    step: step_name.clone(),
+                    participant_id: participant_for(state, &step_name),
+                });
+                state.enter_terminal(ParticipantTerminalKind::Quarantined);
+                ActiveEventFlow::Continue {
+                    made_progress: first_completion,
+                }
+            }
+            ResolutionPhase::RollingBack { .. } => {
+                if !handle_step_completed_during_rollback(
+                    state,
+                    &step_name,
+                    context,
+                    compensation_available,
+                    has_declared_effect,
+                    first_completion,
+                    true,
+                    out,
+                ) {
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    ActiveEventFlow::Continue {
+                        made_progress: first_completion,
+                    }
+                }
+            }
+            ResolutionPhase::Terminal { .. } => ActiveEventFlow::EarlyReturn,
+        }
+    } else {
+        let first_completion = !state.completed_steps.contains(&step_name);
+        if !first_completion {
+            let newly_compensable = compensation_available
+                && !state.has_compensable_step(&step_name)
+                && !state.completed_compensation_steps.contains(&step_name);
+            let newly_irreversible = !compensation_available
+                && has_declared_effect
+                && !state.irreversible_effect_steps.contains(&step_name);
+            if !newly_compensable && !newly_irreversible {
+                return ActiveEventFlow::EarlyReturn;
+            }
+        }
+        state.accepted_steps.remove(step_name.as_ref());
+        state.started_steps.insert(step_name.clone());
+        state.completed_steps.insert(step_name.clone());
+
+        match &state.phase {
+            ResolutionPhase::RollingBack { .. } => {
+                if !handle_step_completed_during_rollback(
+                    state,
+                    &step_name,
+                    context,
+                    compensation_available,
+                    has_declared_effect,
+                    first_completion,
+                    false,
+                    out,
+                ) {
+                    ActiveEventFlow::EarlyReturn
+                } else {
+                    ActiveEventFlow::Continue {
+                        made_progress: true,
+                    }
+                }
+            }
+            ResolutionPhase::Forward { held_failure, .. } => {
+                let held_is_none = held_failure.is_none();
+                if compensation_available {
+                    if !state.completed_compensation_steps.contains(&step_name) {
+                        state.add_compensable_step(step_name);
+                    }
+                } else {
+                    state.remove_compensable_step(&step_name);
+                    if has_declared_effect {
+                        state.irreversible_effect_steps.insert(step_name);
+                    }
+                }
+                // A failure of record absorbs later forward success.
+                if held_is_none && policy.success_criteria.is_satisfied(&state.completed_steps) {
+                    if let Some(failed_step) = uncompensated_failed_step(state).map(Box::from) {
+                        let failure = match &mut state.phase {
+                            ResolutionPhase::Forward {
+                                pending_failed_compensation,
+                                ..
+                            } => pending_failed_compensation
+                                .take()
+                                .filter(|f| f.step_name == failed_step),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| SagaFailureDetails {
+                            step_name: failed_step.clone(),
+                            participant_id: participant_for(state, &failed_step),
+                            error_code: None,
+                            error_message: format!(
+                                "uncompensated failed step={failed_step} prevented saga completion"
+                            )
+                            .into(),
+                            at_millis: context.event_timestamp_millis,
+                        });
+                        let reason = failure.error_message.clone();
+                        begin_rollback(state, failure, true, reason, None, now_millis);
+                        advance_rollback(state, context, None, None, out);
+                    } else {
+                        out.push(SagaChoreographyEvent::SagaCompleted {
+                            context: terminal_context(context),
+                        });
+                        state.enter_terminal(ParticipantTerminalKind::Completed);
+                    }
+                }
+                ActiveEventFlow::Continue {
+                    made_progress: true,
+                }
+            }
+            ResolutionPhase::Terminal { .. } => ActiveEventFlow::EarlyReturn,
+        }
+    }
+}
+
+fn handle_compensation_accepted(
+    state: &mut SagaResolutionState,
+    context: &SagaContext,
+    participant_id: &str,
+    execution_id: &StepExecutionId,
+    deadline_at_millis: u64,
+    hard_deadline_at_millis: u64,
+    out: &mut Vec<SagaChoreographyEvent>,
+) -> ActiveEventFlow {
+    if state
+        .completed_compensation_steps
+        .contains(&context.step_name)
+    {
+        if state.has_seen_comp_execution(&context.step_name, execution_id) {
+            return ActiveEventFlow::EarlyReturn;
+        }
+        let step = context.step_name.clone();
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(context),
+            reason: format!(
+                "new accepted execution_id arrived for already-completed compensation step={step}: execution_id={execution_id}"
+            )
+            .into(),
+            step,
+            participant_id: participant_id.into(),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return ActiveEventFlow::EarlyReturn;
+    }
+    let is_active_owner = matches!(
+        &state.phase,
+        ResolutionPhase::RollingBack { plan, .. } if plan.is_requested(&context.step_name)
+    );
+    if !is_active_owner {
+        return ActiveEventFlow::EarlyReturn;
+    }
+    if let Some(prev) = state.accepted_compensations.get(&context.step_name)
+        && prev.execution_id != *execution_id
+    {
+        let existing_exec = prev.execution_id.clone();
+        let step = context.step_name.clone();
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: terminal_context(context),
+            reason: format!(
+                "conflicting concurrent accepted execution_id for compensation step={step}: existing={existing_exec} incoming={execution_id}"
+            )
+            .into(),
+            step,
+            participant_id: participant_id.into(),
+        });
+        state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        return ActiveEventFlow::EarlyReturn;
+    }
+    state.record_seen_comp_execution(&context.step_name, execution_id);
+    match state.accepted_compensations.get_mut(&context.step_name) {
+        Some(prev) => {
+            let (accepted_or_extended, strictly_extended) = apply_accepted_deadline_renewal(
+                &mut prev.deadline_at_millis,
+                prev.hard_deadline_at_millis,
+                deadline_at_millis,
+            );
+            if accepted_or_extended {
+                prev.participant_id = participant_id.into();
+            }
+            if !strictly_extended {
+                ActiveEventFlow::EarlyReturn
+            } else {
+                ActiveEventFlow::Continue {
+                    made_progress: true,
+                }
+            }
+        }
+        None => {
+            state.accepted_compensations.insert(
+                context.step_name.clone(),
+                AcceptedCompensationResolverState {
+                    participant_id: participant_id.into(),
+                    execution_id: execution_id.clone(),
+                    deadline_at_millis,
+                    hard_deadline_at_millis,
+                },
+            );
+            ActiveEventFlow::Continue {
+                made_progress: true,
+            }
+        }
+    }
+}
+
+fn handle_compensation_requested(
+    state: &mut SagaResolutionState,
+    context: &SagaContext,
+    failure: &SagaFailureDetails,
+    reason: &str,
+    steps_to_compensate: &[Box<str>],
+    now_millis: u64,
+    out: &mut Vec<SagaChoreographyEvent>,
+) -> ActiveEventFlow {
+    let mut changed = false;
+    if !state.is_rolling_back() {
+        // Adopt an externally issued request via begin_rollback so
+        // queued steps drop forward accepted timeouts and rollback
+        // receives its own budget (without pulling anchors backward).
+        let primary_failure = state
+            .primary_failure()
+            .cloned()
+            .unwrap_or_else(|| failure.clone());
+        let primary_requires_compensation = match &state.phase {
+            ResolutionPhase::Forward {
+                held_failure: Some(held),
+                ..
+            } => held.requires_compensation,
+            _ => state.has_compensable_step(&primary_failure.step_name),
+        };
+        let anchor = state.overall_anchor_millis.max(now_millis);
+        begin_rollback(
+            state,
+            primary_failure,
+            primary_requires_compensation,
+            reason.into(),
+            None,
+            anchor,
+        );
+        changed = true;
+    }
+    for step in steps_to_compensate {
+        if state.accepted_steps.remove(step.as_ref()).is_some() {
+            changed = true;
+        }
+        if state.completed_compensation_steps.contains(step) {
+            continue;
+        }
+        if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
+            let before_len = plan.queue.len();
+            plan.queue.retain(|queued| queued != step);
+            if plan.queue.len() != before_len {
+                changed = true;
+            }
+            if !plan.requested.contains(step) {
+                plan.requested.push(step.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return ActiveEventFlow::EarlyReturn;
+    }
+    advance_rollback(state, context, None, None, out);
+    ActiveEventFlow::Continue {
+        made_progress: true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_step_completed_during_rollback(
     state: &mut SagaResolutionState,
@@ -1837,9 +2074,7 @@ fn handle_step_completed_during_rollback(
         if !first_completion && state.irreversible_effect_steps.contains(step_name) {
             return false;
         }
-        state
-            .compensable_steps
-            .retain(|candidate| candidate.as_ref() != step_name);
+        state.remove_compensable_step(step_name);
         state.irreversible_effect_steps.insert(Box::from(step_name));
         let suffix = if after_failure {
             "after reporting failure during rollback"
@@ -1862,9 +2097,7 @@ fn handle_step_completed_during_rollback(
         if !first_completion {
             return false;
         }
-        state
-            .compensable_steps
-            .retain(|candidate| candidate.as_ref() != step_name);
+        state.remove_compensable_step(step_name);
         return true;
     }
     if state.completed_compensation_steps.contains(step_name) {
@@ -1883,12 +2116,7 @@ fn handle_step_completed_during_rollback(
         state.enter_terminal(ParticipantTerminalKind::Quarantined);
         return true;
     }
-    if !state
-        .compensable_steps
-        .iter()
-        .any(|candidate| candidate.as_ref() == step_name)
-    {
-        state.compensable_steps.push(Box::from(step_name));
+    if state.add_compensable_step(Box::from(step_name)) {
         adopt_late_effect(state, step_name, context, out);
         return true;
     }
@@ -1923,19 +2151,17 @@ fn apply_step_failure(
 ) -> bool {
     let step_name = &input.context.step_name;
     if state.completed_steps.contains(step_name.as_ref()) {
-        let has_prior_effect = state.compensable_steps.contains(step_name)
+        let has_prior_effect = state.has_compensable_step(step_name)
             || state.irreversible_effect_steps.contains(step_name)
             || state.completed_compensation_steps.contains(step_name);
         if !has_prior_effect && !input.requires_compensation {
             return false;
         }
         let added_compensable = if input.requires_compensation
-            && !state.compensable_steps.contains(step_name)
             && !state.completed_compensation_steps.contains(step_name)
             && !state.irreversible_effect_steps.contains(step_name)
         {
-            state.compensable_steps.push(step_name.clone());
-            true
+            state.add_compensable_step(step_name.clone())
         } else {
             false
         };
@@ -1978,6 +2204,17 @@ fn apply_step_failure(
             held.requires_compensation = true;
             true
         }
+        ResolutionPhase::RollingBack {
+            failure,
+            primary_requires_compensation,
+            ..
+        } if failure.step_name == *step_name
+            && !*primary_requires_compensation
+            && input.requires_compensation =>
+        {
+            *primary_requires_compensation = true;
+            true
+        }
         _ => false,
     };
     let is_secondary_failure = state
@@ -1986,10 +2223,9 @@ fn apply_step_failure(
     let mut newly_compensable = false;
     if input.requires_compensation
         && (!authorized || is_secondary_failure || was_accepted || upgrades_pending_failure)
-        && !state.compensable_steps.contains(step_name)
         && !state.completed_compensation_steps.contains(step_name)
+        && state.add_compensable_step(step_name.clone())
     {
-        state.compensable_steps.push(step_name.clone());
         newly_compensable = true;
         if let ResolutionPhase::Forward {
             pending_failed_compensation,
@@ -2033,10 +2269,11 @@ fn is_workflow_unwinnable(
     if policy.workflow_steps.is_empty() {
         return false;
     }
-    !crate::workflow_contract::workflow_satisfiable_with(
+    !crate::workflow_contract::workflow_satisfiable_with_completed(
         &policy.workflow_steps,
         &policy.success_criteria,
         |step_name| !failed_steps.contains(step_name) || completed_steps.contains(step_name),
+        |step_name| completed_steps.contains(step_name),
     )
 }
 
@@ -2074,7 +2311,7 @@ fn advance_rollback(
     quarantine_prefix: Option<&str>,
     out: &mut Vec<SagaChoreographyEvent>,
 ) {
-    let ResolutionPhase::RollingBack { failure, plan } = &mut state.phase else {
+    let ResolutionPhase::RollingBack { failure, plan, .. } = &mut state.phase else {
         return;
     };
     if !plan.requested.is_empty() {
@@ -2145,6 +2382,7 @@ fn advance_rollback(
 fn begin_rollback(
     state: &mut SagaResolutionState,
     failure: SagaFailureDetails,
+    primary_requires_compensation: bool,
     reason: Box<str>,
     timeout_reason: Option<Box<str>>,
     now_millis: u64,
@@ -2163,6 +2401,7 @@ fn begin_rollback(
     state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
     state.phase = ResolutionPhase::RollingBack {
         failure,
+        primary_requires_compensation,
         plan: RollbackPlan {
             queue,
             requested: Vec::new(),
@@ -2409,17 +2648,22 @@ fn accepted_compensation_timeout_event(
     state: &mut SagaResolutionState,
     now_millis: u64,
 ) -> Option<SagaChoreographyEvent> {
-    let (_, step_name, accepted, hard_timeout) =
-        collect_expired_accepted(&state.accepted_compensations, now_millis, |accepted| {
-            Some((
-                accepted.deadline_at_millis,
-                accepted.hard_deadline_at_millis,
-            ))
+    let (step_name, hard_timeout) = state
+        .accepted_compensations
+        .iter()
+        .filter_map(|(step_name, accepted)| {
+            if now_millis > accepted.hard_deadline_at_millis {
+                Some((accepted.hard_deadline_at_millis, step_name, true))
+            } else if now_millis > accepted.deadline_at_millis {
+                Some((accepted.deadline_at_millis, step_name, false))
+            } else {
+                None
+            }
         })
-        .into_iter()
-        .next()?;
+        .min_by(|(ld, ls, _), (rd, rs, _)| ld.cmp(rd).then_with(|| ls.cmp(rs)))
+        .map(|(_, step_name, hard_timeout)| (step_name.clone(), hard_timeout))?;
+    let accepted = state.accepted_compensations.remove(step_name.as_ref())?;
     let timeout_kind = timeout_kind_label(hard_timeout);
-    state.accepted_compensations.remove(step_name.as_ref());
     Some(SagaChoreographyEvent::SagaQuarantined {
         context: terminal_context_at(&state.last_context, now_millis),
         reason: format!(
@@ -2534,9 +2778,7 @@ fn close_definitive_accepted_potential(
         // Queued but never requested: only a potential obligation, drop it.
         plan.queue.retain(|s| s.as_ref() != step);
     }
-    state
-        .compensable_steps
-        .retain(|candidate| candidate.as_ref() != step);
+    state.remove_compensable_step(step);
 }
 
 /// Records the first authorized (or DAG-fatal) failure. It does not decide the
@@ -2590,7 +2832,7 @@ fn expect_ready_steps(
         };
         if triggered
             && delivered_steps.contains(step.step_name)
-            && missing_dependencies(step.depends_on, &state.completed_steps).is_empty()
+            && !has_missing_dependencies(step.depends_on, &state.completed_steps)
         {
             let step_name: Box<str> = step.step_name.into();
             if record_live_expected
@@ -2624,8 +2866,7 @@ fn has_unsettled_work(state: &SagaResolutionState) -> bool {
                 && !state.completed_compensation_steps.contains(step)
                 && Some(step.as_ref()) != resolved_failure
                 && step.as_ref() != TERMINAL_RESOLVER_STEP
-                && !(state.accepted_steps.contains_key(step)
-                    && state.compensable_steps.contains(step))
+                && !(state.accepted_steps.contains_key(step) && state.has_compensable_step(step))
         })
 }
 
@@ -2672,7 +2913,14 @@ fn release_held_failure(
     // about, so any known reversible effect starts the ordinary rollback first
     // (any irreversible effects will quarantine once reversible undos drain).
     if has_pending_effects(state) {
-        begin_rollback(state, failure, error, None, rollback_anchor_millis);
+        begin_rollback(
+            state,
+            failure,
+            requires_compensation,
+            error,
+            None,
+            rollback_anchor_millis,
+        );
         advance_rollback(state, &context, timestamp_override, quarantine_prefix, out);
     } else {
         let reason = if requires_compensation {
@@ -2868,6 +3116,20 @@ fn step_label(step: &SagaWorkflowStepContract) -> String {
     format!("{}({})", step.step_name, step.participant_id)
 }
 
+fn has_missing_dependencies(
+    depends_on: DependencySpec,
+    completed_steps: &HashSet<Box<str>>,
+) -> bool {
+    match depends_on {
+        DependencySpec::OnSagaStart => false,
+        DependencySpec::After(step) => !completed_steps.contains(step),
+        DependencySpec::AnyOf(steps) => {
+            !steps.is_empty() && !steps.iter().any(|step| completed_steps.contains(*step))
+        }
+        DependencySpec::AllOf(steps) => steps.iter().any(|step| !completed_steps.contains(*step)),
+    }
+}
+
 fn missing_dependencies(
     depends_on: DependencySpec,
     completed_steps: &HashSet<Box<str>>,
@@ -2929,7 +3191,7 @@ fn collect_step_blockers(
     }
 
     blocked_steps.push(format!("{}<-{}", step_label(step), missing_deps.join("+")));
-    for dependency in crate::workflow_contract::dependency_steps(step.depends_on) {
+    for &dependency in crate::workflow_contract::dependency_steps(&step.depends_on) {
         collect_step_blockers(
             dependency,
             by_step,
@@ -3111,7 +3373,14 @@ fn resolve_generic_timeout(
             error_message: reason.clone(),
             at_millis: now_millis,
         };
-        begin_rollback(state, failure, reason.clone(), Some(reason), now_millis);
+        begin_rollback(
+            state,
+            failure,
+            false,
+            reason.clone(),
+            Some(reason),
+            now_millis,
+        );
         let mut out = Vec::new();
         let last = state.last_context.clone();
         advance_rollback(state, &last, Some(now_millis), None, &mut out);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use icanact_core::local::{FirehosePubSub, FirehoseSubscription, PublishStats};
 use icanact_core::local_sync;
 
-use self::admission::{AdmissionIndex, AdmissionLimits, Refusal, ResolverGate, RunPhase};
+use self::admission::{AdmissionIndex, AdmissionLimits, KnownRun, Refusal, ResolverGate, RunPhase};
 use self::ingress::{IngressDelivery, IngressOrder, ResolverIngress, publish_checked_unwind_safe};
 use self::resolver_actor::{
     ActivationAck, ActivationSignal, TerminalResolverActor, TerminalResolverRuntime,
@@ -1252,7 +1252,7 @@ impl SagaChoreographyBus {
 
     /// Removes `sub`, updating step coverage counts and detaching its resolver if applicable.
     pub fn unsubscribe(&self, sub: FirehoseSubscription) -> bool {
-        let detached_runtime = {
+        let detached = {
             let mut state = self.write_state();
             if let Some(spec) = state.step_subscriptions.remove(&sub)
                 && let Some(counts) = state
@@ -1274,22 +1274,13 @@ impl SagaChoreographyBus {
             let runtime_key = state.runtimes.iter().find_map(|(saga_type, runtime)| {
                 (runtime.subscription == sub).then(|| saga_type.clone())
             });
-            if let Some(saga_type) = runtime_key {
-                let runtime = state.runtimes.remove(saga_type.as_ref());
-                state
-                    .terminal_policies_by_saga_type
-                    .remove(saga_type.as_ref());
-                state.detached.insert(saga_type);
-                runtime
-            } else {
-                None
-            }
+            runtime_key
+                .and_then(|saga_type| self.detach_runtime_locked(&mut state, saga_type.as_ref()))
         };
-        let unsubscribed = self.inner.bus.unsubscribe(sub);
-        if let Some(runtime) = detached_runtime {
-            shutdown_resolver_handle(&runtime.handle);
+        if let Some((runtime, detach_guard)) = detached {
+            return self.finish_detach(runtime, detach_guard);
         }
-        unsubscribed
+        self.inner.bus.unsubscribe(sub)
     }
 
     /// Best-effort publication that returns delivery stats without surfacing
@@ -1309,13 +1300,26 @@ impl SagaChoreographyBus {
             .0
     }
 
-    /// Publishes `event`; the second value is the rejection reason when a
-    /// `SagaStarted` was refused and replaced by a diagnostic `SagaFailed`.
+    /// Publishes `event`; the second value is the rejection reason when
+    /// admission, context validation, or wiring checks refuse publication.
     fn publish_with_admission(
         &self,
         event: SagaChoreographyEvent,
         origin: PublishOrigin,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
+        if origin == PublishOrigin::External
+            && let Err(reason) = validate_external_event_context(&event)
+        {
+            let context = event.context();
+            return (
+                PublishStats::default(),
+                Some(SagaBusPublishError::AdmissionRejected {
+                    saga_id: context.saga_id,
+                    saga_type: context.saga_type.clone(),
+                    reason,
+                }),
+            );
+        }
         let mut start_snapshot = None;
         if let SagaChoreographyEvent::SagaStarted { context, .. } = &event {
             let snapshot = self.start_configuration(context);
@@ -1364,38 +1368,14 @@ impl SagaChoreographyBus {
                 self.wake_watchdog();
             }
             if let Some(reason) = snapshot.violation {
-                let terminal = SagaChoreographyEvent::SagaFailed {
-                    context: context.next_step(TERMINAL_RESOLVER_STEP),
-                    reason: reason.clone().into(),
-                    failure: None,
-                };
-                let run = RunKey::of(context);
-                let waiter = {
-                    let mut state = self.write_state();
-                    if !state
-                        .runtimes
-                        .get(context.saga_type.as_ref())
-                        .is_some_and(|runtime| runtime.gate.is_quarantined(context))
-                    {
-                        state.insert_terminal_outcome(
-                            run.clone(),
-                            terminal.terminal_outcome().unwrap(),
-                            self.inner.config.terminal_retention_limit,
-                            self.inner.config.terminal_latch_retention,
-                        );
-                    }
-                    self.lock_run_waiters().remove(&run)
-                };
-                if let Some(waiter) = waiter {
-                    let _ = waiter.reply(Err(SagaReplyError::StartRejected {
+                self.reject_terminal_reply_for_run(
+                    context,
+                    SagaReplyError::StartRejected {
                         reason: reason.clone().into(),
-                    }));
-                }
-                // Deliver diagnostic failure to subscribers without feeding an
-                // unadmitted start into the resolver or journal.
-                let stats = self.broadcast_without_resolver_ingress(terminal);
+                    },
+                );
                 return (
-                    stats,
+                    PublishStats::default(),
                     Some(SagaBusPublishError::AdmissionRejected {
                         saga_id: context.saga_id,
                         saga_type: context.saga_type.clone(),
@@ -1472,6 +1452,19 @@ impl SagaChoreographyBus {
         origin: PublishOrigin,
         start_snapshot: Option<StartConfiguration>,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
+        if origin == PublishOrigin::External
+            && let Err(reason) = validate_external_event_context(&event)
+        {
+            let context = event.context();
+            return (
+                PublishStats::default(),
+                Some(SagaBusPublishError::AdmissionRejected {
+                    saga_id: context.saga_id,
+                    saga_type: context.saga_type.clone(),
+                    reason,
+                }),
+            );
+        }
         let context = event.context().clone();
         let (contract, resolver, resolver_owned, gate) = match start_snapshot {
             Some(snapshot) => {
@@ -1526,14 +1519,38 @@ impl SagaChoreographyBus {
                     return (PublishStats::default(), None);
                 }
             }
-            let store_outcome =
-                if is_quarantine && resolver_owned && origin == PublishOrigin::External {
-                    gate.as_ref().is_some_and(|g| {
-                        g.activated.load(Ordering::Acquire) && g.known_run(&context)
-                    })
-                } else {
-                    true
+            let store_outcome = if is_quarantine
+                && resolver_owned
+                && origin == PublishOrigin::External
+            {
+                let Some(gate) = gate.as_ref() else {
+                    return (
+                        PublishStats::default(),
+                        Some(SagaBusPublishError::AdmissionRejected {
+                            saga_id: context.saga_id,
+                            saga_type: context.saga_type,
+                            reason: "external quarantine rejected: terminal resolver is detached"
+                                .into(),
+                        }),
+                    );
                 };
+                match gate.known_run(&context) {
+                    KnownRun::Known => gate.activated.load(Ordering::Acquire),
+                    KnownRun::Unknown => {
+                        return (
+                            PublishStats::default(),
+                            Some(SagaBusPublishError::AdmissionRejected {
+                                saga_id: context.saga_id,
+                                saga_type: context.saga_type,
+                                reason: "external quarantine rejected for unknown saga run".into(),
+                            }),
+                        );
+                    }
+                    KnownRun::LookupFailed => false,
+                }
+            } else {
+                true
+            };
             if store_outcome && !self.store_terminal_outcome(&context, outcome) {
                 return (PublishStats::default(), None);
             }
@@ -1545,16 +1562,7 @@ impl SagaChoreographyBus {
                     Err(()) => {
                         let reason = "terminal resolver ingress inflight limit reached; reconciliation required";
                         gate.fence_ingress(&context);
-                        let quarantine = self.fence_delivery(&context, reason.into());
-                        let diagnostic = Publication {
-                            event: quarantine,
-                            delivered_steps: Mutex::default(),
-                        };
-                        publish_checked_unwind_safe(
-                            &self.inner.bus,
-                            context.saga_type.as_ref(),
-                            &diagnostic,
-                        );
+                        self.fence_and_broadcast_delivery(&context, reason.into(), false);
                         return (
                             PublishStats::default(),
                             Some(SagaBusPublishError::AdmissionRejected {
@@ -1672,18 +1680,10 @@ impl SagaChoreographyBus {
                     if let Some(count) = stats.delivered.checked_add(1) {
                         stats.delivered = count;
                     } else {
-                        let quarantine = self.fence_delivery(
+                        self.fence_and_broadcast_delivery(
                             &context,
                             "terminal resolver delivery count overflow".into(),
-                        );
-                        let diagnostic = Publication {
-                            event: quarantine,
-                            delivered_steps: Mutex::default(),
-                        };
-                        publish_checked_unwind_safe(
-                            &self.inner.bus,
-                            context.saga_type.as_ref(),
-                            &diagnostic,
+                            false,
                         );
                         if error.is_none() {
                             error = Some(SagaBusPublishError::PartialDelivery {
@@ -2080,43 +2080,38 @@ impl SagaChoreographyBus {
         self.attach_terminal_resolver_inner(policy, responder, None, limits)
     }
 
-    /// Detaches the terminal resolver for `saga_type`: unsubscribes it and stops
-    /// its actor (the shared watchdog idles). Returns `false` if none was attached. In-flight
-    /// sagas of this type lose terminal resolution; their waiters are not
-    /// resolved by detach. Concurrent attachments for the same `saga_type` or
-    /// journal are refused until teardown finishes. New saga starts for this
-    /// type fail closed until a replacement resolver is attached and, for
-    /// durable resolvers, recovery is activated.
-    pub fn detach_terminal_resolver(&self, saga_type: &str) -> bool {
-        let (runtime, detach_guard) = {
-            let mut state = self.write_state();
-            let Some(runtime) = state.runtimes.remove(saga_type) else {
-                return false;
-            };
-            let saga_type_owned: Box<str> = saga_type.into();
-            let journal_addr = runtime.gate.journal.as_ref().map(journal_ptr_addr);
-            let journal_ns = runtime
-                .gate
-                .journal
-                .as_ref()
-                .and_then(|j| j.storage_namespace_id());
-            state.detached.insert(saga_type_owned.clone());
-            state.terminal_policies_by_saga_type.remove(saga_type);
-            state.detaching_types.insert(saga_type_owned.clone());
-            if let Some(addr) = journal_addr {
-                state.detaching_journals.push(addr);
-            }
-            if let Some(ns) = journal_ns.clone() {
-                state.detaching_namespaces.push(ns);
-            }
-            let guard = DetachGuard {
-                state: Arc::clone(&self.inner.state),
-                saga_type: saga_type_owned,
-                journal_addr,
-                journal_ns,
-            };
-            (runtime, guard)
+    fn detach_runtime_locked(
+        &self,
+        state: &mut BusState,
+        saga_type: &str,
+    ) -> Option<(TerminalResolverRuntime, DetachGuard)> {
+        let runtime = state.runtimes.remove(saga_type)?;
+        let saga_type_owned: Box<str> = saga_type.into();
+        let journal_addr = runtime.gate.journal.as_ref().map(journal_ptr_addr);
+        let journal_ns = runtime
+            .gate
+            .journal
+            .as_ref()
+            .and_then(|j| j.storage_namespace_id());
+        state.detached.insert(saga_type_owned.clone());
+        state.terminal_policies_by_saga_type.remove(saga_type);
+        state.detaching_types.insert(saga_type_owned.clone());
+        if let Some(addr) = journal_addr {
+            state.detaching_journals.push(addr);
+        }
+        if let Some(ns) = journal_ns.clone() {
+            state.detaching_namespaces.push(ns);
+        }
+        let guard = DetachGuard {
+            state: Arc::clone(&self.inner.state),
+            saga_type: saga_type_owned,
+            journal_addr,
+            journal_ns,
         };
+        Some((runtime, guard))
+    }
+
+    fn finish_detach(&self, runtime: TerminalResolverRuntime, detach_guard: DetachGuard) -> bool {
         let TerminalResolverRuntime {
             gate,
             subscription,
@@ -2125,12 +2120,31 @@ impl SagaChoreographyBus {
             policy: _,
             responder: _,
         } = runtime;
-        self.inner.bus.unsubscribe(subscription);
+        let unsubscribed = self.inner.bus.unsubscribe(subscription);
         shutdown_resolver_handle(&handle);
         drop(resolver_ref);
         drop(handle);
         drop(gate);
         drop(detach_guard);
+        unsubscribed
+    }
+
+    /// Detaches the terminal resolver for `saga_type`: unsubscribes it and stops
+    /// its actor (the shared watchdog idles). Returns `false` if none was attached. In-flight
+    /// sagas of this type lose terminal resolution; their waiters are not
+    /// resolved by detach. Concurrent attachments for the same `saga_type` or
+    /// journal are refused until teardown finishes. New saga starts for this
+    /// type fail closed until a replacement resolver is attached and, for
+    /// durable resolvers, recovery is activated.
+    pub fn detach_terminal_resolver(&self, saga_type: &str) -> bool {
+        let detached = {
+            let mut state = self.write_state();
+            self.detach_runtime_locked(&mut state, saga_type)
+        };
+        let Some((runtime, detach_guard)) = detached else {
+            return false;
+        };
+        let _ = self.finish_detach(runtime, detach_guard);
         true
     }
 
@@ -2152,7 +2166,7 @@ impl SagaChoreographyBus {
         journal: Option<Arc<dyn TerminalResolverJournal>>,
         limits: AdmissionLimits,
     ) -> Result<(), SagaBusSetupError> {
-        policy.validate()?;
+        policy.validate_core()?;
         let saga_type_topic = policy.saga_type.clone();
         {
             let state = self.read_state();
@@ -2177,6 +2191,7 @@ impl SagaChoreographyBus {
                     });
                 }
             }
+            policy.validate()?;
             if let Some(runtime) = state.runtimes.get(saga_type_topic.as_ref()) {
                 if runtime.responder == responder
                     && same_policy(&runtime.policy, &policy)
@@ -2693,6 +2708,23 @@ impl SagaChoreographyBus {
         }
         quarantine
     }
+    pub(super) fn fence_and_broadcast_delivery(
+        &self,
+        context: &SagaContext,
+        reason: String,
+        should_wake: bool,
+    ) {
+        let quarantine = self.fence_delivery(context, reason);
+        if should_wake {
+            self.wake_watchdog();
+        }
+        let diagnostic = Publication {
+            event: quarantine,
+            delivered_steps: Mutex::default(),
+        };
+        publish_checked_unwind_safe(&self.inner.bus, context.saga_type.as_ref(), &diagnostic);
+    }
+
     fn publish_delivery_quarantine(&self, context: &SagaContext, reason: String) -> PublishStats {
         let quarantine = self.fence_delivery(context, reason);
         let topic = quarantine.context().saga_type.clone();
@@ -2797,6 +2829,27 @@ impl SagaChoreographyBus {
         );
         true
     }
+}
+
+fn validate_external_event_context(event: &SagaChoreographyEvent) -> Result<(), Box<str>> {
+    let context = event.context();
+    if context.saga_started_at_millis == 0 {
+        return Err("saga_started_at_millis must be greater than zero".into());
+    }
+    if context.saga_started_at_millis > crate::context::MAX_OBSERVABLE_RUN_START_MILLIS {
+        return Err("saga_started_at_millis exceeds safe allocation ceiling".into());
+    }
+    if context.step_name.is_empty() {
+        return Err("step_name cannot be empty".into());
+    }
+    if matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+        && context.step_name.as_ref() == TERMINAL_RESOLVER_STEP
+    {
+        return Err(
+            format!("step_name `{TERMINAL_RESOLVER_STEP}` is reserved for SagaStarted").into(),
+        );
+    }
+    Ok(())
 }
 
 /// Final durable phases of runs in this one saga type's already-filtered history.

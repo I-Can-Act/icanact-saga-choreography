@@ -563,7 +563,13 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
     .unwrap();
     let id = SagaId::new(808);
     let short_run = SagaContext::new_root(id, "short_wf", "step_a");
-    let max_type = "x".repeat(200);
+    let overlong_run = SagaContext::new_root(id, "x".repeat(101).as_str(), "step_a");
+    assert!(
+        store
+            .admit_and_record_intent(&overlong_run, "fwd", "saga_started")
+            .is_err()
+    );
+    let max_type = "x".repeat(100);
     let long_run = SagaContext::new_root(id, max_type.as_str(), "step_a");
 
     store

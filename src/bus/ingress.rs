@@ -177,15 +177,7 @@ fn fence_and_broadcast(
         let bus = SagaChoreographyBus {
             inner: Arc::clone(&inner),
         };
-        let quarantine = bus.fence_delivery(context, reason.into());
-        if should_wake {
-            bus.wake_watchdog();
-        }
-        let diagnostic = Publication {
-            event: quarantine,
-            delivered_steps: Mutex::default(),
-        };
-        publish_checked_unwind_safe(&bus.inner.bus, context.saga_type.as_ref(), &diagnostic);
+        bus.fence_and_broadcast_delivery(context, reason.into(), should_wake);
     } else {
         let _ = gate.raise(context, RunPhase::Quarantined);
         for start in gate.successor_starts(context) {

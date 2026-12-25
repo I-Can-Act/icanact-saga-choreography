@@ -432,6 +432,7 @@ where
                         who,
                         &context,
                         &exec_context,
+                        entries,
                         analysis,
                         "saga_started",
                         now,
@@ -469,6 +470,7 @@ where
                         who,
                         &context,
                         &exec_context,
+                        entries,
                         analysis,
                         "step_completed",
                         now,
@@ -705,6 +707,99 @@ where
     resume_unwind(panic_payload);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_step_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    exec_context: &SagaContext,
+    saga_input: Vec<u8>,
+    output: std::thread::Result<Result<StepOutput, StepError>>,
+    emit: &mut F,
+) -> (Option<StepResult>, Notification) {
+    let output = match output {
+        Ok(output) => output,
+        Err(payload) => handle_sync_panic(
+            actor,
+            who,
+            exec_context,
+            ActiveSagaExecutionPhase::StepExecution,
+            payload,
+            emit,
+        ),
+    };
+    let now = actor.now_millis();
+    commit_step_result(actor, who, exec_context, saga_input, output, now, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_dispatch_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    exec_context: &SagaContext,
+    saga_input: Vec<u8>,
+    result: StepResult,
+    dispatched: std::thread::Result<Result<EffectDispatchOutcome, EffectDispatchError>>,
+    emit: &mut F,
+) -> Notification {
+    let dispatched = match dispatched {
+        Ok(dispatched) => dispatched,
+        Err(payload) => {
+            retain_dispatch_panic_evidence(actor, exec_context, &result, &*payload);
+            handle_sync_panic(
+                actor,
+                who,
+                exec_context,
+                ActiveSagaExecutionPhase::StepExecution,
+                payload,
+                emit,
+            );
+        }
+    };
+    let now = actor.now_millis();
+    commit_dispatch_result(
+        actor,
+        who,
+        exec_context,
+        (saga_input, result),
+        dispatched,
+        now,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_compensation_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    exec_context: &SagaContext,
+    saga_input: Vec<u8>,
+    data: Vec<u8>,
+    result: std::thread::Result<Result<CompensationOutput, CompensationError>>,
+    emit: &mut F,
+) -> Notification {
+    let result = match result {
+        Ok(result) => result,
+        Err(payload) => handle_sync_panic(
+            actor,
+            who,
+            exec_context,
+            ActiveSagaExecutionPhase::CompensationExecution,
+            payload,
+            emit,
+        ),
+    };
+    let now = actor.now_millis();
+    commit_compensation_result(
+        actor,
+        who,
+        exec_context,
+        (saga_input, data),
+        result,
+        now,
+        emit,
+    )
+}
+
 pub(crate) fn handle_sync_step_core<A, Ad, F, S>(
     actor: &mut A,
     adapter: &Ad,
@@ -736,27 +831,15 @@ where
             input,
             saga_input,
         } => {
-            let output = match catch_unwind(AssertUnwindSafe(|| {
+            let output = catch_unwind(AssertUnwindSafe(|| {
                 adapter.execute_step(actor, &exec_context, &input)
-            })) {
-                Ok(output) => output,
-                Err(payload) => handle_sync_panic(
-                    actor,
-                    &who,
-                    &exec_context,
-                    ActiveSagaExecutionPhase::StepExecution,
-                    payload,
-                    &mut emit,
-                ),
-            };
-            let now = actor.now_millis();
-            let (dispatch, mut notification) = commit_step_result(
+            }));
+            let (dispatch, mut notification) = finish_step_outcome(
                 actor,
                 &who,
                 &exec_context,
                 saga_input.clone(),
                 output,
-                now,
                 &mut emit,
             );
             if let Some(result) = dispatch {
@@ -771,28 +854,13 @@ where
                         adapter.dispatch_effect(actor, &request)
                     }))
                 };
-                let dispatched = match dispatched {
-                    Ok(dispatched) => dispatched,
-                    Err(payload) => {
-                        retain_dispatch_panic_evidence(actor, &exec_context, &result, &*payload);
-                        handle_sync_panic(
-                            actor,
-                            &who,
-                            &exec_context,
-                            ActiveSagaExecutionPhase::StepExecution,
-                            payload,
-                            &mut emit,
-                        );
-                    }
-                };
-                let now = actor.now_millis();
-                notification = commit_dispatch_result(
+                notification = finish_dispatch_outcome(
                     actor,
                     &who,
                     &exec_context,
-                    (saga_input, result),
+                    saga_input,
+                    result,
                     dispatched,
-                    now,
                     &mut emit,
                 );
             }
@@ -804,27 +872,16 @@ where
             saga_input,
             data,
         } => {
-            let result = match catch_unwind(AssertUnwindSafe(|| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
                 adapter.compensate_step(actor, &context, &data)
-            })) {
-                Ok(result) => result,
-                Err(payload) => handle_sync_panic(
-                    actor,
-                    &who,
-                    &exec_context,
-                    ActiveSagaExecutionPhase::CompensationExecution,
-                    payload,
-                    &mut emit,
-                ),
-            };
-            let now = actor.now_millis();
-            let notification = commit_compensation_result(
+            }));
+            let notification = finish_compensation_outcome(
                 actor,
                 &who,
                 &exec_context,
-                (saga_input, data),
+                saga_input,
+                data,
                 result,
-                now,
                 &mut emit,
             );
             (exec_context, notification, false)
@@ -872,10 +929,10 @@ fn catch_build<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::thread::Result<R> {
 }
 
 macro_rules! run_guarded_async {
-    ($actor:expr, $ctx:expr, $effect:expr, |$actor_ref:ident| $call:expr) => {{
+    ($actor:expr, $ctx:expr, $pid:expr, $effect:expr, |$actor_ref:ident| $call:expr) => {{
         let mut guard = $actor
             .saga_support_mut()
-            .arm_async_in_flight(&$ctx.saga_type, $ctx.saga_id);
+            .arm_async_in_flight_with_context(&$ctx, Some($pid.clone()));
         let effect: Option<Box<str>> = $effect;
         if effect.is_some() {
             $actor
@@ -887,14 +944,13 @@ macro_rules! run_guarded_async {
             Ok(fut) => CatchUnwindFuture(fut).await,
             Err(payload) => Err(payload),
         };
-        guard.disarm();
+        guard.disarm_and_clear($actor.saga_support_mut());
         if let Some(run) = $actor
             .saga_support_mut()
             .run_state_mut(&$ctx.saga_type, $ctx.saga_id)
         {
             run.in_flight_effect = None;
         }
-        $actor.saga_support_mut().clear_async_in_flight();
         out
     }};
 }
@@ -930,28 +986,16 @@ where
             input,
             saga_input,
         } => {
-            let output = run_guarded_async!(actor, exec_context, None, |actor_ref| {
-                adapter.execute_step(actor_ref, &exec_context, &input)
-            });
-            let output = match output {
-                Ok(output) => output,
-                Err(payload) => handle_sync_panic(
-                    actor,
-                    &who,
-                    &exec_context,
-                    ActiveSagaExecutionPhase::StepExecution,
-                    payload,
-                    &mut emit,
-                ),
-            };
-            let now = actor.now_millis();
-            let (dispatch, mut notification) = commit_step_result(
+            let output =
+                run_guarded_async!(actor, exec_context, who.participant_id, None, |actor_ref| {
+                    adapter.execute_step(actor_ref, &exec_context, &input)
+                });
+            let (dispatch, mut notification) = finish_step_outcome(
                 actor,
                 &who,
                 &exec_context,
                 saga_input.clone(),
                 output,
-                now,
                 &mut emit,
             );
             if let Some(result) = dispatch {
@@ -961,32 +1005,20 @@ where
                     output: &result.output,
                     compensation_data: &result.compensation_data,
                 };
-                let dispatched =
-                    run_guarded_async!(actor, exec_context, result.effect.clone(), |actor_ref| {
-                        adapter.dispatch_effect(actor_ref, &request)
-                    });
-                let dispatched = match dispatched {
-                    Ok(dispatched) => dispatched,
-                    Err(payload) => {
-                        retain_dispatch_panic_evidence(actor, &exec_context, &result, &*payload);
-                        handle_sync_panic(
-                            actor,
-                            &who,
-                            &exec_context,
-                            ActiveSagaExecutionPhase::StepExecution,
-                            payload,
-                            &mut emit,
-                        );
-                    }
-                };
-                let now = actor.now_millis();
-                notification = commit_dispatch_result(
+                let dispatched = run_guarded_async!(
+                    actor,
+                    exec_context,
+                    who.participant_id,
+                    result.effect.clone(),
+                    |actor_ref| { adapter.dispatch_effect(actor_ref, &request) }
+                );
+                notification = finish_dispatch_outcome(
                     actor,
                     &who,
                     &exec_context,
-                    (saga_input, result),
+                    saga_input,
+                    result,
                     dispatched,
-                    now,
                     &mut emit,
                 );
             }
@@ -998,28 +1030,17 @@ where
             saga_input,
             data,
         } => {
-            let result = run_guarded_async!(actor, exec_context, None, |actor_ref| {
-                adapter.compensate_step(actor_ref, &context, &data)
-            });
-            let result = match result {
-                Ok(result) => result,
-                Err(payload) => handle_sync_panic(
-                    actor,
-                    &who,
-                    &exec_context,
-                    ActiveSagaExecutionPhase::CompensationExecution,
-                    payload,
-                    &mut emit,
-                ),
-            };
-            let now = actor.now_millis();
-            let notification = commit_compensation_result(
+            let result =
+                run_guarded_async!(actor, exec_context, who.participant_id, None, |actor_ref| {
+                    adapter.compensate_step(actor_ref, &context, &data)
+                });
+            let notification = finish_compensation_outcome(
                 actor,
                 &who,
                 &exec_context,
-                (saga_input, data),
+                saga_input,
+                data,
                 result,
-                now,
                 &mut emit,
             );
             (exec_context, notification, false)
@@ -1417,6 +1438,7 @@ fn begin_step<A, F, S>(
     who: &Who,
     context: &SagaContext,
     exec_context: &SagaContext,
+    entries: &[JournalEntry],
     analysis: &JournalAnalysis<'_>,
     trigger: &str,
     now: u64,
@@ -1428,8 +1450,16 @@ where
     F: FnMut(SagaChoreographyEvent),
     S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
 {
+    let clean_rejection = analysis.evidence.forward_failed_cleanly
+        && !analysis.evidence.forward_intent_open
+        && !analysis.evidence.accepted_forward_pending
+        && !analysis.evidence.forward_result_recorded
+        && analysis.evidence.forward_outcome.is_none()
+        && !analysis.evidence.needs_reconciliation
+        && !analysis.evidence.quarantined;
     if forward_already_confirmed_from_evidence(&analysis.evidence)
         || analysis.evidence.accepted_forward_pending
+        || clean_rejection
     {
         return false;
     }
@@ -1438,8 +1468,8 @@ where
             actor,
             who,
             exec_context,
-            None,
-            None,
+            Some(entries),
+            Some(analysis),
             "forward execution already has durable intent/evidence; reconciliation required".into(),
             now,
             emit,
@@ -1457,8 +1487,8 @@ where
                 actor,
                 who,
                 exec_context,
-                None,
-                None,
+                Some(entries),
+                Some(analysis),
                 format!("step intent persistence failed; effect not run: {error}").into(),
                 now,
                 emit,
@@ -1695,9 +1725,8 @@ where
         );
         return Err(reason);
     }
-    let run = actor
-        .saga_support_mut()
-        .ensure_run_state(&exec_context.saga_type, exec_context.saga_id);
+    let support = actor.saga_support_mut();
+    let run = support.ensure_run_state(&exec_context.saga_type, exec_context.saga_id);
     if let Some(SagaStateEntry::Executing(state)) = run.state.take() {
         run.state = Some(SagaStateEntry::Completed(state.complete(
             outcome.output.clone(),
@@ -1705,13 +1734,15 @@ where
             now,
         )));
     }
+    support.track_completed_candidate(&exec_context.saga_type, exec_context.saga_id);
     emit(outcome.completion_event());
     Ok(())
 }
 
 /// Builds an idempotent quarantine journal batch for `context` from a pre-computed
 /// [`JournalAnalysis`], reopening a `ParticipantRunRecorded` header whenever the target
-/// run lacks one or is no longer the latest open run.
+/// run lacks one or is no longer the latest open run. Refuses to overwrite an already-durable
+/// `ParticipantTerminalKind::Completed` tombstone.
 pub(crate) fn build_quarantine_batch_from_analysis(
     analysis: Option<&JournalAnalysis<'_>>,
     context: &SagaContext,
@@ -1719,24 +1750,30 @@ pub(crate) fn build_quarantine_batch_from_analysis(
     at_millis: u64,
     include_terminal_tombstone: bool,
 ) -> Vec<ParticipantEvent> {
-    let (has_run_record, already_quarantined, tombstone_is_quarantined) = match analysis {
-        Some(analysis) => {
-            let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
-            let q = analysis.evidence.quarantined
-                || tombstone == Some(ParticipantTerminalKind::Quarantined);
-            let is_latest_open_run = analysis.runs.last().is_some_and(|r| {
-                r.saga_type == context.saga_type.as_ref()
-                    && r.started_at == context.saga_started_at_millis
-                    && r.terminal_tombstone.is_none()
-            });
-            (
-                analysis.target_has_run_record && is_latest_open_run,
-                q,
-                tombstone == Some(ParticipantTerminalKind::Quarantined),
-            )
-        }
-        None => (false, false, false),
-    };
+    let (has_run_record, already_quarantined, tombstone_is_quarantined, tombstone_is_completed) =
+        match analysis {
+            Some(analysis) => {
+                let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
+                let q = analysis.evidence.quarantined
+                    || tombstone == Some(ParticipantTerminalKind::Quarantined);
+                let is_latest_open_run = analysis.runs.last().is_some_and(|r| {
+                    r.saga_type == context.saga_type.as_ref()
+                        && r.started_at == context.saga_started_at_millis
+                        && r.terminal_tombstone.is_none()
+                });
+                (
+                    analysis.target_has_run_record && is_latest_open_run,
+                    q,
+                    tombstone == Some(ParticipantTerminalKind::Quarantined),
+                    tombstone == Some(ParticipantTerminalKind::Completed),
+                )
+            }
+            None => (false, false, false, false),
+        };
+
+    if tombstone_is_completed {
+        return Vec::new();
+    }
 
     let mut batch = Vec::new();
     if !already_quarantined {
@@ -2146,6 +2183,81 @@ fn compensatable_accepted_step_pair<S: ParticipantStore>(
     }
 }
 
+fn record_already_undone_state<A: SagaStateExt>(
+    actor: &mut A,
+    who: &Who,
+    context: &SagaContext,
+    evidence: &BorrowedRunEvidence<'_>,
+    now: u64,
+) {
+    let state = SagaParticipantState::new(
+        context.saga_id,
+        context.saga_type.clone(),
+        who.step.clone(),
+        context.correlation_id,
+        context.trace_id,
+        context.initiator_peer_id,
+        context.saga_started_at_millis,
+    )
+    .trigger("undo_recovered", now)
+    .start_execution(now)
+    .complete(
+        evidence.output.to_vec(),
+        evidence.compensation_data.to_vec(),
+        now,
+    )
+    .start_compensation(now)
+    .complete_compensation(now);
+    actor
+        .saga_support_mut()
+        .ensure_run_state(&context.saga_type, context.saga_id)
+        .state = Some(SagaStateEntry::Compensated(state));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    context: &SagaContext,
+    exec_context: &SagaContext,
+    request_event: ParticipantEvent,
+    now: u64,
+    emit: &mut F,
+) -> Result<Vec<JournalEntry>, CompensationStart> {
+    if let Err(error) = actor.record_event_for_run_strict(context, request_event) {
+        let reason: Box<str> = format!("compensation request persistence failed: {error:?}").into();
+        quarantine_run(
+            actor,
+            who,
+            exec_context,
+            None,
+            None,
+            reason.clone(),
+            now,
+            emit,
+        );
+        return Err(CompensationStart::Quarantined(reason));
+    }
+    actor
+        .saga_store()
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .map_err(|error| {
+            let reason: Box<str> =
+                format!("undo evidence unavailable before local cache use: {error}").into();
+            quarantine_run(
+                actor,
+                who,
+                exec_context,
+                None,
+                None,
+                reason.clone(),
+                now,
+                emit,
+            );
+            CompensationStart::Quarantined(reason)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_compensation<A, F>(
     actor: &mut A,
@@ -2181,28 +2293,7 @@ where
         classify_undo_evidence(evidence),
         UndoClassification::AlreadyUndone
     ) {
-        let state = SagaParticipantState::new(
-            context.saga_id,
-            context.saga_type.clone(),
-            who.step.clone(),
-            context.correlation_id,
-            context.trace_id,
-            context.initiator_peer_id,
-            context.saga_started_at_millis,
-        )
-        .trigger("undo_recovered", now)
-        .start_execution(now)
-        .complete(
-            evidence.output.to_vec(),
-            evidence.compensation_data.to_vec(),
-            now,
-        )
-        .start_compensation(now)
-        .complete_compensation(now);
-        actor
-            .saga_support_mut()
-            .ensure_run_state(&context.saga_type, context.saga_id)
-            .state = Some(SagaStateEntry::Compensated(state));
+        record_already_undone_state(actor, who, context, evidence, now);
         return CompensationStart::Acknowledge;
     }
 
@@ -2249,47 +2340,19 @@ where
                     evidence
                 }
                 Ok(None) => {
-                    if let Err(error) =
-                        actor.record_event_for_run_strict(context, request_event.clone())
-                    {
-                        let reason: Box<str> =
-                            format!("compensation request persistence failed: {error:?}").into();
-                        quarantine_run(
-                            actor,
-                            who,
-                            exec_context,
-                            None,
-                            None,
-                            reason.clone(),
-                            now,
-                            emit,
-                        );
-                        return CompensationStart::Quarantined(reason);
-                    }
-                    request_already_recorded = true;
-                    post_entries = match actor
-                        .saga_store()
-                        .read_for_saga_type(&context.saga_type, context.saga_id)
-                    {
+                    post_entries = match persist_comp_request_and_reload(
+                        actor,
+                        who,
+                        context,
+                        exec_context,
+                        request_event.clone(),
+                        now,
+                        emit,
+                    ) {
                         Ok(entries) => entries,
-                        Err(error) => {
-                            let reason: Box<str> = format!(
-                                "undo evidence unavailable before local cache use: {error}"
-                            )
-                            .into();
-                            quarantine_run(
-                                actor,
-                                who,
-                                exec_context,
-                                None,
-                                None,
-                                reason.clone(),
-                                now,
-                                emit,
-                            );
-                            return CompensationStart::Quarantined(reason);
-                        }
+                        Err(ret) => return ret,
                     };
+                    request_already_recorded = true;
                     post_analysis = analyze_entries(&post_entries, Some(context));
                     &post_analysis.evidence
                 }
@@ -2310,43 +2373,19 @@ where
                 }
             }
         } else {
-            if let Err(error) = actor.record_event_for_run_strict(context, request_event.clone()) {
-                let reason: Box<str> =
-                    format!("compensation request persistence failed: {error:?}").into();
-                quarantine_run(
-                    actor,
-                    who,
-                    exec_context,
-                    None,
-                    None,
-                    reason.clone(),
-                    now,
-                    emit,
-                );
-                return CompensationStart::Quarantined(reason);
-            }
-            request_already_recorded = true;
-            post_entries = match actor
-                .saga_store()
-                .read_for_saga_type(&context.saga_type, context.saga_id)
-            {
+            post_entries = match persist_comp_request_and_reload(
+                actor,
+                who,
+                context,
+                exec_context,
+                request_event.clone(),
+                now,
+                emit,
+            ) {
                 Ok(entries) => entries,
-                Err(error) => {
-                    let reason: Box<str> =
-                        format!("undo evidence unavailable before local cache use: {error}").into();
-                    quarantine_run(
-                        actor,
-                        who,
-                        exec_context,
-                        None,
-                        None,
-                        reason.clone(),
-                        now,
-                        emit,
-                    );
-                    return CompensationStart::Quarantined(reason);
-                }
+                Err(ret) => return ret,
             };
+            request_already_recorded = true;
             post_analysis = analyze_entries(&post_entries, Some(context));
             &post_analysis.evidence
         }
@@ -2362,28 +2401,7 @@ where
         match classify_undo_evidence(effective_evidence) {
             UndoClassification::Quarantined => return CompensationStart::Skip,
             UndoClassification::AlreadyUndone => {
-                let state = SagaParticipantState::new(
-                    context.saga_id,
-                    context.saga_type.clone(),
-                    who.step.clone(),
-                    context.correlation_id,
-                    context.trace_id,
-                    context.initiator_peer_id,
-                    context.saga_started_at_millis,
-                )
-                .trigger("undo_recovered", now)
-                .start_execution(now)
-                .complete(
-                    effective_evidence.output.to_vec(),
-                    effective_evidence.compensation_data.to_vec(),
-                    now,
-                )
-                .start_compensation(now)
-                .complete_compensation(now);
-                actor
-                    .saga_support_mut()
-                    .ensure_run_state(&context.saga_type, context.saga_id)
-                    .state = Some(SagaStateEntry::Compensated(state));
+                record_already_undone_state(actor, who, context, effective_evidence, now);
                 return CompensationStart::Acknowledge;
             }
             UndoClassification::NoEffect => {
@@ -2684,13 +2702,40 @@ where
     ctx.event_timestamp_millis = now;
 
     if is_ambiguous {
-        emit(SagaChoreographyEvent::CompensationFailed {
-            context: ctx.clone(),
+        if let Err(store_error) = actor.saga_support_mut().quarantine_support_run(
+            &ctx,
+            &reason,
+            now,
+            QuarantinePersistOptions {
+                loaded_entries: None,
+                loaded_analysis: None,
+                include_terminal_tombstone: true,
+                resolved_execution_id: None,
+                strict_persistence: true,
+                log_event_prefix: "ambiguous_compensation_quarantine",
+            },
+        ) {
+            tracing::error!(
+                target: "core::saga",
+                event = "ambiguous_compensation_quarantine_persistence_failed",
+                saga_id = ctx.saga_id.get(),
+                error = %store_error
+            );
+            actor.saga_support_mut().apply_volatile_quarantine(
+                &ctx.saga_type,
+                ctx.saga_id,
+                &reason,
+                now,
+                Some(ctx.saga_started_at_millis),
+                None,
+            );
+        }
+        emit(SagaChoreographyEvent::SagaQuarantined {
+            context: ctx,
+            reason: reason.clone(),
+            step: who.step.clone(),
             participant_id: who.participant_id.clone(),
-            error: reason.clone(),
-            is_ambiguous: true,
         });
-        quarantine_run(actor, who, &ctx, None, None, reason.clone(), now, emit);
         return Notification::Quarantined(reason);
     }
 
@@ -3263,13 +3308,11 @@ mod tests {
             |event| emitted.push(event),
         );
 
-        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted.len(), 1);
         assert!(matches!(
             emitted.first(),
-            Some(SagaChoreographyEvent::CompensationFailed {
-                is_ambiguous: true,
-                ..
-            })
+            Some(SagaChoreographyEvent::SagaQuarantined { reason, .. })
+                if reason.as_ref() == "cannot confirm rollback"
         ));
         assert!(matches!(
             participant
@@ -3298,7 +3341,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            emitted.get(1),
+            emitted.first(),
             Some(SagaChoreographyEvent::SagaQuarantined { .. })
         ));
     }
@@ -3793,5 +3836,73 @@ mod tests {
                     && effect.as_deref() == Some("stripe_charge")
                     && receipt.as_deref() == Some("rcpt_123")
         )));
+    }
+
+    #[test]
+    fn wave2a_pb08a_clean_rejection_ignores_duplicate_trigger() {
+        let mut participant = TestParticipant {
+            execute_mode: ExecuteMode::TerminalFail,
+            ..TestParticipant::default()
+        };
+        let started = started_event();
+        let mut first_emitted = Vec::new();
+        handle_saga_event_with_emit(&mut participant, started.clone(), |e| first_emitted.push(e));
+        assert!(first_emitted.iter().any(|e| matches!(
+            e,
+            SagaChoreographyEvent::StepFailed {
+                requires_compensation: false,
+                ..
+            }
+        )));
+
+        let mut dup_emitted = Vec::new();
+        handle_saga_event_with_emit(&mut participant, started, |e| dup_emitted.push(e));
+        assert!(
+            dup_emitted.is_empty(),
+            "duplicate trigger after clean non-compensable failure must be ignored, got {dup_emitted:?}"
+        );
+        assert!(
+            !participant
+                .saga
+                .is_terminal_latched_for_type("order_lifecycle", SagaId::new(1))
+        );
+    }
+
+    #[test]
+    fn wave2a_pb08b_build_quarantine_batch_preserves_completed_tombstone() {
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(77)
+            .with_saga_type("order_lifecycle")
+            .with_step_name("charge")
+            .build();
+        let entries = vec![
+            JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 100,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: 100,
+                },
+            },
+            JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 101,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 101,
+                },
+            },
+        ];
+        let analysis = analyze_entries(&entries, Some(&ctx));
+        let batch =
+            build_quarantine_batch_from_analysis(Some(&analysis), &ctx, "late panic", 102, true);
+        assert!(
+            batch.is_empty(),
+            "Completed tombstone must not be overwritten"
+        );
     }
 }

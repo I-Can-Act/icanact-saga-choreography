@@ -102,11 +102,12 @@ fn completion_after_accepted_effect_was_undone_escalates_terminal_failure_to_qua
             c.clone(),
             "p".into(),
             StepExecutionId::new("external-a"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(60),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![1],
             c.event_timestamp_millis(),

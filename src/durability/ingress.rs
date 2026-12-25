@@ -29,6 +29,43 @@ type NoopEventHook = fn(&SagaChoreographyEvent);
 fn noop_actor_hook<A>(_: &mut A, _: &SagaChoreographyEvent) {}
 fn noop_event_hook(_: &SagaChoreographyEvent) {}
 
+fn invoke_actor_hook_contained<A>(
+    hook: &mut (impl FnMut(&mut A, &SagaChoreographyEvent) + ?Sized),
+    actor: &mut A,
+    event: &SagaChoreographyEvent,
+    hook_name: &'static str,
+) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| hook(actor, event))) {
+        let message = panic_message_from_payload(payload.as_ref());
+        tracing::error!(
+            target: "core::saga",
+            event = "saga_ingress_hook_panicked",
+            hook = hook_name,
+            saga_id = event.context().saga_id.get(),
+            saga_type = %event.context().saga_type,
+            reason = %message
+        );
+    }
+}
+
+fn invoke_event_hook_contained(
+    hook: &mut (impl FnMut(&SagaChoreographyEvent) + ?Sized),
+    event: &SagaChoreographyEvent,
+    hook_name: &'static str,
+) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| hook(event))) {
+        let message = panic_message_from_payload(payload.as_ref());
+        tracing::error!(
+            target: "core::saga",
+            event = "saga_ingress_hook_panicked",
+            hook = hook_name,
+            saga_id = event.context().saga_id.get(),
+            saga_type = %event.context().saga_type,
+            reason = %message
+        );
+    }
+}
+
 /// Marker mode for single-participant sync ingress.
 pub struct SyncParticipantIngress;
 /// Marker mode for multi-workflow sync ingress.
@@ -531,7 +568,7 @@ fn finalize_saga_ingress<A, FT, FI, FE>(
     FE: FnMut(&mut A, &SagaChoreographyEvent),
 {
     if retained && let Some(term) = terminal_event {
-        (hooks.apply_terminal)(actor, term);
+        invoke_actor_hook_contained(&mut hooks.apply_terminal, actor, term, "on_terminal");
     }
 
     publish_emitted(
@@ -612,7 +649,7 @@ fn handle_workflow_resolution_failure<A>(
         step: step.clone(),
         participant_id: step,
     };
-    on_invalid_transition(&quarantine);
+    invoke_event_hook_contained(on_invalid_transition, &quarantine, "on_invalid");
     if let Some(bus) = actor.saga_support().bus.as_ref() {
         let q_ctx = quarantine.context().clone();
         match bus.publish_strict(quarantine) {
@@ -663,25 +700,30 @@ fn publish_emitted<A>(
             next_event.context().saga_id,
         );
         if !is_valid_emitted_transition(state, &next_event) {
-            on_invalid_transition(&next_event);
+            invoke_event_hook_contained(&mut on_invalid_transition, &next_event, "on_invalid");
             continue;
         }
 
         if matches!(next_event, SagaChoreographyEvent::StepStarted { .. }) {
             continue;
         }
-        on_emitted_transition(actor, &next_event);
 
         if let Some(bus) = &saga_bus {
             let is_quarantine = matches!(next_event, SagaChoreographyEvent::SagaQuarantined { .. });
             let ctx = next_event.context().clone();
-            match bus.publish_strict(next_event) {
+            match bus.publish_strict(next_event.clone()) {
                 Ok(stats) => {
                     if is_quarantine {
                         actor
                             .saga_support()
                             .mark_quarantine_published_if_delivered(&ctx, stats.delivered);
                     }
+                    invoke_actor_hook_contained(
+                        &mut on_emitted_transition,
+                        actor,
+                        &next_event,
+                        "on_emitted",
+                    );
                 }
                 Err(err) => {
                     tracing::error!(target: "core::saga", event = failure_event, error = ?err);
@@ -689,6 +731,13 @@ fn publish_emitted<A>(
             }
         } else if require_attached_bus {
             warn_bus_not_attached(&next_event);
+        } else {
+            invoke_actor_hook_contained(
+                &mut on_emitted_transition,
+                actor,
+                &next_event,
+                "on_emitted",
+            );
         }
     }
 }
@@ -709,7 +758,7 @@ where
         .saga_support()
         .saga_state_for_type(&start.context().saga_type, start.context().saga_id);
     if !is_valid_emitted_transition(state, &start) {
-        on_invalid_transition(&start);
+        invoke_event_hook_contained(on_invalid_transition, &start, "on_invalid");
         return Err("step start is not a valid transition; effect not run".into());
     }
     let Some(bus) = actor.saga_support().bus.clone() else {
@@ -717,14 +766,14 @@ where
             warn_bus_not_attached(&start);
             return Err("saga bus is not attached; effect not run".into());
         }
-        on_emitted_transition(actor, &start);
+        invoke_actor_hook_contained(on_emitted_transition, actor, &start, "on_emitted");
         return Ok(());
     };
     bus.publish_strict(start.clone())
         .map_err(|error| -> Box<str> {
             format!("step start publication failed; effect not run: {error:?}").into()
         })?;
-    on_emitted_transition(actor, &start);
+    invoke_actor_hook_contained(on_emitted_transition, actor, &start, "on_emitted");
     Ok(())
 }
 
@@ -758,6 +807,13 @@ where
     F: FnOnce(&mut A) -> R,
 {
     actor.saga_support_mut().reconcile_cancelled_async();
+    if actor
+        .active_saga_execution_slot()
+        .as_ref()
+        .is_some_and(ActiveSagaExecution::is_cancelled)
+    {
+        *actor.active_saga_execution_slot() = None;
+    }
     *actor.active_saga_execution_slot() = Some(ActiveSagaExecution::new(context.clone(), phase));
 
     let result = catch_unwind(AssertUnwindSafe(|| run(actor)));
@@ -795,9 +851,17 @@ where
     F: FnOnce(&mut A) -> Fut,
     Fut: Future<Output = R>,
 {
+    let participant_id: Box<str> = identity.1.into();
     let mut async_guard = actor
         .saga_support_mut()
-        .arm_async_in_flight(&context.saga_type, context.saga_id);
+        .arm_async_in_flight_with_context(context, Some(participant_id.clone()));
+    if actor
+        .active_saga_execution_slot()
+        .as_ref()
+        .is_some_and(ActiveSagaExecution::is_cancelled)
+    {
+        *actor.active_saga_execution_slot() = None;
+    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut slot_guard = ActiveSlotCancelGuard(Some(Arc::clone(&cancelled)));
     *actor.active_saga_execution_slot() = Some(ActiveSagaExecution::with_cancellation(
@@ -812,8 +876,7 @@ where
     };
 
     slot_guard.disarm();
-    async_guard.disarm();
-    actor.saga_support_mut().clear_async_in_flight();
+    async_guard.disarm_and_clear(actor.saga_support_mut());
     *actor.active_saga_execution_slot() = None;
 
     match result {
@@ -825,7 +888,7 @@ where
                 phase,
                 panic_payload.as_ref(),
                 identity.0,
-                identity.1.into(),
+                participant_id,
             );
             resume_unwind(panic_payload);
         }
@@ -844,15 +907,16 @@ pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
     A: HasSagaParticipantSupport,
     F: FnMut(SagaChoreographyEvent),
 {
-    let emitted = persist_and_publish_active_panic_quarantine(
+    if let Some(emitted) = persist_and_publish_active_panic_quarantine(
         actor.saga_support_mut(),
         context,
         phase,
         panic_payload,
         step_name,
         participant_id,
-    );
-    emit(emitted);
+    ) {
+        emit(emitted);
+    }
 }
 
 /// Persists a panic quarantine record for the active run and strictly publishes it if a bus is attached.
@@ -883,7 +947,7 @@ fn persist_and_publish_active_panic_quarantine<S>(
     panic_payload: &(dyn std::any::Any + Send),
     step_name: &str,
     participant_id: Box<str>,
-) -> SagaChoreographyEvent
+) -> Option<SagaChoreographyEvent>
 where
     S: ParticipantStore,
 {
@@ -891,13 +955,34 @@ where
     let reason = panic_quarantine_reason(phase, message.as_ref());
     let now = SagaContext::now_millis();
 
+    let entries = saga
+        .store
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .ok();
+    let analysis = entries
+        .as_deref()
+        .map(|e| crate::state_ext::analyze_entries(e, Some(context)));
+    if let Some(ref a) = analysis
+        && a.tombstone_of(context).map(|(k, _)| k)
+            == Some(crate::ParticipantTerminalKind::Completed)
+    {
+        tracing::warn!(
+            target: "core::saga",
+            event = "panic_quarantine_skipped_completed_tombstone",
+            saga_id = context.saga_id.get(),
+            saga_type = %context.saga_type,
+            reason = %reason
+        );
+        return None;
+    }
+
     let _ = saga.quarantine_support_run(
         context,
         &reason,
         now,
         QuarantinePersistOptions {
-            loaded_entries: None,
-            loaded_analysis: None,
+            loaded_entries: entries.as_deref(),
+            loaded_analysis: analysis.as_ref(),
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
@@ -926,5 +1011,5 @@ where
         }
     }
 
-    emitted
+    Some(emitted)
 }

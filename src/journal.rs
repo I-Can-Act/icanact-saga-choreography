@@ -45,7 +45,7 @@ pub struct JournalEntry {
 
 /// Errors that can occur during journal operations.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum JournalError {
     /// A storage-layer error occurred.
     ///
@@ -974,6 +974,140 @@ mod wave1c_tests {
                 .is_empty()
         );
     }
+
+    fn exercise_api03_parity(store: &impl ParticipantStore, expect_ns_id: bool) {
+        let c = typed_context("wf_api03", 950, 100);
+        assert_eq!(store.storage_namespace_id().is_some(), expect_ns_id);
+        let too_long_marker = "m".repeat(MAX_DEDUPE_KEY_BYTES + 1);
+        assert!(
+            store.is_processed_for_run(&c, &too_long_marker).is_err(),
+            "is_processed_for_run must reject markers > MAX_DEDUPE_KEY_BYTES"
+        );
+
+        let overlong_type = "a".repeat(crate::workflow_contract::MAX_SAGA_TYPE_BYTES + 1);
+        let mut bad_ctxs = vec![
+            typed_context(&overlong_type, 951, 100),
+            typed_context("bad topic", 952, 100),
+            typed_context("café", 953, 100),
+        ];
+        for bad in bad_ctxs.drain(..) {
+            assert!(store.admit_and_record_intent(&bad, "d", "t").is_err());
+            assert!(
+                store
+                    .append_for_run(&bad, terminal(&bad, ParticipantTerminalKind::Completed))
+                    .is_err()
+            );
+            assert!(store.append_batch_for_run(&bad, Vec::new()).is_err());
+            assert!(
+                store
+                    .append_batch_for_run_if_unchanged(&bad, None, Vec::new())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn memory_api03_validation_and_namespace_id() {
+        let store = InMemoryParticipantStore::new();
+        exercise_api03_parity(&store, false);
+        assert!(std::sync::Arc::new(store).storage_namespace_id().is_none());
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_api03_validation_and_namespace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = lmdb::LmdbParticipantStore::open(dir.path(), "worker_a").unwrap();
+        let b = lmdb::LmdbParticipantStore::open(dir.path(), "worker_b").unwrap();
+        exercise_api03_parity(&a, true);
+        let ns_a = a.storage_namespace_id().unwrap();
+        let ns_b = b.storage_namespace_id().unwrap();
+        assert_eq!(ns_a.0, ns_b.0, "same LMDB env must share env_id");
+        assert_ne!(ns_a.1, ns_b.1, "distinct participants must differ in ns");
+        assert_eq!(std::sync::Arc::new(a).storage_namespace_id(), Some(ns_a));
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_append_if_unchanged_rev_lookup_and_zero_copy_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap();
+        let c = typed_context("wf_rev", 960, 500);
+        // Empty run: wrong expected seq returns Ok(None).
+        assert!(
+            store
+                .append_batch_for_run_if_unchanged(&c, Some(1), Vec::new())
+                .unwrap()
+                .is_none()
+        );
+        // Matching None succeeds and appends first row.
+        let seqs = store
+            .append_batch_for_run_if_unchanged(
+                &c,
+                None,
+                vec![ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: c.saga_type.clone(),
+                    saga_started_at_millis: c.saga_started_at_millis,
+                    recorded_at_millis: 500,
+                }],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(seqs.len(), 1);
+        let last = seqs[0];
+        // Append several execution events including compensation proof.
+        let step_seqs = store
+            .append_batch_for_run_if_unchanged(
+                &c,
+                Some(last),
+                vec![
+                    ParticipantEvent::StepExecutionStarted {
+                        attempt: 1,
+                        started_at_millis: 501,
+                    },
+                    ParticipantEvent::CompensationCompleted {
+                        completed_at_millis: 502,
+                    },
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        let last = *step_seqs.last().unwrap();
+        // Stale sequence must be rejected.
+        assert!(
+            store
+                .append_batch_for_run_if_unchanged(
+                    &c,
+                    Some(last - 1),
+                    vec![terminal(&c, ParticipantTerminalKind::Failed)],
+                )
+                .unwrap()
+                .is_none()
+        );
+        // Exact latest sequence commits terminal Failed event.
+        assert!(
+            store
+                .append_batch_for_run_if_unchanged(
+                    &c,
+                    Some(last),
+                    vec![terminal(&c, ParticipantTerminalKind::Failed)],
+                )
+                .unwrap()
+                .is_some()
+        );
+        // Zero-copy compaction retains CompensationCompleted proof + terminal fence for Failed run.
+        assert_eq!(store.compact_terminal_detail(16).unwrap(), 1);
+        let retained = store.read_for_saga_type(&c.saga_type, c.saga_id).unwrap();
+        assert_eq!(retained.len(), 2);
+        assert!(matches!(
+            retained[0].event,
+            ParticipantEvent::CompensationCompleted { .. }
+        ));
+        assert!(matches!(
+            retained[1].event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        ));
+    }
 }
 
 use crate::{ParticipantAdmission, ParticipantTerminalKind, SagaContext};
@@ -1076,6 +1210,13 @@ pub trait ParticipantStore: Send + Sync + 'static {
     fn mark_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<(), JournalError> {
         self.check_and_mark_for_run(context, key).map(|_| ())
     }
+    /// Returns an opaque `(env_id, namespace)` identifier for durable stores so
+    /// callers can detect namespace collisions with other stores sharing the same
+    /// backing LMDB environment. Returns `None` for non-shared or in-memory stores.
+    fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
+        None
+    }
+
     /// Removes the processed marker for `key` on the run identified by `context`.
     fn remove_processed_for_run(
         &self,
@@ -1159,6 +1300,9 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
         key: &str,
     ) -> Result<(), JournalError> {
         (**self).remove_processed_for_run(context, key)
+    }
+    fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
+        (**self).storage_namespace_id()
     }
 }
 
@@ -1251,6 +1395,10 @@ fn validate_dedupe_key_len(marker: &str) -> Result<(), JournalError> {
         )));
     }
     Ok(())
+}
+
+fn validate_saga_type(saga_type: &str) -> Result<(), JournalError> {
+    crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)
 }
 
 pub(crate) type RunKey = (u64, Box<str>, u64);
@@ -1515,9 +1663,7 @@ fn validate_event_for_batch(
                 saga_id.get()
             )));
         }
-        if key.1.is_empty() {
-            return Err(storage("event has empty saga_type"));
-        }
+        validate_saga_type(&key.1)?;
         if let Some(expected) = expected_run
             && key != expected
         {
@@ -1815,9 +1961,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         if context.saga_type.is_empty() {
             return Err(storage("empty saga type"));
         }
-        if marker.len() > MAX_DEDUPE_KEY_BYTES {
-            return Ok(false);
-        }
+        validate_dedupe_key_len(marker)?;
         let state = self.state()?;
         Ok(state
             .runs
@@ -1846,9 +1990,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         context: &SagaContext,
         events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
-        if context.saga_type.is_empty() {
-            return Err(storage("empty saga type"));
-        }
+        validate_saga_type(&context.saga_type)?;
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -1865,9 +2007,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         expected_last_seq: Option<u64>,
         events: Vec<ParticipantEvent>,
     ) -> Result<Option<Vec<u64>>, JournalError> {
-        if context.saga_type.is_empty() {
-            return Err(storage("empty saga type"));
-        }
+        validate_saga_type(&context.saga_type)?;
         let key = context_key(context);
         let mut state = self.state()?;
         let actual_last_seq = state
@@ -1888,9 +2028,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         dedupe_key: &str,
         triggering_event: &str,
     ) -> Result<StoreAdmission, JournalError> {
-        if c.saga_type.is_empty() {
-            return Err(storage("empty saga type"));
-        }
+        validate_saga_type(&c.saga_type)?;
         validate_dedupe_key_len(dedupe_key)?;
         let mut state = self.state()?;
         if state
@@ -2323,9 +2461,7 @@ pub mod lmdb {
             if context.saga_type.is_empty() {
                 return Err(storage("empty saga type"));
             }
-            if marker.len() > MAX_DEDUPE_KEY_BYTES {
-                return Ok(false);
-            }
+            validate_dedupe_key_len(marker)?;
             let run = run_key(&self.db.namespace, &context_key(context)).map_err(storage)?;
             let key = dedupe_key(&run, marker).map_err(storage)?;
             let rtxn = self.db.env.read_txn().map_err(storage)?;
@@ -2385,9 +2521,7 @@ pub mod lmdb {
             context: &SagaContext,
             events: Vec<ParticipantEvent>,
         ) -> Result<Vec<u64>, JournalError> {
-            if context.saga_type.is_empty() {
-                return Err(storage("empty saga type"));
-            }
+            validate_saga_type(&context.saga_type)?;
             if events.is_empty() {
                 return Ok(Vec::new());
             }
@@ -2406,24 +2540,22 @@ pub mod lmdb {
             expected_last_seq: Option<u64>,
             events: Vec<ParticipantEvent>,
         ) -> Result<Option<Vec<u64>>, JournalError> {
-            if context.saga_type.is_empty() {
-                return Err(storage("empty saga type"));
-            }
+            validate_saga_type(&context.saga_type)?;
             let expected = context_key(context);
             let ev_keys = validate_batch_events(context.saga_id, Some(&expected), &events)?;
             let encoded_run = run_key(&self.db.namespace, &expected).map_err(storage)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let mut actual_last_seq = None;
-            for row in self
+            let actual_last_seq = self
                 .db
                 .rows
-                .prefix_iter(&txn, &encoded_run)
+                .rev_prefix_iter(&txn, &encoded_run)
                 .map_err(storage)?
-            {
-                let (key, _) = row.map_err(storage)?;
-                let (_, seq) = parse_row_key(key).map_err(storage)?;
-                actual_last_seq = Some(seq);
-            }
+                .next()
+                .transpose()
+                .map_err(storage)?
+                .map(|(key, _)| parse_row_key(key).map(|(_, seq)| seq))
+                .transpose()
+                .map_err(storage)?;
             if actual_last_seq != expected_last_seq {
                 return Ok(None);
             }
@@ -2442,9 +2574,7 @@ pub mod lmdb {
             marker_key: &str,
             triggering_event: &str,
         ) -> Result<StoreAdmission, JournalError> {
-            if c.saga_type.is_empty() {
-                return Err(storage("empty saga type"));
-            }
+            validate_saga_type(&c.saga_type)?;
             let mut txn = self.db.env.write_txn().map_err(storage)?;
             let run_id = context_key(c);
             let key = run_key(&self.db.namespace, &run_id).map_err(storage)?;
@@ -2575,6 +2705,12 @@ pub mod lmdb {
                 )
                 .map_err(storage)
         }
+        fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
+            Some((
+                self.db.env_identity_token().into_boxed_str(),
+                self.db.namespace.clone().into_boxed_str(),
+            ))
+        }
     }
     fn decode_indexed_entry_inner(
         namespace: &str,
@@ -2609,8 +2745,67 @@ pub mod lmdb {
         summary: &RunSummary,
         scratch: &mut rkyv::util::AlignedVec<16>,
     ) -> Result<RowDisposition, String> {
-        let (_, entry) = decode_indexed_entry_inner(namespace, None, key, bytes, Some(scratch))?;
-        Ok(keep_participant_proof(&entry, summary))
+        use crate::events::ArchivedParticipantEvent as E;
+        let (run_prefix, seq) = parse_row_key(key)?;
+        let parsed_run = parse_run(namespace, run_prefix)?;
+        with_archived_rkyv::<JournalEntry, _>(bytes, Some(scratch), |archived| {
+            if archived.sequence.to_native() != seq {
+                return Err("participant index row sequence mismatch".into());
+            }
+            let explicit_identity: Option<(u64, &str, u64)> = match &archived.event {
+                E::ParticipantRunRecorded {
+                    saga_type,
+                    saga_started_at_millis,
+                    ..
+                }
+                | E::ParticipantTerminalRecorded {
+                    saga_type,
+                    saga_started_at_millis,
+                    ..
+                } => Some((parsed_run.0, saga_type, saga_started_at_millis.to_native())),
+                E::AcceptedDeadlineRenewed { context, .. }
+                | E::CompensationRequestRecorded { context, .. }
+                | E::AcceptedStepRecorded { context, .. }
+                | E::AcceptedCompensationRecorded { context, .. }
+                | E::ParticipantReconciliationEvidence { context, .. }
+                | E::ParticipantDependencyCompletedRecorded { context, .. }
+                | E::ParticipantEffectReconciliationEvidence { context, .. } => Some((
+                    context.saga_id.0.to_native(),
+                    &context.saga_type,
+                    context.saga_started_at_millis.to_native(),
+                )),
+                E::ParticipantForwardOutcomeRecorded { outcome } => Some((
+                    outcome.context.saga_id.0.to_native(),
+                    &outcome.context.saga_type,
+                    outcome.context.saga_started_at_millis.to_native(),
+                )),
+                E::StepTriggered { .. }
+                | E::StepExecutionStarted { .. }
+                | E::StepExecutionCompleted { .. }
+                | E::StepExecutionFailed { .. }
+                | E::CompensationStarted { .. }
+                | E::CompensationCompleted { .. }
+                | E::CompensationFailed { .. }
+                | E::Quarantined { .. } => None,
+            };
+            if let Some((ev_saga_id, ev_saga_type, ev_started_at)) = explicit_identity
+                && (ev_saga_id != parsed_run.0
+                    || ev_saga_type != parsed_run.1.as_ref()
+                    || ev_started_at != parsed_run.2)
+            {
+                return Err("participant index row identity mismatch".into());
+            }
+            let disposition = if matches!(archived.event, E::ParticipantRunRecorded { .. }) {
+                RowDisposition::HoldUntilFinal
+            } else if summary.phase == 2
+                && matches!(archived.event, E::CompensationCompleted { .. })
+            {
+                RowDisposition::Keep
+            } else {
+                RowDisposition::Delete
+            };
+            Ok(disposition)
+        })
     }
     fn decode_indexed_entry(
         namespace: &str,

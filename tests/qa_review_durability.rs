@@ -179,13 +179,14 @@ impl SagaWorkflowParticipant<Actor> for Accepting {
     ) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("ext-1"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(3600),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: b"release".to_vec(),
         })
     }
@@ -1002,11 +1003,12 @@ fn low_level_accept_is_rejected_for_a_durably_terminal_run_after_cache_loss() {
         c.clone(),
         "acc".into(),
         StepExecutionId::new("late"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_secs(1),
-            hard_timeout: Duration::from_secs(2),
-            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-        },
+        AcceptedStepPolicy::try_new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            AcceptedStepTimeoutOutcome::QuarantineSaga,
+        )
+        .expect("valid policy"),
         Vec::new(),
         b"undo".to_vec(),
         c.event_timestamp_millis(),
@@ -1036,11 +1038,12 @@ fn failed_accepted_metadata_write_keeps_available_compensation_evidence() {
         c.clone(),
         "acc".into(),
         StepExecutionId::new("ext-1"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_secs(1),
-            hard_timeout: Duration::from_secs(2),
-            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-        },
+        AcceptedStepPolicy::try_new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            AcceptedStepTimeoutOutcome::QuarantineSaga,
+        )
+        .expect("valid policy"),
         Vec::new(),
         b"undo-me".to_vec(),
         c.event_timestamp_millis(),
@@ -1582,11 +1585,12 @@ fn late_old_accepted_result_does_not_become_the_successors_generic_result() {
         successor.clone(),
         "p".into(),
         StepExecutionId::new("ext-2"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_secs(60),
-            hard_timeout: Duration::from_secs(120),
-            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-        },
+        AcceptedStepPolicy::try_new(
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            AcceptedStepTimeoutOutcome::QuarantineSaga,
+        )
+        .expect("valid policy"),
         vec![],
         vec![],
         successor.event_timestamp_millis(),
@@ -1700,11 +1704,12 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
             old.clone(),
             "acc".into(),
             execution.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(1),
-                hard_timeout: Duration::from_secs(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(1),
+                Duration::from_secs(10),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![7],
             vec![9],
             old.event_timestamp_millis(),
@@ -1732,11 +1737,12 @@ fn low_level_accept_admits_successor_before_old_terminal_cache_and_reused_execut
             new.clone(),
             "acc".into(),
             execution.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(1),
-                hard_timeout: Duration::from_secs(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(1),
+                Duration::from_secs(10),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![7],
             vec![9],
             new.event_timestamp_millis(),

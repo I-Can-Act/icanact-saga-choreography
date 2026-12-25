@@ -65,8 +65,16 @@ impl HasSagaWorkflowParticipants for Actor {
     }
 }
 
-struct OldJournal(Vec<JournalEntry>);
+struct OldJournal(std::sync::Mutex<Vec<JournalEntry>>);
 impl ParticipantStore for OldJournal {
+    fn is_processed_for_run(
+        &self,
+        _context: &SagaContext,
+        _key: &str,
+    ) -> Result<bool, JournalError> {
+        Ok(false)
+    }
+
     fn check_and_mark_for_run(
         &self,
         _context: &SagaContext,
@@ -86,9 +94,20 @@ impl ParticipantStore for OldJournal {
     fn append_batch_for_run(
         &self,
         _context: &SagaContext,
-        _events: Vec<ParticipantEvent>,
+        events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
-        unreachable!("read-only recovery fixture")
+        let mut entries = self.0.lock().unwrap();
+        let mut seqs = Vec::with_capacity(events.len());
+        for event in events {
+            let seq = entries.len() as u64 + 1;
+            entries.push(JournalEntry {
+                sequence: seq,
+                recorded_at_millis: 30,
+                event,
+            });
+            seqs.push(seq);
+        }
+        Ok(seqs)
     }
 
     fn admit_and_record_intent(
@@ -115,16 +134,23 @@ impl ParticipantStore for OldJournal {
     fn append_for_run(
         &self,
         _context: &SagaContext,
-        _event: ParticipantEvent,
+        event: ParticipantEvent,
     ) -> Result<u64, JournalError> {
-        unreachable!("read-only recovery fixture")
+        let mut entries = self.0.lock().unwrap();
+        let seq = entries.len() as u64 + 1;
+        entries.push(JournalEntry {
+            sequence: seq,
+            recorded_at_millis: 30,
+            event,
+        });
+        Ok(seq)
     }
     fn read_for_saga_type(
         &self,
         _saga_type: &str,
         _saga_id: SagaId,
     ) -> Result<Vec<JournalEntry>, JournalError> {
-        Ok(self.0.clone())
+        Ok(self.0.lock().unwrap().clone())
     }
     fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
         Ok(vec![SagaId::new(909)])
@@ -146,7 +172,7 @@ fn stale_generic_execution_or_undo_recovers_as_quarantine_with_original_identity
             started_at_millis: 20,
         },
     ] {
-        let journal = OldJournal(vec![
+        let journal = OldJournal(std::sync::Mutex::new(vec![
             JournalEntry {
                 sequence: 1,
                 recorded_at_millis: 10,
@@ -161,7 +187,7 @@ fn stale_generic_execution_or_undo_recovers_as_quarantine_with_original_identity
                 recorded_at_millis: 20,
                 event,
             },
-        ]);
+        ]));
         let mut support = SagaParticipantSupport::new(journal);
         let events =
             recover_participant_startup_for_saga_type(&mut support, "pay", "wf_pay").unwrap();
@@ -245,13 +271,14 @@ impl SagaWorkflowParticipant<Actor> for PayWorkflow {
 }
 
 fn policy() -> AcceptedStepPolicy {
-    AcceptedStepPolicy {
-        idle_timeout: Duration::from_secs(3600),
-        hard_timeout: Duration::from_secs(7200),
-        timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+    AcceptedStepPolicy::try_new(
+        Duration::from_secs(3600),
+        Duration::from_secs(7200),
+        AcceptedStepTimeoutOutcome::FailStep {
             requires_compensation: true,
         },
-    }
+    )
+    .expect("valid policy")
 }
 
 impl SagaWorkflowParticipant<Actor> for AcceptingWorkflow {

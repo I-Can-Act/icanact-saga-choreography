@@ -3,8 +3,8 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use icanact_core::local::PublishStats;
 
@@ -170,6 +170,7 @@ pub(crate) struct RunVolatileState {
     pub(crate) quarantined: bool,
     pub(crate) terminal_gen: Option<u64>,
     pub(crate) orphan_gen: Option<u64>,
+    pub(crate) completed_gen: Option<u64>,
     pub(crate) run_started_at_millis: Option<u64>,
     pub(crate) accepted_step: Option<AcceptedWorkflowStep>,
     pub(crate) accepted_compensation: Option<AcceptedWorkflowCompensation>,
@@ -182,6 +183,15 @@ impl RunVolatileState {
         self.accepted_step.is_some() || self.accepted_compensation.is_some()
     }
 
+    /// Returns `true` when this run still has accepted work that timeout polling
+    /// should evaluate (unresolved accepted forward step or pending compensation).
+    pub(crate) fn has_active_accepted_for_polling(&self) -> bool {
+        self.accepted_step
+            .as_ref()
+            .is_some_and(|step| !self.resolved_steps.contains(&step.execution_id))
+            || self.accepted_compensation.is_some()
+    }
+
     pub(crate) fn clear_run_tracking(&mut self) {
         self.state = None;
         self.dependency_completions.clear();
@@ -192,15 +202,10 @@ impl RunVolatileState {
         self.resolved_steps.clear();
     }
 
-    pub(crate) fn drop_payload_buffers(&mut self) {
-        if let Some(step) = self.accepted_step.as_mut() {
-            step.saga_input = Vec::new();
-            step.compensation_data = Vec::new();
-        }
-        if let Some(comp) = self.accepted_compensation.as_mut() {
-            comp.saga_input = Vec::new();
-            comp.compensation_data = Vec::new();
-        }
+    pub(crate) fn clear_accepted_and_effect(&mut self) {
+        self.accepted_step = None;
+        self.accepted_compensation = None;
+        self.in_flight_effect = None;
     }
 
     pub(crate) fn is_only_run_marker(&self) -> bool {
@@ -233,6 +238,14 @@ impl RunVolatileState {
                 )
             )
     }
+
+    pub(crate) fn is_evictable_completed(&self) -> bool {
+        !self.quarantined
+            && !self.terminal_latched
+            && self.accepted_step.is_none()
+            && self.accepted_compensation.is_none()
+            && matches!(self.state, Some(SagaStateEntry::Completed(_)))
+    }
 }
 
 /// Options controlling the unified [`SagaParticipantSupport::quarantine_support_run`] path.
@@ -245,6 +258,15 @@ pub(crate) struct QuarantinePersistOptions<'a> {
     pub(crate) log_event_prefix: &'static str,
 }
 
+/// Tracked in-flight async execution allowing nested `run_async_phase_quarantined`
+/// and `SagaIngress::async_*` frames without overwriting each other's flags.
+pub(crate) struct ArmedAsyncExecution {
+    key: ScopeKey,
+    context: Option<SagaContext>,
+    participant_id: Option<Box<str>>,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// Drop guard signaling that an async participant step/dispatch/compensation future
 /// was cancelled/dropped before completing.
 pub(crate) struct InFlightAsyncGuard {
@@ -252,8 +274,15 @@ pub(crate) struct InFlightAsyncGuard {
 }
 
 impl InFlightAsyncGuard {
-    pub(crate) fn disarm(&mut self) {
-        self.cancelled = None;
+    pub(crate) fn disarm_and_clear<S: ParticipantStore>(
+        &mut self,
+        support: &mut SagaParticipantSupport<S>,
+    ) {
+        if let Some(flag) = self.cancelled.take() {
+            support
+                .in_flight_async
+                .retain(|entry| !Arc::ptr_eq(&entry.cancelled, &flag));
+        }
     }
 }
 
@@ -263,6 +292,13 @@ impl Drop for InFlightAsyncGuard {
             flag.store(true, Ordering::Release);
         }
     }
+}
+
+type NamespaceKey = (Box<str>, Box<str>);
+
+fn attached_namespace_registry() -> &'static Mutex<HashMap<NamespaceKey, Weak<()>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<NamespaceKey, Weak<()>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn default_latch_retention_limit() -> usize {
@@ -292,14 +328,17 @@ where
     pub(crate) terminal_live_count: usize,
     pub(crate) orphan_order: VecDeque<(ScopeKey, u64)>,
     pub(crate) orphan_live_count: usize,
+    pub(crate) completed_order: VecDeque<(ScopeKey, u64)>,
+    pub(crate) completed_live_count: usize,
     pub(crate) next_queue_gen: u64,
     pub(crate) active_accepted: HashSet<ScopeKey>,
     pub(crate) latch_retention_limit: usize,
-    pub(crate) in_flight_async: Option<(ScopeKey, Arc<AtomicBool>)>,
+    pub(crate) in_flight_async: Vec<ArmedAsyncExecution>,
     pub(crate) store: S,
     pub(crate) startup_recovery_events: Vec<SagaChoreographyEvent>,
     pub(crate) bus: Option<SagaChoreographyBus>,
     pub(crate) high_water_error: Option<Box<str>>,
+    namespace_lease: Option<Arc<()>>,
 }
 
 impl<S> SagaParticipantSupport<S>
@@ -317,14 +356,17 @@ where
             terminal_live_count: 0,
             orphan_order: VecDeque::new(),
             orphan_live_count: 0,
+            completed_order: VecDeque::new(),
+            completed_live_count: 0,
             next_queue_gen: 0,
             active_accepted: HashSet::new(),
             latch_retention_limit: default_latch_retention_limit(),
-            in_flight_async: None,
+            in_flight_async: Vec::new(),
             store,
             startup_recovery_events: Vec::new(),
             bus: None,
             high_water_error: None,
+            namespace_lease: None,
         })
     }
 
@@ -354,14 +396,17 @@ where
             terminal_live_count: 0,
             orphan_order: VecDeque::new(),
             orphan_live_count: 0,
+            completed_order: VecDeque::new(),
+            completed_live_count: 0,
             next_queue_gen: 0,
             active_accepted: HashSet::new(),
             latch_retention_limit: default_latch_retention_limit(),
-            in_flight_async: None,
+            in_flight_async: Vec::new(),
             store,
             startup_recovery_events: Vec::new(),
             bus: None,
             high_water_error,
+            namespace_lease: None,
         }
     }
 
@@ -404,9 +449,11 @@ where
         self.terminal_live_count = 0;
         self.orphan_order.clear();
         self.orphan_live_count = 0;
+        self.completed_order.clear();
+        self.completed_live_count = 0;
         self.next_queue_gen = 0;
         self.active_accepted.clear();
-        self.in_flight_async = None;
+        self.in_flight_async.clear();
     }
 
     fn bump_queue_gen(&mut self) -> u64 {
@@ -419,7 +466,7 @@ where
         let has = self
             .runs
             .get(&lookup as &dyn ScopeKeyRef)
-            .is_some_and(RunVolatileState::has_accepted);
+            .is_some_and(RunVolatileState::has_active_accepted_for_polling);
         if has {
             if !self.active_accepted.contains(&lookup as &dyn ScopeKeyRef) {
                 self.active_accepted
@@ -479,77 +526,256 @@ where
         taken
     }
 
+    #[cfg(test)]
     pub(crate) fn arm_async_in_flight(
         &mut self,
         saga_type: &str,
         saga_id: SagaId,
     ) -> InFlightAsyncGuard {
+        self.arm_async_in_flight_inner(ScopeKey::new(saga_type, saga_id), None, None)
+    }
+
+    pub(crate) fn arm_async_in_flight_with_context(
+        &mut self,
+        context: &SagaContext,
+        participant_id: Option<Box<str>>,
+    ) -> InFlightAsyncGuard {
+        self.arm_async_in_flight_inner(
+            ScopeKey::new(&context.saga_type, context.saga_id),
+            Some(context.clone()),
+            participant_id,
+        )
+    }
+
+    fn arm_async_in_flight_inner(
+        &mut self,
+        key: ScopeKey,
+        context: Option<SagaContext>,
+        participant_id: Option<Box<str>>,
+    ) -> InFlightAsyncGuard {
         self.reconcile_cancelled_async();
         let flag = Arc::new(AtomicBool::new(false));
-        self.in_flight_async = Some((ScopeKey::new(saga_type, saga_id), Arc::clone(&flag)));
+        self.in_flight_async.push(ArmedAsyncExecution {
+            key,
+            context,
+            participant_id,
+            cancelled: Arc::clone(&flag),
+        });
         InFlightAsyncGuard {
             cancelled: Some(flag),
         }
     }
 
-    pub(crate) fn clear_async_in_flight(&mut self) {
-        self.in_flight_async = None;
-    }
-
     fn is_cancelled_in_flight(&self, saga_type: &str, saga_id: SagaId) -> bool {
-        matches!(
-            &self.in_flight_async,
-            Some((key, flag))
-                if key.saga_id() == saga_id
-                    && key.saga_type() == saga_type
-                    && flag.load(Ordering::Acquire)
-        )
+        self.in_flight_async.iter().any(|entry| {
+            entry.key.saga_id() == saga_id
+                && entry.key.saga_type() == saga_type
+                && entry.cancelled.load(Ordering::Acquire)
+        })
     }
 
-    /// Clears half-baked volatile state left behind if a previous async step,
-    /// dispatch, or compensation future was dropped while suspended.
+    /// Reconciles any async participant step, dispatch, or compensation futures
+    /// that were dropped while suspended. Never clears durably accepted work;
+    /// durably quarantines and emits `SagaQuarantined` when an effect dispatch
+    /// or unresolved durable intent/undo/result was interrupted.
     pub(crate) fn reconcile_cancelled_async(&mut self) {
-        let cancelled = matches!(
-            &self.in_flight_async,
-            Some((_, flag)) if flag.load(Ordering::Acquire)
-        );
-        if !cancelled {
+        let mut cancelled = Vec::new();
+        let mut idx = 0;
+        while idx < self.in_flight_async.len() {
+            if self.in_flight_async[idx].cancelled.load(Ordering::Acquire) {
+                cancelled.push(self.in_flight_async.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if cancelled.is_empty() {
             return;
         }
-        let Some((key, _)) = self.in_flight_async.take() else {
-            return;
-        };
-        let lookup: (&str, SagaId) = (key.saga_type(), key.saga_id());
-        let (is_empty, had_accepted) =
-            if let Some(run) = self.runs.get_mut(&lookup as &dyn ScopeKeyRef) {
-                if let Some(effect) = run.in_flight_effect.take() {
-                    tracing::warn!(
-                        target: "core::saga",
-                        event = "async_effect_dispatch_cancelled",
-                        saga_id = key.saga_id().get(),
-                        saga_type = key.saga_type(),
-                        effect = %effect
-                    );
+        for entry in cancelled {
+            let key = entry.key;
+            let saga_type = key.saga_type();
+            let saga_id = key.saga_id();
+            let lookup: (&str, SagaId) = (saga_type, saga_id);
+            let Some(run) = self.runs.get_mut(&lookup as &dyn ScopeKeyRef) else {
+                continue;
+            };
+            let cancelled_effect = run.in_flight_effect.take();
+            if let Some(effect) = cancelled_effect.as_deref() {
+                tracing::warn!(
+                    target: "core::saga",
+                    event = "async_effect_dispatch_cancelled",
+                    saga_id = saga_id.get(),
+                    saga_type,
+                    effect = %effect
+                );
+            }
+            let already_closed = run.quarantined || run.terminal_latched;
+            let has_accepted = run.has_accepted();
+            let has_pending_accepted = run.has_active_accepted_for_polling();
+            let accepted_ctx = run
+                .accepted_step
+                .as_ref()
+                .map(|a| (a.context.clone(), a.participant_id.clone()))
+                .or_else(|| {
+                    run.accepted_compensation
+                        .as_ref()
+                        .map(|a| (a.context.clone(), a.participant_id.clone()))
+                });
+
+            if !already_closed {
+                struct PendingCancelQuarantine {
+                    context: SagaContext,
+                    participant_id: Box<str>,
+                    reason: Box<str>,
+                    loaded_entries: Option<Vec<JournalEntry>>,
                 }
-                let had_accepted = run.has_accepted();
-                if !run.quarantined && !run.terminal_latched {
+                let mut quarantine_target: Option<PendingCancelQuarantine> = None;
+                let has_effect = cancelled_effect.is_some();
+                let should_check_store = has_effect || !has_pending_accepted;
+                if should_check_store
+                    && let Ok(entries) = self.store.read_for_saga_type(saga_type, saga_id)
+                {
+                    let target_ctx = entry
+                        .context
+                        .clone()
+                        .or_else(|| accepted_ctx.as_ref().map(|(c, _)| c.clone()))
+                        .or_else(|| {
+                            entries.iter().rev().find_map(|e| match &e.event {
+                                crate::ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                                    outcome,
+                                } => Some(outcome.context.clone()),
+                                crate::ParticipantEvent::AcceptedStepRecorded {
+                                    context, ..
+                                }
+                                | crate::ParticipantEvent::AcceptedCompensationRecorded {
+                                    context,
+                                    ..
+                                }
+                                | crate::ParticipantEvent::CompensationRequestRecorded {
+                                    context,
+                                    ..
+                                } => Some(context.clone()),
+                                _ => None,
+                            })
+                        });
+                    if let Some(ctx) = target_ctx {
+                        let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+                        let ev = &analysis.evidence;
+                        let unconfirmed_result =
+                            ev.forward_result_recorded && ev.forward_outcome.is_none();
+                        let ambiguous_durable =
+                            ev.forward_intent_open || ev.undo_intent_open || unconfirmed_result;
+                        let already_completed = matches!(
+                            analysis.tombstone_of(&ctx).map(|(k, _)| k),
+                            Some(crate::ParticipantTerminalKind::Completed)
+                        );
+                        if !already_completed && (has_effect || ambiguous_durable) {
+                            let reason: Box<str> = if let Some(effect) = cancelled_effect.as_deref()
+                            {
+                                format!("async effect dispatch '{effect}' cancelled mid-flight")
+                                    .into()
+                            } else if ev.undo_intent_open {
+                                "async compensation cancelled with open durable undo intent".into()
+                            } else if unconfirmed_result {
+                                "async execution cancelled with unconfirmed durable result".into()
+                            } else {
+                                "async execution cancelled with open durable forward intent".into()
+                            };
+                            let pid = entry
+                                .participant_id
+                                .clone()
+                                .or_else(|| accepted_ctx.as_ref().map(|(_, p)| p.clone()))
+                                .unwrap_or_else(|| ctx.step_name.clone());
+                            quarantine_target = Some(PendingCancelQuarantine {
+                                context: ctx,
+                                participant_id: pid,
+                                reason,
+                                loaded_entries: Some(entries),
+                            });
+                        }
+                    }
+                } else if should_check_store
+                    && has_effect
+                    && let Some(ctx) = entry.context.clone()
+                {
+                    let reason: Box<str> = format!(
+                        "async effect dispatch '{}' cancelled mid-flight",
+                        cancelled_effect.as_deref().unwrap_or_default()
+                    )
+                    .into();
+                    let pid = entry
+                        .participant_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.step_name.clone());
+                    quarantine_target = Some(PendingCancelQuarantine {
+                        context: ctx,
+                        participant_id: pid,
+                        reason,
+                        loaded_entries: None,
+                    });
+                }
+
+                if let Some(PendingCancelQuarantine {
+                    context: q_ctx,
+                    participant_id,
+                    reason,
+                    loaded_entries,
+                }) = quarantine_target
+                {
+                    let now = SagaContext::now_millis();
+                    let _ = self.quarantine_support_run(
+                        &q_ctx,
+                        &reason,
+                        now,
+                        QuarantinePersistOptions {
+                            loaded_entries: loaded_entries.as_deref(),
+                            loaded_analysis: None,
+                            include_terminal_tombstone: true,
+                            resolved_execution_id: None,
+                            strict_persistence: false,
+                            log_event_prefix: "async_cancel_quarantine",
+                        },
+                    );
+                    if let Some(bus) = &self.bus {
+                        let event = SagaChoreographyEvent::SagaQuarantined {
+                            context: q_ctx.clone(),
+                            reason,
+                            step: q_ctx.step_name.clone(),
+                            participant_id,
+                        };
+                        match bus.publish_strict(event) {
+                            Ok(stats) => {
+                                self.mark_quarantine_published_if_delivered(&q_ctx, stats.delivered)
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    target: "core::saga",
+                                    event = "async_cancel_quarantine_publish_failed",
+                                    saga_id = q_ctx.saga_id.get(),
+                                    error = ?err
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let is_empty = if let Some(run) = self.runs.get_mut(&lookup as &dyn ScopeKeyRef) {
+                if !run.quarantined && !run.terminal_latched && !has_accepted {
                     run.state = None;
                     run.dependency_fired = false;
                     run.dependency_completions.clear();
-                    run.accepted_step = None;
-                    run.accepted_compensation = None;
                 }
-                (run.is_empty(), had_accepted)
+                run.is_empty()
             } else {
-                return;
+                continue;
             };
-        if had_accepted {
-            self.sync_active_accepted(key.saga_type(), key.saga_id());
-        }
-        if is_empty {
-            let _ = self.remove_run_state(key.saga_type(), key.saga_id());
-        } else {
-            self.track_orphan_candidate(key.saga_type(), key.saga_id());
+            if is_empty {
+                let _ = self.remove_run_state(saga_type, saga_id);
+            } else {
+                self.track_orphan_candidate(saga_type, saga_id);
+            }
         }
     }
 
@@ -596,6 +822,9 @@ where
             if entry.orphan_gen.is_some() {
                 self.orphan_live_count = self.orphan_live_count.saturating_sub(1);
             }
+            if entry.completed_gen.is_some() {
+                self.completed_live_count = self.completed_live_count.saturating_sub(1);
+            }
             if entry.has_accepted() {
                 self.active_accepted.remove(&lookup as &dyn ScopeKeyRef);
             }
@@ -603,13 +832,15 @@ where
         removed
     }
 
-    pub(crate) fn maybe_remove_if_empty(&mut self, saga_type: &str, saga_id: SagaId) {
+    pub(crate) fn maybe_remove_if_empty(&mut self, saga_type: &str, saga_id: SagaId) -> bool {
         let empty = self
             .run_state(saga_type, saga_id)
             .is_some_and(RunVolatileState::is_empty);
         if empty {
             let _ = self.remove_run_state(saga_type, saga_id);
+            return true;
         }
+        false
     }
 
     fn compact_queue_if_needed(
@@ -674,6 +905,52 @@ where
         }
     }
 
+    pub(crate) fn track_completed_candidate(&mut self, saga_type: &str, saga_id: SagaId) {
+        let needs_push = self
+            .run_state(saga_type, saga_id)
+            .is_some_and(|run| run.is_evictable_completed() && run.completed_gen.is_none());
+        if needs_push {
+            let generation = self.bump_queue_gen();
+            let key = ScopeKey::new(saga_type, saga_id);
+            if let Some(run) = self.runs.get_mut(&key) {
+                run.completed_gen = Some(generation);
+                self.completed_live_count = self.completed_live_count.saturating_add(1);
+            }
+            self.completed_order.push_back((key, generation));
+            Self::compact_queue_if_needed(
+                &mut self.completed_order,
+                &self.runs,
+                self.latch_retention_limit,
+                |r| r.completed_gen,
+            );
+        }
+        self.evict_excess_completed();
+    }
+
+    pub(crate) fn evict_excess_completed(&mut self) {
+        let cap = self.latch_retention_limit;
+        while self.completed_live_count > cap {
+            let Some((candidate, generation)) = self.completed_order.pop_front() else {
+                self.completed_live_count = 0;
+                break;
+            };
+            let Some(run) = self.runs.get_mut(&candidate) else {
+                continue;
+            };
+            if run.completed_gen != Some(generation) {
+                continue;
+            }
+            run.completed_gen = None;
+            self.completed_live_count = self.completed_live_count.saturating_sub(1);
+            if run.is_evictable_completed() {
+                if run.orphan_gen.take().is_some() {
+                    self.orphan_live_count = self.orphan_live_count.saturating_sub(1);
+                }
+                self.runs.remove(&candidate);
+            }
+        }
+    }
+
     pub(crate) fn evict_excess_terminals(&mut self) {
         let cap = self.latch_retention_limit;
         while self.terminal_live_count > cap {
@@ -691,6 +968,12 @@ where
             self.terminal_live_count = self.terminal_live_count.saturating_sub(1);
             if !run.quarantined {
                 let had_accepted = run.has_accepted();
+                if run.completed_gen.take().is_some() {
+                    self.completed_live_count = self.completed_live_count.saturating_sub(1);
+                }
+                if run.orphan_gen.take().is_some() {
+                    self.orphan_live_count = self.orphan_live_count.saturating_sub(1);
+                }
                 self.runs.remove(&evicted);
                 if had_accepted {
                     self.active_accepted.remove(&evicted);
@@ -707,11 +990,14 @@ where
     ) {
         let need_terminal_push;
         let dropped_orphan;
+        let dropped_completed;
         let mut dropped_terminal = false;
         {
             let run = self.ensure_run_state(saga_type, saga_id);
             run.terminal_latched = true;
+            run.clear_accepted_and_effect();
             dropped_orphan = run.orphan_gen.take().is_some();
+            dropped_completed = run.completed_gen.take().is_some();
             if is_quarantined {
                 run.quarantined = true;
                 dropped_terminal = run.terminal_gen.take().is_some();
@@ -723,14 +1009,17 @@ where
                     ));
                 }
                 run.dependency_completions.clear();
-                run.drop_payload_buffers();
                 need_terminal_push = false;
             } else {
                 need_terminal_push = !run.quarantined && run.terminal_gen.is_none();
             }
         }
+        self.sync_active_accepted(saga_type, saga_id);
         if dropped_orphan {
             self.orphan_live_count = self.orphan_live_count.saturating_sub(1);
+        }
+        if dropped_completed {
+            self.completed_live_count = self.completed_live_count.saturating_sub(1);
         }
         if dropped_terminal {
             self.terminal_live_count = self.terminal_live_count.saturating_sub(1);
@@ -754,6 +1043,76 @@ where
         self.evict_excess_orphans();
     }
 
+    /// Unified volatile quarantine transition shared by `quarantine_support_run`,
+    /// `retain_terminal_from_analysis_strict`, `hydrate_recovered_run`, and fallback
+    /// ambiguous-compensation handling.
+    pub(crate) fn apply_volatile_quarantine(
+        &mut self,
+        saga_type: &str,
+        saga_id: SagaId,
+        reason: &str,
+        at_millis: u64,
+        run_started_at_millis: Option<u64>,
+        resolved_execution_id: Option<&StepExecutionId>,
+    ) {
+        let existing_started = self
+            .run_state(saga_type, saga_id)
+            .and_then(|run| run.run_started_at_millis);
+        let run = self.ensure_run_state(saga_type, saga_id);
+        let (is_newer, is_older) = match (existing_started, run_started_at_millis) {
+            (Some(existing), Some(target)) => (existing < target, existing > target),
+            _ => (false, false),
+        };
+        if is_newer {
+            run.resolved_steps.clear();
+            run.dependency_completions.clear();
+            run.dependency_fired = false;
+        }
+        if let Some(exec_id) = resolved_execution_id
+            && !is_older
+        {
+            run.resolved_steps.insert(exec_id.clone());
+        }
+        run.clear_accepted_and_effect();
+        if let Some(entry) = run.state.take() {
+            run.state = Some(SagaStateEntry::Quarantined(
+                entry.into_quarantined(reason.into(), at_millis),
+            ));
+        }
+        if let Some(target_started) = run_started_at_millis
+            && !is_older
+        {
+            run.run_started_at_millis = Some(target_started);
+        }
+        self.latch_terminal_scope(saga_type, saga_id, true);
+    }
+
+    /// Unified volatile terminal finalization for `retain_terminal_from_analysis_strict`.
+    pub(crate) fn finalize_volatile_terminal(
+        &mut self,
+        saga_type: &str,
+        saga_id: SagaId,
+        started_at_millis: u64,
+        is_quarantined: bool,
+        reason: &str,
+        at_millis: u64,
+    ) {
+        if is_quarantined {
+            self.apply_volatile_quarantine(
+                saga_type,
+                saga_id,
+                reason,
+                at_millis,
+                Some(started_at_millis),
+                None,
+            );
+        } else {
+            self.ensure_run_state(saga_type, saga_id)
+                .run_started_at_millis = Some(started_at_millis);
+            self.latch_terminal_scope(saga_type, saga_id, false);
+        }
+    }
+
     pub(crate) fn unlatch_terminal_scope(&mut self, saga_type: &str, saga_id: SagaId) {
         if let Some(run) = self.run_state_mut(saga_type, saga_id) {
             run.terminal_latched = false;
@@ -762,7 +1121,22 @@ where
                 self.terminal_live_count = self.terminal_live_count.saturating_sub(1);
             }
         }
-        self.maybe_remove_if_empty(saga_type, saga_id);
+        if !self.maybe_remove_if_empty(saga_type, saga_id) {
+            self.track_orphan_candidate(saga_type, saga_id);
+        }
+    }
+
+    /// Evicts a volatile quarantined run entry after operator reconciliation.
+    /// Returns `true` only when a quarantined entry was removed; active and
+    /// ordinary-terminal entries are left untouched.
+    pub fn evict_reconciled_quarantine(&mut self, saga_type: &str, saga_id: SagaId) -> bool {
+        let is_quarantined = self
+            .run_state(saga_type, saga_id)
+            .is_some_and(|run| run.quarantined);
+        if !is_quarantined {
+            return false;
+        }
+        self.remove_run_state(saga_type, saga_id).is_some()
     }
 
     /// Unified durable quarantine persist-and-latch primitive shared by helpers,
@@ -839,35 +1213,14 @@ where
         // - `started > target`: keep the newer run token (never downgrade), AND fence the active
         //   successor cleanly by transitioning state to Quarantined, clearing accepted work, and
         //   latching quarantined (matching PB-04.2 / resolver family quarantine).
-        let existing_started = self
-            .run_state(&context.saga_type, context.saga_id)
-            .and_then(|run| run.run_started_at_millis);
-        let run = self.ensure_run_state(&context.saga_type, context.saga_id);
-        let is_newer = existing_started.is_some_and(|s| s < context.saga_started_at_millis);
-        let is_older = existing_started.is_some_and(|s| s > context.saga_started_at_millis);
-        if is_newer {
-            run.resolved_steps.clear();
-            run.dependency_completions.clear();
-            run.dependency_fired = false;
-        }
-        if let Some(exec_id) = opts.resolved_execution_id
-            && !is_older
-        {
-            run.resolved_steps.insert(exec_id.clone());
-        }
-        run.accepted_step = None;
-        run.accepted_compensation = None;
-        run.in_flight_effect = None;
-        if let Some(entry) = run.state.take() {
-            run.state = Some(SagaStateEntry::Quarantined(
-                entry.into_quarantined(reason.into(), at_millis),
-            ));
-        }
-        if !is_older {
-            run.run_started_at_millis = Some(context.saga_started_at_millis);
-        }
-        self.sync_active_accepted(&context.saga_type, context.saga_id);
-        self.latch_terminal_scope(&context.saga_type, context.saga_id, true);
+        self.apply_volatile_quarantine(
+            &context.saga_type,
+            context.saga_id,
+            reason,
+            at_millis,
+            Some(context.saga_started_at_millis),
+            opts.resolved_execution_id,
+        );
         Ok(())
     }
 
@@ -938,6 +1291,7 @@ where
     pub(crate) fn prune_orphan_run_markers(&mut self) {
         let mut orphan_removed = 0usize;
         let mut terminal_removed = 0usize;
+        let mut completed_removed = 0usize;
         let mut removed_accepted = false;
         self.runs.retain(|_, run| {
             let keep = !run.is_only_run_marker();
@@ -948,6 +1302,9 @@ where
                 if run.terminal_gen.is_some() {
                     terminal_removed += 1;
                 }
+                if run.completed_gen.is_some() {
+                    completed_removed += 1;
+                }
                 if run.has_accepted() {
                     removed_accepted = true;
                 }
@@ -956,6 +1313,7 @@ where
         });
         self.orphan_live_count = self.orphan_live_count.saturating_sub(orphan_removed);
         self.terminal_live_count = self.terminal_live_count.saturating_sub(terminal_removed);
+        self.completed_live_count = self.completed_live_count.saturating_sub(completed_removed);
         if orphan_removed > 0 {
             Self::compact_queue_if_needed(
                 &mut self.orphan_order,
@@ -964,12 +1322,21 @@ where
                 |r| r.orphan_gen,
             );
         }
+        if completed_removed > 0 {
+            Self::compact_queue_if_needed(
+                &mut self.completed_order,
+                &self.runs,
+                self.latch_retention_limit,
+                |r| r.completed_gen,
+            );
+        }
         if removed_accepted {
             self.active_accepted.retain(|k| self.runs.contains_key(k));
         }
     }
 
     /// Stores choreography events recovered at startup to be drained and published later.
+    #[must_use]
     pub fn with_startup_recovery_events(mut self, events: Vec<SagaChoreographyEvent>) -> Self {
         self.startup_recovery_events = events;
         self
@@ -995,6 +1362,30 @@ where
 
     /// Attaches the choreography bus used by `publish`.
     pub fn attach_bus(&mut self, bus: SagaChoreographyBus) {
+        if let Some(ns_id) = self.store.storage_namespace_id() {
+            let mut guard = attached_namespace_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            let existing = guard.get(&ns_id).and_then(Weak::upgrade);
+            let same_instance = match (existing.as_ref(), self.namespace_lease.as_ref()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if existing.is_some() && !same_instance {
+                tracing::warn!(
+                    target: "core::saga",
+                    event = "duplicate_participant_store_namespace_attached",
+                    env_id = %ns_id.0,
+                    namespace = %ns_id.1,
+                    "another live SagaParticipantSupport is already attached with the same durable store namespace; participant_key collisions may occur"
+                );
+            } else if !same_instance {
+                let token = Arc::new(());
+                guard.insert(ns_id, Arc::downgrade(&token));
+                self.namespace_lease = Some(token);
+            }
+        }
         self.bus = Some(bus);
     }
 
@@ -1350,9 +1741,8 @@ mod tests {
             hard_deadline_at_millis: 10100,
         });
         support.latch_terminal_scope("wf", qid, true);
-        let accepted = support.accepted_step_for_type("wf", qid).unwrap();
-        assert!(accepted.saga_input.is_empty());
-        assert!(accepted.compensation_data.is_empty());
+        assert!(support.accepted_step_for_type("wf", qid).is_none());
+        assert!(support.active_accepted.is_empty());
         assert!(support.is_terminal_latched_for_type("wf", qid));
     }
 
@@ -1524,5 +1914,197 @@ mod tests {
         assert!(published.is_ok(), "publish should succeed: {published:?}");
 
         assert_eq!(delivered.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wave2a_pb05_pb07_pb10a_support_invariants() {
+        let mut support =
+            SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(2);
+
+        // PB-05: Ordinary terminal latch also clears accepted work and active_accepted.
+        let s1 = SagaId::new(101);
+        let ctx1 = SagaContext::from_parts(
+            s1,
+            "wf",
+            "step",
+            101,
+            101,
+            101,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        support.set_accepted_step(
+            "wf",
+            s1,
+            AcceptedWorkflowStep {
+                context: ctx1.clone(),
+                participant_id: "p".into(),
+                execution_id: StepExecutionId::new("e1"),
+                policy: AcceptedStepPolicy {
+                    idle_timeout: std::time::Duration::from_secs(1),
+                    hard_timeout: std::time::Duration::from_secs(10),
+                    timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                },
+                saga_input: vec![1],
+                compensation_data: vec![2],
+                accepted_at_millis: 100,
+                deadline_at_millis: 1100,
+                hard_deadline_at_millis: 10100,
+            },
+        );
+        assert!(support.active_accepted.len() == 1);
+        support.latch_terminal_scope("wf", s1, false);
+        assert!(support.accepted_step_for_type("wf", s1).is_none());
+        assert!(support.active_accepted.is_empty());
+
+        // PB-07: Nested async guards keep independent flags, and healthy accepted step survives drop.
+        let s2 = SagaId::new(102);
+        let ctx2 = SagaContext::from_parts(
+            s2,
+            "wf",
+            "step",
+            102,
+            102,
+            102,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        support.set_accepted_step(
+            "wf",
+            s2,
+            AcceptedWorkflowStep {
+                context: ctx2.clone(),
+                participant_id: "p".into(),
+                execution_id: StepExecutionId::new("e2"),
+                policy: AcceptedStepPolicy {
+                    idle_timeout: std::time::Duration::from_secs(1),
+                    hard_timeout: std::time::Duration::from_secs(10),
+                    timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                },
+                saga_input: vec![1],
+                compensation_data: vec![2],
+                accepted_at_millis: 200,
+                deadline_at_millis: 1200,
+                hard_deadline_at_millis: 10200,
+            },
+        );
+        let mut outer = support.arm_async_in_flight_with_context(&ctx2, Some("p".into()));
+        let inner = support.arm_async_in_flight_with_context(&ctx2, Some("p".into()));
+        assert_eq!(support.in_flight_async.len(), 2);
+        drop(inner);
+        support.reconcile_cancelled_async();
+        assert_eq!(support.in_flight_async.len(), 1);
+        assert!(support.accepted_step_for_type("wf", s2).is_some());
+        assert_eq!(support.active_accepted.len(), 1);
+        outer.disarm_and_clear(&mut support);
+        assert!(support.in_flight_async.is_empty());
+
+        // PB-10a: Completed volatile cache is FIFO-bounded by latch_retention_limit (2).
+        for id in [201u64, 202, 203] {
+            let sid = SagaId::new(id);
+            let completed = crate::SagaParticipantState::new(
+                sid,
+                "wf".into(),
+                "step".into(),
+                id,
+                id,
+                PeerId::default(),
+                300 + id,
+            )
+            .trigger("start", 300 + id)
+            .start_execution(301 + id)
+            .complete(vec![1; 32], vec![2; 32], 302 + id);
+            support.ensure_run_state("wf", sid).state = Some(SagaStateEntry::Completed(completed));
+            support.track_completed_candidate("wf", sid);
+        }
+        assert!(
+            support
+                .saga_state_for_type("wf", SagaId::new(201))
+                .is_none()
+        );
+        assert!(
+            support
+                .saga_state_for_type("wf", SagaId::new(202))
+                .is_some()
+        );
+        assert!(
+            support
+                .saga_state_for_type("wf", SagaId::new(203))
+                .is_some()
+        );
+
+        // PB-10a: evict_reconciled_quarantine removes only quarantined entries.
+        let sq = SagaId::new(300);
+        support.latch_terminal_scope("wf", sq, true);
+        assert!(!support.evict_reconciled_quarantine("wf", s1)); // ordinary terminal kept
+        assert!(!support.evict_reconciled_quarantine("wf", s2)); // active kept
+        assert!(support.evict_reconciled_quarantine("wf", sq)); // quarantined evicted
+        assert!(!support.evict_reconciled_quarantine("wf", sq));
+
+        // PB-10a: unlatch_terminal_scope tracks remaining non-empty entries as orphan candidates.
+        let su = SagaId::new(301);
+        support.ensure_run_state("wf", su).run_started_at_millis = Some(999);
+        support.latch_terminal_scope("wf", su, false);
+        support.unlatch_terminal_scope("wf", su);
+        assert!(
+            support
+                .run_state("wf", su)
+                .is_some_and(|r| r.orphan_gen.is_some())
+        );
+    }
+
+    #[test]
+    fn wave2a_pb07_cancelled_effect_quarantines_and_publishes() {
+        let bus = SagaChoreographyBus::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let _sub = bus
+            .subscribe_checked_fn("wf", move |ev| {
+                seen_clone.lock().unwrap().push(ev.clone());
+                true
+            })
+            .expect("valid topic");
+
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        support.attach_bus(bus);
+        let sid = SagaId::new(401);
+        let ctx = SagaContext::from_parts(
+            sid,
+            "wf",
+            "charge",
+            401,
+            401,
+            401,
+            0,
+            0,
+            PeerId::default(),
+            400,
+            400,
+        );
+        let guard = support.arm_async_in_flight_with_context(&ctx, Some("charge_pid".into()));
+        support.ensure_run_state("wf", sid).in_flight_effect = Some("stripe_charge".into());
+        drop(guard);
+
+        support.reconcile_cancelled_async();
+        assert!(support.is_terminal_latched_for_type("wf", sid));
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            SagaChoreographyEvent::SagaQuarantined { context, .. }
+                if context.saga_id == sid
+        ));
+        assert!(
+            support
+                .store()
+                .is_processed_for_run(&ctx, crate::durability::PANIC_QUARANTINE_PUBLISH_KEY)
+                .unwrap()
+        );
     }
 }

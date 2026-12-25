@@ -134,9 +134,9 @@ pub mod prelude {
     };
     pub use crate::durability::SagaIngress;
     pub use crate::errors::{
-        AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError,
-        CompensationOutput, EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest,
-        StepError, StepExecutionId, StepOutput,
+        AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
+        CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
+        EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
     };
     pub use crate::events::{SagaChoreographyEvent, SagaTerminalOutcome};
     #[cfg(feature = "lmdb")]
@@ -151,6 +151,7 @@ pub mod prelude {
     pub use crate::storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
     pub use crate::support::{
         HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
+        SagaSupportPublishError,
     };
     pub use crate::traits::{
         AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
@@ -169,9 +170,9 @@ pub use context::{PeerId, SagaContext, SagaContextError, SagaId};
 pub use contracts::{SagaWorkflowContract, SagaWorkflowStepContract};
 pub use durability::SagaIngress;
 pub use errors::{
-    AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError,
-    CompensationOutput, EffectDispatchError, EffectDispatchOutcome, EffectDispatchRequest,
-    StepError, StepExecutionId, StepOutput,
+    AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
+    CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
+    EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
 };
 pub use events::{
     SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
@@ -187,7 +188,10 @@ pub use state_ext::SagaStateExt;
 pub use storage::{InMemoryParticipantStore, ParticipantStore};
 #[cfg(feature = "lmdb")]
 pub use storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
-pub use support::{HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt};
+pub use support::{
+    HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
+    SagaSupportPublishError,
+};
 pub use traits::{
     AllowsSagaTellIngress, AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
     HasAsyncSagaWorkflowParticipants, HasSagaWorkflowParticipants, SagaBoxFuture, SagaParticipant,
@@ -210,7 +214,6 @@ pub(crate) use storage::{
     JournalEntry, JournalError, ParticipantEvent, ParticipantForwardOutcome,
     ParticipantTerminalKind, StoreAdmission,
 };
-pub(crate) use support::SagaSupportPublishError;
 #[cfg(test)]
 pub(crate) use testkit::{DeterministicContextBuilder, saga_started};
 

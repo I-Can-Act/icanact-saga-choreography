@@ -18,7 +18,7 @@ use crate::{
 
 /// Error returned by strict participant state store operations.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SagaStateStoreError {
     /// Underlying participant journal storage error.
     #[error("journal store: {0}")]
@@ -102,41 +102,90 @@ pub struct ParticipantRunEvidence {
     /// activity, reconciliation or quarantine never leave a misleading `true`.
     /// An owned compensation request alone does not clear it.
     pub forward_definitively_rejected: bool,
+    /// True when the run recorded an effect-free `StepExecutionFailed { requires_compensation: false }`
+    /// with no forward outcome, unconfirmed result, open intent, or compensable failure.
+    pub forward_failed_cleanly: bool,
     /// Latest journal record timestamp in milliseconds observed for this run.
     pub last_updated_at_millis: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failure_requires_quarantine_fields(
+    forward_intent_open: bool,
+    accepted_forward_pending: bool,
+    undo_intent_open: bool,
+    undo_required: bool,
+    undo_completed: bool,
+    quarantined: bool,
+    needs_reconciliation: bool,
+    has_compensation_data: bool,
+    has_forward_effect: bool,
+    forward_result_unconfirmed: bool,
+) -> bool {
+    forward_intent_open
+        || accepted_forward_pending
+        || undo_intent_open
+        || (undo_required && !undo_completed)
+        || quarantined
+        || needs_reconciliation
+        || (has_compensation_data && !undo_completed)
+        || (has_forward_effect && !undo_completed)
+        || (forward_result_unconfirmed && !undo_completed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completion_requires_quarantine_fields(
+    forward_intent_open: bool,
+    accepted_forward_pending: bool,
+    undo_intent_open: bool,
+    undo_required: bool,
+    undo_completed: bool,
+    quarantined: bool,
+    needs_reconciliation: bool,
+    forward_result_unconfirmed: bool,
+) -> bool {
+    forward_intent_open
+        || accepted_forward_pending
+        || undo_intent_open
+        || (undo_required && !undo_completed)
+        || quarantined
+        || needs_reconciliation
+        || forward_result_unconfirmed
 }
 
 impl ParticipantRunEvidence {
     /// A failure may be ordinary only when this participant has no unknown or
     /// unreversed work. Successful sagas intentionally keep their business effects.
     pub fn failure_requires_quarantine(&self) -> bool {
-        self.forward_intent_open
-            || self.accepted_forward_pending
-            || self.undo_intent_open
-            || (self.undo_required && !self.undo_completed)
-            || self.quarantined
-            || self.needs_reconciliation
-            || (!self.compensation_data.is_empty() && !self.undo_completed)
-            || (self
-                .forward_outcome
+        failure_requires_quarantine_fields(
+            self.forward_intent_open,
+            self.accepted_forward_pending,
+            self.undo_intent_open,
+            self.undo_required,
+            self.undo_completed,
+            self.quarantined,
+            self.needs_reconciliation,
+            !self.compensation_data.is_empty(),
+            self.forward_outcome
                 .as_ref()
-                .is_some_and(|o| o.effect.is_some())
-                && !self.undo_completed)
-            || (self.forward_result_recorded
-                && self.forward_outcome.is_none()
-                && !self.undo_completed)
+                .is_some_and(|o| o.effect.is_some()),
+            self.forward_result_recorded && self.forward_outcome.is_none(),
+        )
     }
 
     /// Completion may be ordinary only when this participant has no open,
     /// unconfirmed, unreversed, quarantined, or unreconciled work for the run.
     pub fn completion_requires_quarantine(&self) -> bool {
-        self.forward_intent_open
-            || self.accepted_forward_pending
-            || self.undo_intent_open
-            || (self.undo_required && !self.undo_completed)
-            || self.quarantined
-            || self.needs_reconciliation
-            || (self.forward_result_recorded && self.forward_outcome.is_none())
+        completion_requires_quarantine_fields(
+            self.forward_intent_open,
+            self.accepted_forward_pending,
+            self.undo_intent_open,
+            self.undo_required,
+            self.undo_completed,
+            self.quarantined,
+            self.needs_reconciliation,
+            self.forward_result_recorded && self.forward_outcome.is_none(),
+        )
     }
 }
 
@@ -157,32 +206,37 @@ pub(crate) struct BorrowedRunEvidence<'a> {
     pub(crate) quarantined: bool,
     pub(crate) needs_reconciliation: bool,
     pub(crate) forward_definitively_rejected: bool,
+    pub(crate) forward_failed_cleanly: bool,
     pub(crate) last_updated_at_millis: u64,
 }
 
 impl<'a> BorrowedRunEvidence<'a> {
     pub(crate) fn failure_requires_quarantine(&self) -> bool {
-        self.forward_intent_open
-            || self.accepted_forward_pending
-            || self.undo_intent_open
-            || (self.undo_required && !self.undo_completed)
-            || self.quarantined
-            || self.needs_reconciliation
-            || (!self.compensation_data.is_empty() && !self.undo_completed)
-            || (self.forward_outcome.is_some_and(|o| o.effect.is_some()) && !self.undo_completed)
-            || (self.forward_result_recorded
-                && self.forward_outcome.is_none()
-                && !self.undo_completed)
+        failure_requires_quarantine_fields(
+            self.forward_intent_open,
+            self.accepted_forward_pending,
+            self.undo_intent_open,
+            self.undo_required,
+            self.undo_completed,
+            self.quarantined,
+            self.needs_reconciliation,
+            !self.compensation_data.is_empty(),
+            self.forward_outcome.is_some_and(|o| o.effect.is_some()),
+            self.forward_result_recorded && self.forward_outcome.is_none(),
+        )
     }
 
     pub(crate) fn completion_requires_quarantine(&self) -> bool {
-        self.forward_intent_open
-            || self.accepted_forward_pending
-            || self.undo_intent_open
-            || (self.undo_required && !self.undo_completed)
-            || self.quarantined
-            || self.needs_reconciliation
-            || (self.forward_result_recorded && self.forward_outcome.is_none())
+        completion_requires_quarantine_fields(
+            self.forward_intent_open,
+            self.accepted_forward_pending,
+            self.undo_intent_open,
+            self.undo_required,
+            self.undo_completed,
+            self.quarantined,
+            self.needs_reconciliation,
+            self.forward_result_recorded && self.forward_outcome.is_none(),
+        )
     }
 
     pub(crate) fn to_owned(self) -> ParticipantRunEvidence {
@@ -201,6 +255,7 @@ impl<'a> BorrowedRunEvidence<'a> {
             quarantined: self.quarantined,
             needs_reconciliation: self.needs_reconciliation,
             forward_definitively_rejected: self.forward_definitively_rejected,
+            forward_failed_cleanly: self.forward_failed_cleanly,
             last_updated_at_millis: self.last_updated_at_millis,
         }
     }
@@ -275,6 +330,13 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
     fn unlatch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
         self.saga_support_mut()
             .unlatch_terminal_scope(saga_type, saga_id);
+    }
+
+    /// Evicts a volatile quarantined run entry after operator reconciliation.
+    /// Active and ordinary-terminal entries are left untouched.
+    fn evict_reconciled_quarantine(&mut self, saga_type: &str, saga_id: SagaId) -> bool {
+        self.saga_support_mut()
+            .evict_reconciled_quarantine(saga_type, saga_id)
     }
 
     /// Returns the participant journal for event persistence.
@@ -675,15 +737,14 @@ where
     } else {
         previous_tombstone.unwrap_or(effective_outcome)
     };
-    actor.record_saga_run_start_for_type(
+    let now_millis = actor.now_millis();
+    actor.saga_support_mut().finalize_volatile_terminal(
         &context.saga_type,
         context.saga_id,
         context.saga_started_at_millis,
-    );
-    actor.latch_terminal_for_type(
-        &context.saga_type,
-        context.saga_id,
         final_outcome == ParticipantTerminalKind::Quarantined,
+        reason,
+        now_millis,
     );
     Ok(final_outcome)
 }
@@ -827,12 +888,14 @@ impl<'a> EvidenceFold<'a> {
             ParticipantEvent::StepExecutionStarted { .. } => {
                 self.evidence.forward_intent_open = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
             }
             ParticipantEvent::AcceptedStepRecorded {
                 compensation_data, ..
             } => {
                 self.evidence.forward_intent_open = false;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
                 self.evidence.accepted_forward_pending = true;
                 self.evidence.compensation_data = compensation_data.as_slice();
             }
@@ -847,6 +910,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.forward_intent_open = false;
                 self.evidence.accepted_forward_pending = false;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
                 self.evidence.forward_result_recorded = true;
                 self.evidence.forward_outcome = None;
                 self.evidence.output = output.as_slice();
@@ -860,6 +924,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.forward_intent_open = false;
                 self.evidence.accepted_forward_pending = false;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
                 self.evidence.forward_result_recorded = true;
                 self.evidence.output = outcome.output.as_slice();
                 self.evidence.compensation_data = outcome.compensation_data.as_slice();
@@ -879,15 +944,19 @@ impl<'a> EvidenceFold<'a> {
                     self.evidence.undo_required = true;
                     self.evidence.undo_completed = false;
                     self.evidence.forward_definitively_rejected = false;
+                    self.evidence.forward_failed_cleanly = false;
                 } else {
-                    if self.evidence.accepted_forward_pending
-                        && !self.evidence.forward_result_recorded
+                    let clean_base = !self.evidence.forward_result_recorded
+                        && self.evidence.forward_outcome.is_none()
                         && !self.evidence.needs_reconciliation
                         && !self.evidence.quarantined
                         && !self.forward_compensation_required
-                        && !self.undo_seen
-                    {
-                        self.evidence.forward_definitively_rejected = true;
+                        && !self.undo_seen;
+                    if clean_base {
+                        self.evidence.forward_failed_cleanly = true;
+                        if self.evidence.accepted_forward_pending {
+                            self.evidence.forward_definitively_rejected = true;
+                        }
                     }
                     self.evidence.accepted_forward_pending = false;
                     if !self.evidence.forward_result_recorded
@@ -904,6 +973,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.undo_required = true;
                 self.evidence.undo_intent_open = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
             }
             ParticipantEvent::CompensationCompleted { .. } => {
                 self.undo_seen = true;
@@ -917,6 +987,7 @@ impl<'a> EvidenceFold<'a> {
                     || self.forward_compensation_required
                 {
                     self.evidence.forward_definitively_rejected = false;
+                    self.evidence.forward_failed_cleanly = false;
                 }
             }
             ParticipantEvent::CompensationFailed { .. } => {
@@ -925,6 +996,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.undo_intent_open = true;
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
             }
             ParticipantEvent::ParticipantReconciliationEvidence {
                 output,
@@ -933,6 +1005,7 @@ impl<'a> EvidenceFold<'a> {
             } => {
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
                 self.evidence.output = output.as_slice();
                 self.evidence.compensation_data = compensation_data.as_slice();
             }
@@ -945,6 +1018,7 @@ impl<'a> EvidenceFold<'a> {
             } => {
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
                 self.evidence.output = output.as_slice();
                 self.evidence.compensation_data = compensation_data.as_slice();
                 self.evidence.reconciliation_effect = effect.as_deref();
@@ -957,6 +1031,7 @@ impl<'a> EvidenceFold<'a> {
             } => {
                 self.evidence.quarantined = true;
                 self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
             }
             _ => {}
         }
@@ -1382,6 +1457,7 @@ pub(crate) fn analyze_entries<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_legacy_untyped_entries(entries: &[JournalEntry]) -> bool {
     analyze_entries(entries, None).has_legacy
 }

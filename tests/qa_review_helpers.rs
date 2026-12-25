@@ -75,11 +75,12 @@ impl Actor {
         Ok(if self.accept {
             StepOutput::Accepted {
                 execution_id: StepExecutionId::new("exec-1"),
-                policy: AcceptedStepPolicy {
-                    idle_timeout: Duration::from_secs(60),
-                    hard_timeout: Duration::from_secs(60),
-                    timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                },
+                policy: AcceptedStepPolicy::try_new(
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                    AcceptedStepTimeoutOutcome::QuarantineSaga,
+                )
+                .expect("valid policy"),
                 compensation_data: vec![42],
             }
         } else if self.with_effect {

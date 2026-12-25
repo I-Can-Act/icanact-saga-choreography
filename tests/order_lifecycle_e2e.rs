@@ -1073,6 +1073,7 @@ fn position_panics_emits_quarantined() {
     let _serial = serial_test_guard();
     let world = TestWorld::new();
     let bus = new_e2e_bus();
+    let _manual_step_position = manual_step_inbox(&bus, STEP_POSITION);
     bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
         .expect("terminal resolver should attach");
     let (terminal_ref, terminal_h) = spawn_terminal_probe(&world, &bus);
@@ -1092,12 +1093,16 @@ fn position_panics_emits_quarantined() {
         ),
     );
 
-    // Position: NOT subscribed -- driven manually with panic quarantine
+    // Position: NOT subscribed as actor -- driven manually with panic quarantine after start
     let mut position =
         ConfigurableParticipant::new(STEP_POSITION, DependencySpec::OnSagaStart).with_panic();
     position.attach_bus(bus.clone());
 
     let ctx = context_for(9);
+    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaStarted {
+        context: ctx.clone(),
+        payload: vec![42],
+    });
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_phase_quarantined(
             &mut position,

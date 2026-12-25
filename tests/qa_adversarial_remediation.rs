@@ -639,11 +639,12 @@ impl SagaParticipant for Probe5Participant {
         match self.mode {
             ProbeMode::AcceptQuarantineTimeout => Ok(StepOutput::Accepted {
                 execution_id: StepExecutionId::new("exec-q"),
-                policy: AcceptedStepPolicy {
-                    idle_timeout: Duration::from_millis(10),
-                    hard_timeout: Duration::from_millis(20),
-                    timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                },
+                policy: AcceptedStepPolicy::try_new(
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    AcceptedStepTimeoutOutcome::QuarantineSaga,
+                )
+                .expect("valid policy"),
                 compensation_data: b"undo_q".to_vec(),
             }),
             ProbeMode::CompletedWithEffect => Ok(StepOutput::CompletedWithEffect {
@@ -1171,12 +1172,12 @@ async fn api02_async_workflow_participant_strict_binding_and_managed_ingress_e2e
 
 #[test]
 fn api03_typed_errors_implement_std_error_and_reject_sub_millisecond_policies() {
-    let sub_ms = AcceptedStepPolicy {
-        idle_timeout: Duration::from_micros(500),
-        hard_timeout: Duration::from_secs(1),
-        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-    };
-    let err = sub_ms.validate().unwrap_err();
+    let err = AcceptedStepPolicy::try_new(
+        Duration::from_micros(500),
+        Duration::from_secs(1),
+        AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap_err();
     let std_err: &dyn std::error::Error = &err;
     assert!(!std_err.to_string().is_empty());
 
@@ -1298,11 +1299,12 @@ impl SagaParticipant for AcceptUndoActor {
         self.compensate_calls += 1;
         Ok(CompensationOutput::Accepted {
             execution_id: StepExecutionId::new("undo-exec-1"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(30),
-                hard_timeout: Duration::from_secs(60),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
         })
     }
 }
@@ -1767,13 +1769,14 @@ impl SagaParticipant for AcceptBranchCParticipant {
     ) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("exec-c"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(5),
-                hard_timeout: Duration::from_millis(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: b"undo-c".to_vec(),
         })
     }
@@ -2124,7 +2127,7 @@ fn fix16_bind_sync_participant_channel_deduplicates_repeated_saga_types() {
     let subs = bus
         .bind_sync(&actor_ref)
         .channel::<()>("saga", 16)
-        .bind_participant(&["dup_wf", "dup_wf"])
+        .bind_observer(&["dup_wf", "dup_wf"])
         .unwrap();
     assert_eq!(
         subs.len(),

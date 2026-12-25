@@ -570,3 +570,93 @@ and `src/workflow_contract.rs`:
   resolution of the five verified documentation contradictions across `README.md`,
   `docs/architecture.md`, `docs/integration_guide.md`, and `docs/operations.md`
   (`ReadmeDoctests`, `tests/qa_v3_adversarial_regressions.rs`).
+
+## Adversarial QA v4 remediation coverage
+
+The QA v4 remediation pass covers `PB-01`..`PB-10`, `PERF-01`..`PERF-04`,
+`SIMP-01`..`SIMP-04`, and `API-01`..`API-04`. Dedicated cross-subsystem regressions are
+tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit suites in
+`src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src/journal.rs`,
+`src/durability/tests.rs`, `src/helpers.rs`, `src/support.rs`, `src/binding.rs`,
+`src/context.rs`, and `src/errors.rs`:
+
+- **PB-01 (external quarantine auth):** external `SagaQuarantined` for unknown or detached
+  runs is rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout,
+  resolver ingress, or durable journaling
+  (`src/bus/tests.rs::pb01_external_quarantine_unknown_detached_lookup_failed_and_context_invariants`,
+  `tests/qa_v4_adversarial_regressions.rs`).
+- **PB-02 (pre-fanout startup refusal without split-brain):** incomplete startup wiring
+  (`missing_steps`, missing policy, missing contract, `first_step` mismatch) rejects waiters
+  with `Err(SagaReplyError::StartRejected)` and returns `Err(SagaBusPublishError::AdmissionRejected)`
+  without latching `BusState.terminals` or broadcasting a synthetic `SagaFailed`, keeping
+  retries with the same `SagaContext` clean
+  (`src/bus/tests.rs::pb02_rejected_start_for_missing_step_does_not_poison_retry_with_same_context`,
+  `tests/qa_v4_adversarial_regressions.rs`).
+- **PB-03 (resolver capacity & quarantine append failure fencing):** capacity lets completing
+  steps proceed while blocking intermediate work before journaling, and append failure on
+  incoming quarantine still fences successors (`src/bus/tests.rs::pb03_*`,
+  `tests/qa_v4_adversarial_regressions.rs`).
+- **PB-04 (resolver/DAG/clock soundness):** idempotent primary failure upgrade during
+  rollback, unseen `StepAccepted` quarantine handling, late unauthorized upstream failure
+  handling, backward clock-jump anchor clamping, and malformed/cyclic policy validation
+  (`src/resolver/tests.rs::pb04a_*`..`pb04e_*`, `tests/qa_v4_adversarial_regressions.rs`).
+- **PB-05 (accepted lifecycle & timeout polling):** ordinary terminal latch clears accepted
+  work/`active_accepted`, structured timeout matching dequeues compensation-required polling,
+  and accepted-compensation guards (`src/support.rs`,
+  `src/durability/tests.rs::wave2a_pb05_*`, `tests/qa_v4_adversarial_regressions.rs`).
+- **PB-06 (unconfirmed result quarantine persistence):** persists quarantine and publishes
+  without aborting (`src/durability/tests.rs::wave2a_pb06_*`).
+- **PB-07 (nested async drop guards):** independent cancellation flags preserve healthy
+  accepted steps across nested guard drops (`src/support.rs`).
+- **PB-08 (hook panic containment & ambiguous compensation):** ingress hook panics are
+  contained, panic quarantine skips completed runs, and ambiguous compensation returns
+  quarantined (`src/durability/tests.rs::wave2a_pb08b_*`,
+  `src/durability/tests.rs::wave2a_pb05_accepted_compensation_guards_and_pb08c_ambiguous_returns_quarantined`).
+- **PB-09 (guarded resolver unsubscribe & admission mailbox reservation):**
+  `bus.unsubscribe` routes resolver subscriptions through guarded detach, and mailbox
+  reservation counts runs being admitted (`src/bus/tests.rs::pb09_unsubscribe_resolver_subscription_detaches_with_guard`,
+  `src/bus/tests.rs::pb09_mailbox_reservation_counts_run_being_admitted`).
+- **PB-10 (participant quarantine eviction & LMDB maintenance fencing):** FIFO-bounded
+  completed volatile cache, `SagaParticipantSupport::evict_reconciled_quarantine(saga_type, saga_id)` /
+  `SagaStateExt::evict_reconciled_quarantine` (leaving durable replay fences intact;
+  `TerminalResolver::evict_reconciled_quarantine(saga_id)` qualified as standalone-resolver
+  eviction), orphan tracking on `unlatch_terminal_scope`, and fail-closed compaction on
+  corrupted terminal fences (`src/support.rs`,
+  `src/lmdb_owner.rs::corrupted_terminal_fence_fails_closed_in_compaction`,
+  `tests/qa_v4_adversarial_regressions.rs`).
+- **PERF-01 (per-job LMDB maintenance & cursor-based `PoisonRunTracker`):** independent
+  `next_due` scheduling, owner config restoration, stale poison-entry cleanup, cursor-based
+  skip-set avoiding FIFO starvation, and `bytecheck` terminal-fence validation
+  (`src/lmdb_owner.rs::maintenance_per_job_deadlines_and_owner_config_restoration`,
+  `src/lmdb_owner.rs::poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation`).
+- **PERF-02 (reverse-lookup & zero-copy compaction):** LMDB
+  `append_batch_for_run_if_unchanged` reverse lookup and zero-copy compaction
+  (`src/journal.rs::lmdb_append_if_unchanged_rev_lookup_and_zero_copy_compaction`).
+- **PERF-03 (unqueued pending-fence refill):** refills pending fences without scanning all
+  IDs (`src/bus/tests.rs::perf03_unqueued_pending_fences_refill_without_scanning_ids`).
+- **PERF-04 (earliest-expired compensation timeout):** selects earliest expired accepted
+  compensation entry (`src/resolver/tests.rs::perf04_accepted_compensation_timeout_selects_earliest_expired_entry`).
+- **SIMP-01..SIMP-04 (collapsed builders & modularity):** collapsed binding builders and
+  testkit modernization (`src/binding.rs`, `src/testkit.rs`), unified engine/durability/recovery
+  helpers (`src/helpers.rs`, `src/durability/`), and modular resolver/bus paths with
+  post-completed unseen `CompensationAccepted` handling
+  (`src/resolver/tests.rs::simp04b_unseen_compensation_accepted_after_completed_quarantines_while_replay_ignored`).
+- **API-01 (contract-validated participant bindings & observer mode):**
+  `.bind_participant(step_name, depends_on, saga_types)` / `.bind_participant_with_id(...)`
+  validate against the contract and register live step coverage, `.bind_observer(saga_types)`
+  subscribes topic-only observers, and channel capacity `0` returns
+  `Err(SagaBindError::InvalidChannelCapacity)` (`src/binding.rs`).
+- **API-02 (validated policy/context constructors & re-exports):**
+  `AcceptedStepPolicy::try_new` with encapsulated fields + getters, panic-free
+  `SagaContext::{try_new_root, try_next_run_start_millis, try_with_step_name, try_next_step}`,
+  and crate-root + `prelude` re-exports of `AcceptedStepPolicyError` and
+  `SagaSupportPublishError` (`src/errors.rs`, `src/context.rs`, `src/binding.rs`).
+- **API-03 (storage namespace identity & `JournalError` source chain):**
+  `ParticipantStore::storage_namespace_id` parity, unique `participant_key` contract with
+  `duplicate_participant_store_namespace_attached` warning, and
+  `AcceptedStepError::Durability` preserving `#[source] Option<JournalError>`
+  (`src/journal.rs`, `src/support.rs`, `src/errors.rs`).
+- **API-04 (documentation alignment & doctests):** corrected 4-step startup recovery recipe
+  (`bus.publish_strict`, never `SagaIngress`), shared LMDB v4 `participant_key` uniqueness,
+  `PB-01`/`PB-02`/`PB-10`/`API-01..03` prose alignment, and `ReadmeDoctests` + rustdoc
+  `-D warnings` verification across `README.md`, `docs/*.md`, and `spec/PLAN.md`.
