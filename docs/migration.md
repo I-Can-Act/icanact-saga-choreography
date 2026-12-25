@@ -68,13 +68,20 @@ operation.
    store, or the old split `journal`/`dedupe` layout fails without modifying it. Drain
    in-flight sagas and start with a new path; keep the old store for reconciliation.
 10. **Admission lookups and capacity are explicit.** A custom
-    `TerminalResolverJournal` must implement every method except `read_saga` and
-    `compact_terminal_detail`, which have defaults. Append/read-only journals no longer
-    compile; the lookup-capability flag and the journal error's `Unsupported` variant
-    were removed. `read_saga_bounded` must return the complete history or an error,
-    never a truncated one. `SAGA_ADMISSION_CAPACITY` bounds
-    resident IDs **and runs**, including multiple runs reusing an ID; oversized
-    unresolved recovery or a per-ID miss fails visibly rather than forgetting fences.
+    `TerminalResolverJournal` must implement every method without a default:
+    `max_run_start_millis`, `append`, `read_all`, `read_saga_for_type_bounded`,
+    `visit_unresolved_runs_for_saga_type`, `compact_terminal_detail`, and
+    `prune_resolved_before`. Defaulted methods are `append_batch`,
+    `read_run_for_type_bounded` (filters `read_saga_for_type_bounded` by exact
+    `saga_started_at_millis` before counting against `max_entries` so sibling runs
+    never cause false capacity errors), and the hidden `storage_namespace_id` hook.
+    Append/read-only journals no longer compile; the lookup-capability flag and the
+    journal error's `Unsupported` variant were removed. `read_saga_for_type_bounded`
+    and `read_run_for_type_bounded` must return the complete matching history or
+    `Err(TerminalResolverJournalError::LookupCapacityExceeded { max_entries })`, never
+    a truncated one. `SAGA_ADMISSION_CAPACITY` bounds resident IDs **and runs**,
+    including multiple runs reusing an ID; oversized unresolved recovery or a per-ID
+    miss fails visibly rather than forgetting fences.
 11. **Accepted timeout output includes the step disposition.** `FailStep` publishes
     `StepFailed` before ordinary terminal failure or undo requests so the owner can
     durably record its resolution. A step's safe disposition is independent of its
@@ -380,6 +387,82 @@ suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src
      `SagaStarted` refusal / external `SagaQuarantined` auth alignment, standalone vs
      participant `evict_reconciled_quarantine` docs, and `ReadmeDoctests` / rustdoc
      `-D warnings` verification.
+
+## Adversarial QA v5 (`0.2.0`) — Finalized Zero-Legacy Cleanups
+
+The QA v5 pass finalizes the `0.2.0` API surface with zero legacy shims, hardens
+`shared-lmdb` storage and supervised restarts, and consolidates the integration test
+matrix:
+
+1. **Removed unvalidated constructors in favor of `try_*`:**
+   - Removed `SagaContext::{new_root, from_parts, with_step_name, next_step}`; use
+     `SagaContext::{try_new_root, try_from_parts, try_with_step_name, try_next_step}`
+     (returning `Result<SagaContext, SagaContextError>`). `from_parts_unchecked` and
+     `next_step_unchecked` are restricted to `#[cfg(any(test, feature = "test-harness"))]`.
+   - Removed `TerminalPolicy::{new, with_overall_timeout, with_stalled_timeout, with_failure_authority, with_workflow_steps, with_owned_workflow_steps}`;
+     use `TerminalPolicy::{try_new, try_with_overall_timeout, try_with_stalled_timeout, try_with_failure_authority, try_with_workflow_steps, try_with_owned_workflow_steps}`
+     (returning `Result<TerminalPolicy, TerminalPolicyError>`).
+2. **Encapsulated participant storage & volatile state:**
+   - Removed `SagaParticipantSupport::store_mut()` (use read-only `store()` and scoped
+     strict protocol helpers).
+   - Removed public volatile-only `SagaStateExt` mutators; durable state is mutated only
+     through validated protocol entrypoints.
+3. **Required `ParticipantStore` methods:**
+   - `append_batch_for_run_if_unchanged` and `is_processed_for_run` are now required
+     trait methods (no default implementations) so custom stores cannot omit atomic
+     compare-and-append or run-scoped dedupe checks.
+4. **Fail-closed bus attachment & duplicate namespace lease:**
+   - `SagaParticipantSupport::attach_bus` / `try_attach_bus` and
+     `SagaParticipantSupportExt::attach_saga_bus` now return `Result<(), SagaBindError>`.
+   - Attaching two live `SagaParticipantSupport` instances backed by the same durable
+     `(env_id, namespace)` fails closed with
+     `Err(SagaBindError::DuplicateParticipantNamespace { env_id, namespace })` instead
+     of emitting the previous `duplicate_participant_store_namespace_attached` warning.
+5. **Capability-authenticated tell ingress & RAII binding guards:**
+   - `.tell(...)` bindings now pass `SagaTellEnvelope` (unforgeable in production
+     builds; `SagaTellEnvelope::for_testing` is gated on `test-harness`). `SagaIngress`
+     accepts `impl IntoSagaIngressEvent` (sealed to `SagaChoreographyEvent` and
+     `SagaTellEnvelope`).
+   - `SpawnBuilder::{bind_workflow, bind_participant, bind_participant_with_id}` now
+     return `#[must_use] SagaBoundParticipant<H>`, whose `Drop` unsubscribes all owned
+     subscriptions (call `.into_parts()` to detach ownership or `.unsubscribe()` to
+     unsubscribe and retrieve `H`).
+   - Channel bindings automatically detect `Closed` senders on supervised actor restarts
+     and re-register once.
+6. **Canonical reply/failure types & `#[non_exhaustive]` hardening:**
+   - Canonicalized `SagaTerminalReply` (with `pub type SagaReplyTo = SagaTerminalReply;`
+     and `pub type SagaReplyToResult = SagaTerminalReplyResult;` aliases).
+   - Marked `StepOutput`, `CompensationOutput`, `AcceptedStepTimeoutOutcome`,
+     `EffectDispatchOutcome`, `SagaTerminalOutcome`, and `SagaFailureDetails`
+     `#[non_exhaustive]` (construct `SagaFailureDetails` via `SagaFailureDetails::new`).
+7. **Typestate workflow setup, run-scoped queries & eviction:**
+   - Added `bus.workflow::<C>()?` returning `WorkflowSetup<'_, C, WorkflowContractRegistered>`
+     -> `.attach_durable_resolver("resolver", journal)?` / `.attach_in_memory_resolver(...)`
+     -> `.spawn_sync` / `.spawn_async` / `.recover_and_publish_participant` -> `.activate()?`.
+   - Added `bus.read_durable_run_events(&ctx) -> Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`
+     (backed by `TerminalResolverJournal::read_run_for_type_bounded`),
+     `bus.evict_reconciled_quarantine(&ctx) -> Result<bool, SagaBusSetupError>`, and
+     `SagaParticipantSupport::{accepted_workflow_steps, accepted_workflow_compensations}`.
+8. **`shared-lmdb` backend, dynamic map growth, typed config errors & BLAKE3 dedupe:**
+   - Replaced direct `heed` dependency with `shared-lmdb` (`heed 0.22 WithoutTls` and
+     `LmdbMultiDbStore` co-location; 4 internal reserved DBs, leaving 12 user DB slots
+     within 16 total).
+   - `LmdbOpenOptions::default()` enables dynamic `MDB_MAP_FULL` auto-growth from
+     `1 GiB` up to `16 GiB` (override via `.with_max_map_size_bytes(...)`);
+     `LmdbOpenOptions::new(cap)` pins a fixed map size unless
+     `.with_max_map_size_bytes(...)` is called. Added `.with_durability(DurabilityMode)`.
+   - `LmdbOpenOptions::from_env()` now returns `Result<Self, LmdbConfigError>` instead of
+     silently falling back on invalid env vars.
+   - Long dedupe markers (`run.len() + marker.len() * 2 > 511`, ~200B+ markers up to
+     `MAX_DEDUPE_KEY_BYTES` = 4 KiB) now hash with `"h:"` + **BLAKE3** base64url instead
+     of SHA-256 (superseding the SHA-256 note in the QA v2 section above).
+   - Background LMDB maintenance performs a fast read-only idle probe before acquiring
+     any `write_txn` (zero write transactions on idle ticks) and isolates corrupt
+     `~detail:` index entries via `PoisonRunTracker`.
+9. **Consolidated 5-binary integration test architecture:**
+   - Consolidated 39 integration test binaries into 5 domain suites:
+     `tests/lifecycle_e2e.rs`, `tests/bus_resolver.rs`, `tests/durability_memory.rs`,
+     `tests/durability_lmdb.rs`, and `tests/adversarial_regressions.rs`.
 
 ## Drain before upgrading from baseline
 

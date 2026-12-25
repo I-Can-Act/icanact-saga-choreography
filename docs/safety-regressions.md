@@ -660,3 +660,97 @@ tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
   (`bus.publish_strict`, never `SagaIngress`), shared LMDB v4 `participant_key` uniqueness,
   `PB-01`/`PB-02`/`PB-10`/`API-01..03` prose alignment, and `ReadmeDoctests` + rustdoc
   `-D warnings` verification across `README.md`, `docs/*.md`, and `spec/PLAN.md`.
+
+## Adversarial QA v5 remediation coverage
+
+The QA v5 pass hardens `shared-lmdb` storage, bus/resolver/detach/activation invariants,
+participant/binding safety, zero-legacy `0.2.0` APIs, and consolidates the 39 integration
+test binaries into 5 domain suites:
+
+### Safety regressions (`PB-01`..`PB-12`)
+
+- **PB-01..PB-03 (auth, pre-fanout refusal, resolver overload):** verified alongside QA v4
+  regressions (`src/bus/tests.rs::pb01_*`, `pb02_*`, `pb03_*`).
+- **PB-04 (panicking subscribers, unactivated watchdog, stale pending fences):**
+  panicking subscribers do not kill the resolver actor or fanout, unactivated durable
+  resolvers do not tick the watchdog, and `retry_pending_fences` skips stale entries
+  without consuming the per-tick budget
+  (`src/bus/tests.rs::wave2_pb04_panicking_subscriber_does_not_kill_resolver_actor_or_fanout`,
+  `wave2_pb04_unactivated_durable_resolver_does_not_tick_watchdog`,
+  `wave2_pb04_retry_pending_fences_skips_stale_without_consuming_budget`).
+- **PB-05 (detached gate enforcement):** detached gates reject start admission and
+  `read_durable_run_events` (`src/bus/tests.rs::wave2_pb05_detached_gate_rejects_admit_start_and_read_durable`).
+- **PB-06 (recovery activation ordering & batched writes):** `activate_recovery` fences
+  quarantines before ordinary outcomes and batches writes
+  (`src/bus/tests.rs::wave2_pb06_activate_recovery_fences_quarantine_before_ordinary_and_batches_writes`).
+- **PB-07 (admission fence escalation parity):** admission fence matches resolver
+  escalation for duplicate and completed runs
+  (`src/bus/tests.rs::wave2_pb07_admission_fence_matches_resolver_escalation_for_duplicates_and_completed`).
+- **PB-08 (external step/compensation gating & lookup-failed quarantine):** external
+  reserved-step participant/`CompensationRequested` events are gated, `CompensationRequested`
+  ignores reserved empty entries and serializes the queue, and external quarantine lookup
+  failures fail closed while deferring reply
+  (`src/bus/tests.rs::wave2_pb08_external_reserved_step_participant_and_compensation_requested_gated`,
+  `wave2_pb08_external_quarantine_lookup_failed_fails_closed_and_defers_reply`,
+  `src/resolver/tests.rs::wave2_pb08_compensation_requested_ignores_reserved_empty_and_serializes_queue`).
+- **PB-09 (recovery publish key, restart loop prevention, legacy isolation):** failed
+  publish leaves `PANIC_QUARANTINE_PUBLISH_KEY` unmarked, accepted-compensation timeout
+  restart2 replays quarantine without looping, and `recover_participants_startup` isolates
+  legacy saga errors (`src/durability/tests.rs::pb09a_failed_publish_leaves_quarantine_publish_key_unmarked`,
+  `pb09b_accepted_comp_timeout_restart2_replays_quarantine_without_loop`,
+  `pb09c_recover_participants_startup_isolates_legacy_saga_errors`).
+- **PB-10 (unpersisted volatile quarantine & post-commit panic safety):** unpersisted
+  volatile quarantine survives a newer run after recovery, and a post-commit panic during
+  a read error does not quarantine a completed run
+  (`src/durability/tests.rs::pb10a_unpersisted_volatile_quarantine_survives_newer_run_after_recovery`,
+  `pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run`).
+- **PB-11 (accepted step iterator filtering & fail-closed duplicate namespace):**
+  `accepted_workflow_steps()` filters resolved steps and ignores unrelated cancelled
+  phases; `try_attach_bus` / `attach_bus` / `attach_saga_bus` reject duplicate live
+  durable namespaces with `Err(SagaBindError::DuplicateParticipantNamespace { .. })`
+  (`src/support.rs::pb11_accepted_workflow_steps_filters_resolved_and_ignores_unrelated_cancelled_phase`,
+  `src/support.rs::pb11_try_attach_bus_rejects_duplicate_durable_namespace`).
+- **PB-12 (bus quarantine eviction, waiter sweep, contract check, deadline clamp):**
+  `bus.evict_reconciled_quarantine(&ctx)` clears bus, gate, and resolver; duplicate
+  waiter sweeps expired entries and consumed quarantine fails fast; invalid contracts are
+  rejected on attach; newly compensable `StepAccepted` releases held failures immediately;
+  `clamp_anchors` shifts future-skewed accepted deadlines
+  (`src/bus/tests.rs::wave2_pb12_evict_reconciled_quarantine_clears_bus_gate_and_resolver`,
+  `wave2_pb12_duplicate_waiter_sweeps_expired_and_consumed_quarantine_fails_fast`,
+  `wave2_pb12_invalid_contract_rejected_on_attach_for_contract`,
+  `src/resolver/tests.rs::wave2_pb12_step_accepted_newly_compensable_releases_held_failure_immediately`,
+  `wave2_pb12_clamp_anchors_shifts_future_skewed_accepted_deadlines`).
+
+### Storage, API & maintenance hardening
+
+- **`shared-lmdb` (`heed 0.22 WithoutTls`, `LmdbMultiDbStore` co-location):** dynamic
+  `MDB_MAP_FULL` auto-growth (1 GiB -> 16 GiB default cap; pinned with
+  `LmdbOpenOptions::new(cap)`), `MDB_MAP_RESIZED` remap, `.with_durability(DurabilityMode)`,
+  typed `LmdbConfigError` from `LmdbOpenOptions::from_env()`, BLAKE3 long dedupe hashing
+  (`src/lmdb_owner/tests.rs::blake3_dedupe_key_stays_within_lmdb_limit_and_matches_known_vector`),
+  zero-write-txn idle maintenance probe (`src/lmdb_owner/tests.rs::idle_maintenance_tick_performs_zero_write_txns`),
+  and corrupt `~detail:` index isolation
+  (`src/lmdb_owner/tests.rs::corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_compaction`).
+- **Run-scoped queries & `PERF-03`:** `bus.read_durable_run_events(&ctx)` returns typed
+  `SagaBusQueryError` variants (`src/bus/tests.rs::wave4a_read_durable_run_events_returns_typed_query_errors`),
+  and `make_room_for_fps` skips zero-fingerprint completed runs
+  (`src/bus/tests.rs::wave2_perf03_make_room_for_fps_skips_zero_fingerprint_completed_runs`).
+- **Zero-legacy APIs, capability tell ingress, reconnect & typestate setup:**
+  `WorkflowSetup`, `#[must_use] SagaBoundParticipant`, `SagaTellEnvelope` +
+  `IntoSagaIngressEvent`, supervised channel auto-reconnect on `Closed`, `try_*`
+  constructors on `SagaContext` / `TerminalPolicy`, required
+  `ParticipantStore::{append_batch_for_run_if_unchanged, is_processed_for_run}`,
+  `SagaTerminalReply` (`SagaReplyTo` alias), and `#[non_exhaustive]` outcome/output types.
+
+### Consolidated 5-suite integration test mapping
+
+All 39 legacy integration test binaries are consolidated into 5 domain binaries (earlier
+citations to `tests/<name>.rs` now live under `tests/<suite>_suites/<name>.rs`):
+
+| Binary | Suite directory | Modules |
+|---|---|---|
+| `lifecycle_e2e` | `tests/lifecycle_e2e_suites/` | `async_participant_integration`, `async_workflow_lifecycle_e2e` (`test-harness`), `fixtures_selftest`, `order_lifecycle_e2e`, `parallel_failure`, `saga_testkit_smoke` (`test-harness`) |
+| `bus_resolver` | `tests/bus_resolver_suites/` | `bus_drop_deadlock`, `start_backpressure`, `resolver_journal_ownership`, `r29_journal_sequence` (`lmdb`), `qa_review_bus`, `qa_remediation_bus`, `qa_rechallenge_bus`, `qa_review4_bus`, `qa_review5_bus`, `qa_review_resolver`, `qa_remediation_resolver`, `qa_remediation_resolver_journal` |
+| `durability_memory` | `tests/durability_memory_suites/` | `durability_in_memory`, `durability_integration`, `qa_review_durability`, `qa_rechallenge_durability`, `qa_review_state`, `qa_remediation_state`, `qa_rechallenge_state`, `qa_review4_state`, `qa_review_helpers`, `qa_remediation_helpers`, `qa_rechallenge_helpers`, `qa_review5_helpers`, `qa_review4_participants`, `qa_remediation_workflows`, `qa_remediation_integration` |
+| `durability_lmdb` | `tests/durability_lmdb_suites/` | `durability_lmdb_integration`, `qa_shared_lmdb_adversarial` |
+| `adversarial_regressions` | `tests/adversarial_regressions_suites/` | `qa_adversarial_remediation`, `qa_v2_adversarial_regressions` (`lmdb,test-harness`), `qa_v3_adversarial_regressions` (`lmdb,test-harness`), `qa_v4_adversarial_regressions` (`lmdb,test-harness`) |

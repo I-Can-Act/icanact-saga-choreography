@@ -34,14 +34,28 @@ impl SagaReplyError {
             Self::Closed(message) => message.as_ref(),
         }
     }
+
+    /// Returns a stable variant identifier distinguishing all error kinds.
+    #[must_use]
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::BusShutdown => "bus_shutdown",
+            Self::StartRejected { .. } => "start_rejected",
+            Self::Closed(_) => "closed",
+        }
+    }
 }
 
 /// Result delivered to a saga terminal outcome waiter.
-pub type SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>;
-/// One-shot reply handle used to deliver a `SagaReplyToResult`.
-pub type SagaReplyToHandle = icanact_core::local_sync::ReplyTo<SagaReplyToResult>;
+pub type SagaTerminalReplyResult = Result<SagaTerminalReply, SagaReplyError>;
+/// Backward-compatible alias for [`SagaTerminalReplyResult`].
+pub type SagaReplyToResult = SagaTerminalReplyResult;
+/// One-shot reply handle used to deliver a [`SagaTerminalReplyResult`].
+pub type SagaReplyToHandle = icanact_core::local_sync::ReplyTo<SagaTerminalReplyResult>;
 
 /// Structured failure metadata captured from a failing saga step.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SagaFailureDetails {
     /// Name of the step that failed.
@@ -54,6 +68,26 @@ pub struct SagaFailureDetails {
     pub error_message: Box<str>,
     /// Failure timestamp in epoch milliseconds.
     pub at_millis: u64,
+}
+
+impl SagaFailureDetails {
+    /// Constructs a new [`SagaFailureDetails`] record.
+    #[must_use]
+    pub fn new(
+        step_name: impl Into<Box<str>>,
+        participant_id: impl Into<Box<str>>,
+        error_code: Option<Box<str>>,
+        error_message: impl Into<Box<str>>,
+        at_millis: u64,
+    ) -> Self {
+        Self {
+            step_name: step_name.into(),
+            participant_id: participant_id.into(),
+            error_code,
+            error_message: error_message.into(),
+            at_millis,
+        }
+    }
 }
 
 /// Events published via the local saga event bus.
@@ -200,6 +234,7 @@ pub enum SagaChoreographyEvent {
 }
 
 /// Terminal outcome reported for a completed, failed, or quarantined saga.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SagaTerminalOutcome {
     /// The saga completed successfully.
@@ -231,12 +266,15 @@ pub enum SagaTerminalOutcome {
 
 /// Reply payload delivered to a waiter when a saga reaches a terminal outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SagaReplyTo {
+pub struct SagaTerminalReply {
     /// Identifier of the participant or component sending the terminal reply.
     pub responder: Box<str>,
     /// Terminal outcome of the saga.
     pub outcome: SagaTerminalOutcome,
 }
+
+/// Backward-compatible alias for [`SagaTerminalReply`].
+pub type SagaReplyTo = SagaTerminalReply;
 
 impl SagaChoreographyEvent {
     /// Constructs a `StepCompleted` event without a declared external effect.
@@ -755,7 +793,7 @@ mod tests {
     use crate::{AcceptedStepTimeoutOutcome, SagaId, StepExecutionId};
 
     fn sample_context() -> SagaContext {
-        SagaContext::from_parts(
+        SagaContext::from_parts_unchecked(
             SagaId::new(42),
             "order_flow",
             "reserve",

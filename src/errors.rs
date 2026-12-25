@@ -26,6 +26,7 @@ impl std::fmt::Display for StepExecutionId {
 }
 
 /// Outcome applied when an accepted step reaches its timeout deadline.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum AcceptedStepTimeoutOutcome {
     /// Fails the step when the deadline expires.
@@ -241,6 +242,7 @@ pub enum AcceptedStepError {
 }
 
 /// Output from step execution
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum StepOutput {
     /// The participant durably accepted responsibility and will resolve later.
@@ -290,6 +292,7 @@ pub struct EffectDispatchRequest<'a> {
 /// Returning this asserts the hand-off survives a restart (for example an outbox
 /// row or an idempotent downstream acknowledgement). Fire-and-forget remote
 /// sends must NOT return it.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectDispatchOutcome {
     /// The effect hand-off was durably recorded.
@@ -321,6 +324,7 @@ pub enum EffectDispatchError {
 }
 
 /// Output from compensation execution.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum CompensationOutput {
     /// Compensation completed synchronously.

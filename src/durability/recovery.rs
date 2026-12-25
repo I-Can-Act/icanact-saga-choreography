@@ -176,7 +176,7 @@ fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
         && left.step_name == right.step_name
 }
 
-pub(super) enum AcceptedCompensationScan {
+pub(super) enum AcceptedCompensationScan<'a> {
     Pending(AcceptedWorkflowCompensation),
     Completed {
         accepted: AcceptedWorkflowCompensation,
@@ -184,29 +184,132 @@ pub(super) enum AcceptedCompensationScan {
     },
     Failed {
         accepted: AcceptedWorkflowCompensation,
-        error: Box<str>,
+        error: &'a str,
         is_ambiguous: bool,
         failed_at_millis: u64,
     },
     None,
 }
 
+#[derive(Clone, Copy)]
+struct PendingCompRef<'a> {
+    context: &'a SagaContext,
+    participant_id: &'a str,
+    execution_id: &'a crate::StepExecutionId,
+    saga_input: &'a [u8],
+    compensation_data: &'a [u8],
+    idle_timeout_millis: u64,
+    hard_timeout_millis: u64,
+    accepted_at_millis: u64,
+    deadline_at_millis: u64,
+    hard_deadline_at_millis: u64,
+}
+
+impl<'a> PendingCompRef<'a> {
+    fn materialize(self) -> AcceptedWorkflowCompensation {
+        AcceptedWorkflowCompensation {
+            context: self.context.clone(),
+            participant_id: self.participant_id.into(),
+            execution_id: self.execution_id.clone(),
+            policy: AcceptedStepPolicy {
+                idle_timeout: Duration::from_millis(self.idle_timeout_millis),
+                hard_timeout: Duration::from_millis(self.hard_timeout_millis),
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+            },
+            saga_input: self.saga_input.to_vec(),
+            compensation_data: self.compensation_data.to_vec(),
+            accepted_at_millis: self.accepted_at_millis,
+            deadline_at_millis: self.deadline_at_millis,
+            hard_deadline_at_millis: self.hard_deadline_at_millis,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingStepRef<'a> {
+    context: &'a SagaContext,
+    participant_id: &'a str,
+    execution_id: &'a crate::StepExecutionId,
+    idle_timeout_millis: u64,
+    hard_timeout_millis: u64,
+    timeout_outcome: &'a AcceptedStepTimeoutOutcome,
+    saga_input: &'a [u8],
+    compensation_data: &'a [u8],
+    accepted_at_millis: u64,
+    deadline_at_millis: u64,
+    hard_deadline_at_millis: u64,
+}
+
+impl<'a> PendingStepRef<'a> {
+    fn materialize(self) -> AcceptedWorkflowStep {
+        AcceptedWorkflowStep {
+            context: self.context.clone(),
+            participant_id: self.participant_id.into(),
+            execution_id: self.execution_id.clone(),
+            policy: AcceptedStepPolicy {
+                idle_timeout: Duration::from_millis(self.idle_timeout_millis),
+                hard_timeout: Duration::from_millis(self.hard_timeout_millis),
+                timeout_outcome: self.timeout_outcome.clone(),
+            },
+            saga_input: self.saga_input.to_vec(),
+            compensation_data: self.compensation_data.to_vec(),
+            accepted_at_millis: self.accepted_at_millis,
+            deadline_at_millis: self.deadline_at_millis,
+            hard_deadline_at_millis: self.hard_deadline_at_millis,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CompRequestRef<'a> {
+    context: &'a SagaContext,
+    failed_step: &'a str,
+    reason: &'a str,
+    failure: &'a crate::SagaFailureDetails,
+    steps_to_compensate: &'a [Box<str>],
+    requested_at_millis: u64,
+}
+
+impl<'a> CompRequestRef<'a> {
+    fn materialize(self) -> SagaChoreographyEvent {
+        let mut req_ctx = self.context.clone();
+        req_ctx.event_timestamp_millis = self.requested_at_millis;
+        SagaChoreographyEvent::CompensationRequested {
+            context: req_ctx,
+            failed_step: self.failed_step.into(),
+            reason: self.reason.into(),
+            failure: self.failure.clone(),
+            steps_to_compensate: self.steps_to_compensate.to_vec(),
+        }
+    }
+
+    fn targets_step(self, step_name: &str) -> bool {
+        self.steps_to_compensate
+            .first()
+            .is_some_and(|head| head.as_ref() == step_name)
+    }
+}
+
 /// Single-pass journal snapshot replacing separate scans for accepted steps,
 /// accepted compensations, compensation requests, rejection proofs, undo acks,
 /// reconciliation evidence, and progress uncertainty.
+///
+/// Borrows payload slices from the underlying journal entries so intermediate
+/// entries never clone `Vec<u8>` buffers; values are materialized only for the
+/// surviving state returned by `scan`.
 pub(super) struct RunSnapshot<'a> {
     pub(super) panic_quarantine_reason: Option<&'a str>,
     pub(super) latest_quarantine_reason: Option<&'a str>,
     pub(super) has_quarantined: bool,
     pub(super) latest_reconciliation: Option<(&'a SagaContext, &'a str)>,
     pub(super) has_reconciliation: bool,
-    pub(super) accepted_comp: AcceptedCompensationScan,
+    pub(super) accepted_comp: AcceptedCompensationScan<'a>,
     pub(super) accepted_step: Option<AcceptedWorkflowStep>,
-    pub(super) accepted_step_failure_req_comp: Option<(Box<str>, u64)>,
-    pub(super) rejected_accepted_step: Option<(AcceptedWorkflowStep, Box<str>, u64)>,
-    pub(super) latest_comp_request: Option<SagaChoreographyEvent>,
-    pub(super) unstarted_comp_request: Option<SagaChoreographyEvent>,
-    pub(super) completed_effect_at_request: Option<(Vec<u8>, Vec<u8>, u64)>,
+    pub(super) accepted_step_failure_req_comp: Option<(&'a str, u64)>,
+    pub(super) rejected_accepted_step: Option<(AcceptedWorkflowStep, &'a str, u64)>,
+    latest_comp_request_ref: Option<CompRequestRef<'a>>,
+    unstarted_comp_request_ref: Option<CompRequestRef<'a>>,
+    pub(super) completed_effect_at_request: Option<(&'a [u8], &'a [u8], u64)>,
     pub(super) rejected_without_effect: bool,
     pub(super) intent_open: bool,
     pub(super) result_unconfirmed: bool,
@@ -227,6 +330,25 @@ impl<'a> RunSnapshot<'a> {
         self.last_context = Some((context, participant_id.or(prev_pid)));
     }
 
+    pub(super) fn latest_comp_request(&self) -> Option<SagaChoreographyEvent> {
+        self.latest_comp_request_ref
+            .map(CompRequestRef::materialize)
+    }
+
+    pub(super) fn unstarted_comp_request_ctx(&self) -> Option<&'a SagaContext> {
+        self.unstarted_comp_request_ref.map(|r| r.context)
+    }
+
+    pub(super) fn unstarted_comp_request_targets_step(&self, step_name: &str) -> bool {
+        self.unstarted_comp_request_ref
+            .is_some_and(|r| r.targets_step(step_name))
+    }
+
+    pub(super) fn unstarted_comp_request_event(&self) -> Option<SagaChoreographyEvent> {
+        self.unstarted_comp_request_ref
+            .map(CompRequestRef::materialize)
+    }
+
     pub(super) fn scan(
         entries: impl IntoIterator<Item = &'a JournalEntry>,
         identity: Option<(&'a str, u64)>,
@@ -242,8 +364,8 @@ impl<'a> RunSnapshot<'a> {
             accepted_step: None,
             accepted_step_failure_req_comp: None,
             rejected_accepted_step: None,
-            latest_comp_request: None,
-            unstarted_comp_request: None,
+            latest_comp_request_ref: None,
+            unstarted_comp_request_ref: None,
             completed_effect_at_request: None,
             rejected_without_effect: false,
             intent_open: false,
@@ -259,12 +381,15 @@ impl<'a> RunSnapshot<'a> {
             last_event_terminal_no_action: false,
         };
 
-        let mut comp_pending: Option<AcceptedWorkflowCompensation> = None;
-        let mut completed_effect: Option<(Vec<u8>, Vec<u8>, u64)> = None;
+        let mut step_pending: Option<PendingStepRef<'a>> = None;
+        let mut comp_pending: Option<PendingCompRef<'a>> = None;
+        let mut comp_scan_final: Option<AcceptedCompensationScan<'a>> = None;
+        let mut completed_effect: Option<(&'a [u8], &'a [u8], u64)> = None;
         let mut rej_accepted = false;
         let mut rej_dirty = false;
         let mut rej_poisoned = false;
-        let mut rej_step_pending: Option<AcceptedWorkflowStep> = None;
+        let mut rej_step_pending: Option<PendingStepRef<'a>> = None;
+        let mut rej_step_final: Option<(PendingStepRef<'a>, &'a str, u64)> = None;
         let mut rej_step_dirty = false;
 
         for entry in entries {
@@ -287,16 +412,16 @@ impl<'a> RunSnapshot<'a> {
                     snap.record_context(context, None);
                     if *is_compensation {
                         if let Some(pending) = comp_pending.as_mut()
-                            && same_run_context(&pending.context, context)
-                            && pending.execution_id == *execution_id
+                            && same_run_context(pending.context, context)
+                            && pending.execution_id == execution_id
                         {
                             pending.deadline_at_millis = pending
                                 .deadline_at_millis
                                 .max((*deadline_at_millis).min(pending.hard_deadline_at_millis));
                         }
-                    } else if let Some(pending) = snap.accepted_step.as_mut()
-                        && same_run_context(&pending.context, context)
-                        && pending.execution_id == *execution_id
+                    } else if let Some(pending) = step_pending.as_mut()
+                        && same_run_context(pending.context, context)
+                        && pending.execution_id == execution_id
                     {
                         pending.deadline_at_millis = pending
                             .deadline_at_millis
@@ -309,7 +434,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.confirmed = None;
                     completed_effect = None;
                     snap.rejected_without_effect = false;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     if snap.undo_ack_completed {
                         snap.undo_ack_invalidated = true;
                     }
@@ -328,26 +453,24 @@ impl<'a> RunSnapshot<'a> {
                     hard_deadline_at_millis,
                 } => {
                     snap.record_context(context, Some(participant_id.as_ref()));
-                    let accepted = AcceptedWorkflowStep {
-                        context: context.clone(),
-                        participant_id: participant_id.clone(),
-                        execution_id: execution_id.clone(),
-                        policy: AcceptedStepPolicy {
-                            idle_timeout: Duration::from_millis(*idle_timeout_millis),
-                            hard_timeout: Duration::from_millis(*hard_timeout_millis),
-                            timeout_outcome: timeout_outcome.clone(),
-                        },
-                        saga_input: saga_input.clone(),
-                        compensation_data: compensation_data.clone(),
+                    let accepted = PendingStepRef {
+                        context,
+                        participant_id: participant_id.as_ref(),
+                        execution_id,
+                        idle_timeout_millis: *idle_timeout_millis,
+                        hard_timeout_millis: *hard_timeout_millis,
+                        timeout_outcome,
+                        saga_input: saga_input.as_slice(),
+                        compensation_data: compensation_data.as_slice(),
                         accepted_at_millis: *accepted_at_millis,
                         deadline_at_millis: *deadline_at_millis,
                         hard_deadline_at_millis: *hard_deadline_at_millis,
                     };
                     snap.intent_open = false;
                     snap.accepted_step_failure_req_comp = None;
-                    snap.accepted_step = Some(accepted.clone());
+                    step_pending = Some(accepted);
                     rej_step_pending = Some(accepted);
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = false;
                     if let Some(run) = identity {
                         if context.saga_type.as_ref() != run.0
@@ -368,17 +491,17 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = false;
                     snap.result_unconfirmed = true;
                     snap.confirmed = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     completed_effect = Some((
-                        output.clone(),
-                        compensation_data.clone(),
+                        output.as_slice(),
+                        compensation_data.as_slice(),
                         *completed_at_millis,
                     ));
                     snap.rejected_without_effect = false;
                     rej_dirty = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     if snap.undo_ack_completed {
                         snap.undo_ack_invalidated = true;
@@ -389,17 +512,17 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = false;
                     snap.result_unconfirmed = false;
                     snap.confirmed = Some(outcome);
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     completed_effect = Some((
-                        outcome.output.clone(),
-                        outcome.compensation_data.clone(),
+                        outcome.output.as_slice(),
+                        outcome.compensation_data.as_slice(),
                         outcome.recorded_at_millis,
                     ));
                     snap.rejected_without_effect = false;
                     rej_dirty = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     if snap.undo_ack_completed {
                         snap.undo_ack_invalidated = true;
@@ -413,22 +536,21 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = false;
                     if *requires_compensation {
                         snap.accepted_step_failure_req_comp =
-                            Some((error.clone(), *failed_at_millis));
+                            Some((error.as_ref(), *failed_at_millis));
                         snap.rejected_without_effect = false;
                         rej_dirty = true;
                         rej_step_pending = None;
-                        snap.rejected_accepted_step = None;
+                        rej_step_final = None;
                         rej_step_dirty = true;
                     } else {
-                        snap.accepted_step = None;
+                        step_pending = None;
                         snap.accepted_step_failure_req_comp = None;
                         if rej_accepted && !rej_dirty && !rej_poisoned {
                             snap.rejected_without_effect = true;
                         }
                         rej_accepted = false;
                         if !rej_step_dirty && let Some(acc) = rej_step_pending.take() {
-                            snap.rejected_accepted_step =
-                                Some((acc, error.clone(), *failed_at_millis));
+                            rej_step_final = Some((acc, error.as_ref(), *failed_at_millis));
                         }
                     }
                 }
@@ -443,23 +565,20 @@ impl<'a> RunSnapshot<'a> {
                     snap.record_context(context, None);
                     snap.undo_requested = true;
                     comp_pending = None;
-                    snap.accepted_comp = AcceptedCompensationScan::None;
-                    let mut req_ctx = context.clone();
-                    req_ctx.event_timestamp_millis = *requested_at_millis;
-                    let req = SagaChoreographyEvent::CompensationRequested {
-                        context: req_ctx,
-                        failed_step: failed_step.clone(),
-                        reason: reason.clone(),
-                        failure: failure.clone(),
-                        steps_to_compensate: steps_to_compensate.clone(),
+                    comp_scan_final = None;
+                    let req = CompRequestRef {
+                        context,
+                        failed_step: failed_step.as_ref(),
+                        reason: reason.as_ref(),
+                        failure,
+                        steps_to_compensate: steps_to_compensate.as_slice(),
+                        requested_at_millis: *requested_at_millis,
                     };
-                    snap.latest_comp_request = Some(req.clone());
-                    snap.unstarted_comp_request = Some(req);
-                    snap.completed_effect_at_request = completed_effect.clone();
+                    snap.latest_comp_request_ref = Some(req);
+                    snap.unstarted_comp_request_ref = Some(req);
+                    snap.completed_effect_at_request = completed_effect;
                     if let Some(step) = target_step
-                        && steps_to_compensate
-                            .first()
-                            .is_some_and(|head| head.as_ref() == step)
+                        && req.targets_step(step)
                     {
                         snap.undo_ack_request = Some(context);
                         snap.undo_ack_started = false;
@@ -470,13 +589,13 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     rej_poisoned = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     if snap.undo_ack_request.is_some() {
                         snap.undo_ack_started = true;
@@ -499,31 +618,28 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     rej_poisoned = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
-                    comp_pending = Some(AcceptedWorkflowCompensation {
-                        context: context.clone(),
-                        participant_id: participant_id.clone(),
-                        execution_id: execution_id.clone(),
-                        policy: AcceptedStepPolicy {
-                            idle_timeout: Duration::from_millis(*idle_timeout_millis),
-                            hard_timeout: Duration::from_millis(*hard_timeout_millis),
-                            timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                        },
-                        saga_input: saga_input.clone(),
-                        compensation_data: compensation_data.clone(),
+                    comp_pending = Some(PendingCompRef {
+                        context,
+                        participant_id: participant_id.as_ref(),
+                        execution_id,
+                        saga_input: saga_input.as_slice(),
+                        compensation_data: compensation_data.as_slice(),
+                        idle_timeout_millis: *idle_timeout_millis,
+                        hard_timeout_millis: *hard_timeout_millis,
                         accepted_at_millis: *accepted_at_millis,
                         deadline_at_millis: *deadline_at_millis,
                         hard_deadline_at_millis: *hard_deadline_at_millis,
                     });
-                    snap.accepted_comp = AcceptedCompensationScan::None;
+                    comp_scan_final = None;
                 }
                 ParticipantEvent::CompensationCompleted {
                     completed_at_millis,
@@ -533,24 +649,24 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = false;
                     snap.result_unconfirmed = false;
                     snap.confirmed = None;
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     rej_dirty = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     if snap.undo_ack_started || (!rej_poisoned && snap.rejected_without_effect) {
                         snap.undo_ack_completed = true;
                     }
-                    snap.accepted_comp = match comp_pending.take() {
-                        Some(accepted) => AcceptedCompensationScan::Completed {
-                            accepted,
-                            completed_at_millis: *completed_at_millis,
-                        },
-                        None => AcceptedCompensationScan::None,
-                    };
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Completed {
+                                accepted: accepted.materialize(),
+                                completed_at_millis: *completed_at_millis,
+                            });
                 }
                 ParticipantEvent::CompensationFailed {
                     error,
@@ -560,24 +676,24 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     rej_poisoned = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
-                    snap.accepted_comp = match comp_pending.take() {
-                        Some(accepted) => AcceptedCompensationScan::Failed {
-                            accepted,
-                            error: error.clone(),
-                            is_ambiguous: *is_ambiguous,
-                            failed_at_millis: *failed_at_millis,
-                        },
-                        None => AcceptedCompensationScan::None,
-                    };
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Failed {
+                                accepted: accepted.materialize(),
+                                error: error.as_ref(),
+                                is_ambiguous: *is_ambiguous,
+                                failed_at_millis: *failed_at_millis,
+                            });
                 }
                 ParticipantEvent::Quarantined {
                     reason,
@@ -589,24 +705,24 @@ impl<'a> RunSnapshot<'a> {
                         snap.panic_quarantine_reason = Some(reason.as_ref());
                     }
                     snap.confirmed = None;
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     rej_poisoned = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
-                    snap.accepted_comp = match comp_pending.take() {
-                        Some(accepted) => AcceptedCompensationScan::Failed {
-                            accepted,
-                            error: reason.clone(),
-                            is_ambiguous: true,
-                            failed_at_millis: *quarantined_at_millis,
-                        },
-                        None => AcceptedCompensationScan::None,
-                    };
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Failed {
+                                accepted: accepted.materialize(),
+                                error: reason.as_ref(),
+                                is_ambiguous: true,
+                                failed_at_millis: *quarantined_at_millis,
+                            });
                 }
                 ParticipantEvent::ParticipantReconciliationEvidence {
                     context, reason, ..
@@ -619,15 +735,15 @@ impl<'a> RunSnapshot<'a> {
                     snap.record_context(context, None);
                     snap.has_reconciliation = true;
                     snap.latest_reconciliation = Some((context, reason.as_ref()));
-                    snap.unstarted_comp_request = None;
+                    snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    snap.accepted_step = None;
+                    step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     comp_pending = None;
-                    snap.accepted_comp = AcceptedCompensationScan::None;
+                    comp_scan_final = None;
                     rej_poisoned = true;
                     rej_step_pending = None;
-                    snap.rejected_accepted_step = None;
+                    rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
                 }
@@ -646,8 +762,13 @@ impl<'a> RunSnapshot<'a> {
             }
         }
 
+        snap.accepted_step = step_pending.map(PendingStepRef::materialize);
+        snap.rejected_accepted_step =
+            rej_step_final.map(|(acc, err, ts)| (acc.materialize(), err, ts));
         if let Some(pending) = comp_pending {
-            snap.accepted_comp = AcceptedCompensationScan::Pending(pending);
+            snap.accepted_comp = AcceptedCompensationScan::Pending(pending.materialize());
+        } else if let Some(finalized) = comp_scan_final {
+            snap.accepted_comp = finalized;
         }
         if rej_poisoned {
             snap.rejected_without_effect = false;
@@ -689,7 +810,7 @@ impl<'a> RunSnapshot<'a> {
             && request.saga_type.as_ref() == run_type
             && request.saga_started_at_millis == run_started)
             .then(|| SagaChoreographyEvent::CompensationCompleted {
-                context: request.next_step(step_name),
+                context: request.next_step_unchecked(step_name),
             })
     }
 }
@@ -704,7 +825,7 @@ pub(super) fn recover_accepted_workflow_step_from_entries(
 #[cfg(test)]
 pub(super) fn scan_accepted_compensation_from_entries(
     entries: &[JournalEntry],
-) -> AcceptedCompensationScan {
+) -> AcceptedCompensationScan<'_> {
     RunSnapshot::scan(entries, None, None).accepted_comp
 }
 
@@ -886,11 +1007,11 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         );
         return Ok(());
     }
-    if let Some(request) = &snap.unstarted_comp_request
+    if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
         && !snap.intent_open
-        && request.context().saga_type.as_ref() == saga_type
-        && compensation_request_targets_step(request, step_name)
+        && req_ctx.saga_type.as_ref() == saga_type
+        && snap.unstarted_comp_request_targets_step(step_name)
         && snap.accepted_step.is_none()
     {
         if snap.rejected_without_effect {
@@ -904,12 +1025,12 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         if compensation_data.is_empty() {
             return Err(RecoveryCollectionError::MissingCompensationState { saga_id });
         }
-        let mut context = request.context().clone();
+        let mut context = req_ctx.clone();
         context.step_name = step_name.into();
         let state = executing_state_from_context(&context, "step_recovered", *completed_at_millis)
             .complete(
-                output.clone(),
-                compensation_data.clone(),
+                output.to_vec(),
+                compensation_data.to_vec(),
                 *completed_at_millis,
             );
         support.ensure_run_state(saga_type, saga_id).state = Some(SagaStateEntry::Completed(state));
@@ -1002,18 +1123,6 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     Ok(())
 }
 
-fn compensation_request_targets_step(request: &SagaChoreographyEvent, step_name: &str) -> bool {
-    match request {
-        SagaChoreographyEvent::CompensationRequested {
-            steps_to_compensate,
-            ..
-        } => steps_to_compensate
-            .first()
-            .is_some_and(|requested_step| requested_step.as_ref() == step_name),
-        _ => false,
-    }
-}
-
 fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
     entries.iter().rev().find_map(|entry| {
         entry
@@ -1043,7 +1152,7 @@ fn recovery_context_from_snapshot(
         (ctx, participant_id)
     } else {
         (
-            SagaContext::from_parts(
+            SagaContext::from_parts_unchecked(
                 saga_id,
                 saga_type,
                 step_name,
@@ -1099,19 +1208,36 @@ pub fn recover_participants_startup<S: ParticipantStore>(
         .map_err(RecoveryCollectionError::ListSagas)?;
     let now = SagaContext::now_millis();
     let mut out = Vec::new();
+    let mut first_error: Option<RecoveryCollectionError> = None;
     for saga_id in ids {
         for &(step_name, saga_type) in registrations {
-            let mut entries = support
-                .store
-                .read_for_saga_type(saga_type, saga_id)
-                .map_err(|source| RecoveryCollectionError::ReadSaga { saga_id, source })?;
+            let mut entries = match support.store.read_for_saga_type(saga_type, saga_id) {
+                Ok(entries) => entries,
+                Err(source) => {
+                    if first_error.is_none() {
+                        first_error = Some(RecoveryCollectionError::ReadSaga { saga_id, source });
+                    }
+                    continue;
+                }
+            };
             if entries.is_empty() {
                 continue;
             }
             let recorded_type = recorded_saga_type(&entries);
             let initial_analysis = crate::state_ext::analyze_entries(&entries, None);
             if recorded_type.is_none() || initial_analysis.has_legacy {
-                return Err(unidentified_run_error(saga_id, "startup history"));
+                let err = unidentified_run_error(saga_id, "startup history");
+                tracing::error!(
+                    target: "core::saga",
+                    event = "recovery_saga_isolated_error",
+                    saga_id = saga_id.get(),
+                    saga_type,
+                    error = %err
+                );
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
             }
             let wrote_event = {
                 let run = current_run(&entries);
@@ -1119,7 +1245,7 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                     older_quarantined_run_from_analysis(&initial_analysis, saga_type, run.identity);
                 let snap =
                     RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
-                let (recovered, wrote_event) = collect_recovered_run(
+                let (recovered, wrote_event) = match collect_recovered_run(
                     &support.store,
                     saga_id,
                     recorded_type,
@@ -1129,7 +1255,15 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                     step_name,
                     saga_type,
                     now,
-                )?;
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        continue;
+                    }
+                };
                 out.extend(recovered);
                 if wrote_event.is_none() {
                     match hydrate_recovered_run(
@@ -1143,8 +1277,13 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                         saga_type,
                         now,
                     ) {
-                        Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
-                        other => other?,
+                        Ok(()) | Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                            continue;
+                        }
                     }
                 }
                 wrote_event
@@ -1168,19 +1307,45 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                     saga_type,
                     now,
                 ) {
-                    Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
-                    other => other?,
+                    Ok(()) | Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
                 }
             }
         }
     }
     support.prune_orphan_run_markers();
+    if let Some(err) = first_error {
+        return Err(err);
+    }
     Ok(out)
+}
+
+/// Marks a recovered `SagaQuarantined` event as delivered so subsequent restarts
+/// do not replay it.
+///
+/// Only marks `PANIC_QUARANTINE_PUBLISH_KEY` when `delivered > 0`; returns
+/// `Ok(false)` when `delivered == 0`.
+pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
+    support: &mut SagaParticipantSupport<S>,
+    context: &SagaContext,
+    delivered: u32,
+) -> Result<bool, JournalError> {
+    if delivered == 0 {
+        return Ok(false);
+    }
+    support
+        .store
+        .mark_processed_for_run(context, PANIC_QUARANTINE_PUBLISH_KEY)?;
+    Ok(true)
 }
 
 /// Recovers all registered participants, hydrates volatile state, and strictly publishes
 /// recovered events to the attached bus, consuming `PANIC_QUARANTINE_PUBLISH_KEY` only
-/// when quarantine replay is actually delivered.
+/// *after* `publish_strict` confirms delivery (`stats.delivered > 0`).
 ///
 /// Publication continues across all recovered events even if one event fails strictly,
 /// returning the first failure after attempting the remaining events.
@@ -1200,10 +1365,10 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
         if is_quarantine {
             match support
                 .store
-                .check_and_mark_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                .is_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
             {
-                Ok(true) => {}
-                Ok(false) => continue,
+                Ok(true) => continue,
+                Ok(false) => {}
                 Err(source) => {
                     if first_error.is_none() {
                         first_error = Some(RecoveryCollectionError::MarkDedupe {
@@ -1217,42 +1382,25 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
         }
         match bus.publish_strict(event) {
             Ok(stats) => {
-                if is_quarantine && stats.delivered == 0 {
-                    if let Err(source) = support
-                        .store
-                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-                        && first_error.is_none()
-                    {
-                        first_error = Some(RecoveryCollectionError::MarkDedupe {
-                            saga_id: ctx.saga_id,
-                            source,
-                        });
+                if is_quarantine {
+                    if stats.delivered > 0 {
+                        if let Err(source) = support
+                            .store
+                            .mark_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                            && first_error.is_none()
+                        {
+                            first_error = Some(RecoveryCollectionError::MarkDedupe {
+                                saga_id: ctx.saga_id,
+                                source,
+                            });
+                        }
+                        published = published.saturating_add(1);
                     }
                 } else {
                     published = published.saturating_add(1);
                 }
             }
             Err(error) => {
-                if is_quarantine
-                    && let Err(source) = support
-                        .store
-                        .remove_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-                {
-                    tracing::error!(
-                        target: "core::saga",
-                        event = "recovery_quarantine_publish_failed_before_dedupe_rollback",
-                        saga_id = ctx.saga_id.get(),
-                        publish_error = ?error,
-                        dedupe_error = %source
-                    );
-                    if first_error.is_none() {
-                        first_error = Some(RecoveryCollectionError::MarkDedupe {
-                            saga_id: ctx.saga_id,
-                            source,
-                        });
-                    }
-                    continue;
-                }
                 tracing::error!(
                     target: "core::saga",
                     event = "recovery_event_publish_failed",
@@ -1420,7 +1568,35 @@ fn collect_recovered_run<S: ParticipantStore>(
         } if accepted.context.saga_type.as_ref() == saga_type
             && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = snap.latest_comp_request.clone() else {
+            if snap.has_quarantined {
+                let (run_ctx, participant_id) = match run.identity {
+                    Some((_, started_at)) => recovery_context_from_snapshot(
+                        snap, saga_id, step_name, saga_type, started_at, now,
+                    ),
+                    None => (accepted.context.clone(), accepted.participant_id.clone()),
+                };
+                if should_replay_quarantine(journal, &run_ctx)? {
+                    if let Some(request) = snap.latest_comp_request() {
+                        out.push(request);
+                        out.push(compensation_accepted_event(
+                            accepted,
+                            accepted.context.clone(),
+                        ));
+                    }
+                    let reason = snap
+                        .panic_quarantine_reason
+                        .or(snap.latest_quarantine_reason)
+                        .unwrap_or(error);
+                    out.push(SagaChoreographyEvent::SagaQuarantined {
+                        context: run_ctx,
+                        reason: reason.into(),
+                        step: step_name.into(),
+                        participant_id,
+                    });
+                }
+                return Ok((out, None));
+            }
+            let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
                     &mut out,
@@ -1439,7 +1615,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             out.push(SagaChoreographyEvent::CompensationFailed {
                 context,
                 participant_id: accepted.participant_id.clone(),
-                error: error.clone(),
+                error: (*error).into(),
                 is_ambiguous: *is_ambiguous,
             });
             return Ok((out, None));
@@ -1450,7 +1626,7 @@ fn collect_recovered_run<S: ParticipantStore>(
         } if accepted.context.saga_type.as_ref() == saga_type
             && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = snap.latest_comp_request.clone() else {
+            let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
                     &mut out,
@@ -1473,7 +1649,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             if accepted.context.saga_type.as_ref() == saga_type
                 && accepted.context.step_name.as_ref() == step_name =>
         {
-            let Some(request) = snap.latest_comp_request.clone() else {
+            let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
                     &mut out,
@@ -1521,11 +1697,11 @@ fn collect_recovered_run<S: ParticipantStore>(
         out.push(ack);
         return Ok((out, None));
     }
-    if let Some(request) = snap.unstarted_comp_request.as_ref()
+    if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
         && !snap.intent_open
-        && request.context().saga_type.as_ref() == saga_type
-        && compensation_request_targets_step(request, step_name)
+        && req_ctx.saga_type.as_ref() == saga_type
+        && snap.unstarted_comp_request_targets_step(step_name)
     {
         let accepted_effect = snap
             .accepted_step
@@ -1536,8 +1712,8 @@ fn collect_recovered_run<S: ParticipantStore>(
             .as_ref()
             .is_some_and(|(_, compensation_data, _)| !compensation_data.is_empty());
         let no_effect_rejection = run.identity.is_some_and(|identity| {
-            request.context().saga_type.as_ref() == identity.0
-                && request.context().saga_started_at_millis == identity.1
+            req_ctx.saga_type.as_ref() == identity.0
+                && req_ctx.saga_started_at_millis == identity.1
                 && snap.rejected_without_effect
         });
         if !accepted_effect && !completed_effect && !no_effect_rejection {
@@ -1549,23 +1725,25 @@ fn collect_recovered_run<S: ParticipantStore>(
             let wrote = emit_or_persist_quarantine(
                 journal,
                 &mut out,
-                request.context(),
+                req_ctx,
                 "unstarted compensation recovery missing durable compensation state",
-                &request.context().step_name,
+                &req_ctx.step_name,
                 pid,
                 now,
                 snap.has_quarantined,
             )?;
             return Ok((out, wrote));
         }
-        out.push(request.clone());
+        if let Some(request) = snap.unstarted_comp_request_event() {
+            out.push(request);
+        }
         return Ok((out, None));
     }
     if let Some(accepted) = snap.accepted_step.as_ref()
         && accepted.context.saga_type.as_ref() == saga_type
         && accepted.context.step_name.as_ref() == step_name
     {
-        if let Some((error, failed_at_millis)) = snap.accepted_step_failure_req_comp.clone() {
+        if let Some((error, failed_at_millis)) = snap.accepted_step_failure_req_comp {
             out.push(step_accepted_event(
                 accepted,
                 accepted.context.clone(),
@@ -1574,7 +1752,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             out.push(startup_accepted_step_failure_event(
                 accepted,
                 None,
-                error,
+                error.into(),
                 failed_at_millis,
             ));
             return Ok((out, None));
@@ -1664,7 +1842,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             context,
             participant_id: accepted.participant_id.clone(),
             error_code: infer_timeout_code(error),
-            error: error.clone(),
+            error: (*error).into(),
             requires_compensation: false,
         });
         return Ok((out, None));

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
-use icanact_core::local::FirehosePubSub;
+use icanact_core::local::{FirehosePubSub, PublishStats};
 use icanact_core::local_sync;
 
 use super::admission::{ResolverGate, RunPhase};
@@ -130,18 +130,40 @@ fn discard_buffered_and_drain(queue: &mut RunIngress) {
     }
 }
 
-/// Broadcasts a quarantine diagnostic without letting a panicking subscriber
-/// abort the process during stack unwinding (`IngressTicket::drop`).
+/// Outcome of an unwind-safe `FirehosePubSub::publish_checked` call.
+pub(super) enum UnwindSafePublish {
+    Ok(PublishStats),
+    InvalidTopic(String),
+    Panicked(String),
+}
+
+/// Broadcasts a publication without letting a panicking subscriber abort the
+/// process or kill the calling actor (such as `TerminalResolverActor`).
 pub(super) fn publish_checked_unwind_safe(
     bus: &FirehosePubSub<Publication>,
     saga_type: &str,
     publication: &Publication,
-) {
+) -> PublishStats {
+    match publish_checked_result_unwind_safe(bus, saga_type, publication) {
+        UnwindSafePublish::Ok(stats) => stats,
+        UnwindSafePublish::InvalidTopic(_) | UnwindSafePublish::Panicked(_) => {
+            PublishStats::default()
+        }
+    }
+}
+
+/// Broadcasts a publication, catching subscriber panics while distinguishing
+/// topic validation errors from subscriber panics.
+pub(super) fn publish_checked_result_unwind_safe(
+    bus: &FirehosePubSub<Publication>,
+    saga_type: &str,
+    publication: &Publication,
+) -> UnwindSafePublish {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bus.publish_checked(saga_type, publication)
     }));
     match result {
-        Ok(Ok(_)) => {}
+        Ok(Ok(stats)) => UnwindSafePublish::Ok(stats),
         Ok(Err(error)) => {
             tracing::error!(
                 target: "core::saga",
@@ -149,19 +171,22 @@ pub(super) fn publish_checked_unwind_safe(
                 saga_type,
                 error = %error
             );
+            UnwindSafePublish::InvalidTopic(error.to_string())
         }
         Err(payload) => {
             let message = payload
                 .downcast_ref::<&str>()
                 .copied()
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("non-string panic payload");
+                .unwrap_or("non-string panic payload")
+                .to_string();
             tracing::error!(
                 target: "core::saga",
                 event = "terminal_resolver_quarantine_broadcast_panicked",
                 saga_type,
-                panic = message
+                panic = message.as_str()
             );
+            UnwindSafePublish::Panicked(message)
         }
     }
 }
@@ -181,7 +206,7 @@ fn fence_and_broadcast(
     } else {
         let _ = gate.raise(context, RunPhase::Quarantined);
         for start in gate.successor_starts(context) {
-            let mut successor = context.next_step(TERMINAL_RESOLVER_STEP);
+            let mut successor = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
             successor.saga_started_at_millis = start;
             let _ = gate.raise(&successor, RunPhase::Quarantined);
         }

@@ -9,59 +9,30 @@ authors = ["Greg"]
 [features]
 default = []
 test-harness = ["icanact-core/test-support", "dep:tracing-subscriber", "dep:tokio"]
-lmdb = ["dep:heed"]
+lmdb = ["dep:shared-lmdb", "dep:blake3"]
 
 [[test]]
-name = "async_workflow_lifecycle_e2e"
-path = "tests/async_workflow_lifecycle_e2e.rs"
-required-features = ["test-harness"]
-
-[[test]]
-name = "durability_lmdb_integration"
-path = "tests/durability_lmdb_integration.rs"
+name = "durability_lmdb"
+path = "tests/durability_lmdb.rs"
 required-features = ["lmdb"]
-
-[[test]]
-name = "qa_shared_lmdb_adversarial"
-path = "tests/qa_shared_lmdb_adversarial.rs"
-required-features = ["lmdb"]
-
-[[test]]
-name = "saga_testkit_smoke"
-path = "tests/saga_testkit_smoke.rs"
-required-features = ["test-harness"]
-
-[[test]]
-name = "qa_v2_adversarial_regressions"
-path = "tests/qa_v2_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
-
-[[test]]
-name = "qa_v3_adversarial_regressions"
-path = "tests/qa_v3_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
-
-[[test]]
-name = "qa_v4_adversarial_regressions"
-path = "tests/qa_v4_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
 
 [dependencies]
 # Core dependencies
 # Pin the reviewed actor-core contract so dependents use one actor type identity.
-icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "b151e071d3693f4065f928f81cc1c7464b83aed8", features = ["async-actors"] }
+icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e", features = ["async-actors"] }
 rkyv = { version = "0.8", features = ["std", "bytecheck"] }
-thiserror = "1.0"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync"], optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["time", "sync"], optional = true }
 tracing = "0.1"
-heed = { version = "0.20", optional = true }
+shared-lmdb = { git = "ssh://git@github.com/moofone/shared-lmdb.git", rev = "cb355fa83601279215c5a817197e8a5a4405bce3", optional = true }
+blake3 = { version = "1", optional = true }
 
 # Optional observability
 tracing-subscriber = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Keep normal and test builds on one actor-core source identity.
-icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "b151e071d3693f4065f928f81cc1c7464b83aed8", features = ["async-actors", "test-support"] }
+icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e", features = ["async-actors", "test-support"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "test-util"] }
 tracing = "0.1"

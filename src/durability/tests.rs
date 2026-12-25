@@ -67,7 +67,10 @@ async fn terminal_callbacks_require_persisted_tombstone_in_every_mode() {
     for mode in 0..3 {
         for failed in [false, true] {
             let mut actor = WorkflowTestActor::default();
-            actor.saga.attach_bus(crate::SagaChoreographyBus::new());
+            actor
+                .saga
+                .attach_bus(crate::SagaChoreographyBus::new())
+                .unwrap();
             let context = DeterministicContextBuilder::default()
                 .with_saga_type("alpha_workflow")
                 .build();
@@ -81,7 +84,7 @@ async fn terminal_callbacks_require_persisted_tombstone_in_every_mode() {
                     },
                 )
                 .unwrap();
-            actor.record_saga_run_start_for_type(
+            actor.saga_support_mut().record_saga_run_start_for_type(
                 &context.saga_type,
                 context.saga_id,
                 context.saga_started_at_millis,
@@ -1542,7 +1545,7 @@ fn unpublished_non_panic_quarantine_does_not_consume_key_until_published() {
         })
         .unwrap();
     let mut support = SagaParticipantSupport::new(raw_store);
-    support.attach_bus(bus);
+    support.attach_bus(bus).unwrap();
     // Non-publishing recover MUST NOT consume PANIC_QUARANTINE_PUBLISH_KEY.
     let first = super::recover_participant_startup_for_saga_type(
         &mut support,
@@ -2458,7 +2461,10 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
     use crate::SagaStateExt;
 
     let mut actor = WorkflowTestActor::default();
-    actor.saga.attach_bus(crate::SagaChoreographyBus::new());
+    actor
+        .saga
+        .attach_bus(crate::SagaChoreographyBus::new())
+        .unwrap();
     let now = actor.now_millis();
     let policy = crate::AcceptedStepPolicy {
         idle_timeout: std::time::Duration::from_secs(60),
@@ -2528,7 +2534,9 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
             },
         )
         .unwrap();
-    actor.unlatch_terminal_for_type("alpha_workflow", saga_id);
+    actor
+        .saga_support_mut()
+        .unlatch_terminal_scope("alpha_workflow", saga_id);
     let _ = actor
         .accept_step(
             ctx2.clone(),
@@ -2609,7 +2617,7 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
 fn pb01_workflow_resolution_failure_emits_quarantine_and_ignores_terminal() {
     let mut actor = WorkflowTestActor::default();
     let bus = crate::SagaChoreographyBus::new();
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let ctx = DeterministicContextBuilder::default()
         .with_saga_type("dup_wf")
         .with_step_name("step_a")
@@ -2735,7 +2743,7 @@ fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_reg
             true
         })
         .unwrap();
-    actor.saga.attach_bus(bus.clone());
+    actor.saga.attach_bus(bus.clone()).unwrap();
 
     let ctx = DeterministicContextBuilder::default()
         .with_saga_id(601)
@@ -2798,7 +2806,7 @@ fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_reg
 
     // Tombstoned quarantine replays and preserves participant_id.
     let mut restarted = SagaParticipantSupport::new(std::mem::take(&mut actor.saga.store));
-    restarted.attach_bus(bus);
+    restarted.attach_bus(bus).unwrap();
     let recovered =
         super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
             .unwrap();
@@ -2927,7 +2935,7 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
             }]
         }
         fn terminal_policy() -> crate::TerminalPolicy {
-            crate::TerminalPolicy::new(
+            crate::TerminalPolicy::new_unchecked(
                 "alpha_workflow".into(),
                 "pb10".into(),
                 crate::FailureAuthority::AnyParticipant,
@@ -2944,7 +2952,7 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
     let _sub = bus
         .subscribe_workflow_step_fn("alpha_workflow", "alpha_step", |_| false)
         .unwrap();
-    detached.saga.attach_bus(bus);
+    detached.saga.attach_bus(bus).unwrap();
     let completed_at = detached.now_millis();
     let err = detached
         .accepted_step("alpha_workflow", ctx.saga_id, exec.clone())
@@ -3399,7 +3407,9 @@ fn wave2a_pb05_accepted_compensation_guards_and_pb08c_ambiguous_returns_quaranti
     // Guard returns AlreadyTerminal when terminal latched.
     let (mut actor2, ctx2, _) = accepted_actor();
     let exec2 = crate::StepExecutionId::new("comp_term");
-    actor2.latch_terminal_for_type(&ctx2.saga_type, ctx2.saga_id, false);
+    actor2
+        .saga_support_mut()
+        .latch_terminal_scope(&ctx2.saga_type, ctx2.saga_id, false);
     let now2 = actor2.now_millis();
     let err2 = actor2
         .accepted_compensation(&ctx2.saga_type, ctx2.saga_id, exec2)
@@ -3495,7 +3505,7 @@ fn wave2a_pb06_unconfirmed_result_quarantines_persisted_and_non_aborting_publish
             }]
         }
         fn terminal_policy() -> crate::TerminalPolicy {
-            crate::TerminalPolicy::new(
+            crate::TerminalPolicy::new_unchecked(
                 "beta_workflow".into(),
                 "pb06".into(),
                 crate::FailureAuthority::AnyParticipant,
@@ -3523,7 +3533,7 @@ fn wave2a_pb06_unconfirmed_result_quarantines_persisted_and_non_aborting_publish
         .subscribe_workflow_step_fn("beta_workflow", "beta_step", |_ev| false)
         .unwrap();
     let mut pub_support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
-    pub_support.attach_bus(bus);
+    pub_support.attach_bus(bus).unwrap();
     let bad_ctx = DeterministicContextBuilder::default()
         .with_saga_id(1)
         .with_saga_type("beta_workflow")
@@ -3597,7 +3607,7 @@ fn wave2a_pb08b_ingress_hook_panics_are_contained_and_panic_quarantine_skips_com
     let _sub = bus
         .subscribe_checked_fn("alpha_workflow", |_| true)
         .unwrap();
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let ctx = DeterministicContextBuilder::default()
         .with_saga_id(970)
         .with_saga_type("alpha_workflow")
@@ -3657,5 +3667,523 @@ fn wave2a_pb08b_ingress_hook_panics_are_contained_and_panic_quarantine_skips_com
         !entries
             .iter()
             .any(|e| matches!(e.event, crate::ParticipantEvent::Quarantined { .. }))
+    );
+}
+
+#[test]
+fn pb09a_failed_publish_leaves_quarantine_publish_key_unmarked() {
+    let store = std::sync::Arc::new(InMemoryParticipantStore::new());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9801)
+        .with_saga_type("pb09_wf")
+        .with_step_name("pb09_step")
+        .with_started_at_millis(1_000)
+        .build();
+    store
+        .append_batch_for_run(
+            &ctx,
+            vec![
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: 1_000,
+                },
+                crate::ParticipantEvent::Quarantined {
+                    reason: "panic_during_active_step_execution:boom".into(),
+                    quarantined_at_millis: 1_001,
+                },
+                crate::ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: crate::ParticipantTerminalKind::Quarantined,
+                    reason: "panic_during_active_step_execution:boom".into(),
+                    recorded_at_millis: 1_002,
+                },
+            ],
+        )
+        .unwrap();
+
+    // First attempt: subscriber rejects delivery (delivered == 0) -> must NOT mark key.
+    let bus_fail = crate::SagaChoreographyBus::new();
+    let _sub_fail = bus_fail.subscribe_checked_fn("pb09_wf", |_| false).unwrap();
+    let mut support_fail = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
+    support_fail.attach_bus(bus_fail).unwrap();
+    assert_eq!(
+        super::recover_and_publish_participant_startup(
+            &mut support_fail,
+            &[("pb09_step", "pb09_wf")],
+        )
+        .unwrap(),
+        0,
+        "undelivered quarantine must not count as published"
+    );
+    assert!(
+        !store
+            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+            .unwrap(),
+        "undelivered publish must leave PANIC_QUARANTINE_PUBLISH_KEY unmarked"
+    );
+
+    // Second attempt: subscriber accepts -> delivered and marked.
+    let bus_ok = crate::SagaChoreographyBus::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_c = std::sync::Arc::clone(&seen);
+    let _sub_ok = bus_ok
+        .subscribe_checked_fn("pb09_wf", move |ev| {
+            seen_c.lock().unwrap().push(ev.clone());
+            true
+        })
+        .unwrap();
+    let mut support_ok = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
+    support_ok.attach_bus(bus_ok).unwrap();
+    assert_eq!(
+        super::recover_and_publish_participant_startup(
+            &mut support_ok,
+            &[("pb09_step", "pb09_wf")],
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+            .unwrap(),
+        "successful delivery must mark PANIC_QUARANTINE_PUBLISH_KEY"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(matches!(
+        &seen.lock().unwrap()[0],
+        crate::SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+
+    // Third attempt: already marked -> skipped (0 published).
+    assert_eq!(
+        super::recover_and_publish_participant_startup(
+            &mut support_ok,
+            &[("pb09_step", "pb09_wf")],
+        )
+        .unwrap(),
+        0
+    );
+
+    // Non-publishing helper mark_recovered_quarantine_published honors delivered == 0.
+    let mut helper_support = crate::SagaParticipantSupport::new(InMemoryParticipantStore::new());
+    helper_support
+        .store()
+        .append_for_run(
+            &ctx,
+            crate::ParticipantEvent::ParticipantRunRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: ctx.saga_started_at_millis,
+                recorded_at_millis: 1_000,
+            },
+        )
+        .unwrap();
+    assert!(!super::mark_recovered_quarantine_published(&mut helper_support, &ctx, 0).unwrap());
+    assert!(
+        !helper_support
+            .store()
+            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+            .unwrap()
+    );
+    assert!(super::mark_recovered_quarantine_published(&mut helper_support, &ctx, 1).unwrap());
+    assert!(
+        helper_support
+            .store()
+            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+            .unwrap()
+    );
+}
+
+#[test]
+fn pb09b_accepted_comp_timeout_restart2_replays_quarantine_without_loop() {
+    let store = std::sync::Arc::new(InMemoryParticipantStore::new());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9802)
+        .with_saga_type("pb09_wf")
+        .with_step_name("pb09_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec_id = crate::StepExecutionId::new("comp-exec-9802");
+    store
+        .append_batch_for_run(
+            &ctx,
+            vec![
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: 1_000,
+                },
+                crate::ParticipantEvent::CompensationRequestRecorded {
+                    context: ctx.clone(),
+                    failed_step: "downstream".into(),
+                    reason: "boom".into(),
+                    failure: crate::SagaFailureDetails {
+                        step_name: "downstream".into(),
+                        participant_id: "downstream".into(),
+                        error_code: None,
+                        error_message: "boom".into(),
+                        at_millis: 1_005,
+                    },
+                    steps_to_compensate: vec!["pb09_step".into()],
+                    requested_at_millis: 1_005,
+                },
+                crate::ParticipantEvent::AcceptedCompensationRecorded {
+                    context: ctx.clone(),
+                    participant_id: "pb09_pid".into(),
+                    execution_id: exec_id,
+                    saga_input: vec![],
+                    compensation_data: vec![1, 2],
+                    idle_timeout_millis: 10,
+                    hard_timeout_millis: 20,
+                    accepted_at_millis: 1_010,
+                    deadline_at_millis: 1_020,
+                    hard_deadline_at_millis: 1_030,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Restart 1: expired accepted compensation persists Quarantined and emits
+    // [CompensationRequested, CompensationAccepted, SagaQuarantined].
+    let mut r1 = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
+    let ev1 = super::recover_participants_startup(&mut r1, &[("pb09_step", "pb09_wf")]).unwrap();
+    assert_eq!(ev1.len(), 3);
+    assert!(matches!(
+        &ev1[0],
+        crate::SagaChoreographyEvent::CompensationRequested { .. }
+    ));
+    assert!(matches!(
+        &ev1[1],
+        crate::SagaChoreographyEvent::CompensationAccepted { .. }
+    ));
+    assert!(matches!(
+        &ev1[2],
+        crate::SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+
+    // Restart 2 (before delivery key is marked): MUST replay SagaQuarantined, NOT CompensationFailed.
+    let mut r2 = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
+    let ev2 = super::recover_participants_startup(&mut r2, &[("pb09_step", "pb09_wf")]).unwrap();
+    assert_eq!(ev2.len(), 3);
+    assert!(matches!(
+        &ev2[2],
+        crate::SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+    assert!(
+        !ev2.iter()
+            .any(|e| matches!(e, crate::SagaChoreographyEvent::CompensationFailed { .. })),
+        "Restart 2+ must NOT loop CompensationFailed after Quarantined was persisted"
+    );
+
+    // Mark quarantine delivered -> Restart 3 emits [].
+    super::mark_recovered_quarantine_published(&mut r2, &ctx, 1).unwrap();
+    let mut r3 = crate::SagaParticipantSupport::new(store);
+    let ev3 = super::recover_participants_startup(&mut r3, &[("pb09_step", "pb09_wf")]).unwrap();
+    assert!(ev3.is_empty(), "Restart 3 after delivery must emit []");
+}
+
+#[test]
+fn pb09c_recover_participants_startup_isolates_legacy_saga_errors() {
+    let store = InMemoryParticipantStore::new();
+    let legacy_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9803)
+        .with_saga_type("pb09_wf")
+        .with_step_name("pb09_step")
+        .with_started_at_millis(1_000)
+        .build();
+    // Legacy unidentified entry (no ParticipantRunRecorded).
+    store
+        .append_for_run(
+            &legacy_ctx,
+            crate::ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 1_000,
+            },
+        )
+        .unwrap();
+
+    // Healthy quarantined saga that MUST still be recovered even when saga 9803 fails.
+    let healthy_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9804)
+        .with_saga_type("pb09_wf")
+        .with_step_name("pb09_step")
+        .with_started_at_millis(2_000)
+        .build();
+    store
+        .append_batch_for_run(
+            &healthy_ctx,
+            vec![
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: healthy_ctx.saga_type.clone(),
+                    saga_started_at_millis: healthy_ctx.saga_started_at_millis,
+                    recorded_at_millis: 2_000,
+                },
+                crate::ParticipantEvent::Quarantined {
+                    reason: "healthy_quarantine".into(),
+                    quarantined_at_millis: 2_001,
+                },
+                crate::ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: healthy_ctx.saga_type.clone(),
+                    saga_started_at_millis: healthy_ctx.saga_started_at_millis,
+                    outcome: crate::ParticipantTerminalKind::Quarantined,
+                    reason: "healthy_quarantine".into(),
+                    recorded_at_millis: 2_002,
+                },
+            ],
+        )
+        .unwrap();
+
+    let mut support = crate::SagaParticipantSupport::new(store);
+    let err = super::recover_participants_startup(&mut support, &[("pb09_step", "pb09_wf")])
+        .expect_err("legacy saga must still surface an error");
+    assert!(matches!(
+        err,
+        super::RecoveryCollectionError::ReadSaga { saga_id, .. }
+            if saga_id == crate::SagaId::new(9803)
+    ));
+    assert!(
+        support.is_terminal_latched_for_type("pb09_wf", crate::SagaId::new(9804)),
+        "healthy saga 9804 must still be hydrated despite legacy saga 9803 error"
+    );
+}
+
+#[test]
+fn pb10a_unpersisted_volatile_quarantine_survives_newer_run_after_recovery() {
+    let mut actor = WorkflowTestActor::default();
+    let bus = crate::SagaChoreographyBus::new();
+    let _sub = bus
+        .subscribe_checked_fn("alpha_workflow", |_| true)
+        .unwrap();
+    actor.saga.attach_bus(bus).unwrap();
+    let t1_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9901)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let t2_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9901)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(2_000)
+        .build();
+
+    // Inject append failure so quarantine fails durable persistence.
+    actor
+        .saga
+        .store
+        .fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = actor.saga.quarantine_support_run(
+        &t1_ctx,
+        "transient_outage_quarantine",
+        1_005,
+        crate::support::QuarantinePersistOptions {
+            loaded_entries: None,
+            loaded_analysis: None,
+            include_terminal_tombstone: true,
+            resolved_execution_id: None,
+            strict_persistence: false,
+            log_event_prefix: "pb10a_test",
+        },
+    );
+    assert!(
+        actor
+            .saga
+            .has_unpersisted_quarantine_for_type("alpha_workflow", t1_ctx.saga_id)
+    );
+    assert!(actor.is_terminal_saga_latched_for_type("alpha_workflow", t1_ctx.saga_id));
+
+    // Store recovers; direct reset_in_memory_run_if_changed must NOT unlatch.
+    actor
+        .saga
+        .store
+        .fail
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::helpers::reset_in_memory_run_if_changed(&mut actor, &t2_ctx);
+    assert!(actor.is_terminal_saga_latched_for_type("alpha_workflow", t1_ctx.saga_id));
+
+    // Incoming newer run t2 MUST be refused and the t1 fence retried durably.
+    let mut emitted = Vec::new();
+    super::SagaIngress::sync_workflow(
+        &mut actor,
+        crate::SagaChoreographyEvent::SagaStarted {
+            context: t2_ctx,
+            payload: vec![1],
+        },
+    )
+    .on_emitted(|_, ev| emitted.push(ev.clone()))
+    .apply();
+    assert_eq!(actor.alpha_calls, 0);
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, crate::SagaChoreographyEvent::SagaQuarantined { .. })),
+        "newer run over unpersisted quarantine must emit SagaQuarantined"
+    );
+    assert!(
+        actor.is_terminal_saga_latched_for_type("alpha_workflow", t1_ctx.saga_id),
+        "quarantine latch must remain active"
+    );
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", t1_ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, crate::ParticipantEvent::Quarantined { .. })),
+        "t1 quarantine fence must be persisted once store recovers"
+    );
+}
+
+#[test]
+fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run() {
+    struct ReadFailStore(std::sync::Arc<InMemoryParticipantStore>);
+    impl ParticipantStore for ReadFailStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: crate::ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            self.0.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<crate::ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            self.0.append_batch_for_run(c, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            _: &str,
+            _: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            Err(crate::JournalError::Storage("transient read error".into()))
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.0.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.is_processed_for_run(c, k)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected_last_seq: Option<u64>,
+            events: Vec<crate::ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.0
+                .append_batch_for_run_if_unchanged(c, expected_last_seq, events)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.0.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.0.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.0.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.0.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.0.prune_resolved_before(cutoff, limit)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.0.max_run_start_millis()
+        }
+    }
+
+    let inner = std::sync::Arc::new(InMemoryParticipantStore::new());
+    let mut support =
+        crate::SagaParticipantSupport::new(ReadFailStore(std::sync::Arc::clone(&inner)));
+    let bus = crate::SagaChoreographyBus::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_c = std::sync::Arc::clone(&seen);
+    let _sub = bus
+        .subscribe_checked_fn("alpha_workflow", move |ev| {
+            seen_c.lock().unwrap().push(ev.clone());
+            true
+        })
+        .unwrap();
+    support.attach_bus(bus).unwrap();
+
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9902)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(3_000)
+        .build();
+    let completed =
+        super::executing_state_from_context(&ctx, "test", 3_000).complete(vec![], vec![], 3_001);
+    let run = support.ensure_run_state(&ctx.saga_type, ctx.saga_id);
+    run.run_started_at_millis = Some(ctx.saga_started_at_millis);
+    run.state = Some(crate::SagaStateEntry::Completed(completed));
+
+    super::publish_active_saga_panic_quarantine(
+        &mut support,
+        &ctx,
+        super::ActiveSagaExecutionPhase::StepExecution,
+        &"observer panic",
+        "alpha_step",
+        "worker".into(),
+    );
+    assert!(
+        !support.is_terminal_latched_for_type(&ctx.saga_type, ctx.saga_id),
+        "must NOT falsely latch volatile quarantine over an already-completed run on transient read error"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "must NOT broadcast SagaQuarantined over an already-completed run on transient read error"
+    );
+    assert!(
+        inner
+            .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+            .unwrap()
+            .is_empty(),
+        "must NOT append Quarantined event"
     );
 }

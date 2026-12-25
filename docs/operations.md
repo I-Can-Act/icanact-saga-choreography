@@ -7,24 +7,26 @@ load, Linux/Windows or external-service certification.
 
 ## Startup order
 
-1. Attach a durable resolver with
-   `SagaChoreographyBus::attach_durable_terminal_resolver_for_contract` and a persistent
+1. Drive the typestate coordinator `let setup = bus.workflow::<Contract>()?.attach_durable_resolver("resolver", journal)?;`
+   (or low-level `register_workflow_contract_provider` +
+   `attach_durable_terminal_resolver_for_contract`) with a persistent
    `TerminalResolverJournal` per saga type. Attaching the same journal instance that
-   another saga type on this bus already uses is refused; when sharing one LMDB v4
+   another saga type on this bus already uses is refused; when sharing one `shared-lmdb` v4
    directory across multiple workflows, open a per-type handle with
    `LmdbTerminalResolverJournal::open(path, saga_type)` (or
    `open_with_options(path, saga_type, options)`), which isolates every workflow under
    `"rt:{hex(saga_type)}:"` exclusively.
    Attachment holds recovery output.
 2. Open participant stores and restore projections atomically before binding ingress.
-   When sharing one LMDB v4 directory across multiple participant actors, every distinct
+   When sharing one `shared-lmdb` v4 directory across multiple participant actors, every distinct
    participant actor **must** pass its own unique `participant_key` to
    `LmdbParticipantStore::open(path, participant_key)` (or
    `open_with_options(path, participant_key, options)`), which namespaces participant data
    by `"{hex(participant_key)}:"` (unlike `LmdbTerminalResolverJournal::open(path, saga_type)`,
    which isolates workflows under `"rt:{hex(saga_type)}:"`). Attaching two live
-   `SagaParticipantSupport` instances with the same durable namespace emits a
-   `duplicate_participant_store_namespace_attached` warning.
+   `SagaParticipantSupport` instances with the same durable namespace fails closed with
+   `Err(SagaBindError::DuplicateParticipantNamespace { env_id, namespace })` on
+   `attach_bus` / `attach_saga_bus` / `spawn_*`.
    With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call the single-pass
    `durability::recover_participant_startup_for_saga_type` (or
    `durability::recover_participants_startup` for multiple registrations sharing a store)
@@ -41,23 +43,28 @@ load, Linux/Windows or external-service certification.
    recovery returns `PersistRecovery` and nothing is reported.
    Applications remain responsible for their business projections and reconciliation;
    opening stores is not permission to replay unresolved business effects.
-3. Bind every required participant through the fluent `bus.spawn_sync` / `bus.spawn_async` /
-   `bus.bind_sync` / `bus.bind_async` builders (`bind_workflow`, or
+3. Bind every required participant through the fluent `setup.spawn_sync` / `setup.spawn_async`
+   (returning `#[must_use] SagaBoundParticipant`) or `bus.bind_sync` / `bus.bind_async`
+   builders (`bind_workflow`, or
    `bind_participant(step_name, depends_on, saga_types)` / `bind_participant_with_id(...)`,
-   or `subscribe_workflow_step_with_contract_fn`; channel capacity `0` is rejected with
-   `SagaBindError::InvalidChannelCapacity`, and `bind_observer(saga_types)` subscribes
-   topic-only observers).
+   or `subscribe_workflow_step_with_contract_fn`; `.tell(...)` delivers capability-authenticated
+   `SagaTellEnvelope` values accepted by `SagaIngress` via `IntoSagaIngressEvent`; channel
+   forwarders auto-reconnect once on `Closed` across supervised actor restarts; channel capacity
+   `0` is rejected with `SagaBindError::InvalidChannelCapacity`, and `bind_observer(saga_types)`
+   subscribes topic-only observers).
    Publish any collected startup events from step 2 to the bus via
    `bus.publish_strict(event)` — do **not** feed them back into `SagaIngress`, which
    ignores outbound choreography transitions. Alternatively, once the bus is attached and
-   participants are bound, call `durability::recover_and_publish_participant_startup`,
+   participants are bound, call `setup.recover_and_publish_participant(&mut support, registrations)`
+   / `durability::recover_and_publish_participant_startup`,
    which continues past individual publish errors across runs and marks
    `PANIC_QUARANTINE_PUBLISH_KEY` only when quarantine replay is actually delivered.
    The unactivated resolver journals published startup events and holds derived outputs
    (produced by ingestion **and** the watchdog) and known-run quarantine waiter replies
    until step 4, resolving them at activation without republishing the ingress event or
    appending it again just to notify a waiter.
-4. Call `activate_terminal_resolver_recovery_for_contract` only after binding is live.
+4. Call `setup.activate()?` (low-level `activate_terminal_resolver_recovery_for_contract`)
+   only after binding is live.
    Activation queues retained output; it is not an acknowledgement that remote work
    has finished. Only then admit new `SagaStarted` events.
 
@@ -254,51 +261,58 @@ application's responsibility.
 
 ## Capacity and maintenance
 
-- Shared LMDB schema is **v4**; opening an unversioned, v1, v2, v3, or split
-  `journal`/`dedupe` layout fails closed without modifying it.
+- Shared LMDB schema is **v4** (backed by `shared-lmdb` / `heed 0.22 WithoutTls` and
+  `LmdbMultiDbStore` co-location; 4 internal reserved DBs leave 12 user DB slots within
+  16 total); opening an unversioned, v1, v2, v3, or split `journal`/`dedupe` layout fails
+  closed without modifying it.
 - Both `LmdbParticipantStore::open` and `LmdbTerminalResolverJournal::open` accept explicit
-  `LmdbOpenOptions` via `open_with_options` with `map_size_bytes`, optional `max_readers`
-  (`>= 8`), and optional `LmdbMaintenanceConfig { compact_interval, runs_per_batch }`.
-  `LmdbOpenOptions::from_env()` reads `SAGA_LMDB_MAP_SIZE_BYTES` (default `1 GiB`) and
-  optional `SAGA_LMDB_MAX_READERS`. Map sizes are validated to be `>= max(8192, OS page size)`
-  and a multiple of OS page size; `env.clear_stale_readers()` runs when opening an
-  environment. `open()` reuses
-  an already-open environment on the same canonical path regardless of the initial
-  opener's map size, while two explicit `open_with_options` calls
-  with conflicting sizes fail with a clear error (and `map_size == 0` is rejected). Choose
-  capacity at startup, monitor retained usage, and follow backend/backup procedures for
-  resizing; there is no implied live-resize API.
+  `LmdbOpenOptions` via `open_with_options` with `map_size_bytes`, optional
+  `max_map_size_bytes`, optional `max_readers` (`>= 8`), `durability: DurabilityMode`, and
+  optional `LmdbMaintenanceConfig { compact_interval, runs_per_batch }`.
+  `LmdbOpenOptions::default()` opens at `1 GiB` with dynamic `MDB_MAP_FULL` auto-growth up
+  to `16 GiB` (doubling on `MDB_MAP_FULL`, remapping on `MDB_MAP_RESIZED`);
+  `LmdbOpenOptions::new(cap)` pins a fixed map size unless `.with_max_map_size_bytes(...)`
+  is called. `LmdbOpenOptions::from_env()` returns `Result<Self, LmdbConfigError>` and
+  reads `SAGA_LMDB_MAP_SIZE_BYTES` (pinning the map size when explicitly set; defaulting
+  to `1 GiB` initial / `16 GiB` max auto-growth when unset) and optional
+  `SAGA_LMDB_MAX_READERS`. Map sizes are validated to be `>= max(8192, OS page size)` and a
+  multiple of OS page size; `env.clear_stale_readers()` runs when opening an environment.
+  `open()` reuses an already-open environment on the same canonical path regardless of the
+  initial opener's map size, while conflicting explicit `open_with_options` calls fail
+  with a clear error (and `map_size == 0` is rejected). Monitor retained disk usage and
+  auto-resize events (`lmdb_map_auto_resized`).
 - `SagaBusConfig` (`SagaChoreographyBus::with_config`) keeps its fields private behind
   getters and `with_*` builders, providing typed per-bus settings instead of process-global
   `OnceLock` reads. `SagaBusConfig::from_env()` reads:
   - `SAGA_ADMISSION_CAPACITY` (default `262,144` resident IDs and full runs per resolver)
   - `SAGA_TERMINAL_RETENTION_LIMIT` (default `1,024`)
   - `SAGA_TERMINAL_WATCHDOG_TICK_MS` (default `100` ms)
-  - `SAGA_TERMINAL_LATCH_RETENTION` (default `16,384`; also read by standalone `TerminalResolver`)
+  - `SAGA_TERMINAL_LATCH_RETENTION` (default `16,384` on `SagaBusConfig` vs `4,096` on standalone `TerminalResolver`)
   - `SAGA_WAITER_TTL_MS` (default `300,000` ms)
   - `SAGA_RESOLVER_MAILBOX_CAPACITY` (default `16,384`, `resolver_mailbox_capacity`)
   - `SAGA_WAITER_CAPACITY` (default `262,144`, `waiter_capacity`)
-  Waiters receive typed `SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>` values.
+  Waiters receive typed `SagaTerminalReplyResult` (`SagaReplyToResult` alias) =
+  `Result<SagaTerminalReply, SagaReplyError>` values.
   Participant volatile latch retention defaults to `4,096` and reads
   `SAGA_PARTICIPANT_TERMINAL_LATCH_RETENTION`.
-- Multiple workflows and participants can share one LMDB directory: every distinct
+- Multiple workflows and participants can share one `shared-lmdb` directory: every distinct
   participant actor **must** pass its own unique `participant_key` to
   `LmdbParticipantStore::open(path, participant_key)` (or `open_with_options`), which
   namespaces rows by `"{hex(participant_key)}:{saga_id:020}:{hex(saga_type)}:{start:020}:"`
   (attaching two live `SagaParticipantSupport` instances with the same durable namespace
-  emits a `duplicate_participant_store_namespace_attached` warning), while
-  `LmdbTerminalResolverJournal::open(path, saga_type)` isolates each workflow under
+  fails closed with `Err(SagaBindError::DuplicateParticipantNamespace { env_id, namespace })`),
+  while `LmdbTerminalResolverJournal::open(path, saga_type)` isolates each workflow under
   `"rt:{hex(saga_type)}:"` exclusively. Opening a directory containing legacy unscoped
   `"r:"` resolver history is refused fail-closed to prevent split-brain.
 - LMDB dedupe keys keep short markers hex-encoded within LMDB's 511-byte key limit and
-  hash longer markers (up to `MAX_DEDUPE_KEY_BYTES` = 4 KiB) with `"h:"` + SHA-256
-  base64url.
-- LMDB environments are path-keyed within the process. Crate-owned participant
-  journal/dedupe and resolver-journal handles for the same path share one environment
-  registration: the environment is prepared for closing only when the **last**
+  hash longer markers (`run.len() + marker.len() * 2 > 511`, ~200B+ markers up to
+  `MAX_DEDUPE_KEY_BYTES` = 4 KiB) with `"h:"` + **BLAKE3** base64url.
+- LMDB environments are path-keyed within the process via `shared-lmdb`. Crate-owned
+  participant journal/dedupe and resolver-journal handles for the same path share one
+  environment registration: the environment is prepared for closing only when the **last**
   same-path crate handle drops, and dropping one of several openers preserves the
   others. Before reopening a path, drop every same-path handle (and observe bus-owned
-  release as above). heed handles opened outside this crate on the same path are not
+  release as above). Environments opened outside `shared-lmdb` on the same path are not
   counted by the crate's registry.
 - Each attached terminal resolver ingests through a bounded mailbox configured by
   `SagaBusConfig::resolver_mailbox_capacity` (`SAGA_RESOLVER_MAILBOX_CAPACITY`, default
@@ -353,8 +367,10 @@ application's responsibility.
   `LmdbParticipantStore` (and `LmdbTerminalResolverJournal`) support **background detail
   compaction** configured via `LmdbOpenOptions::with_maintenance(LmdbMaintenanceConfig::new(compact_interval, runs_per_batch))`:
   a shared per-environment maintenance coordinator thread schedules jobs using per-job
-  `next_due` deadlines, compacts resolved detail in bounded batches, validates terminal
-  fences with rkyv `bytecheck`, and isolates corrupt/unreadable **poison-pill runs** in a
+  `next_due` deadlines, runs a zero-write-txn idle maintenance probe (opening a cheap
+  `read_txn` before acquiring LMDB's exclusive `write_txn`), compacts resolved detail in
+  bounded batches, validates terminal fences with rkyv `bytecheck`, and isolates
+  corrupt/unreadable **poison-pill runs** and corrupt `~detail:` index entries in a
   bounded cursor-based `PoisonRunTracker` (1,024-run skip set; logging once at `warn`,
   leaving the poison row untouched, continuing to compact healthy runs behind it without
   FIFO starvation, and retrying after 16 idle ticks at `debug`). By
@@ -442,15 +458,22 @@ crate version in `Cargo.toml` is bumped to `0.2.0` for the remediated contract (
 ## Administrative reconciliation
 
 There is no built-in “clear quarantine and safely retry” API. Stop starts for the affected
-identity; retain/export journal, dedupe and external receipts; query every possibly-run
-operation; reconcile forward/undo outcomes out of band and record an audited application
-resolution. (After out-of-band reconciliation on a **standalone** `TerminalResolver`,
-`evict_reconciled_quarantine(saga_id)` removes only the volatile reconciled quarantined
-entry while leaving active and ordinary-terminal runs untouched; live bus reconciliation
-uses a new `SagaId`. On participants,
-`SagaParticipantSupport::evict_reconciled_quarantine(saga_type, saga_id)` /
-`SagaStateExt::evict_reconciled_quarantine` evict the reconciled volatile quarantine entry
-while keeping durable replay fences intact.) Preserve a durable replacement replay fence before any deliberate archival
+identity; retain/export journal, dedupe and external receipts (using run-scoped
+`bus.read_durable_run_events(&ctx)` to inspect retained resolver journal entries for an
+exact run, returning `Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`); query
+every possibly-run operation; reconcile forward/undo outcomes out of band and record an
+audited application resolution. After out-of-band reconciliation:
+- On a live bus, `bus.evict_reconciled_quarantine(&ctx)` evicts the reconciled quarantine
+  for that exact run from the attached `TerminalResolver`, `AdmissionIndex`, quarantine
+  mirror, and `BusState.terminals` so operator-reconciled runs do not permanently consume
+  `max_ids`.
+- On a **standalone** `TerminalResolver`, `evict_reconciled_quarantine(saga_id)` removes
+  only the volatile reconciled quarantined entry while leaving active and ordinary-terminal
+  runs untouched.
+- On participants, `SagaParticipantSupport::evict_reconciled_quarantine(saga_type, saga_id)` /
+  `SagaStateExt::evict_reconciled_quarantine` evict the reconciled volatile quarantine entry
+  while keeping durable replay fences intact.
+Preserve a durable replacement replay fence before any deliberate archival
 or deletion. An operator cannot turn uncertain work into safe replay merely by changing
 a timestamp or pruning a journal. Prefer a separately identified, reconciled new business
 operation with a **new saga ID** rather than erasing the old quarantine. There is no

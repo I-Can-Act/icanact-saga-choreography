@@ -20,22 +20,27 @@ To make an actor saga-capable:
 2. implement `HasSagaParticipantSupport`
 3. implement `SagaParticipant`
 4. route incoming `SagaChoreographyEvent` messages through `SagaIngress::sync_participant(self, event).apply()` or `SagaIngress::async_participant(self, event).apply()` (or `SagaIngress::sync_workflow` / `SagaIngress::async_workflow`)
-5. attach the bus to the embedded support (`saga.attach_bus(bus.clone())`, or
-   `SagaParticipantSupportExt::attach_saga_bus`) before the actor can receive saga
-   events. By default, `SagaIngress` **fails closed** (quarantining non-terminal ingress
-   locally without executing business logic) when no bus is attached; chain `.detached()`
-   for detached observer/hook mode.
+5. attach the bus to the embedded support (`saga.attach_bus(bus.clone())?`, or
+   `SagaParticipantSupportExt::attach_saga_bus(bus.clone())?` — both return
+   `Result<(), SagaBindError>` and fail closed with
+   `SagaBindError::DuplicateParticipantNamespace` if another live support instance already holds
+   the same durable namespace lease) before the actor can receive saga events. By default,
+   `SagaIngress` **fails closed** (quarantining non-terminal ingress locally without executing
+   business logic) when no bus is attached; chain `.detached()` for detached observer/hook mode.
    `bus.spawn_sync` / `bus.spawn_async` and `SagaTestWorld::spawn_*` attach the bus
-   automatically before `on_start`; `bus.bind_sync` / `bus.bind_async` bind pre-spawned
-   actors and require that `actor.attach_saga_bus(bus.clone())` was already called.
+   automatically before `on_start` and return `#[must_use] SagaBoundParticipant`; `bus.bind_sync` /
+   `bus.bind_async` bind pre-spawned actors and require that `actor.attach_saga_bus(bus.clone())?`
+   was already called.
 
-To make a workflow startup-safe (required for non-test runtime):
+To make a workflow startup-safe (required for non-test runtime), drive the typestate
+`WorkflowSetup` coordinator returned by `bus.workflow::<Contract>()?` (or use the low-level
+registration methods):
 
 1. declare a `SagaWorkflowContract` for each `saga_type`
-2. register the contract on startup (`register_workflow_contract_provider`)
-3. attach terminal resolver/policy for that contract (`attach_durable_terminal_resolver_for_contract`, returns `Result<(), SagaBusSetupError>`)
-4. register bound participant steps before any `SagaStarted`
-5. activate resolver recovery after participant hydration/binding is live
+2. register the contract (`bus.workflow::<C>()?`, or low-level `register_workflow_contract_provider`)
+3. attach terminal resolver/policy for that contract (`setup.attach_durable_resolver("resolver", journal)?`, or low-level `attach_durable_terminal_resolver_for_contract`, returning `Result<_, SagaBusSetupError>`)
+4. register bound participant steps before any `SagaStarted` (`setup.spawn_*` / `bus.bind_*`)
+5. activate resolver recovery after participant hydration/binding is live (`setup.activate()?`)
 
 Pre-fanout startup wiring violations (`missing_steps`, missing policy, missing contract,
 `first_step` mismatch) fail fast before fanout by rejecting any registered waiter with
@@ -166,40 +171,40 @@ define_saga_workflow_contract! {
 }
 
 let bus = SagaChoreographyBus::new();
-bus.register_workflow_contract_provider::<ExampleWorkflowContract>()?;
 let resolver_journal = Arc::new(LmdbTerminalResolverJournal::open(
     Path::new("./runtime/example-workflow-resolver"),
     "example_workflow",
 )?);
-bus.attach_durable_terminal_resolver_for_contract::<ExampleWorkflowContract, _>(
-    "terminal-resolver",
-    resolver_journal,
-)?;
+let setup = bus
+    .workflow::<ExampleWorkflowContract>()?
+    .attach_durable_resolver("terminal-resolver", resolver_journal)?;
 
-// Low-level step route registration; prefer the fluent `bus.spawn_*` / `bus.bind_*`
-// builders to bind real actors and register step routes together:
-bus.subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
-bus.subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
-bus.subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
-bus.activate_terminal_resolver_recovery_for_contract::<ExampleWorkflowContract>()?;
+// Preferred: spawn participants via `setup.spawn_*` (returning `#[must_use] SagaBoundParticipant`),
+// run `setup.recover_and_publish_participant(&mut support, registrations)?`, then activate.
+// Low-level step route registration remains available:
+setup.bus().subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
+setup.bus().subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
+setup.bus().subscribe_workflow_step_fn("example_workflow", "step_c", |_event| true)?;
+setup.activate()?;
 ```
 
 For actors implementing `HasSagaWorkflowParticipants` (sync) or
 `HasAsyncSagaWorkflowParticipants` (async, with `AsyncSagaWorkflowParticipant`), prefer the
-fluent spawning and binding builders on `SagaChoreographyBus`:
+fluent spawning and binding builders on `WorkflowSetup` / `SagaChoreographyBus`:
 
-- Spawn + auto-attach bus + pre-validate contract steps/`depends_on` + subscribe:
-  - `bus.spawn_sync(actor).channel::<C>("saga", 32).bind_workflow()?` (add `.lazy()` or `.mode(ChannelMode::Lazy)` for lazy channel registration, `.spawn_opts(opts)` for spawn options)
-  - `bus.spawn_sync(actor).tell(MyCmd::SagaEvent).bind_workflow()?` (requires `impl AllowsSagaTellIngress for MyActor {}`)
-  - `bus.spawn_async(actor).channel::<C>("saga", 32).bind_workflow().await?`
-  - `bus.spawn_async(actor).tell(MyCmd::SagaEvent).bind_workflow().await?`
-  - (Each `spawn_*` builder also exposes `.bind_participant()` for single-participant actors, with full contract step/`depends_on` verification.)
-- Bind a pre-spawned actor ref (must ALREADY have called `actor.attach_saga_bus(bus.clone())`):
+- Spawn + auto-attach bus + pre-validate contract steps/`depends_on` + subscribe (returns `#[must_use] SagaBoundParticipant<H>` — dropping it unsubscribes all owned subscriptions; call `.into_parts()` to detach):
+  - `let bound = setup.spawn_sync(actor).channel::<C>("saga", 32).bind_workflow()?;` (add `.lazy()` or `.mode(ChannelMode::Lazy)` for lazy channel registration, `.spawn_opts(opts)` for spawn options)
+  - `let bound = setup.spawn_sync(actor).tell(MyCmd::SagaEvent).bind_workflow()?;` (requires `impl AllowsSagaTellIngress for MyActor {}`; `MyCmd::SagaEvent` receives a capability-authenticated `SagaTellEnvelope` accepted directly by `SagaIngress` via `IntoSagaIngressEvent`)
+  - `let bound = setup.spawn_async(actor).channel::<C>("saga", 32).bind_workflow().await?;`
+  - `let bound = setup.spawn_async(actor).tell(MyCmd::SagaEvent).bind_workflow().await?;`
+  - (Each `spawn_*` builder also exposes `.bind_participant()` / `.bind_participant_with_id(...)` for single-participant actors, with full contract step/`depends_on` verification.)
+- Bind a pre-spawned actor ref (must ALREADY have called `actor.attach_saga_bus(bus.clone())?`):
   - `bus.bind_sync(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
   - `bus.bind_async(&actor_ref).channel::<C>("saga", 32).bind_workflow()?` (or `.lazy()`, `.tell(...)`)
   - `.bind_workflow()` calls `Has[Async]SagaWorkflowParticipants::checked_saga_types()` and validates steps/`depends_on()`.
   - `.bind_participant(step_name, depends_on, saga_types)` (and `.bind_participant_with_id(...)`) validate against the contract and register live workflow-step coverage.
   - `.bind_observer(saga_types)` subscribes a topic-only observer without registering workflow step coverage.
+  - Channel bindings auto-reconnect once on `Closed` across supervised actor restarts.
   - Channel capacity `0` is rejected with `Err(SagaBindError::InvalidChannelCapacity)`.
 
 All of these register live workflow-step coverage. Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
@@ -208,16 +213,20 @@ non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolat
 Activate recovery only after participant binding is complete; attachment retains
 unpublished recovery output until that explicit boundary.
 
-Required order: (1) attach durable resolver (holds recovery output) -> (2) open participant
-stores (every distinct participant actor sharing an LMDB v4 directory **must** pass a unique
+Required order (enforced by `WorkflowSetup`): (1) attach durable resolver (holds recovery output) -> (2) open participant
+stores (every distinct participant actor sharing a `shared-lmdb` v4 directory **must** pass a unique
 `participant_key` to `LmdbParticipantStore::open(path, participant_key)` / `open_with_options`;
-duplicate live namespaces warn with `duplicate_participant_store_namespace_attached`) and run
+duplicate live namespaces fail closed with `Err(SagaBindError::DuplicateParticipantNamespace { .. })`) and run
 `durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup`
 -> (3) bind participants and publish collected startup events via `bus.publish_strict(event)`
 (never `SagaIngress`, which ignores outbound transitions; or after binding, call
+`setup.recover_and_publish_participant(&mut support, registrations)` /
 `durability::recover_and_publish_participant_startup`, which continues past individual publish
 errors and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) activate
-recovery -> only then publish new `SagaStarted`. `CompletedWithEffect` participants must implement `dispatch_effect`
+recovery (`setup.activate()?`) -> only then publish new `SagaStarted`. Run-scoped inspection and
+reconciliation helpers include `bus.read_durable_run_events(&ctx)` (`Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`),
+`bus.evict_reconciled_quarantine(&ctx)`, `support.evict_reconciled_quarantine(saga_type, saga_id)`,
+and `SagaParticipantSupport::{accepted_workflow_steps, accepted_workflow_compensations}`. `CompletedWithEffect` participants must implement `dispatch_effect`
 on `SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, or
 `AsyncSagaWorkflowParticipant` (the default
 returns `Unsupported` and quarantines). Plain `Completed` needs no hook. Use a stable external
@@ -290,12 +299,12 @@ When your actor receives a saga event inside its normal actor command or channel
 
 ```rust
 use icanact_saga_choreography::{
-    SagaChoreographyEvent, SagaIngress, SagaParticipant, SagaStateExt,
+    IntoSagaIngressEvent, SagaIngress, SagaParticipant, SagaStateExt,
 };
 
 fn on_saga_event(
     actor: &mut (impl SagaParticipant + SagaStateExt),
-    event: SagaChoreographyEvent,
+    event: impl IntoSagaIngressEvent,
 ) {
     SagaIngress::sync_participant(actor, event).apply();
 }
@@ -305,7 +314,7 @@ For async participants, use `SagaIngress::async_participant(actor, event).apply(
 
 ## E2E Test Example
 
-When you want to test the real saga workflow code without rewriting the actor for tests, use `SagaTestWorld` behind the `test-harness` feature. The snippet below is schematic (`MyActor` is a participant actor shaped like `StepAActor` above, with a `snapshot()` reply); `tests/saga_testkit_smoke.rs` in this repository is the compiling reference for the current `SyncActor`/`SagaTestWorld` surface.
+When you want to test the real saga workflow code without rewriting the actor for tests, use `SagaTestWorld` behind the `test-harness` feature. The snippet below is schematic (`MyActor` is a participant actor shaped like `StepAActor` above, with a `snapshot()` reply); `tests/lifecycle_e2e_suites/saga_testkit_smoke.rs` (in the `lifecycle_e2e` binary) is the compiling reference for the current `SyncActor`/`SagaTestWorld` surface.
 
 ```rust,ignore
 use std::time::Duration;
@@ -313,11 +322,11 @@ use std::time::Duration;
 use icanact_core::local_sync::{self, SyncActor};
 use icanact_saga_choreography::{
     AllowsSagaTellIngress, DeterministicContextBuilder, SagaChoreographyEvent, SagaIngress,
-    SagaParticipantChannel, SagaTestWorld,
+    SagaParticipantChannel, SagaTellEnvelope, SagaTestWorld,
 };
 
 enum MyCmd {
-    SagaEvent(SagaChoreographyEvent),
+    SagaEvent(SagaTellEnvelope),
     Snapshot,
 }
 

@@ -12,7 +12,8 @@ use super::{
     wake_watchdog_control,
 };
 use crate::{
-    SagaChoreographyEvent, SagaContext, SagaId, TERMINAL_RESOLVER_STEP, TerminalResolverJournal,
+    ParticipantTerminalKind, SagaChoreographyEvent, SagaContext, SagaId, TERMINAL_RESOLVER_STEP,
+    TerminalResolverJournal,
 };
 
 type QuarantineMirror = Arc<Mutex<HashMap<SagaId, BTreeSet<u64>>>>;
@@ -25,8 +26,11 @@ pub(super) struct ResolverGate {
     pub(super) saga_type: Box<str>,
     pub(super) journal: Option<Arc<dyn TerminalResolverJournal>>,
     pub(super) mailbox_capacity: usize,
+    pub(super) limits: AdmissionLimits,
     pub(super) activated: AtomicBool,
     pub(super) recovery_finished: AtomicBool,
+    pub(super) detached: AtomicBool,
+    pub(super) alive: AtomicBool,
     pub(super) backlog: AtomicUsize,
     pub(super) has_watchdog_work: AtomicBool,
     pub(super) poll_pending: AtomicBool,
@@ -207,16 +211,6 @@ impl PendingFenceKeys {
         }
         removed
     }
-
-    pub(super) fn retain(&mut self, mut predicate: impl FnMut(&(SagaId, u64)) -> bool) {
-        let mut new_len = 0usize;
-        self.by_id.retain(|id, starts| {
-            starts.retain(|started| predicate(&(*id, *started)));
-            new_len += starts.len();
-            !starts.is_empty()
-        });
-        self.len = new_len;
-    }
 }
 
 #[derive(Clone)]
@@ -230,9 +224,15 @@ pub(super) struct RunEntry {
     /// (read back from it, or appended successfully). A quarantined run without
     /// it is only a live fence whose durable copy is still pending.
     quarantine_durable: bool,
-    /// Compensable effects known while the run was open. Dropped once the run
-    /// succeeded or quarantined, because neither escalates later siblings.
-    completed: HashMap<Box<str>, HashSet<u64>>,
+    /// True once any rollback/compensation event has been observed for this run.
+    had_rollback: bool,
+    /// Compensable steps completed while the run was open (keyed by step name).
+    completed_compensable: HashSet<Box<str>>,
+    /// Irreversible declared-effect steps completed while the run was open.
+    completed_irreversible: HashSet<Box<str>>,
+    /// Steps whose compensation obligation is settled (`CompensationCompleted`,
+    /// or `StepFailed { requires_compensation: false }` during rollback).
+    compensated_steps: HashSet<Box<str>>,
     accepted: HashMap<Box<str>, HashSet<crate::StepExecutionId>>,
     fingerprint_count: usize,
 }
@@ -244,16 +244,13 @@ impl RunEntry {
             phase: RunPhase::Active,
             prejournaled: false,
             quarantine_durable: false,
-            completed: HashMap::new(),
+            had_rollback: false,
+            completed_compensable: HashSet::new(),
+            completed_irreversible: HashSet::new(),
+            compensated_steps: HashSet::new(),
             accepted: HashMap::new(),
             fingerprint_count: 0,
         }
-    }
-
-    fn has_completed_fingerprint(&self, step: &str, trace_id: u64) -> bool {
-        self.completed
-            .get(step)
-            .is_some_and(|traces| traces.contains(&trace_id))
     }
 
     fn has_accepted_fingerprint(&self, step: &str, execution_id: &crate::StepExecutionId) -> bool {
@@ -262,14 +259,23 @@ impl RunEntry {
             .is_some_and(|ids| ids.contains(execution_id))
     }
 
-    fn insert_completed_fingerprint(&mut self, step: &str, trace_id: u64) -> bool {
-        let inserted = if let Some(traces) = self.completed.get_mut(step) {
-            traces.insert(trace_id)
+    fn insert_completed_compensable(&mut self, step: &str) -> bool {
+        let inserted = if self.completed_compensable.contains(step) {
+            false
         } else {
-            let mut traces = HashSet::new();
-            traces.insert(trace_id);
-            self.completed.insert(Box::from(step), traces);
-            true
+            self.completed_compensable.insert(Box::from(step))
+        };
+        if inserted {
+            self.fingerprint_count += 1;
+        }
+        inserted
+    }
+
+    fn insert_completed_irreversible(&mut self, step: &str) -> bool {
+        let inserted = if self.completed_irreversible.contains(step) {
+            false
+        } else {
+            self.completed_irreversible.insert(Box::from(step))
         };
         if inserted {
             self.fingerprint_count += 1;
@@ -303,7 +309,8 @@ impl RunEntry {
     fn clear_fingerprints(&mut self) -> usize {
         let cleared = self.fingerprint_count;
         if cleared > 0 {
-            self.completed.clear();
+            self.completed_compensable.clear();
+            self.completed_irreversible.clear();
             self.accepted.clear();
             self.fingerprint_count = 0;
         }
@@ -459,6 +466,63 @@ impl AdmissionIndex {
         self.ids.contains_key(&saga_id)
     }
 
+    fn unmirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) {
+        let mut mirror = self
+            .quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(starts) = mirror.get_mut(&saga_id) {
+            starts.remove(&started_at_millis);
+            if starts.is_empty() {
+                mirror.remove(&saga_id);
+            }
+        }
+    }
+
+    pub(super) fn sync_has_unqueued_pending_fence(&mut self) {
+        self.has_unqueued_pending_fence = !self.unqueued_pending_fence_set.is_empty();
+    }
+
+    /// Removes a reconciled quarantine for `(saga_id, started_at_millis)` from
+    /// the index, pending retry queues, and quarantine mirror.
+    pub(super) fn evict_reconciled_quarantine(
+        &mut self,
+        saga_id: SagaId,
+        started_at_millis: u64,
+    ) -> bool {
+        let key = (saga_id, started_at_millis);
+        let mut removed = false;
+        if let Some(entry) = self.ids.get_mut(&saga_id)
+            && let Some(pos) = entry.runs.iter().position(|r| {
+                r.started_at_millis == started_at_millis && r.phase == RunPhase::Quarantined
+            })
+        {
+            let run = entry.runs.remove(pos);
+            self.runs = self.runs.saturating_sub(1);
+            self.fingerprints = self.fingerprints.saturating_sub(run.fingerprint_count);
+            if entry.runs.is_empty() {
+                self.ids.remove(&saga_id);
+            } else if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
+                entry.queued_for_eviction = true;
+                self.evictable.push_back(saga_id);
+            }
+            removed = true;
+        }
+        if self.pending_fence_keys.remove(&key) {
+            self.pending_queue_dirty = true;
+            removed = true;
+        }
+        if self.unqueued_pending_fence_set.remove(&key) {
+            self.unqueued_pending_fences.retain(|k| k != &key);
+            self.sync_has_unqueued_pending_fence();
+            removed = true;
+        }
+        if removed {
+            self.unmirror_quarantine(saga_id, started_at_millis);
+        }
+        removed
+    }
+
     pub(super) fn limits(&self) -> AdmissionLimits {
         self.limits
     }
@@ -557,6 +621,17 @@ impl AdmissionIndex {
         );
     }
 
+    #[cfg(test)]
+    pub(super) fn make_room_for_needed_for_test(
+        &mut self,
+        protected: Option<SagaId>,
+        needed_ids: usize,
+        needed_runs: usize,
+        needed_fps: usize,
+    ) {
+        self.make_room_for_needed(protected, needed_ids, needed_runs, needed_fps);
+    }
+
     fn make_room_for_needed(
         &mut self,
         protected: Option<SagaId>,
@@ -569,6 +644,7 @@ impl AdmissionIndex {
                 && index.runs.saturating_add(needed_runs) <= index.limits.max_ids
                 && index.fingerprints.saturating_add(needed_fps) <= index.limits.max_fingerprints
         };
+        let only_needs_fps = needed_ids == 0 && needed_runs == 0 && needed_fps > 0;
         if self.ephemeral {
             let candidates = self.ordinary_runs.len();
             for _ in 0..candidates {
@@ -583,6 +659,10 @@ impl AdmissionIndex {
                         r.started_at_millis == started && r.phase.is_ordinary_terminal()
                     })
                 {
+                    if only_needs_fps && entry.runs[position].fingerprint_count == 0 {
+                        self.ordinary_runs.push_back((id, started));
+                        continue;
+                    }
                     if protected == Some(id) {
                         // Never evict older failed runs/fingerprints or the sole
                         // replay-fencing completed run of the protected id.
@@ -621,6 +701,10 @@ impl AdmissionIndex {
             let Some(entry) = self.ids.get_mut(&candidate) else {
                 continue;
             };
+            if only_needs_fps && entry.fingerprints() == 0 {
+                self.evictable.push_back(candidate);
+                continue;
+            }
             entry.queued_for_eviction = false;
             if entry.evictable()
                 && let Some(removed) = self.ids.remove(&candidate)
@@ -695,9 +779,14 @@ impl AdmissionIndex {
         if self.ephemeral && !was_terminal && run.phase.is_ordinary_terminal() {
             self.ordinary_runs.push_back((saga_id, started));
         }
-        if matches!(run.phase, RunPhase::Completed | RunPhase::Quarantined) {
+        if run.phase == RunPhase::Quarantined
+            || (run.phase == RunPhase::Completed && !run.had_rollback)
+        {
             let cleared = run.clear_fingerprints();
             self.fingerprints = self.fingerprints.saturating_sub(cleared);
+            if run.phase == RunPhase::Quarantined {
+                run.compensated_steps.clear();
+            }
         }
         if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
             entry.queued_for_eviction = true;
@@ -713,12 +802,18 @@ impl AdmissionIndex {
         let context = event.context();
         match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available,
-                has_declared_effect,
+                compensation_available: true,
                 ..
-            } if *compensation_available || *has_declared_effect => {
-                !run.has_completed_fingerprint(context.step_name.as_ref(), context.trace_id)
-            }
+            } => !run
+                .completed_compensable
+                .contains(context.step_name.as_ref()),
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: false,
+                has_declared_effect: true,
+                ..
+            } => !run
+                .completed_irreversible
+                .contains(context.step_name.as_ref()),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => {
                 !run.has_accepted_fingerprint(context.step_name.as_ref(), execution_id)
             }
@@ -812,6 +907,28 @@ impl AdmissionIndex {
         let Some(run) = self.run_mut(context) else {
             return false;
         };
+        // Record rollback/compensation progress before terminal early return so
+        // `had_rollback` and `compensated_steps` stay aligned with TerminalResolver.
+        match event {
+            SagaChoreographyEvent::CompensationRequested { .. }
+            | SagaChoreographyEvent::CompensationStarted { .. }
+            | SagaChoreographyEvent::CompensationAccepted { .. }
+            | SagaChoreographyEvent::CompensationFailed { .. } => {
+                run.had_rollback = true;
+            }
+            SagaChoreographyEvent::CompensationCompleted { context } => {
+                run.had_rollback = true;
+                run.compensated_steps.insert(context.step_name.clone());
+            }
+            SagaChoreographyEvent::StepFailed {
+                context,
+                requires_compensation: false,
+                ..
+            } if run.had_rollback => {
+                run.compensated_steps.insert(context.step_name.clone());
+            }
+            _ => {}
+        }
         // Fingerprints matter only while the run can still fail: success never
         // escalates later siblings, and quarantine already dominates.
         if run.phase != RunPhase::Active {
@@ -831,12 +948,14 @@ impl AdmissionIndex {
         };
         let inserted = match event {
             SagaChoreographyEvent::StepCompleted {
-                compensation_available,
-                has_declared_effect,
+                compensation_available: true,
                 ..
-            } if *compensation_available || *has_declared_effect => {
-                run.insert_completed_fingerprint(context.step_name.as_ref(), context.trace_id)
-            }
+            } => run.insert_completed_compensable(context.step_name.as_ref()),
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: false,
+                has_declared_effect: true,
+                ..
+            } => run.insert_completed_irreversible(context.step_name.as_ref()),
             SagaChoreographyEvent::StepAccepted { execution_id, .. } => {
                 run.insert_accepted_fingerprint(context.step_name.as_ref(), execution_id)
             }
@@ -943,7 +1062,7 @@ impl AdmissionIndex {
             if !still_unpersisted {
                 continue;
             }
-            let ctx = SagaContext::from_parts(
+            let ctx = SagaContext::from_parts_unchecked(
                 saga_id,
                 saga_type,
                 TERMINAL_RESOLVER_STEP,
@@ -1105,33 +1224,29 @@ impl AdmissionIndex {
             {
                 Fence::RetainOnly
             }
-            // Healthy trailing, sibling or replayed work of a successful run.
-            RunPhase::Completed => Fence::Drop,
-            RunPhase::Failed => match event {
-                SagaChoreographyEvent::CompensationFailed { .. }
-                | SagaChoreographyEvent::StepFailed {
-                    requires_compensation: true,
-                    ..
-                } => Fence::Escalate,
-                SagaChoreographyEvent::StepCompleted {
-                    compensation_available,
-                    has_declared_effect,
-                    ..
-                } if (*compensation_available || *has_declared_effect)
-                    && !run.has_completed_fingerprint(
-                        context.step_name.as_ref(),
-                        context.trace_id,
-                    ) =>
-                {
+            RunPhase::Completed | RunPhase::Failed => {
+                let kind = match run.phase {
+                    RunPhase::Completed => ParticipantTerminalKind::Completed,
+                    RunPhase::Failed => ParticipantTerminalKind::Failed,
+                    _ => unreachable!(),
+                };
+                if crate::resolver::post_failure_event_escalates(
+                    kind,
+                    run.had_rollback,
+                    event,
+                    |step| {
+                        run.completed_compensable.contains(step)
+                            || run.compensated_steps.contains(step)
+                    },
+                    |step| run.completed_irreversible.contains(step),
+                    |step, execution_id| run.has_accepted_fingerprint(step, execution_id),
+                    |step| run.compensated_steps.contains(step),
+                ) {
                     Fence::Escalate
+                } else {
+                    Fence::Drop
                 }
-                SagaChoreographyEvent::StepAccepted { execution_id, .. }
-                    if !run.has_accepted_fingerprint(context.step_name.as_ref(), execution_id) =>
-                {
-                    Fence::Escalate
-                }
-                _ => Fence::Drop,
-            },
+            }
         }
     }
 }
@@ -1145,8 +1260,19 @@ impl ResolverGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     pub(super) fn sync_watchdog_work(&self, index: &AdmissionIndex) -> bool {
-        let now = index.has_watchdog_work();
+        let now = self.activated.load(Ordering::Acquire)
+            && self.alive.load(Ordering::Acquire)
+            && !self.detached.load(Ordering::Acquire)
+            && index.has_watchdog_work();
         let prev = self.has_watchdog_work.swap(now, Ordering::AcqRel);
         !prev && now
     }
@@ -1211,25 +1337,33 @@ impl ResolverGate {
                 {
                     staged_run.prejournaled |= existing_run.prejournaled;
                     staged_run.quarantine_durable |= existing_run.quarantine_durable;
+                    staged_run.had_rollback |= existing_run.had_rollback;
                     let old_phase = staged_run.phase;
                     staged_run.phase = staged_run.phase.merge(existing_run.phase);
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
                     }
-                    if matches!(
-                        staged_run.phase,
-                        RunPhase::Completed | RunPhase::Quarantined
-                    ) {
+                    if staged_run.phase == RunPhase::Quarantined
+                        || (staged_run.phase == RunPhase::Completed && !staged_run.had_rollback)
+                    {
                         let cleared = staged_run.clear_fingerprints();
                         staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
+                        if staged_run.phase == RunPhase::Quarantined {
+                            staged_run.compensated_steps.clear();
+                        }
                     } else {
-                        for (step, traces) in &existing_run.completed {
-                            for &trace_id in traces {
-                                if staged_run.insert_completed_fingerprint(step.as_ref(), trace_id)
-                                {
-                                    staged.fingerprints += 1;
-                                }
+                        for step in &existing_run.completed_compensable {
+                            if staged_run.insert_completed_compensable(step.as_ref()) {
+                                staged.fingerprints += 1;
                             }
+                        }
+                        for step in &existing_run.completed_irreversible {
+                            if staged_run.insert_completed_irreversible(step.as_ref()) {
+                                staged.fingerprints += 1;
+                            }
+                        }
+                        for step in &existing_run.compensated_steps {
+                            staged_run.compensated_steps.insert(step.clone());
                         }
                         for (step, exec_ids) in &existing_run.accepted {
                             for exec_id in exec_ids {
@@ -1430,8 +1564,21 @@ impl ResolverGate {
         if index.pending_fence_keys.remove(&key) {
             index.pending_queue_dirty = true;
         }
-        index.unqueued_pending_fence_set.remove(&key);
+        if index.unqueued_pending_fence_set.remove(&key) {
+            index.sync_has_unqueued_pending_fence();
+        }
         let _ = self.sync_watchdog_work(&index);
+    }
+
+    pub(super) fn evict_reconciled_quarantine(
+        &self,
+        saga_id: SagaId,
+        started_at_millis: u64,
+    ) -> bool {
+        let mut index = self.index();
+        let removed = index.evict_reconciled_quarantine(saga_id, started_at_millis);
+        let _ = self.sync_watchdog_work(&index);
+        removed
     }
 
     /// Resident or unrepresented quarantined run whose durable quarantine row is not yet proven.
@@ -1556,6 +1703,28 @@ impl ResolverGate {
     }
 
     fn check_start_preconditions(&self, context: &SagaContext) -> Result<(), Refusal> {
+        if self.is_detached() {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver is detached; saga_type={} saga_id={}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+            });
+        }
+        if !self.is_alive() {
+            return Err(Refusal {
+                reason: format!(
+                    "terminal resolver actor is unavailable; saga_type={} saga_id={}",
+                    context.saga_type,
+                    context.saga_id.get()
+                )
+                .into(),
+                reject_run_waiter: true,
+            });
+        }
         if !self.activated.load(Ordering::Acquire) {
             return Err(Refusal {
                 reason: format!(
@@ -1654,6 +1823,17 @@ impl ResolverGate {
                     reject_run_waiter: true,
                 });
             };
+            if self.is_detached() {
+                return Err(Refusal {
+                    reason: format!(
+                        "terminal resolver is detached; saga_type={} saga_id={}",
+                        context.saga_type,
+                        context.saga_id.get()
+                    )
+                    .into(),
+                    reject_run_waiter: true,
+                });
+            }
             self.check_index_admissible(&mut index, context, step_count, &mut woke)
         };
         self.notify_watchdog_if_needed(woke);
@@ -1678,6 +1858,28 @@ impl ResolverGate {
                     reject_run_waiter: true,
                 });
             };
+            if self.is_detached() {
+                return Err(Refusal {
+                    reason: format!(
+                        "terminal resolver is detached; saga_type={} saga_id={}",
+                        context.saga_type,
+                        context.saga_id.get()
+                    )
+                    .into(),
+                    reject_run_waiter: true,
+                });
+            }
+            if !self.is_alive() {
+                return Err(Refusal {
+                    reason: format!(
+                        "terminal resolver actor is unavailable; saga_type={} saga_id={}",
+                        context.saga_type,
+                        context.saga_id.get()
+                    )
+                    .into(),
+                    reject_run_waiter: true,
+                });
+            }
             match self.check_index_admissible(&mut index, context, step_count, &mut woke) {
                 Ok(()) => {
                     if let Some(journal) = &self.journal

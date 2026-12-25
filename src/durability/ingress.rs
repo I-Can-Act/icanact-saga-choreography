@@ -66,6 +66,32 @@ fn invoke_event_hook_contained(
     }
 }
 
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed trait implemented for [`SagaChoreographyEvent`] and
+/// [`crate::binding::SagaTellEnvelope`] so handlers can pass either directly
+/// into [`SagaIngress`].
+pub trait IntoSagaIngressEvent: private::Sealed {
+    /// Unwraps this ingress value into its underlying [`SagaChoreographyEvent`].
+    fn into_saga_event(self) -> SagaChoreographyEvent;
+}
+
+impl private::Sealed for SagaChoreographyEvent {}
+impl IntoSagaIngressEvent for SagaChoreographyEvent {
+    fn into_saga_event(self) -> SagaChoreographyEvent {
+        self
+    }
+}
+
+impl private::Sealed for crate::binding::SagaTellEnvelope {}
+impl IntoSagaIngressEvent for crate::binding::SagaTellEnvelope {
+    fn into_saga_event(self) -> SagaChoreographyEvent {
+        self.into_event()
+    }
+}
+
 /// Marker mode for single-participant sync ingress.
 pub struct SyncParticipantIngress;
 /// Marker mode for multi-workflow sync ingress.
@@ -77,6 +103,7 @@ pub struct AsyncWorkflowIngress;
 
 /// Fluent ingress builder unifying attached and detached sync/async participant
 /// and workflow choreography event handling.
+#[must_use = "SagaIngress does nothing until a terminal handling method is called"]
 pub struct SagaIngress<'a, A, K, FT, FE, FI> {
     actor: &'a mut A,
     event: SagaChoreographyEvent,
@@ -93,11 +120,10 @@ where
     A: SagaParticipant + SagaStateExt,
 {
     /// Starts managed ingress for a single synchronous participant.
-    #[must_use]
-    pub fn sync_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn sync_participant(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: SyncParticipantIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -113,11 +139,10 @@ where
     A: HasSagaParticipantSupport + HasSagaWorkflowParticipants + Send + 'static,
 {
     /// Starts managed ingress for a synchronous multi-workflow actor.
-    #[must_use]
-    pub fn sync_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn sync_workflow(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: SyncWorkflowIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -133,11 +158,10 @@ where
     A: AsyncSagaParticipant + SagaStateExt,
 {
     /// Starts managed ingress for a single asynchronous participant.
-    #[must_use]
-    pub fn async_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn async_participant(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: AsyncParticipantIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -153,11 +177,10 @@ where
     A: HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants + Send + 'static,
 {
     /// Starts managed ingress for an asynchronous multi-workflow actor.
-    #[must_use]
-    pub fn async_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn async_workflow(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: AsyncWorkflowIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -169,14 +192,12 @@ where
 
 impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
     /// Allows running without an attached bus (for detached unit tests or hook-driven routing).
-    #[must_use]
     pub fn detached(mut self) -> Self {
         self.require_attached_bus = false;
         self
     }
 
     /// Registers a hook invoked when a terminal event is retained for the run.
-    #[must_use]
     pub fn on_terminal<FT2>(self, on_terminal: FT2) -> SagaIngress<'a, A, K, FT2, FE, FI>
     where
         FT2: FnMut(&mut A, &SagaChoreographyEvent),
@@ -193,7 +214,6 @@ impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
     }
 
     /// Registers a hook invoked for each valid emitted event before publication.
-    #[must_use]
     pub fn on_emitted<FE2>(self, on_emitted: FE2) -> SagaIngress<'a, A, K, FT, FE2, FI>
     where
         FE2: FnMut(&mut A, &SagaChoreographyEvent),
@@ -210,7 +230,6 @@ impl<'a, A, K, FT, FE, FI> SagaIngress<'a, A, K, FT, FE, FI> {
     }
 
     /// Registers a hook invoked when an emitted transition or workflow resolution is invalid.
-    #[must_use]
     pub fn on_invalid<FI2>(self, on_invalid: FI2) -> SagaIngress<'a, A, K, FT, FE, FI2>
     where
         FI2: FnMut(&SagaChoreographyEvent),
@@ -852,9 +871,17 @@ where
     Fut: Future<Output = R>,
 {
     let participant_id: Box<str> = identity.1.into();
-    let mut async_guard = actor
-        .saga_support_mut()
-        .arm_async_in_flight_with_context(context, Some(participant_id.clone()));
+    let cancel_phase = match phase {
+        ActiveSagaExecutionPhase::StepExecution => crate::support::AsyncCancelPhase::Step,
+        ActiveSagaExecutionPhase::CompensationExecution => {
+            crate::support::AsyncCancelPhase::Compensation
+        }
+    };
+    let mut async_guard = actor.saga_support_mut().arm_async_in_flight_with_phase(
+        context,
+        Some(participant_id.clone()),
+        cancel_phase,
+    );
     if actor
         .active_saga_execution_slot()
         .as_ref()
@@ -955,10 +982,39 @@ where
     let reason = panic_quarantine_reason(phase, message.as_ref());
     let now = SagaContext::now_millis();
 
-    let entries = saga
+    let volatile_completed_exact_run = saga
+        .run_state(&context.saga_type, context.saga_id)
+        .is_some_and(|run| {
+            !run.quarantined
+                && run.run_started_at_millis == Some(context.saga_started_at_millis)
+                && matches!(
+                    run.state,
+                    Some(crate::SagaStateEntry::Completed(ref s))
+                        if s.saga_started_at_millis() == context.saga_started_at_millis
+                )
+        });
+
+    let read_result = saga
         .store
-        .read_for_saga_type(&context.saga_type, context.saga_id)
-        .ok();
+        .read_for_saga_type(&context.saga_type, context.saga_id);
+    let entries = match read_result {
+        Ok(entries) => Some(entries),
+        Err(ref err) if volatile_completed_exact_run => {
+            // PB-10: Volatile state proves this exact run already committed Completed
+            // (e.g. panic inside post-commit `on_saga_completed` observer hook) and the
+            // journal read failed transiently; do NOT falsely quarantine a completed run.
+            tracing::warn!(
+                target: "core::saga",
+                event = "panic_quarantine_skipped_volatile_completed_on_read_error",
+                saga_id = context.saga_id.get(),
+                saga_type = %context.saga_type,
+                read_error = %err,
+                reason = %reason
+            );
+            return None;
+        }
+        Err(_) => None,
+    };
     let analysis = entries
         .as_deref()
         .map(|e| crate::state_ext::analyze_entries(e, Some(context)));

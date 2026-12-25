@@ -22,9 +22,9 @@ pub(crate) use accepted::{
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
 pub use ingress::{
-    AsyncParticipantIngress, AsyncWorkflowIngress, SagaIngress, SyncParticipantIngress,
-    SyncWorkflowIngress, publish_active_saga_panic_quarantine, run_async_phase_quarantined,
-    run_phase_quarantined,
+    AsyncParticipantIngress, AsyncWorkflowIngress, IntoSagaIngressEvent, SagaIngress,
+    SyncParticipantIngress, SyncWorkflowIngress, publish_active_saga_panic_quarantine,
+    run_async_phase_quarantined, run_phase_quarantined,
 };
 
 pub use crate::errors::{
@@ -35,8 +35,8 @@ pub use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 
 pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
-    classify_recovery, is_panic_quarantine_reason, panic_message_from_payload,
-    panic_quarantine_reason, panic_quarantine_reason_from_entries,
+    classify_recovery, is_panic_quarantine_reason, mark_recovered_quarantine_published,
+    panic_message_from_payload, panic_quarantine_reason, panic_quarantine_reason_from_entries,
     recover_and_publish_participant_startup, recover_participant_startup_for_saga_type,
     recover_participants_startup,
 };
