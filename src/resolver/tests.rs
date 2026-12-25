@@ -734,7 +734,8 @@ fn rejected_accepted_sibling_has_no_undo_obligation_without_saga_failure_authori
     for timeout in [false, true] {
         // Leave workflow_steps empty so the unauthorized sibling does not make
         // the workflow DAG unwinnable before create_order fails.
-        let mut policy = open_position_policy(Duration::from_secs(5)).with_workflow_steps_unchecked(&[]);
+        let mut policy =
+            open_position_policy(Duration::from_secs(5)).with_workflow_steps_unchecked(&[]);
         policy.failure_authority =
             FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
         let mut resolver = TerminalResolver::new(policy);
@@ -1623,8 +1624,7 @@ fn settle_restored_unstarted_steps_retains_accepted_steps_and_latches_failed() {
         "accepted non-compensable step must still be awaited"
     );
     assert!(
-        restored.states[&SagaId::new(91)]
-            .has_flag("positions_check", super::StepFlags::EXPECTED)
+        restored.states[&SagaId::new(91)].has_flag("positions_check", super::StepFlags::EXPECTED)
     );
     assert!(
         !restored.states[&SagaId::new(91)]
@@ -1662,7 +1662,8 @@ fn settle_restored_unstarted_steps_retains_accepted_steps_and_latches_failed() {
 fn delayed_step_accepted_on_settled_step_is_ignored() {
     // Keep saga active in Forward after `positions_check` fails; post-Terminal::Failed
     // unseen execution_ids intentionally escalate (see pb06_4 test).
-    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
+    let mut policy =
+        open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("risk_check", 93, 1_000, 1_000);
@@ -1805,14 +1806,14 @@ fn stale_non_compensable_completion_after_failure_does_not_satisfy_success() {
         "stale completion must not emit SagaCompleted: {out:?}"
     );
     assert!(
-        !resolver.states[&SagaId::new(96)]
-            .has_flag("create_order", super::StepFlags::COMPLETED)
+        !resolver.states[&SagaId::new(96)].has_flag("create_order", super::StepFlags::COMPLETED)
     );
 }
 
 #[test]
 fn unauthorized_step_failure_requiring_compensation_is_retained_for_rollback() {
-    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
+    let mut policy =
+        open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("risk_check", 97, 1_000, 1_000);
@@ -2036,8 +2037,8 @@ fn generic_timeout_releasing_held_failure_uses_now_millis_and_timeout_reason() {
 #[test]
 fn with_owned_workflow_steps_stores_dynamic_steps_without_leaking() {
     let dynamic_steps = OPEN_POSITION_STEPS.to_vec();
-    let policy =
-        TerminalPolicy::order_lifecycle_default().with_owned_workflow_steps_unchecked(dynamic_steps.clone());
+    let policy = TerminalPolicy::order_lifecycle_default()
+        .with_owned_workflow_steps_unchecked(dynamic_steps.clone());
     assert_eq!(policy.workflow_steps(), dynamic_steps.as_slice());
 }
 
@@ -2401,7 +2402,8 @@ fn unwinnable_dag_fails_immediately_on_unauthorized_step_failed_preserving_detai
 
 #[test]
 fn contradictory_step_completed_after_step_failed_quarantines_instead_of_completing() {
-    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
+    let mut policy =
+        open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["risk_check".into()]));
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("create_order", 240, 1_000, 1_000);
@@ -4009,7 +4011,8 @@ fn simp03_post_failure_event_escalates_helper_matrix() {
 
 #[test]
 fn pb04a_primary_failure_upgrade_during_rolling_back_compensates_step_idempotently() {
-    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
+    let mut policy =
+        open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::AnyParticipant;
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("a", 1200, 1_000, 1_000);
@@ -4158,7 +4161,8 @@ fn pb04b_unseen_step_accepted_execution_quarantines_rollback_owned_and_settled_s
     ));
 
     // 2) Forward completed_steps with unseen execution_id quarantines.
-    let mut policy = open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
+    let mut policy =
+        open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy.clone());
     let base = ctx_at("risk_check", 1211, 1_000, 1_000);
@@ -4235,7 +4239,7 @@ fn pb04c_late_unauthorized_failure_upstream_of_completed_step_does_not_abort() {
     let policy = TerminalPolicy::order_lifecycle_default()
         .with_workflow_steps_unchecked(CHAIN)
         .with_failure_authority_unchecked(FailureAuthority::OnlySteps(HashSet::from([
-            "create_order".into()
+            "create_order".into(),
         ])));
     let mut resolver = TerminalResolver::try_new(policy).expect("valid policy");
     let base = ctx_at("a", 1220, 1_000, 1_000);
@@ -4261,8 +4265,10 @@ fn pb04c_late_unauthorized_failure_upstream_of_completed_step_does_not_abort() {
 #[test]
 fn pb04d_poll_timeouts_at_clamps_anchors_on_backward_clock_jump() {
     let policy = TerminalPolicy::order_lifecycle_default()
-        .try_with_overall_timeout(Duration::from_millis(100)).unwrap()
-        .try_with_stalled_timeout(Duration::from_millis(100)).unwrap();
+        .try_with_overall_timeout(Duration::from_millis(100))
+        .unwrap()
+        .try_with_stalled_timeout(Duration::from_millis(100))
+        .unwrap();
     let mut resolver = TerminalResolver::try_new(policy).expect("valid policy");
     let base = ctx_at("start", 1230, 2_000, 2_000);
 
@@ -4329,7 +4335,9 @@ fn pb04e_policy_validate_and_try_new_reject_malformed_and_cyclic_workflow_steps(
         },
     ];
     assert!(matches!(
-        base.clone().with_owned_workflow_steps_unchecked(dup).validate(),
+        base.clone()
+            .with_owned_workflow_steps_unchecked(dup)
+            .validate(),
         Err(TerminalPolicyError::InvalidWorkflowGraph(_))
     ));
 
@@ -4351,7 +4359,9 @@ fn pb04e_policy_validate_and_try_new_reject_malformed_and_cyclic_workflow_steps(
         depends_on: DependencySpec::OnSagaStart,
     }];
     assert!(matches!(
-        base.clone().with_owned_workflow_steps_unchecked(reserved).validate(),
+        base.clone()
+            .with_owned_workflow_steps_unchecked(reserved)
+            .validate(),
         Err(TerminalPolicyError::InvalidWorkflowGraph(_))
     ));
 
@@ -4405,7 +4415,9 @@ fn pb04e_policy_validate_and_try_new_reject_malformed_and_cyclic_workflow_steps(
     }];
     let missing_auth = base
         .with_owned_workflow_steps_unchecked(valid)
-        .with_failure_authority_unchecked(FailureAuthority::OnlySteps(HashSet::from(["ghost".into()])));
+        .with_failure_authority_unchecked(FailureAuthority::OnlySteps(HashSet::from([
+            "ghost".into()
+        ])));
     assert!(matches!(
         missing_auth.validate(),
         Err(TerminalPolicyError::InvalidWorkflowGraph(_))

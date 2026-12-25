@@ -1878,9 +1878,8 @@ impl SagaChoreographyBus {
                 }
                 UnwindSafePublish::Panicked(_message) => {
                     if let Some(ticket) = ticket {
-                        ticket.abandon(
-                            "subscriber panicked during fanout; reconciliation required",
-                        );
+                        ticket
+                            .abandon("subscriber panicked during fanout; reconciliation required");
                     } else {
                         self.fence_and_broadcast_delivery(
                             &context,
@@ -1951,10 +1950,11 @@ impl SagaChoreographyBus {
                 | SagaChoreographyEvent::SagaFailed { .. }
                 | SagaChoreographyEvent::SagaQuarantined { .. } => {
                     if receipt.overflowed {
-                        let required_min_delivered = u32::try_from(contract.required_path_steps.len())
-                            .ok()
-                            .and_then(|n| n.checked_add(1))
-                            .unwrap_or(u32::MAX);
+                        let required_min_delivered =
+                            u32::try_from(contract.required_path_steps.len())
+                                .ok()
+                                .and_then(|n| n.checked_add(1))
+                                .unwrap_or(u32::MAX);
                         tracing::error!(
                             target: "core::saga",
                             event = "terminal_event_delivery_overflow",
@@ -2972,10 +2972,12 @@ impl SagaChoreographyBus {
                 action: "eviction failed",
             });
         }
-        let evicted_actor = signal.wait().ok_or_else(|| SagaBusSetupError::ActivationFailed {
-            saga_type: saga_type.into(),
-            action: "eviction interrupted",
-        })?;
+        let evicted_actor = signal
+            .wait()
+            .ok_or_else(|| SagaBusSetupError::ActivationFailed {
+                saga_type: saga_type.into(),
+                action: "eviction interrupted",
+            })?;
         let key = RunKey::new(saga_type, saga_id, saga_started_at_millis);
         let evicted_bus = self.write_state().evict_reconciled_quarantine(&key);
         Ok(evicted_actor || evicted_bus)

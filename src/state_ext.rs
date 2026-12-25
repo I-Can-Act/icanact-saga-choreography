@@ -1473,7 +1473,9 @@ mod tests {
         let s1 = SagaId::new(1);
         let s2 = SagaId::new(2);
         for id in [s1, s2] {
-            actor.saga_support_mut().record_saga_run_start_for_type(wf, id, 100);
+            actor
+                .saga_support_mut()
+                .record_saga_run_start_for_type(wf, id, 100);
             actor.saga_support_mut().latch_terminal_scope(wf, id, false);
             let run = actor.saga.ensure_run_state(wf, id);
             run.resolved_steps
@@ -1494,13 +1496,12 @@ mod tests {
         assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
         assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
         assert_eq!(actor.saga.terminal_fifo.live_count, 1);
-        assert_eq!(
-            actor.saga.terminal_fifo.back_saga_id(),
-            Some(s2)
-        );
+        assert_eq!(actor.saga.terminal_fifo.back_saga_id(), Some(s2));
         assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
         assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
-        actor.saga_support_mut().clear_in_memory_saga_run_tracking_for_type(wf, s2);
+        actor
+            .saga_support_mut()
+            .clear_in_memory_saga_run_tracking_for_type(wf, s2);
         assert_eq!(actor.saga.resolved_workflow_step_count(), 0);
         assert!(
             actor.saga.is_terminal_latched_for_type(wf, s2),
@@ -1513,9 +1514,13 @@ mod tests {
         let mut actor = DummyParticipant::new();
         let cap = actor.terminal_latch_retention_limit();
         let pinned_id = SagaId::new(999_999);
-        actor.saga_support_mut().latch_terminal_scope("wf", pinned_id, true);
+        actor
+            .saga_support_mut()
+            .latch_terminal_scope("wf", pinned_id, true);
         for i in 0..(cap + 5) {
-            actor.saga_support_mut().latch_terminal_scope("wf", SagaId::new(i as u64 + 1), false);
+            actor
+                .saga_support_mut()
+                .latch_terminal_scope("wf", SagaId::new(i as u64 + 1), false);
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
         assert!(actor.saga.terminal_fifo.live_count <= cap);

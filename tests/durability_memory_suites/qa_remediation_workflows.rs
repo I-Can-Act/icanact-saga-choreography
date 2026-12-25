@@ -316,11 +316,7 @@ fn a_non_owned_undo_request_does_not_consume_the_owned_successor_dedupe_key() {
         failed_step: "failed".into(),
         reason: "rollback".into(),
         failure: icanact_saga_choreography::SagaFailureDetails::new(
-            "failed",
-            "p",
-            None,
-            "rollback",
-            100,
+            "failed", "p", None, "rollback", 100,
         ),
         steps_to_compensate: vec![step.into()],
     };

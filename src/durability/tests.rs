@@ -67,7 +67,10 @@ async fn terminal_callbacks_require_persisted_tombstone_in_every_mode() {
     for mode in 0..3 {
         for failed in [false, true] {
             let mut actor = WorkflowTestActor::default();
-            actor.saga.attach_bus(crate::SagaChoreographyBus::new()).unwrap();
+            actor
+                .saga
+                .attach_bus(crate::SagaChoreographyBus::new())
+                .unwrap();
             let context = DeterministicContextBuilder::default()
                 .with_saga_type("alpha_workflow")
                 .build();
@@ -2458,7 +2461,10 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
     use crate::SagaStateExt;
 
     let mut actor = WorkflowTestActor::default();
-    actor.saga.attach_bus(crate::SagaChoreographyBus::new()).unwrap();
+    actor
+        .saga
+        .attach_bus(crate::SagaChoreographyBus::new())
+        .unwrap();
     let now = actor.now_millis();
     let policy = crate::AcceptedStepPolicy {
         idle_timeout: std::time::Duration::from_secs(60),
@@ -2528,7 +2534,9 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
             },
         )
         .unwrap();
-    actor.saga_support_mut().unlatch_terminal_scope("alpha_workflow", saga_id);
+    actor
+        .saga_support_mut()
+        .unlatch_terminal_scope("alpha_workflow", saga_id);
     let _ = actor
         .accept_step(
             ctx2.clone(),
@@ -3399,7 +3407,9 @@ fn wave2a_pb05_accepted_compensation_guards_and_pb08c_ambiguous_returns_quaranti
     // Guard returns AlreadyTerminal when terminal latched.
     let (mut actor2, ctx2, _) = accepted_actor();
     let exec2 = crate::StepExecutionId::new("comp_term");
-    actor2.saga_support_mut().latch_terminal_scope(&ctx2.saga_type, ctx2.saga_id, false);
+    actor2
+        .saga_support_mut()
+        .latch_terminal_scope(&ctx2.saga_type, ctx2.saga_id, false);
     let now2 = actor2.now_millis();
     let err2 = actor2
         .accepted_compensation(&ctx2.saga_type, ctx2.saga_id, exec2)
@@ -3695,9 +3705,7 @@ fn pb09a_failed_publish_leaves_quarantine_publish_key_unmarked() {
 
     // First attempt: subscriber rejects delivery (delivered == 0) -> must NOT mark key.
     let bus_fail = crate::SagaChoreographyBus::new();
-    let _sub_fail = bus_fail
-        .subscribe_checked_fn("pb09_wf", |_| false)
-        .unwrap();
+    let _sub_fail = bus_fail.subscribe_checked_fn("pb09_wf", |_| false).unwrap();
     let mut support_fail = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
     support_fail.attach_bus(bus_fail).unwrap();
     assert_eq!(
@@ -4056,7 +4064,11 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
         ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
             Err(crate::JournalError::Storage("transient read error".into()))
         }
-        fn prune_for_saga_type(&self, t: &str, id: crate::SagaId) -> Result<(), crate::JournalError> {
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
             self.0.prune_for_saga_type(t, id)
         }
         fn check_and_mark_for_run(
@@ -4126,7 +4138,8 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
     }
 
     let inner = std::sync::Arc::new(InMemoryParticipantStore::new());
-    let mut support = crate::SagaParticipantSupport::new(ReadFailStore(std::sync::Arc::clone(&inner)));
+    let mut support =
+        crate::SagaParticipantSupport::new(ReadFailStore(std::sync::Arc::clone(&inner)));
     let bus = crate::SagaChoreographyBus::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_c = std::sync::Arc::clone(&seen);
@@ -4144,11 +4157,8 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
         .with_step_name("alpha_step")
         .with_started_at_millis(3_000)
         .build();
-    let completed = super::executing_state_from_context(&ctx, "test", 3_000).complete(
-        vec![],
-        vec![],
-        3_001,
-    );
+    let completed =
+        super::executing_state_from_context(&ctx, "test", 3_000).complete(vec![], vec![], 3_001);
     let run = support.ensure_run_state(&ctx.saga_type, ctx.saga_id);
     run.run_started_at_millis = Some(ctx.saga_started_at_millis);
     run.state = Some(crate::SagaStateEntry::Completed(completed));

@@ -23,8 +23,8 @@ use icanact_saga_choreography::{
     EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
     HasSagaWorkflowParticipants, InMemoryParticipantStore, ParticipantStore, PeerId, SagaBoxFuture,
     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId, SagaIngress, SagaParticipant,
-    SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant,
-    StepError, StepExecutionId, StepOutput,
+    SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant, StepError, StepExecutionId,
+    StepOutput,
 };
 use std::time::Duration;
 use support::{FaultStore, FaultTrigger, JournalOp};
@@ -387,11 +387,7 @@ fn undo_request(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
         failed_step: "later".into(),
         reason: "rollback".into(),
         failure: icanact_saga_choreography::SagaFailureDetails::new(
-            "later",
-            "p",
-            None,
-            "rollback",
-            100,
+            "later", "p", None, "rollback", 100,
         ),
         steps_to_compensate: vec![step.into()],
     }

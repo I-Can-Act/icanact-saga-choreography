@@ -970,16 +970,8 @@ impl LmdbEnvOwner {
 
     #[cfg(test)]
     pub(crate) fn acquire_with_map_size(path: &Path, map_size_bytes: usize) -> heed::Result<Self> {
-        Self::acquire_inner(
-            path,
-            Some(map_size_bytes),
-            None,
-            None,
-            None,
-            true,
-            false,
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
+        Self::acquire_inner(path, Some(map_size_bytes), None, None, None, true, false)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e).into())
     }
 
     pub(crate) fn acquire_schema(path: &Path) -> Result<Self, String> {
@@ -1527,7 +1519,10 @@ fn seed_new_schema_tables(env: &Env) -> Result<SchemaTables, String> {
         .open_database::<Str, Str>(&txn, Some("meta"))
         .map_err(|e| e.to_string())?
         .ok_or("missing database: meta")?;
-    match meta.get(&txn, "schema_version").map_err(|e| e.to_string())? {
+    match meta
+        .get(&txn, "schema_version")
+        .map_err(|e| e.to_string())?
+    {
         None => meta
             .put(&mut txn, "schema_version", SCHEMA_VERSION)
             .map_err(|e| e.to_string())?,
@@ -2013,7 +2008,9 @@ impl IndexedStore {
                         .get(rtxn, "max_run_start_millis")
                         .map_err(LmdbTxError::Heed)?
                 {
-                    let high_water = raw.parse::<u64>().map_err(|e| LmdbTxError::Other(e.to_string()))?;
+                    let high_water = raw
+                        .parse::<u64>()
+                        .map_err(|e| LmdbTxError::Other(e.to_string()))?;
                     Ok(Some(high_water))
                 } else {
                     Ok(None)
@@ -2130,28 +2127,29 @@ impl IndexedStore {
             .unwrap_or(&self.namespace)
             .to_owned();
         let tracker = Mutex::new(PoisonRunTracker::new());
-        let task: MaintenanceTask = Arc::new(move |shared_env: &SharedEnv, runs_per_batch: usize| {
-            let mut poison = tracker.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(err) = maintain_with_tables(
-                shared_env,
-                rows,
-                runs,
-                unresolved,
-                &namespace,
-                None,
-                runs_per_batch,
-                &keep,
-                None,
-                Some(&mut poison),
-            ) {
-                tracing::error!(
-                    target: "core::saga",
-                    event = "lmdb_background_maintenance_failed",
-                    namespace = %namespace,
-                    reason = %err,
-                );
-            }
-        });
+        let task: MaintenanceTask =
+            Arc::new(move |shared_env: &SharedEnv, runs_per_batch: usize| {
+                let mut poison = tracker.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(err) = maintain_with_tables(
+                    shared_env,
+                    rows,
+                    runs,
+                    unresolved,
+                    &namespace,
+                    None,
+                    runs_per_batch,
+                    &keep,
+                    None,
+                    Some(&mut poison),
+                ) {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "lmdb_background_maintenance_failed",
+                        namespace = %namespace,
+                        reason = %err,
+                    );
+                }
+            });
         let token = self._owner.register_maintenance(job_key, config, task)?;
         self._maintenance_token = Some(token);
         Ok(())
@@ -2280,7 +2278,9 @@ impl IndexedStore {
         key: &str,
         summary: &RunSummary,
     ) -> Result<(), String> {
-        let previous = self.existing_summary_tx(txn, key).map_err(tx_err_to_string)?;
+        let previous = self
+            .existing_summary_tx(txn, key)
+            .map_err(tx_err_to_string)?;
         self.put_summary_with_previous_tx(txn, key, previous.as_ref(), summary, true)
             .map_err(tx_err_to_string)
     }
@@ -2294,7 +2294,12 @@ impl IndexedStore {
         let key = format!("{run}{sequence:020}");
         // The transactional allocation guard prevents cross-run sequence reuse;
         // this check also refuses overwrites of a corrupt existing row.
-        if self.rows.get(txn, &key).map_err(LmdbTxError::Heed)?.is_some() {
+        if self
+            .rows
+            .get(txn, &key)
+            .map_err(LmdbTxError::Heed)?
+            .is_some()
+        {
             return Err(LmdbTxError::Other("row already exists".into()));
         }
         self.rows.put(txn, &key, bytes).map_err(LmdbTxError::Heed)
@@ -2472,9 +2477,7 @@ fn put_summary_indexes_tx(
             remove_indexes_tx(txn, runs, namespace, key, prev)?;
         }
         if previous.is_none() || prev_ordinary {
-            unresolved
-                .put(txn, key, &[])
-                .map_err(LmdbTxError::Heed)?;
+            unresolved.put(txn, key, &[]).map_err(LmdbTxError::Heed)?;
         }
     }
     Ok(())
@@ -2678,9 +2681,7 @@ fn maintain_with_tables(
 
     let mut retry_candidate: Option<String> = None;
     if !probe_has_work {
-        if use_cursor
-            && let Some(tracker) = background.as_deref_mut()
-        {
+        if use_cursor && let Some(tracker) = background.as_deref_mut() {
             tracker.last_scanned_detail_key = None;
         }
         if let Some(tracker) = background.as_deref_mut()
@@ -2726,8 +2727,10 @@ fn maintain_with_tables(
                             }
                         }
                         Some(bytes) => {
-                            if parse_maintenance_index_target(&prefix, namespace, cutoff, &run, bytes)
-                                .is_ok_and(|res| res.is_some())
+                            if parse_maintenance_index_target(
+                                &prefix, namespace, cutoff, &run, bytes,
+                            )
+                            .is_ok_and(|res| res.is_some())
                                 && let Some(tracker) = background.as_deref_mut()
                             {
                                 tracker.remove(&run);
@@ -2841,8 +2844,7 @@ fn maintain_with_tables(
                                 .prefix_iter(txn, &run)
                                 .map_err(|e| RunFailure::Fatal(e.to_string()))?
                             {
-                                let (key, _) =
-                                    row.map_err(|e| RunFailure::Fatal(e.to_string()))?;
+                                let (key, _) = row.map_err(|e| RunFailure::Fatal(e.to_string()))?;
                                 if markers.len() == marker_budget {
                                     markers_remain = true;
                                     break;
@@ -2863,7 +2865,8 @@ fn maintain_with_tables(
                     budget_used: plan.budget_used,
                 };
                 Ok((original, summary, fence_key, owned_plan))
-            })();
+            })(
+            );
 
             let (original, mut summary, fence_key, plan) = match plan_result {
                 Ok(planned) => planned,

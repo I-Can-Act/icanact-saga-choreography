@@ -210,7 +210,7 @@ impl InMemoryTerminalResolverJournal {
         }
     }
     /// Creates an in-memory resolver journal scoped to a single validated `saga_type`,
-    /// mirroring [`LmdbTerminalResolverJournal::open`]'s topic scoping.
+    /// mirroring `LmdbTerminalResolverJournal::open`'s topic scoping.
     pub fn for_saga_type(saga_type: &str) -> Result<Self, TerminalResolverJournalError> {
         crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)?;
         Ok(Self {
@@ -363,7 +363,11 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         let state = self.state()?;
-        let key = (saga_id.get(), Box::<str>::from(saga_type), saga_started_at_millis);
+        let key = (
+            saga_id.get(),
+            Box::<str>::from(saga_type),
+            saga_started_at_millis,
+        );
         let Some(run) = state.runs.get(&key) else {
             return Ok(Vec::new());
         };
@@ -1800,7 +1804,11 @@ mod wave1c_tests {
         assert!(InMemoryTerminalResolverJournal::for_saga_type("bad topic").is_err());
         let scoped = InMemoryTerminalResolverJournal::for_saga_type("wf_only").unwrap();
         assert!(scoped.append(start_typed("wf_other", 1, 10)).is_err());
-        assert!(scoped.append_batch(&[start_typed("wf_other", 1, 10)]).is_err());
+        assert!(
+            scoped
+                .append_batch(&[start_typed("wf_other", 1, 10)])
+                .is_err()
+        );
         assert!(scoped.append(start_typed("", 1, 10)).is_err());
 
         let capped = InMemoryTerminalResolverJournal::with_capacity(2, 8);

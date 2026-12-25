@@ -843,7 +843,8 @@ mod tests {
             if raw_id == total as u64 {
                 last_ctx = Some(ctx.clone());
             }
-            let _ = bus.publish_from_resolver(SagaChoreographyEvent::SagaCompleted { context: ctx });
+            let _ =
+                bus.publish_from_resolver(SagaChoreographyEvent::SagaCompleted { context: ctx });
         }
 
         assert!(
@@ -5112,7 +5113,8 @@ mod wave3_tests {
         assert!(bus.detach_terminal_resolver(W3Chain::saga_type()));
 
         // Mismatched non-empty workflow_steps rejected.
-        let wrong_policy = W3Chain::terminal_policy().with_owned_workflow_steps_unchecked(vec![W3_STEPS[0]]);
+        let wrong_policy =
+            W3Chain::terminal_policy().with_owned_workflow_steps_unchecked(vec![W3_STEPS[0]]);
         assert!(matches!(
             bus.attach_terminal_resolver(wrong_policy, "w3"),
             Err(SagaBusSetupError::ConflictingPolicy { .. })
@@ -5992,10 +5994,7 @@ mod wave3_tests {
         assert!(err.reason.contains("detached"), "{}", err.reason);
         assert!(gate.check_start_admissible(&c, 2).is_err());
         assert!(journal.read_all().unwrap().is_empty());
-        assert!(
-            bus.read_durable_run_events(&c)
-                .is_err()
-        );
+        assert!(bus.read_durable_run_events(&c).is_err());
     }
 
     #[test]
@@ -6115,9 +6114,11 @@ mod wave3_tests {
         let rf = ctx(820, "a", 1_000);
         assert!(index.observe(&started(&rf)));
         assert!(index.observe(&completed(&rf, "a", 10, true)));
-        assert!(index.observe(&SagaChoreographyEvent::CompensationCompleted {
-            context: rf.next_step_unchecked("a"),
-        }));
+        assert!(
+            index.observe(&SagaChoreographyEvent::CompensationCompleted {
+                context: rf.next_step_unchecked("a"),
+            })
+        );
         assert!(index.raise(rf.saga_id, rf.saga_started_at_millis, RunPhase::Failed));
 
         // Duplicate StepFailed(requires_compensation=true) for an already-compensated step drops.
@@ -6404,16 +6405,10 @@ mod wave3_tests {
         let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
         assert!(gate.is_quarantined(&c));
 
-        assert!(
-            bus.evict_reconciled_quarantine(&c)
-                .unwrap()
-        );
+        assert!(bus.evict_reconciled_quarantine(&c).unwrap());
         assert!(!gate.is_quarantined(&c));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
-        assert!(
-            !bus.evict_reconciled_quarantine(&c)
-                .unwrap()
-        );
+        assert!(!bus.evict_reconciled_quarantine(&c).unwrap());
     }
 
     #[test]
@@ -6460,7 +6455,10 @@ mod wave3_tests {
             Some(SagaTerminalOutcome::Quarantined { .. })
         ));
         let (wq, rq, h3) = spawn_waiter(&bus, &q);
-        assert!(matches!(rq, Err(SagaBusPublishError::AdmissionRejected { .. })));
+        assert!(matches!(
+            rq,
+            Err(SagaBusPublishError::AdmissionRejected { .. })
+        ));
         assert!(matches!(
             wq.wait().unwrap(),
             Err(crate::SagaReplyError::Closed(_))

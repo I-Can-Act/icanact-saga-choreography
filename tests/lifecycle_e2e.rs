@@ -20,4 +20,3 @@ mod parallel_failure;
 #[cfg(feature = "test-harness")]
 #[path = "lifecycle_e2e_suites/saga_testkit_smoke.rs"]
 mod saga_testkit_smoke;
-

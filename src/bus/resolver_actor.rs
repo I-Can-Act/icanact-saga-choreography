@@ -344,8 +344,7 @@ impl TerminalResolverActor {
                                 );
                                 let cross_run = self.resolver.ingest(&quarantine);
                                 append_failure_quarantines.push(quarantine);
-                                append_failure_quarantines
-                                    .extend(self.fence_outputs(cross_run));
+                                append_failure_quarantines.extend(self.fence_outputs(cross_run));
                             }
                         }
                     }

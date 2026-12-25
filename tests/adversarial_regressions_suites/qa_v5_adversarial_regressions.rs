@@ -18,12 +18,12 @@ use icanact_saga_choreography::storage::{
 use icanact_saga_choreography::{
     AllowsSagaTellIngress, CompensationError, CompensationOutput, DependencySpec,
     HasSagaParticipantSupport, InMemoryParticipantStore, InMemoryTerminalResolverJournal,
-    LmdbTerminalResolverJournal,
-    ParticipantStore, SagaBindError, SagaBusConfig, SagaBusPublishError, SagaBusQueryError,
-    SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaFailureDetails, SagaId,
-    SagaIngress, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport, SagaReplyError,
-    SagaReplyToHandle, SagaTellEnvelope, SagaTerminalOutcome, SagaWorkflowContract, StepError,
-    StepExecutionId, StepOutput, TerminalResolverJournal,
+    LmdbTerminalResolverJournal, ParticipantStore, SagaBindError, SagaBusConfig,
+    SagaBusPublishError, SagaBusQueryError, SagaChoreographyBus, SagaChoreographyEvent,
+    SagaContext, SagaFailureDetails, SagaId, SagaIngress, SagaParticipant, SagaParticipantChannel,
+    SagaParticipantSupport, SagaReplyError, SagaReplyToHandle, SagaTellEnvelope,
+    SagaTerminalOutcome, SagaWorkflowContract, StepError, StepExecutionId, StepOutput,
+    TerminalResolverJournal,
 };
 use shared_lmdb::heed::types::{Bytes, Str};
 use shared_lmdb::{LmdbMultiDbStore, MultiDbStoreConfig};
@@ -112,8 +112,8 @@ fn qa5_pb01_shared_lmdb_colocation_and_dynamic_map_growth_under_load() {
 
     // 1. Seed schema v4 via LmdbParticipantStore + LmdbTerminalResolverJournal.
     {
-        let _ps = LmdbParticipantStore::open_with_options(dir.path(), "qa5-pb01-worker", opts())
-            .unwrap();
+        let _ps =
+            LmdbParticipantStore::open_with_options(dir.path(), "qa5-pb01-worker", opts()).unwrap();
         let _rj = LmdbTerminalResolverJournal::open_with_options(
             dir.path(),
             Qa5Pb01Contract::saga_type(),
@@ -170,9 +170,8 @@ fn qa5_pb01_shared_lmdb_colocation_and_dynamic_map_growth_under_load() {
 
     let payload = vec![0x5a_u8; 16 * 1024];
     for i in 1..=24u64 {
-        let ctx =
-            SagaContext::try_new_root(SagaId::new(i), Qa5Pb01Contract::saga_type(), "step_a")
-                .unwrap();
+        let ctx = SagaContext::try_new_root(SagaId::new(i), Qa5Pb01Contract::saga_type(), "step_a")
+            .unwrap();
         p_store
             .admit_and_record_intent(&ctx, &format!("d-{i}"), "SagaStarted")
             .unwrap();
@@ -214,7 +213,10 @@ fn qa5_pb01_shared_lmdb_colocation_and_dynamic_map_growth_under_load() {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert!(matches!(reply.outcome, SagaTerminalOutcome::Completed { .. }));
+            assert!(matches!(
+                reply.outcome,
+                SagaTerminalOutcome::Completed { .. }
+            ));
             p_store
                 .append_for_run(
                     &ctx,
@@ -280,7 +282,9 @@ fn qa5_pb01_shared_lmdb_colocation_and_dynamic_map_growth_under_load() {
         }
     }
 
-    let data_len = std::fs::metadata(dir.path().join("data.mdb")).unwrap().len();
+    let data_len = std::fs::metadata(dir.path().join("data.mdb"))
+        .unwrap()
+        .len();
     assert!(
         data_len > 256 * 1024,
         "expected dynamic MDB_MAP_FULL auto-growth above 256 KiB, got {data_len}"
@@ -319,10 +323,8 @@ fn qa5_pb02_corrupt_maintenance_index_isolated_without_halting_background_compac
     let dir = tempdir().unwrap();
     let worker = "qa5-pb02-worker";
     let namespace = hex_namespace(worker);
-    let healthy_ctx =
-        SagaContext::try_new_root(SagaId::new(201), "qa5_pb02", "work").unwrap();
-    let healthy_ctx_2 =
-        SagaContext::try_new_root(SagaId::new(202), "qa5_pb02", "work").unwrap();
+    let healthy_ctx = SagaContext::try_new_root(SagaId::new(201), "qa5_pb02", "work").unwrap();
+    let healthy_ctx_2 = SagaContext::try_new_root(SagaId::new(202), "qa5_pb02", "work").unwrap();
 
     // Seed two healthy completed runs with heavy detail rows, then close store to inject corrupt index rows.
     {
@@ -354,7 +356,13 @@ fn qa5_pb02_corrupt_maintenance_index_isolated_without_halting_background_compac
                 )
                 .unwrap();
         }
-        assert!(store.read_for_saga_type("qa5_pb02", healthy_ctx.saga_id()).unwrap().len() > 1);
+        assert!(
+            store
+                .read_for_saga_type("qa5_pb02", healthy_ctx.saga_id())
+                .unwrap()
+                .len()
+                > 1
+        );
     }
 
     // Inject malformed ~detail: rows (invalid UTF-8 and foreign namespace target).
@@ -458,11 +466,7 @@ impl SagaParticipant for SupervisedParticipantActor {
     fn saga_types(&self) -> &[&'static str] {
         &["qa5_pb03"]
     }
-    fn execute_step(
-        &mut self,
-        _ctx: &SagaContext,
-        _input: &[u8],
-    ) -> Result<StepOutput, StepError> {
+    fn execute_step(&mut self, _ctx: &SagaContext, _input: &[u8]) -> Result<StepOutput, StepError> {
         self.executions.fetch_add(1, Ordering::SeqCst);
         Ok(StepOutput::Completed {
             output: b"ok".to_vec(),
@@ -547,16 +551,19 @@ fn qa5_pb03_supervised_channel_participant_restart_reconnects_automatically() {
         .unwrap();
 
     // Saga 1 succeeds on generation 0.
-    let c1 =
-        SagaContext::try_new_root(SagaId::new(301), Qa5Pb03Contract::saga_type(), "step_a")
-            .unwrap();
+    let c1 = SagaContext::try_new_root(SagaId::new(301), Qa5Pb03Contract::saga_type(), "step_a")
+        .unwrap();
     let w1 = spawn_terminal_waiter(&bus, &c1);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c1,
         payload: vec![1],
     })
     .unwrap();
-    let r1 = w1.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap();
+    let r1 = w1
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(r1.outcome, SagaTerminalOutcome::Completed { .. }));
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 
@@ -572,16 +579,19 @@ fn qa5_pb03_supervised_channel_participant_restart_reconnects_automatically() {
     std::thread::sleep(Duration::from_millis(200));
 
     // Saga 2 must transparently reconnect the channel forwarder on `Closed` and complete!
-    let c2 =
-        SagaContext::try_new_root(SagaId::new(303), Qa5Pb03Contract::saga_type(), "step_a")
-            .unwrap();
+    let c2 = SagaContext::try_new_root(SagaId::new(303), Qa5Pb03Contract::saga_type(), "step_a")
+        .unwrap();
     let w2 = spawn_terminal_waiter(&bus, &c2);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c2,
         payload: vec![2],
     })
     .unwrap();
-    let r2 = w2.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().unwrap();
+    let r2 = w2
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(r2.outcome, SagaTerminalOutcome::Completed { .. }));
     assert_eq!(executions.load(Ordering::SeqCst), 2);
 
@@ -648,9 +658,8 @@ fn qa5_pb04_panicking_subscriber_during_resolver_fanout_keeps_resolver_alive() {
         .unwrap();
 
     // Saga 1 triggers observer panic during SagaCompleted fanout.
-    let c1 =
-        SagaContext::try_new_root(SagaId::new(401), Qa5Pb04Contract::saga_type(), "step_a")
-            .unwrap();
+    let c1 = SagaContext::try_new_root(SagaId::new(401), Qa5Pb04Contract::saga_type(), "step_a")
+        .unwrap();
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c1.clone(),
         payload: vec![],
@@ -675,9 +684,8 @@ fn qa5_pb04_panicking_subscriber_during_resolver_fanout_keeps_resolver_alive() {
     }));
 
     // Saga 2 triggers observer panic during CompensationRequested fanout.
-    let c2 =
-        SagaContext::try_new_root(SagaId::new(402), Qa5Pb04Contract::saga_type(), "step_a")
-            .unwrap();
+    let c2 = SagaContext::try_new_root(SagaId::new(402), Qa5Pb04Contract::saga_type(), "step_a")
+        .unwrap();
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c2.clone(),
         payload: vec![],
@@ -734,9 +742,8 @@ fn qa5_pb04_panicking_subscriber_during_resolver_fanout_keeps_resolver_alive() {
     }));
 
     // Saga 3 must prove TerminalResolverActor survived both panics and resolves cleanly!
-    let c3 =
-        SagaContext::try_new_root(SagaId::new(403), Qa5Pb04Contract::saga_type(), "step_a")
-            .unwrap();
+    let c3 = SagaContext::try_new_root(SagaId::new(403), Qa5Pb04Contract::saga_type(), "step_a")
+        .unwrap();
     let w3 = spawn_terminal_waiter(&bus, &c3);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c3.clone(),
@@ -757,7 +764,11 @@ fn qa5_pb04_panicking_subscriber_during_resolver_fanout_keeps_resolver_alive() {
         false,
     ))
     .unwrap();
-    let r3 = w3.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap();
+    let r3 = w3
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(r3.outcome, SagaTerminalOutcome::Completed { .. }));
 }
 
@@ -843,11 +854,10 @@ fn qa5_pb05_concurrent_detach_and_reattach_blocks_stale_start_split_brain() {
             .expect_err("start while detached must fail closed");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
 
-        let _ = bus
-            .attach_durable_terminal_resolver_for_contract::<Qa5Pb05Contract, _>(
-                "qa5-pb05-res",
-                Arc::clone(&journal),
-            );
+        let _ = bus.attach_durable_terminal_resolver_for_contract::<Qa5Pb05Contract, _>(
+            "qa5-pb05-res",
+            Arc::clone(&journal),
+        );
         let _ = bus.activate_terminal_resolver_recovery_for_contract::<Qa5Pb05Contract>();
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -892,7 +902,11 @@ fn qa5_pb05_concurrent_detach_and_reattach_blocks_stale_start_split_brain() {
         false,
     ))
     .unwrap();
-    let r = w.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap();
+    let r = w
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(r.outcome, SagaTerminalOutcome::Completed { .. }));
 }
 
@@ -920,9 +934,8 @@ fn qa5_pb06_activate_recovery_suppresses_held_completed_when_run_also_quarantine
     let journal = Arc::new(
         LmdbTerminalResolverJournal::open(dir.path(), Qa5Pb06Contract::saga_type()).unwrap(),
     );
-    let ctx =
-        SagaContext::try_new_root(SagaId::new(6001), Qa5Pb06Contract::saga_type(), "step_a")
-            .unwrap();
+    let ctx = SagaContext::try_new_root(SagaId::new(6001), Qa5Pb06Contract::saga_type(), "step_a")
+        .unwrap();
     journal
         .append(SagaChoreographyEvent::SagaStarted {
             context: ctx.clone(),
@@ -1092,7 +1105,11 @@ fn qa5_pb07_post_terminal_escalation_parity_between_admission_and_resolver() {
     })
     .unwrap();
     assert!(matches!(
-        wf.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap().outcome,
+        wf.recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .outcome,
         SagaTerminalOutcome::Failed { .. }
     ));
 
@@ -1151,7 +1168,11 @@ fn qa5_pb07_post_terminal_escalation_parity_between_admission_and_resolver() {
     ))
     .unwrap();
     assert!(matches!(
-        wc.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap().outcome,
+        wc.recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .outcome,
         SagaTerminalOutcome::Completed { .. }
     ));
 
@@ -1198,7 +1219,10 @@ fn qa5_pb07_post_terminal_escalation_parity_between_admission_and_resolver() {
         vec![],
         false,
     ));
-    assert!(done.iter().any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. })));
+    assert!(
+        done.iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. }))
+    );
     let escalated = resolver.ingest(&SagaChoreographyEvent::StepFailed {
         context: pure_ctx.next_step_unchecked("step_b"),
         participant_id: "p-b".into(),
@@ -1258,11 +1282,7 @@ impl SagaParticipant for TellEnvelopeActor {
     fn saga_types(&self) -> &[&'static str] {
         &["qa5_pb08"]
     }
-    fn execute_step(
-        &mut self,
-        _ctx: &SagaContext,
-        _input: &[u8],
-    ) -> Result<StepOutput, StepError> {
+    fn execute_step(&mut self, _ctx: &SagaContext, _input: &[u8]) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Completed {
             output: b"ok".to_vec(),
             compensation_data: vec![],
@@ -1322,9 +1342,8 @@ fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
         .into_parts();
     setup.activate().unwrap();
 
-    let ctx =
-        SagaContext::try_new_root(SagaId::new(8001), Qa5Pb08Contract::saga_type(), "step_a")
-            .unwrap();
+    let ctx = SagaContext::try_new_root(SagaId::new(8001), Qa5Pb08Contract::saga_type(), "step_a")
+        .unwrap();
 
     // 1. External CompensationRequested on activated resolver must be rejected.
     let err = bus
@@ -1369,8 +1388,15 @@ fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
         payload: b"go".to_vec(),
     })
     .unwrap();
-    let reply = w.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap();
-    assert!(matches!(reply.outcome, SagaTerminalOutcome::Completed { .. }));
+    let reply = w
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply.outcome,
+        SagaTerminalOutcome::Completed { .. }
+    ));
     assert!(saw_env_context.load(Ordering::SeqCst));
 
     handle_a.shutdown();
@@ -1436,7 +1462,9 @@ impl ParticipantStore for FlakyQuarantineStore {
         if self.fail_quarantine_writes.load(Ordering::SeqCst)
             && matches!(event, ParticipantEvent::Quarantined { .. })
         {
-            return Err(JournalError::Storage("injected quarantine write error".into()));
+            return Err(JournalError::Storage(
+                "injected quarantine write error".into(),
+            ));
         }
         self.inner.append_for_run(context, event)
     }
@@ -1450,7 +1478,9 @@ impl ParticipantStore for FlakyQuarantineStore {
                 .iter()
                 .any(|e| matches!(e, ParticipantEvent::Quarantined { .. }))
         {
-            return Err(JournalError::Storage("injected quarantine batch error".into()));
+            return Err(JournalError::Storage(
+                "injected quarantine batch error".into(),
+            ));
         }
         self.inner.append_batch_for_run(context, events)
     }
@@ -1465,7 +1495,9 @@ impl ParticipantStore for FlakyQuarantineStore {
                 .iter()
                 .any(|e| matches!(e, ParticipantEvent::Quarantined { .. }))
         {
-            return Err(JournalError::Storage("injected quarantine cas error".into()));
+            return Err(JournalError::Storage(
+                "injected quarantine cas error".into(),
+            ));
         }
         self.inner
             .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
@@ -1521,11 +1553,7 @@ impl SagaParticipant for FlakyPanicActor {
     fn saga_types(&self) -> &[&'static str] {
         &["qa5_pb09"]
     }
-    fn execute_step(
-        &mut self,
-        _ctx: &SagaContext,
-        _input: &[u8],
-    ) -> Result<StepOutput, StepError> {
+    fn execute_step(&mut self, _ctx: &SagaContext, _input: &[u8]) -> Result<StepOutput, StepError> {
         self.runs += 1;
         if self.runs == 1 {
             panic!("boom triggering unpersisted volatile quarantine");
@@ -1546,7 +1574,7 @@ impl SagaParticipant for FlakyPanicActor {
 
 #[test]
 fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_quarantine_retention()
-{
+ {
     // Part A: Accepted-compensation timeout recovery across Restart 1 -> Restart 2 -> Restart 3.
     let store = Arc::new(InMemoryParticipantStore::new());
     let ctx =
@@ -1594,7 +1622,10 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
     // Restart 1: persists Quarantined and emits [CompensationRequested, CompensationAccepted, SagaQuarantined].
     let mut r1 = SagaParticipantSupport::new(Arc::clone(&store));
     let ev1 = recover_participants_startup(&mut r1, &[("pb09_step", "qa5_pb09")]).unwrap();
-    assert!(ev1.iter().any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })));
+    assert!(
+        ev1.iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
     assert!(
         !ev1.iter()
             .any(|e| matches!(e, SagaChoreographyEvent::CompensationFailed { .. }))
@@ -1603,7 +1634,10 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
     // Restart 2 (before delivery key is marked): replays SagaQuarantined, does NOT loop CompensationFailed.
     let mut r2 = SagaParticipantSupport::new(Arc::clone(&store));
     let ev2 = recover_participants_startup(&mut r2, &[("pb09_step", "qa5_pb09")]).unwrap();
-    assert!(ev2.iter().any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })));
+    assert!(
+        ev2.iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
     assert!(
         !ev2.iter()
             .any(|e| matches!(e, SagaChoreographyEvent::CompensationFailed { .. })),
@@ -1733,11 +1767,7 @@ impl SagaParticipant for LeaseActor {
     fn saga_types(&self) -> &[&'static str] {
         &["qa5_pb11"]
     }
-    fn execute_step(
-        &mut self,
-        _ctx: &SagaContext,
-        _input: &[u8],
-    ) -> Result<StepOutput, StepError> {
+    fn execute_step(&mut self, _ctx: &SagaContext, _input: &[u8]) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Completed {
             output: vec![],
             compensation_data: vec![],
@@ -1774,9 +1804,7 @@ fn qa5_pb11_pb12_api_workflow_setup_quarantine_eviction_and_bounded_run_query() 
     let journal = Arc::new(
         LmdbTerminalResolverJournal::open(dir.path(), Qa5Pb11Contract::saga_type()).unwrap(),
     );
-    let bus = SagaChoreographyBus::with_config(
-        SagaBusConfig::default().with_admission_capacity(2),
-    );
+    let bus = SagaChoreographyBus::with_config(SagaBusConfig::default().with_admission_capacity(2));
     let setup = bus
         .workflow::<Qa5Pb11Contract>()
         .unwrap()
@@ -1827,7 +1855,11 @@ fn qa5_pb11_pb12_api_workflow_setup_quarantine_eviction_and_bounded_run_query() 
         })
         .unwrap();
         assert!(matches!(
-            w.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap().outcome,
+            w.recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .outcome,
             SagaTerminalOutcome::Quarantined { .. }
         ));
         quarantined.push(ctx);
@@ -1849,7 +1881,11 @@ fn qa5_pb11_pb12_api_workflow_setup_quarantine_eviction_and_bounded_run_query() 
     })
     .unwrap();
     assert!(matches!(
-        wf.recv_timeout(Duration::from_secs(3)).unwrap().unwrap().unwrap().outcome,
+        wf.recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .outcome,
         SagaTerminalOutcome::Completed { .. }
     ));
 
@@ -1889,8 +1925,14 @@ fn qa5_pb11_pb12_api_workflow_setup_quarantine_eviction_and_bounded_run_query() 
     let target_ctx = target_ctx.unwrap();
     let rows = bus.read_durable_run_events(&target_ctx).unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(matches!(rows[0].event, SagaChoreographyEvent::SagaStarted { .. }));
-    assert!(matches!(rows[1].event, SagaChoreographyEvent::SagaCompleted { .. }));
+    assert!(matches!(
+        rows[0].event,
+        SagaChoreographyEvent::SagaStarted { .. }
+    ));
+    assert!(matches!(
+        rows[1].event,
+        SagaChoreographyEvent::SagaCompleted { .. }
+    ));
 
     // Verify typed SagaBusQueryError variants.
     let invalid_ctx = SagaContext::from_parts_unchecked(

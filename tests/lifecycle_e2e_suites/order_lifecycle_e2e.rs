@@ -1752,20 +1752,18 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     assert_eq!(query_state(&b_ref).executed_count, 1);
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
-    let duplicate_position =
-        SagaChoreographyEvent::step_completed(
-            ctx.try_next_step(STEP_POSITION).unwrap(),
-            vec![],
-            vec![42],
-            true,
-        );
-    let duplicate_balance =
-        SagaChoreographyEvent::step_completed(
-            ctx.try_next_step(STEP_BALANCE).unwrap(),
-            vec![],
-            vec![42],
-            true,
-        );
+    let duplicate_position = SagaChoreographyEvent::step_completed(
+        ctx.try_next_step(STEP_POSITION).unwrap(),
+        vec![],
+        vec![42],
+        true,
+    );
+    let duplicate_balance = SagaChoreographyEvent::step_completed(
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
+        vec![],
+        vec![42],
+        true,
+    );
     let _ = bus.publish_best_effort(duplicate_position.clone());
     let _ = bus.publish_best_effort(duplicate_balance.clone());
     let _ = bus.publish_best_effort(duplicate_position);

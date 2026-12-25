@@ -149,11 +149,7 @@ pub trait ParticipantStore: Send + Sync + 'static {
         key: &str,
     ) -> Result<bool, JournalError>;
     /// Returns `true` if `key` is already marked processed for `context`.
-    fn is_processed_for_run(
-        &self,
-        context: &SagaContext,
-        key: &str,
-    ) -> Result<bool, JournalError>;
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError>;
     /// Marks `key` as processed for `context`, ignoring whether it was already present.
     fn mark_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<(), JournalError> {
         self.check_and_mark_for_run(context, key).map(|_| ())
@@ -1378,7 +1374,9 @@ pub mod lmdb {
                         rows.push(entry);
                     }
                     if !saga_type.is_empty()
-                        && self.has_legacy_untyped(txn).map_err(|e| LmdbTxError::Other(e.to_string()))?
+                        && self
+                            .has_legacy_untyped(txn)
+                            .map_err(|e| LmdbTxError::Other(e.to_string()))?
                     {
                         let legacy = self.db.saga_type_prefix("", saga_id.get());
                         for row in self
@@ -1447,7 +1445,11 @@ pub mod lmdb {
             let key = dedupe_key(&run, marker).map_err(storage)?;
             self.db
                 .with_read_txn(|rtxn| {
-                    Ok(self.dedupe.get(rtxn, &key).map_err(LmdbTxError::Heed)?.is_some())
+                    Ok(self
+                        .dedupe
+                        .get(rtxn, &key)
+                        .map_err(LmdbTxError::Heed)?
+                        .is_some())
                 })
                 .map_err(storage)
         }
@@ -1477,7 +1479,11 @@ pub mod lmdb {
                             "marker requires durable run evidence".into(),
                         ));
                     }
-                    Ok(self.dedupe.get(rtxn, &key).map_err(LmdbTxError::Heed)?.is_some())
+                    Ok(self
+                        .dedupe
+                        .get(rtxn, &key)
+                        .map_err(LmdbTxError::Heed)?
+                        .is_some())
                 })
                 .map_err(storage)?;
             if already_marked {

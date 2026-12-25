@@ -163,12 +163,12 @@ pub mod prelude {
         TerminalResolverJournalError,
     };
     pub use crate::state_ext::SagaStateExt;
-    pub use crate::storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
     #[cfg(feature = "lmdb")]
     pub use crate::storage::{
         DurabilityMode, LmdbConfigError, LmdbMaintenanceConfig, LmdbOpenOptions,
         LmdbParticipantStore,
     };
+    pub use crate::storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
     pub use crate::support::{
         HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
         SagaSupportPublishError,
@@ -210,11 +210,11 @@ pub use resolver::{
     TerminalResolverJournalError,
 };
 pub use state_ext::SagaStateExt;
-pub use storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
 #[cfg(feature = "lmdb")]
 pub use storage::{
     DurabilityMode, LmdbConfigError, LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore,
 };
+pub use storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
 pub use support::{
     HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
     SagaSupportPublishError,

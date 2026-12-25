@@ -229,8 +229,8 @@ impl HasSagaWorkflowParticipants for SyncTestActor {
 
 struct AsyncWf;
 static ASYNC_WF: AsyncWf = AsyncWf;
-static ASYNC_WFS: [&'static dyn crate::traits::AsyncSagaWorkflowParticipant<AsyncTestActor>;
-    1] = [&ASYNC_WF];
+static ASYNC_WFS: [&'static dyn crate::traits::AsyncSagaWorkflowParticipant<AsyncTestActor>; 1] =
+    [&ASYNC_WF];
 impl crate::traits::AsyncSagaWorkflowParticipant<AsyncTestActor> for AsyncWf {
     fn step_name(&self) -> &'static str {
         "gate_step"
@@ -915,7 +915,10 @@ fn pb03_channel_forwarder_reconnects_after_closed_and_not_when_full() {
     assert_eq!(reg_count.load(Ordering::SeqCst), 2);
     assert!(!forward(&event), "Full must fail without re-registering");
     assert_eq!(reg_count.load(Ordering::SeqCst), 2);
-    assert!(forward(&event), "subsequent delivery uses reconnected gen 1");
+    assert!(
+        forward(&event),
+        "subsequent delivery uses reconnected gen 1"
+    );
     assert_eq!(reg_count.load(Ordering::SeqCst), 2);
 
     // Mutex forwarder (sync SPSC channel)
@@ -993,8 +996,5 @@ fn wave4a_bound_participant_drop_unsubscribes_and_verify_bus_attached_checks_ide
     let env = super::SagaTellEnvelope::for_testing(ev.clone());
     assert_eq!(env.event(), &ev);
     assert_eq!(env.context(), ev.context());
-    assert_eq!(
-        crate::IntoSagaIngressEvent::into_saga_event(env),
-        ev
-    );
+    assert_eq!(crate::IntoSagaIngressEvent::into_saga_event(env), ev);
 }

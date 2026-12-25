@@ -1,10 +1,10 @@
 //! Parent-owned shared evidence contract for the independent review fixes.
+#[allow(unused_imports)]
+use crate::support;
 use icanact_saga_choreography::storage::{
     ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
 };
 use icanact_saga_choreography::*;
-#[allow(unused_imports)]
-use crate::support;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
 struct Actor(SagaParticipantSupport<InMemoryParticipantStore>);

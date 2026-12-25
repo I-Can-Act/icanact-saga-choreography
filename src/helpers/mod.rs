@@ -1467,8 +1467,13 @@ where
             }
             let ready = {
                 let run = support.ensure_run_state(&completed.saga_type, completed.saga_id);
-                run.dependency_completions
-                    .extend(analysis.completed_dependencies.iter().copied().map(Box::from));
+                run.dependency_completions.extend(
+                    analysis
+                        .completed_dependencies
+                        .iter()
+                        .copied()
+                        .map(Box::from),
+                );
                 run.dependency_completions.insert(completed_step.into());
                 if !steps
                     .iter()

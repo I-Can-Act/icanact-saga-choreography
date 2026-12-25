@@ -613,8 +613,7 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
             .saga_support_mut()
             .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
     {
-        run.unpersisted_quarantine_fence =
-            Some((accepted.context.clone(), reason.into(), now));
+        run.unpersisted_quarantine_fence = Some((accepted.context.clone(), reason.into(), now));
     }
 }
 

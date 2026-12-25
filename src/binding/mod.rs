@@ -261,9 +261,7 @@ pub enum SagaBindError {
         actor_type: &'static str,
     },
     /// Another live `SagaParticipantSupport` already holds the durable namespace lease.
-    #[error(
-        "duplicate live participant store namespace `{namespace}` in env `{env_id}`"
-    )]
+    #[error("duplicate live participant store namespace `{namespace}` in env `{env_id}`")]
     DuplicateParticipantNamespace {
         /// Environment identifier owning the durable store.
         env_id: Box<str>,
@@ -512,12 +510,12 @@ where
         delivery.channel_name,
         delivery.mode.is_lazy(),
         move || actor_ref.add_channel(name.clone(), capacity),
-        |sender, event| {
-            match sender.try_send_classified(SagaParticipantChannel::<C>::Saga(event).into()) {
-                Ok(()) => ChannelSendOutcome::Delivered,
-                Err(local_sync::ChannelTrySendError::Full(_)) => ChannelSendOutcome::Full,
-                Err(local_sync::ChannelTrySendError::Closed(_)) => ChannelSendOutcome::Closed,
-            }
+        |sender, event| match sender
+            .try_send_classified(SagaParticipantChannel::<C>::Saga(event).into())
+        {
+            Ok(()) => ChannelSendOutcome::Delivered,
+            Err(local_sync::ChannelTrySendError::Full(_)) => ChannelSendOutcome::Full,
+            Err(local_sync::ChannelTrySendError::Closed(_)) => ChannelSendOutcome::Closed,
         },
     )
 }
@@ -990,9 +988,7 @@ macro_rules! impl_spawn_bind_methods {
         $make_forwarder:expr $(,)?
     ) => {
         /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-        pub fn bind_workflow(
-            self,
-        ) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
+        pub fn bind_workflow(self) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
         where
             A: $workflow_trait,
         {
@@ -1006,9 +1002,7 @@ macro_rules! impl_spawn_bind_methods {
         }
 
         /// Spawns the actor and subscribes the participant routes declared by `A`.
-        pub fn bind_participant(
-            self,
-        ) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
+        pub fn bind_participant(self) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
         where
             A: $participant_trait,
         {
@@ -1056,9 +1050,7 @@ macro_rules! impl_spawn_bind_methods {
         $make_forwarder:expr $(,)?
     ) => {
         /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-        pub async fn bind_workflow(
-            self,
-        ) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
+        pub async fn bind_workflow(self) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
         where
             A: $workflow_trait,
         {
@@ -1073,9 +1065,7 @@ macro_rules! impl_spawn_bind_methods {
         }
 
         /// Spawns the actor and subscribes the participant routes declared by `A`.
-        pub async fn bind_participant(
-            self,
-        ) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
+        pub async fn bind_participant(self) -> Result<SagaBoundParticipant<$handle>, SagaBindError>
         where
             A: $participant_trait,
         {
@@ -1130,7 +1120,8 @@ where
         HasSagaWorkflowParticipants,
         SagaParticipant,
         sync_workflow_routes,
-        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity).map(|_| ()),
+        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity)
+            .map(|_| ()),
         |actor_ref, delivery: ChannelDelivery<'a, C>| {
             sync_channel_forwarder::<A, C>(actor_ref, &delivery)
         }
@@ -1150,7 +1141,10 @@ where
         SagaParticipant,
         sync_workflow_routes,
         |_delivery: &TellDelivery<F>| Ok::<(), SagaBindError>(()),
-        |actor_ref, delivery: TellDelivery<F>| Ok(sync_tell_forwarder(actor_ref, delivery.map_event))
+        |actor_ref, delivery: TellDelivery<F>| Ok(sync_tell_forwarder(
+            actor_ref,
+            delivery.map_event
+        ))
     );
 }
 
@@ -1220,7 +1214,8 @@ where
         HasAsyncSagaWorkflowParticipants,
         AsyncSagaParticipant,
         async_workflow_routes,
-        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity).map(|_| ()),
+        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity)
+            .map(|_| ()),
         |actor_ref, delivery: ChannelDelivery<'a, C>| {
             async_channel_forwarder::<A, C>(actor_ref, &delivery)
         }
@@ -1240,7 +1235,10 @@ where
         AsyncSagaParticipant,
         async_workflow_routes,
         |_delivery: &TellDelivery<F>| Ok::<(), SagaBindError>(()),
-        |actor_ref, delivery: TellDelivery<F>| Ok(async_tell_forwarder(actor_ref, delivery.map_event))
+        |actor_ref, delivery: TellDelivery<F>| Ok(async_tell_forwarder(
+            actor_ref,
+            delivery.map_event
+        ))
     );
 }
 

@@ -26,9 +26,9 @@ use icanact_saga_choreography::{
     ParticipantStore, SagaBindError, SagaBusConfig, SagaBusPublishError, SagaBusSetupError,
     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaContextError, SagaFailureDetails,
     SagaId, SagaIngress, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport,
-    SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
-    SagaWorkflowParticipant, SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput,
-    SuccessCriteria, TerminalPolicy, TerminalResolverJournal,
+    SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowParticipant,
+    SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput, SuccessCriteria,
+    TerminalPolicy, TerminalResolverJournal,
 };
 use tempfile::tempdir;
 
@@ -292,8 +292,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     let mut ambig_actor = AmbiguousActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
-    let ambig_ctx =
-        SagaContext::try_new_root(SagaId::new(103), "qa_v3_ambig", "dup_step").unwrap();
+    let ambig_ctx = SagaContext::try_new_root(SagaId::new(103), "qa_v3_ambig", "dup_step").unwrap();
     let mut invalid = Vec::new();
     SagaIngress::sync_workflow(
         &mut ambig_actor,
@@ -998,13 +997,12 @@ fn pb05_concurrent_detach_and_reattach_serializes_single_writer_journal_ownershi
                     Arc::clone(&journal_c),
                 );
                 let _ = bus_c.activate_terminal_resolver_recovery_for_contract::<Pb05Contract>();
-                let ctx =
-                    SagaContext::try_new_root(
-                        SagaId::new(500 + t * 100 + i),
-                        "qa_v3_pb05",
-                        "step_a",
-                    )
-                    .unwrap();
+                let ctx = SagaContext::try_new_root(
+                    SagaId::new(500 + t * 100 + i),
+                    "qa_v3_pb05",
+                    "step_a",
+                )
+                .unwrap();
                 let _ = bus_c.publish_strict(SagaChoreographyEvent::SagaStarted {
                     context: ctx,
                     payload: vec![],
@@ -1601,7 +1599,8 @@ fn pb08_async_cancellation_clears_active_panic_slot_and_evicts_orphans_and_unwin
         })
         .unwrap();
 
-    let panic_ctx = SagaContext::try_new_root(SagaId::new(802), "qa_v3_pb08_bus", "step_a").unwrap();
+    let panic_ctx =
+        SagaContext::try_new_root(SagaId::new(802), "qa_v3_pb08_bus", "step_a").unwrap();
     let caught = bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: panic_ctx.clone(),
         payload: vec![],

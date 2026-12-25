@@ -292,10 +292,8 @@ fn handle_saga_event_with_emit_accepts_reused_saga_id_for_new_run() {
     let mut emitted = Vec::new();
     let first = started_event();
     let mut second_context = first.context().clone();
-    second_context.saga_started_at_millis =
-        second_context.saga_started_at_millis.saturating_add(1);
-    second_context.event_timestamp_millis =
-        second_context.event_timestamp_millis.saturating_add(1);
+    second_context.saga_started_at_millis = second_context.saga_started_at_millis.saturating_add(1);
+    second_context.event_timestamp_millis = second_context.event_timestamp_millis.saturating_add(1);
     let second = SagaChoreographyEvent::SagaStarted {
         context: second_context,
         payload: vec![8],
@@ -323,10 +321,8 @@ fn handle_saga_event_with_emit_resets_allof_dependencies_on_new_saga_started() {
     };
     let first_context = DeterministicContextBuilder::default().build();
     let mut second_context = first_context.clone();
-    second_context.saga_started_at_millis =
-        second_context.saga_started_at_millis.saturating_add(1);
-    second_context.event_timestamp_millis =
-        second_context.event_timestamp_millis.saturating_add(1);
+    second_context.saga_started_at_millis = second_context.saga_started_at_millis.saturating_add(1);
+    second_context.event_timestamp_millis = second_context.event_timestamp_millis.saturating_add(1);
     let mut emitted = Vec::new();
 
     handle_saga_event_with_emit(

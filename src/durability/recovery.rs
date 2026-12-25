@@ -331,7 +331,8 @@ impl<'a> RunSnapshot<'a> {
     }
 
     pub(super) fn latest_comp_request(&self) -> Option<SagaChoreographyEvent> {
-        self.latest_comp_request_ref.map(CompRequestRef::materialize)
+        self.latest_comp_request_ref
+            .map(CompRequestRef::materialize)
     }
 
     pub(super) fn unstarted_comp_request_ctx(&self) -> Option<&'a SagaContext> {
@@ -548,9 +549,7 @@ impl<'a> RunSnapshot<'a> {
                             snap.rejected_without_effect = true;
                         }
                         rej_accepted = false;
-                        if !rej_step_dirty
-                            && let Some(acc) = rej_step_pending.take()
-                        {
+                        if !rej_step_dirty && let Some(acc) = rej_step_pending.take() {
                             rej_step_final = Some((acc, error.as_ref(), *failed_at_millis));
                         }
                     }
@@ -661,12 +660,13 @@ impl<'a> RunSnapshot<'a> {
                     if snap.undo_ack_started || (!rej_poisoned && snap.rejected_without_effect) {
                         snap.undo_ack_completed = true;
                     }
-                    comp_scan_final = comp_pending.take().map(|accepted| {
-                        AcceptedCompensationScan::Completed {
-                            accepted: accepted.materialize(),
-                            completed_at_millis: *completed_at_millis,
-                        }
-                    });
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Completed {
+                                accepted: accepted.materialize(),
+                                completed_at_millis: *completed_at_millis,
+                            });
                 }
                 ParticipantEvent::CompensationFailed {
                     error,
@@ -685,14 +685,15 @@ impl<'a> RunSnapshot<'a> {
                     rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
-                    comp_scan_final = comp_pending.take().map(|accepted| {
-                        AcceptedCompensationScan::Failed {
-                            accepted: accepted.materialize(),
-                            error: error.as_ref(),
-                            is_ambiguous: *is_ambiguous,
-                            failed_at_millis: *failed_at_millis,
-                        }
-                    });
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Failed {
+                                accepted: accepted.materialize(),
+                                error: error.as_ref(),
+                                is_ambiguous: *is_ambiguous,
+                                failed_at_millis: *failed_at_millis,
+                            });
                 }
                 ParticipantEvent::Quarantined {
                     reason,
@@ -713,14 +714,15 @@ impl<'a> RunSnapshot<'a> {
                     rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
-                    comp_scan_final = comp_pending.take().map(|accepted| {
-                        AcceptedCompensationScan::Failed {
-                            accepted: accepted.materialize(),
-                            error: reason.as_ref(),
-                            is_ambiguous: true,
-                            failed_at_millis: *quarantined_at_millis,
-                        }
-                    });
+                    comp_scan_final =
+                        comp_pending
+                            .take()
+                            .map(|accepted| AcceptedCompensationScan::Failed {
+                                accepted: accepted.materialize(),
+                                error: reason.as_ref(),
+                                is_ambiguous: true,
+                                failed_at_millis: *quarantined_at_millis,
+                            });
                 }
                 ParticipantEvent::ParticipantReconciliationEvidence {
                     context, reason, ..
@@ -1026,7 +1028,11 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         let mut context = req_ctx.clone();
         context.step_name = step_name.into();
         let state = executing_state_from_context(&context, "step_recovered", *completed_at_millis)
-            .complete(output.to_vec(), compensation_data.to_vec(), *completed_at_millis);
+            .complete(
+                output.to_vec(),
+                compensation_data.to_vec(),
+                *completed_at_millis,
+            );
         support.ensure_run_state(saga_type, saga_id).state = Some(SagaStateEntry::Completed(state));
         support.track_completed_candidate(saga_type, saga_id);
     }
@@ -1271,8 +1277,7 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                         saga_type,
                         now,
                     ) {
-                        Ok(())
-                        | Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
+                        Ok(()) | Err(RecoveryCollectionError::MissingCompensationState { .. }) => {}
                         Err(err) => {
                             if first_error.is_none() {
                                 first_error = Some(err);

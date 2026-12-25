@@ -653,11 +653,7 @@ where
         context: &SagaContext,
         participant_id: Option<Box<str>>,
     ) -> InFlightAsyncGuard {
-        self.arm_async_in_flight_with_phase(
-            context,
-            participant_id,
-            AsyncCancelPhase::Unspecified,
-        )
+        self.arm_async_in_flight_with_phase(context, participant_id, AsyncCancelPhase::Unspecified)
     }
 
     pub(crate) fn arm_async_in_flight_with_phase(
@@ -1530,11 +1526,8 @@ where
                 .compact_if_needed(&self.runs, self.latch_retention_limit, |r| r.orphan_gen);
         }
         if completed_removed > 0 {
-            self.completed_fifo.compact_if_needed(
-                &self.runs,
-                self.latch_retention_limit,
-                |r| r.completed_gen,
-            );
+            self.completed_fifo
+                .compact_if_needed(&self.runs, self.latch_retention_limit, |r| r.completed_gen);
         }
         if removed_accepted {
             self.active_accepted.retain(|k| self.runs.contains_key(k));
@@ -1602,10 +1595,7 @@ where
 
     /// Attaches the choreography bus used by `publish`, failing closed if another
     /// live `SagaParticipantSupport` already holds this durable store namespace lease.
-    pub fn try_attach_bus(
-        &mut self,
-        bus: SagaChoreographyBus,
-    ) -> Result<(), crate::SagaBindError> {
+    pub fn try_attach_bus(&mut self, bus: SagaChoreographyBus) -> Result<(), crate::SagaBindError> {
         self.acquire_namespace_lease()?;
         self.bus = Some(bus);
         Ok(())
@@ -1644,7 +1634,7 @@ where
     /// `O(|retained_accepted_steps|)` time.
     ///
     /// Includes steps resolved-for-compensation whose `compensation_data` is still
-    /// retained; timeout polling reads [`Self::active_accepted`] instead.
+    /// retained; timeout polling reads the internal `active_accepted` index instead.
     pub fn accepted_workflow_steps(&self) -> impl Iterator<Item = &AcceptedWorkflowStep> {
         self.retained_accepted_steps.iter().filter_map(|key| {
             let run = self.runs.get(key)?;
@@ -2469,7 +2459,11 @@ mod tests {
             fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
                 self.0.prune_for_saga_type(t, id)
             }
-            fn check_and_mark_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
                 self.0.check_and_mark_for_run(c, k)
             }
             fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
@@ -2478,7 +2472,11 @@ mod tests {
             fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
                 self.0.mark_processed_for_run(c, k)
             }
-            fn remove_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
                 self.0.remove_processed_for_run(c, k)
             }
             fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {

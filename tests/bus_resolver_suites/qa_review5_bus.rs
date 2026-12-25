@@ -73,7 +73,10 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreographyEvent {
-    let context = ctx.try_next_step(step).expect("valid step").with_trace_id(trace);
+    let context = ctx
+        .try_next_step(step)
+        .expect("valid step")
+        .with_trace_id(trace);
     SagaChoreographyEvent::StepCompleted {
         context,
         output: vec![1],

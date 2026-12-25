@@ -200,8 +200,7 @@ fn shared_path_map_size_reuse_and_conflict_rejection() {
     let joined_default = LmdbEnvOwner::acquire(dir.path()).unwrap();
     assert_eq!(joined_default.env().info().map_size, 16 * 1024 * 1024);
     // Joining with matching explicit map size succeeds.
-    let joined_same =
-        LmdbEnvOwner::acquire_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
+    let joined_same = LmdbEnvOwner::acquire_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
     assert_eq!(joined_same.env().info().map_size, 16 * 1024 * 1024);
     // Joining with a conflicting explicit map size fails closed.
     let err = LmdbEnvOwner::acquire_with_map_size(dir.path(), 32 * 1024 * 1024).unwrap_err();
@@ -325,8 +324,7 @@ fn max_readers_validation_and_conflict_rejection() {
     drop((first, same, default_join));
 
     // Fresh open without explicit max_readers rejects conflicting explicit override.
-    let fresh =
-        LmdbEnvOwner::acquire_schema_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
+    let fresh = LmdbEnvOwner::acquire_schema_with_map_size(dir.path(), 16 * 1024 * 1024).unwrap();
     let conflict_default =
         LmdbEnvOwner::acquire_schema_with_options(dir.path(), &opts).unwrap_err();
     assert!(conflict_default.contains("already open with max_readers="));
@@ -527,9 +525,7 @@ fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
             .iter(&txn)
             .unwrap()
             .map(|r| r.unwrap().0.to_owned())
-            .find(|k| {
-                k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001")
-            })
+            .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
             .unwrap();
         rows.put(&mut txn, &key, b"corrupt-poison-pill").unwrap();
         txn.commit().unwrap();
@@ -1128,8 +1124,8 @@ fn aligned_rkyv_helpers_handle_aligned_stack_and_heap_scratch() {
 
 #[test]
 fn dynamic_map_growth_vs_fixed_map_size_ceiling() {
-    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
     use crate::DeterministicContextBuilder;
+    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
 
     let page = os_page_size();
     // LMDB requires 2 meta pages + root + 8 named tables + metadata pages.
@@ -1178,8 +1174,8 @@ fn dynamic_map_growth_vs_fixed_map_size_ceiling() {
 
 #[test]
 fn shared_lmdb_colocated_tables_accepted_alongside_v4_schema() {
-    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
     use crate::DeterministicContextBuilder;
+    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
 
     let dir = tempfile::tempdir().unwrap();
     // Create v4 saga schema first.
@@ -1228,7 +1224,10 @@ fn shared_lmdb_colocated_tables_accepted_alongside_v4_schema() {
         .open_database::<Str, Bytes>(&rtxn, Some("co_located_user_db"))
         .unwrap()
         .unwrap();
-    assert_eq!(app_db.get(&rtxn, "user_key").unwrap(), Some(b"user_val".as_slice()));
+    assert_eq!(
+        app_db.get(&rtxn, "user_key").unwrap(),
+        Some(b"user_val".as_slice())
+    );
 }
 
 #[test]
@@ -1247,11 +1246,19 @@ fn corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_
         let mut txn = owner.env().write_txn().unwrap();
         tables
             .participant_runs
-            .put(&mut txn, &format!("~detail:{namespace}00000000000000000001"), &[0xff, 0xfe])
+            .put(
+                &mut txn,
+                &format!("~detail:{namespace}00000000000000000001"),
+                &[0xff, 0xfe],
+            )
             .unwrap();
         tables
             .participant_runs
-            .put(&mut txn, &format!("~detail:{namespace}00000000000000000002"), b"foreign:run")
+            .put(
+                &mut txn,
+                &format!("~detail:{namespace}00000000000000000002"),
+                b"foreign:run",
+            )
             .unwrap();
         txn.commit().unwrap();
     }

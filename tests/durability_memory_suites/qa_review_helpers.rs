@@ -300,13 +300,7 @@ fn comp_request(failed_step: &str) -> SagaChoreographyEvent {
         context: ctx("start", 7),
         failed_step: failed_step.into(),
         reason: "downstream failed".into(),
-        failure: SagaFailureDetails::new(
-            failed_step,
-            failed_step,
-            None,
-            "downstream failed",
-            100,
-        ),
+        failure: SagaFailureDetails::new(failed_step, failed_step, None, "downstream failed", 100),
         steps_to_compensate: vec!["a".into()],
     }
 }

@@ -24,9 +24,9 @@ use icanact_saga_choreography::{
     HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
     InMemoryTerminalResolverJournal, ParticipantStore, SagaBoxFuture, SagaChoreographyBus,
     SagaChoreographyEvent, SagaContext, SagaId, SagaIngress, SagaParticipant,
-    SagaParticipantChannel, SagaParticipantSupport, SagaStateExt,
-    SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowParticipant, StepError, StepExecutionId,
-    StepOutput, TerminalResolverJournal,
+    SagaParticipantChannel, SagaParticipantSupport, SagaStateExt, SagaTerminalOutcome,
+    SagaWorkflowContract, SagaWorkflowParticipant, StepError, StepExecutionId, StepOutput,
+    TerminalResolverJournal,
 };
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {

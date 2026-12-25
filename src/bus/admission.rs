@@ -493,10 +493,9 @@ impl AdmissionIndex {
         let key = (saga_id, started_at_millis);
         let mut removed = false;
         if let Some(entry) = self.ids.get_mut(&saga_id)
-            && let Some(pos) = entry
-                .runs
-                .iter()
-                .position(|r| r.started_at_millis == started_at_millis && r.phase == RunPhase::Quarantined)
+            && let Some(pos) = entry.runs.iter().position(|r| {
+                r.started_at_millis == started_at_millis && r.phase == RunPhase::Quarantined
+            })
         {
             let run = entry.runs.remove(pos);
             self.runs = self.runs.saturating_sub(1);
@@ -805,7 +804,9 @@ impl AdmissionIndex {
             SagaChoreographyEvent::StepCompleted {
                 compensation_available: true,
                 ..
-            } => !run.completed_compensable.contains(context.step_name.as_ref()),
+            } => !run
+                .completed_compensable
+                .contains(context.step_name.as_ref()),
             SagaChoreographyEvent::StepCompleted {
                 compensation_available: false,
                 has_declared_effect: true,
