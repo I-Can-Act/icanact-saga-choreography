@@ -25,10 +25,10 @@ use self::resolver_actor::{
 use crate::events::{SagaReplyError, SagaReplyToHandle};
 use crate::workflow_contract::required_path_steps_from_success_criteria;
 use crate::{
-    DependencySpec, SagaChoreographyEvent, SagaContext, SagaId, SagaReplyTo, SagaTerminalOutcome,
-    SagaWorkflowContract, SagaWorkflowStepContract, TERMINAL_RESOLVER_STEP, TerminalPolicy,
-    TerminalResolver, TerminalResolverJournal, required_steps_from_success_criteria,
-    validate_workflow_contract,
+    DependencySpec, SagaChoreographyEvent, SagaContext, SagaId, SagaTerminalOutcome,
+    SagaTerminalReply, SagaWorkflowContract, SagaWorkflowStepContract, TERMINAL_RESOLVER_STEP,
+    TerminalPolicy, TerminalResolver, TerminalResolverJournal, TerminalResolverJournalEntry,
+    required_steps_from_success_criteria, validate_workflow_contract,
 };
 
 #[derive(Clone, Debug)]
@@ -523,7 +523,7 @@ impl PendingRunWaiters {
 }
 
 struct TerminalRecord {
-    reply: Option<SagaReplyTo>,
+    reply: Option<SagaTerminalReply>,
     quarantined: bool,
     generation: u64,
 }
@@ -602,10 +602,10 @@ impl BusState {
     fn insert_terminal_reply(
         &mut self,
         run: RunKey,
-        reply: SagaReplyTo,
+        reply: SagaTerminalReply,
         retention_limit: usize,
         latch_retention: usize,
-    ) -> Option<SagaReplyTo> {
+    ) -> Option<SagaTerminalReply> {
         let quarantine = matches!(reply.outcome, SagaTerminalOutcome::Quarantined { .. });
         if let Some(record) = self.terminals.get(&run)
             && (record.quarantined || !quarantine)
@@ -679,7 +679,7 @@ impl BusState {
     ) -> Option<SagaTerminalOutcome> {
         self.insert_terminal_reply(
             run,
-            SagaReplyTo {
+            SagaTerminalReply {
                 responder: TERMINAL_RESOLVER_STEP.into(),
                 outcome,
             },
@@ -689,7 +689,7 @@ impl BusState {
         .map(|reply| reply.outcome)
     }
 
-    fn take_reply(&mut self, run: &RunKey) -> Option<SagaReplyTo> {
+    fn take_reply(&mut self, run: &RunKey) -> Option<SagaTerminalReply> {
         let record = self.terminals.get_mut(run)?;
         let reply = record.reply.take();
         if reply.is_some() && !record.quarantined {
@@ -703,7 +703,7 @@ impl BusState {
         self.take_reply(run).map(|reply| reply.outcome)
     }
 
-    fn record_reply(&self, run: &RunKey) -> Option<SagaReplyTo> {
+    fn record_reply(&self, run: &RunKey) -> Option<SagaTerminalReply> {
         self.terminals.get(run)?.reply.clone()
     }
 
@@ -1096,10 +1096,170 @@ pub enum SagaBusSetupError {
     WatchdogUnavailable(Box<str>),
 }
 
+/// Typed error returned by read-only durable queries on [`SagaChoreographyBus`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SagaBusQueryError {
+    /// The supplied [`SagaContext`] failed validation for a run-scoped query.
+    #[error("invalid saga context for query: {reason}")]
+    InvalidContext {
+        /// Human-readable validation failure reason.
+        reason: Box<str>,
+    },
+    /// No terminal resolver is attached for `saga_type`.
+    #[error("terminal resolver not attached for saga_type={saga_type}")]
+    ResolverNotAttached {
+        /// Saga type topic.
+        saga_type: Box<str>,
+    },
+    /// The terminal resolver for `saga_type` has been detached.
+    #[error("terminal resolver is detached for saga_type={saga_type}")]
+    ResolverDetached {
+        /// Saga type topic.
+        saga_type: Box<str>,
+    },
+    /// The attached terminal resolver is in-memory and has no durable journal.
+    #[error("terminal resolver is not durable for saga_type={saga_type}")]
+    NotDurable {
+        /// Saga type topic.
+        saga_type: Box<str>,
+    },
+    /// The run's retained journal entries exceeded the resolver's lookup budget.
+    #[error(
+        "durable lookup budget exceeded: saga_type={saga_type} saga_id={saga_id} max_rows={max_rows}"
+    )]
+    LookupBudgetExceeded {
+        /// Saga type topic.
+        saga_type: Box<str>,
+        /// Saga execution identifier.
+        saga_id: SagaId,
+        /// Configured maximum row budget.
+        max_rows: usize,
+    },
+    /// Underlying terminal resolver journal error.
+    #[error("terminal resolver journal query error: {0}")]
+    Storage(#[source] crate::TerminalResolverJournalError),
+}
+
+/// Typestate marker: workflow contract registered, awaiting terminal resolver attachment.
+pub struct WorkflowContractRegistered;
+
+/// Typestate marker: terminal resolver attached, ready to spawn participants and activate.
+pub struct WorkflowResolverAttached;
+
+/// Typestate startup coordinator enforcing contract registration -> resolver attachment
+/// -> participant spawning/recovery -> recovery activation.
+#[must_use = "workflow setup is incomplete until .activate() is called"]
+pub struct WorkflowSetup<'a, C, S> {
+    bus: &'a SagaChoreographyBus,
+    _contract: std::marker::PhantomData<C>,
+    _state: std::marker::PhantomData<S>,
+}
+
+impl<'a, C> WorkflowSetup<'a, C, WorkflowContractRegistered>
+where
+    C: SagaWorkflowContract,
+{
+    /// Attaches a durable terminal resolver for contract `C` backed by `journal`.
+    pub fn attach_durable_resolver<J: TerminalResolverJournal>(
+        self,
+        responder: &'static str,
+        journal: Arc<J>,
+    ) -> Result<WorkflowSetup<'a, C, WorkflowResolverAttached>, SagaBusSetupError> {
+        self.bus
+            .attach_durable_terminal_resolver_for_contract::<C, J>(responder, journal)?;
+        Ok(WorkflowSetup {
+            bus: self.bus,
+            _contract: std::marker::PhantomData,
+            _state: std::marker::PhantomData,
+        })
+    }
+
+    /// Attaches an in-memory terminal resolver for contract `C`.
+    pub fn attach_in_memory_resolver(
+        self,
+        responder: &'static str,
+    ) -> Result<WorkflowSetup<'a, C, WorkflowResolverAttached>, SagaBusSetupError> {
+        self.bus
+            .attach_terminal_resolver_for_contract::<C>(responder)?;
+        Ok(WorkflowSetup {
+            bus: self.bus,
+            _contract: std::marker::PhantomData,
+            _state: std::marker::PhantomData,
+        })
+    }
+}
+
+impl<'a, C> WorkflowSetup<'a, C, WorkflowResolverAttached>
+where
+    C: SagaWorkflowContract,
+{
+    /// Returns a reference to the underlying choreography bus.
+    #[must_use]
+    pub fn bus(&self) -> &SagaChoreographyBus {
+        self.bus
+    }
+
+    /// Starts a fluent builder to attach the bus, spawn a sync actor, and bind its routes.
+    pub fn spawn_sync<A>(&self, actor: A) -> crate::binding::SyncSpawnBuilder<'_, A>
+    where
+        A: icanact_core::local_sync::SyncActor + crate::HasSagaParticipantSupport + Send + 'static,
+    {
+        self.bus.spawn_sync(actor)
+    }
+
+    /// Starts a fluent builder to attach the bus, spawn an async actor, and bind its routes.
+    pub fn spawn_async<A>(&self, actor: A) -> crate::binding::AsyncSpawnBuilder<'_, A>
+    where
+        A: icanact_core::local_async::AsyncActor
+            + crate::HasSagaParticipantSupport
+            + Send
+            + 'static,
+    {
+        self.bus.spawn_async(actor)
+    }
+
+    /// Recovers startup decisions for `support` across `registrations` (`(saga_type, step_name)`)
+    /// and strictly publishes any pending events onto the attached bus.
+    pub fn recover_and_publish_participant<S>(
+        &self,
+        support: &mut crate::SagaParticipantSupport<S>,
+        registrations: &[(&str, &str)],
+    ) -> Result<usize, crate::durability::RecoveryCollectionError>
+    where
+        S: crate::ParticipantStore,
+    {
+        crate::durability::recover_and_publish_participant_startup(support, registrations)
+    }
+
+    /// Completes recovery activation for contract `C`'s attached terminal resolver.
+    pub fn activate(self) -> Result<(), SagaBusSetupError> {
+        self.bus
+            .activate_terminal_resolver_recovery_for_contract::<C>()
+    }
+}
+
 impl SagaChoreographyBus {
     /// Creates a bus configured from environment variables via [`SagaBusConfig::from_env`].
     pub fn new() -> Self {
         Self::with_config(SagaBusConfig::from_env())
+    }
+
+    /// Returns `true` when `self` and `other` share the exact same underlying bus instance.
+    pub(crate) fn same_bus(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Registers `C`'s workflow contract and begins the typestate startup coordinator.
+    pub fn workflow<C: SagaWorkflowContract>(
+        &self,
+    ) -> Result<WorkflowSetup<'_, C, WorkflowContractRegistered>, SagaBusSetupError> {
+        self.register_workflow_contract_provider::<C>()?;
+        Ok(WorkflowSetup {
+            bus: self,
+            _contract: std::marker::PhantomData,
+            _state: std::marker::PhantomData,
+        })
     }
 
     /// Creates a bus configured by `config`.
@@ -1789,7 +1949,37 @@ impl SagaChoreographyBus {
                 }
                 SagaChoreographyEvent::SagaCompleted { .. }
                 | SagaChoreographyEvent::SagaFailed { .. }
-                | SagaChoreographyEvent::SagaQuarantined { .. } => false,
+                | SagaChoreographyEvent::SagaQuarantined { .. } => {
+                    if receipt.overflowed {
+                        let required_min_delivered = u32::try_from(contract.required_path_steps.len())
+                            .ok()
+                            .and_then(|n| n.checked_add(1))
+                            .unwrap_or(u32::MAX);
+                        tracing::error!(
+                            target: "core::saga",
+                            event = "terminal_event_delivery_overflow",
+                            saga_type = %context.saga_type,
+                            saga_id = context.saga_id.get(),
+                            step = %context.step_name,
+                            event_type = publication.event.event_type(),
+                            attempted = stats.attempted,
+                            delivered = stats.delivered,
+                            required_min_delivered,
+                            required_path = %contract.required_path_description
+                        );
+                        error = Some(SagaBusPublishError::RequiredPathDeliveryShortfall {
+                            saga_id: context.saga_id,
+                            saga_type: context.saga_type.clone(),
+                            step_name: context.step_name.clone(),
+                            event_type: publication.event.event_type(),
+                            attempted: stats.attempted,
+                            delivered: stats.delivered,
+                            required_min_delivered,
+                            required_path: contract.required_path_description.clone(),
+                        });
+                    }
+                    false
+                }
             };
             if shortfall {
                 let required_min_delivered = u32::try_from(contract.required_path_steps.len())
@@ -2229,7 +2419,7 @@ impl SagaChoreographyBus {
     pub(crate) fn complete_terminal_reply_for_run(
         &self,
         context: &SagaContext,
-        reply: SagaReplyTo,
+        reply: SagaTerminalReply,
     ) -> bool {
         let (reply, waiter) = {
             let mut state = self.write_state();
@@ -2386,7 +2576,7 @@ impl SagaChoreographyBus {
                 .get(saga_type_topic.as_ref())
             {
                 if policy.workflow_steps().is_empty() {
-                    policy = policy.with_workflow_steps(contract.steps);
+                    policy = policy.try_with_workflow_steps(contract.steps)?;
                 } else if policy.workflow_steps() != contract.steps {
                     return Err(SagaBusSetupError::ConflictingPolicy {
                         saga_type: saga_type_topic,
@@ -2440,9 +2630,11 @@ impl SagaChoreographyBus {
                         }
                         let count = per_id_rows.entry(id).or_insert(0);
                         if *count >= row_budget {
-                            return Err(crate::TerminalResolverJournalError::Storage(
-                                "per-saga lookup capacity exceeded".into(),
-                            ));
+                            return Err(
+                                crate::TerminalResolverJournalError::LookupCapacityExceeded {
+                                    max_entries: row_budget,
+                                },
+                            );
                         }
                         *count += 1;
                         ids.insert(id);
@@ -2743,15 +2935,16 @@ impl SagaChoreographyBus {
         self.attach_durable_terminal_resolver(C::effective_terminal_policy(), responder, journal)
     }
 
-    /// Explicitly evicts a reconciled quarantine for `(saga_type, saga_id, saga_started_at_millis)`
+    /// Explicitly evicts a reconciled quarantine for the exact run identified by `context`
     /// from the attached `TerminalResolver`, `AdmissionIndex`, `quarantine_mirror`, and
     /// `BusState.terminals` so operator-reconciled runs do not permanently consume `max_ids`.
     pub fn evict_reconciled_quarantine(
         &self,
-        saga_type: &str,
-        saga_id: SagaId,
-        saga_started_at_millis: u64,
+        context: &SagaContext,
     ) -> Result<bool, SagaBusSetupError> {
+        let saga_type = context.saga_type();
+        let saga_id = context.saga_id();
+        let saga_started_at_millis = context.saga_started_at_millis();
         let (resolver_ref, gate) = {
             let state = self.read_state();
             let runtime = state.runtimes.get(saga_type).ok_or_else(|| {
@@ -2833,7 +3026,7 @@ impl SagaChoreographyBus {
     }
 
     /// Removes and returns the recorded terminal reply for the run identified by `context`.
-    pub fn take_terminal_reply_for_run(&self, context: &SagaContext) -> Option<SagaReplyTo> {
+    pub fn take_terminal_reply_for_run(&self, context: &SagaContext) -> Option<SagaTerminalReply> {
         self.write_state().take_reply(&RunKey::of(context))
     }
 
@@ -2845,44 +3038,71 @@ impl SagaChoreographyBus {
         self.write_state().take_outcome(&RunKey::of(context))
     }
 
-    /// Reads retained choreography events for an exact `(saga_type, saga_id, saga_started_at_millis)`
-    /// run from the attached durable terminal resolver journal, bounded by the resolver's configured
-    /// per-saga lookup row budget.
+    /// Reads retained sequenced journal entries for the exact run identified by `context`
+    /// from the attached durable terminal resolver journal, bounded by the resolver's
+    /// configured per-saga lookup row budget.
     pub fn read_durable_run_events(
         &self,
-        saga_type: &str,
-        saga_id: SagaId,
-        saga_started_at_millis: u64,
-    ) -> Result<Vec<SagaChoreographyEvent>, crate::TerminalResolverJournalError> {
-        let Some(gate) = self.gate(saga_type) else {
-            return Err(crate::TerminalResolverJournalError::Storage(
-                format!("no terminal resolver is attached for saga_type={saga_type}").into(),
-            ));
-        };
-        if gate.is_detached() {
-            return Err(crate::TerminalResolverJournalError::Storage(
-                format!("terminal resolver is detached for saga_type={saga_type}").into(),
-            ));
+        context: &SagaContext,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError> {
+        let saga_type = context.saga_type();
+        if saga_type.is_empty() {
+            return Err(SagaBusQueryError::InvalidContext {
+                reason: "saga_type cannot be empty".into(),
+            });
         }
+        if context.saga_started_at_millis == 0 {
+            return Err(SagaBusQueryError::InvalidContext {
+                reason: "saga_started_at_millis must be greater than zero".into(),
+            });
+        }
+        if context.saga_started_at_millis > crate::context::MAX_OBSERVABLE_RUN_START_MILLIS {
+            return Err(SagaBusQueryError::InvalidContext {
+                reason: "saga_started_at_millis exceeds safe allocation ceiling".into(),
+            });
+        }
+        let gate = {
+            let state = self.read_state();
+            if let Some(runtime) = state.runtimes.get(saga_type) {
+                if runtime.gate.is_detached() {
+                    return Err(SagaBusQueryError::ResolverDetached {
+                        saga_type: saga_type.into(),
+                    });
+                }
+                Arc::clone(&runtime.gate)
+            } else if state.detached.contains(saga_type) {
+                return Err(SagaBusQueryError::ResolverDetached {
+                    saga_type: saga_type.into(),
+                });
+            } else {
+                return Err(SagaBusQueryError::ResolverNotAttached {
+                    saga_type: saga_type.into(),
+                });
+            }
+        };
         let Some(journal) = gate.journal.as_ref() else {
-            return Err(crate::TerminalResolverJournalError::Storage(
-                format!(
-                    "no durable terminal resolver journal is attached for saga_type={saga_type}"
-                )
-                .into(),
-            ));
+            return Err(SagaBusQueryError::NotDurable {
+                saga_type: saga_type.into(),
+            });
         };
         let row_budget = gate.limits.max_saga_lookup_rows();
-        let entries = journal.read_saga_for_type_bounded(saga_type, saga_id, row_budget)?;
-        Ok(entries
-            .into_iter()
-            .map(|entry| entry.event)
-            .filter(|event| {
-                let ctx = event.context();
-                ctx.saga_type.as_ref() == saga_type
-                    && ctx.saga_started_at_millis == saga_started_at_millis
+        journal
+            .read_run_for_type_bounded(
+                saga_type,
+                context.saga_id(),
+                context.saga_started_at_millis(),
+                row_budget,
+            )
+            .map_err(|err| match err {
+                crate::TerminalResolverJournalError::LookupCapacityExceeded { max_entries } => {
+                    SagaBusQueryError::LookupBudgetExceeded {
+                        saga_type: saga_type.into(),
+                        saga_id: context.saga_id(),
+                        max_rows: max_entries,
+                    }
+                }
+                other => SagaBusQueryError::Storage(other),
             })
-            .collect())
     }
 
     fn complete_terminal_reply_from_event(
@@ -2930,7 +3150,7 @@ impl SagaChoreographyBus {
         };
         let context = event.context();
         let is_quarantined = matches!(outcome, SagaTerminalOutcome::Quarantined { .. });
-        let reply = SagaReplyTo {
+        let reply = SagaTerminalReply {
             responder: responder.into(),
             outcome,
         };
@@ -2967,7 +3187,7 @@ impl SagaChoreographyBus {
             Vec::new()
         };
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: context.next_step(TERMINAL_RESOLVER_STEP),
+            context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: reason.clone().into(),
             step: context.step_name.clone(),
             participant_id: TERMINAL_RESOLVER_STEP.into(),
@@ -2975,7 +3195,7 @@ impl SagaChoreographyBus {
         self.complete_quarantine_reply_from_event(&quarantine, TERMINAL_RESOLVER_STEP);
         if let Some(gate) = &gate {
             for start in successor_starts {
-                let mut successor_ctx = context.next_step(TERMINAL_RESOLVER_STEP);
+                let mut successor_ctx = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
                 successor_ctx.saga_started_at_millis = start;
                 let _ = gate.raise(&successor_ctx, RunPhase::Quarantined);
                 let successor_quarantine = SagaChoreographyEvent::SagaQuarantined {
@@ -3133,8 +3353,8 @@ impl SagaChoreographyBus {
         &self,
         state: &mut BusState,
         run: RunKey,
-        reply: SagaReplyTo,
-    ) -> Option<SagaReplyTo> {
+        reply: SagaTerminalReply,
+    ) -> Option<SagaTerminalReply> {
         state.insert_terminal_reply(
             run,
             reply,

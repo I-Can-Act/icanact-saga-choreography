@@ -808,7 +808,7 @@ impl<'a> RunSnapshot<'a> {
             && request.saga_type.as_ref() == run_type
             && request.saga_started_at_millis == run_started)
             .then(|| SagaChoreographyEvent::CompensationCompleted {
-                context: request.next_step(step_name),
+                context: request.next_step_unchecked(step_name),
             })
     }
 }
@@ -1146,7 +1146,7 @@ fn recovery_context_from_snapshot(
         (ctx, participant_id)
     } else {
         (
-            SagaContext::from_parts(
+            SagaContext::from_parts_unchecked(
                 saga_id,
                 saga_type,
                 step_name,
@@ -1358,16 +1358,6 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
         let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
         let ctx = event.context().clone();
         if is_quarantine {
-            let fallback_key = (
-                crate::support::ScopeKey::new(&ctx.saga_type, ctx.saga_id),
-                ctx.saga_started_at_millis,
-            );
-            if support
-                .unobservable_quarantine_publishes
-                .contains(&fallback_key)
-            {
-                continue;
-            }
             match support
                 .store
                 .is_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
@@ -1389,33 +1379,15 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
             Ok(stats) => {
                 if is_quarantine {
                     if stats.delivered > 0 {
-                        match support
+                        if let Err(source) = support
                             .store
                             .mark_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                            && first_error.is_none()
                         {
-                            Ok(()) => {
-                                // Only populate fallback if the store does not reflect its own
-                                // mark via `is_processed_for_run` (default trait impl).
-                                if matches!(
-                                    support
-                                        .store
-                                        .is_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY),
-                                    Ok(false)
-                                ) {
-                                    support.unobservable_quarantine_publishes.insert((
-                                        crate::support::ScopeKey::new(&ctx.saga_type, ctx.saga_id),
-                                        ctx.saga_started_at_millis,
-                                    ));
-                                }
-                            }
-                            Err(source) => {
-                                if first_error.is_none() {
-                                    first_error = Some(RecoveryCollectionError::MarkDedupe {
-                                        saga_id: ctx.saga_id,
-                                        source,
-                                    });
-                                }
-                            }
+                            first_error = Some(RecoveryCollectionError::MarkDedupe {
+                                saga_id: ctx.saga_id,
+                                source,
+                            });
                         }
                         published = published.saturating_add(1);
                     }

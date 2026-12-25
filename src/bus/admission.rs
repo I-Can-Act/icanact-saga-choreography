@@ -1061,7 +1061,7 @@ impl AdmissionIndex {
             if !still_unpersisted {
                 continue;
             }
-            let ctx = SagaContext::from_parts(
+            let ctx = SagaContext::from_parts_unchecked(
                 saga_id,
                 saga_type,
                 TERMINAL_RESOLVER_STEP,

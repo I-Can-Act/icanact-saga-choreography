@@ -248,20 +248,6 @@ impl<'a, A: SagaStateExt> AcceptedCompensationHandle<'a, A> {
         }
     }
 
-    #[cfg(any(test, feature = "test-harness"))]
-    pub(crate) fn complete_raw(
-        self,
-        completion: AcceptedCompensationCompletion,
-    ) -> Result<SagaChoreographyEvent, AcceptedStepError> {
-        complete_accepted_compensation_for_type(
-            self.actor,
-            self.saga_type,
-            self.saga_id,
-            self.execution_id,
-            completion,
-        )
-    }
-
     /// Durably completes an accepted compensation for a single sync participant and returns the event to publish.
     #[must_use = "accepted compensation completion event must be published or handled"]
     pub fn complete_participant(

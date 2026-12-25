@@ -22,9 +22,9 @@ pub(crate) use accepted::{
 
 pub(crate) use ingress::record_and_emit_active_panic_quarantine;
 pub use ingress::{
-    AsyncParticipantIngress, AsyncWorkflowIngress, SagaIngress, SyncParticipantIngress,
-    SyncWorkflowIngress, publish_active_saga_panic_quarantine, run_async_phase_quarantined,
-    run_phase_quarantined,
+    AsyncParticipantIngress, AsyncWorkflowIngress, IntoSagaIngressEvent, SagaIngress,
+    SyncParticipantIngress, SyncWorkflowIngress, publish_active_saga_panic_quarantine,
+    run_async_phase_quarantined, run_phase_quarantined,
 };
 
 pub use crate::errors::{

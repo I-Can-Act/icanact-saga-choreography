@@ -421,11 +421,6 @@ where
     pub(crate) startup_recovery_events: Vec<SagaChoreographyEvent>,
     pub(crate) bus: Option<SagaChoreographyBus>,
     pub(crate) high_water_error: Option<Box<str>>,
-    /// Fallback dedupe set populated ONLY when a custom `ParticipantStore` returns
-    /// `Ok(())` from `mark_processed_for_run` yet still returns `Ok(false)` from
-    /// `is_processed_for_run` (e.g. wrappers relying on the default trait impl).
-    /// Always empty for `InMemoryParticipantStore` and `LmdbParticipantStore`.
-    pub(crate) unobservable_quarantine_publishes: HashSet<(ScopeKey, u64)>,
     namespace_lease: Option<Arc<()>>,
 }
 
@@ -452,7 +447,6 @@ where
             startup_recovery_events: Vec::new(),
             bus: None,
             high_water_error: None,
-            unobservable_quarantine_publishes: HashSet::new(),
             namespace_lease: None,
         })
     }
@@ -491,7 +485,6 @@ where
             startup_recovery_events: Vec::new(),
             bus: None,
             high_water_error,
-            unobservable_quarantine_publishes: HashSet::new(),
             namespace_lease: None,
         }
     }
@@ -513,11 +506,6 @@ where
         &self.store
     }
 
-    /// Returns a mutable reference to the underlying participant store.
-    pub fn store_mut(&mut self) -> &mut S {
-        &mut self.store
-    }
-
     /// Returns the attached choreography bus, if any.
     pub fn bus(&self) -> Option<&SagaChoreographyBus> {
         self.bus.as_ref()
@@ -537,8 +525,31 @@ where
         self.next_queue_gen = 0;
         self.active_accepted.clear();
         self.retained_accepted_steps.clear();
-        self.unobservable_quarantine_publishes.clear();
         self.in_flight_async.clear();
+    }
+
+    /// Clears per-run in-memory tracking for one `(saga_type, saga_id)`.
+    pub(crate) fn clear_in_memory_saga_run_tracking_for_type(
+        &mut self,
+        saga_type: &str,
+        saga_id: SagaId,
+    ) {
+        if let Some(run) = self.run_state_mut(saga_type, saga_id) {
+            run.clear_run_tracking();
+        }
+        self.maybe_remove_if_empty(saga_type, saga_id);
+    }
+
+    /// Records the start timestamp in memory for one `(saga_type, saga_id)` run.
+    pub(crate) fn record_saga_run_start_for_type(
+        &mut self,
+        saga_type: &str,
+        saga_id: SagaId,
+        started_at_millis: u64,
+    ) {
+        self.ensure_run_state(saga_type, saga_id)
+            .run_started_at_millis = Some(started_at_millis);
+        self.track_orphan_candidate(saga_type, saga_id);
     }
 
     fn bump_queue_gen(&mut self) -> u64 {
@@ -1314,8 +1325,6 @@ where
         if !is_quarantined {
             return false;
         }
-        self.unobservable_quarantine_publishes
-            .retain(|(k, _)| !(k.saga_id() == saga_id && k.saga_type() == saga_type));
         self.remove_run_state(saga_type, saga_id).is_some()
     }
 
@@ -1559,10 +1568,7 @@ where
             .count()
     }
 
-    fn acquire_namespace_lease(
-        &mut self,
-        fail_on_duplicate: bool,
-    ) -> Result<(), crate::SagaBindError> {
+    fn acquire_namespace_lease(&mut self) -> Result<(), crate::SagaBindError> {
         if let Some(ns_id) = self.store.storage_namespace_id() {
             let mut guard = attached_namespace_registry()
                 .lock()
@@ -1574,20 +1580,12 @@ where
                 _ => false,
             };
             if existing.is_some() && !same_instance {
-                if fail_on_duplicate {
-                    return Err(crate::SagaBindError::DuplicateParticipantNamespace {
-                        env_id: ns_id.0,
-                        namespace: ns_id.1,
-                    });
-                }
-                tracing::warn!(
-                    target: "core::saga",
-                    event = "duplicate_participant_store_namespace_attached",
-                    env_id = %ns_id.0,
-                    namespace = %ns_id.1,
-                    "another live SagaParticipantSupport is already attached with the same durable store namespace; participant_key collisions may occur"
-                );
-            } else if !same_instance {
+                return Err(crate::SagaBindError::DuplicateParticipantNamespace {
+                    env_id: ns_id.0,
+                    namespace: ns_id.1,
+                });
+            }
+            if !same_instance {
                 let token = Arc::new(());
                 guard.insert(ns_id, Arc::downgrade(&token));
                 self.namespace_lease = Some(token);
@@ -1596,13 +1594,10 @@ where
         Ok(())
     }
 
-    /// Attaches the choreography bus used by `publish`.
-    ///
-    /// Emits a warning if another live support instance already holds the same
-    /// durable store namespace lease. Use [`Self::try_attach_bus`] to fail closed.
-    pub fn attach_bus(&mut self, bus: SagaChoreographyBus) {
-        let _ = self.acquire_namespace_lease(false);
-        self.bus = Some(bus);
+    /// Attaches the choreography bus used by `publish`, failing closed if another
+    /// live `SagaParticipantSupport` already holds this durable store namespace lease.
+    pub fn attach_bus(&mut self, bus: SagaChoreographyBus) -> Result<(), crate::SagaBindError> {
+        self.try_attach_bus(bus)
     }
 
     /// Attaches the choreography bus used by `publish`, failing closed if another
@@ -1611,7 +1606,7 @@ where
         &mut self,
         bus: SagaChoreographyBus,
     ) -> Result<(), crate::SagaBindError> {
-        self.acquire_namespace_lease(true)?;
+        self.acquire_namespace_lease()?;
         self.bus = Some(bus);
         Ok(())
     }
@@ -1806,13 +1801,11 @@ pub trait HasSagaParticipantSupport: Send + 'static {
     fn saga_support(&self) -> &SagaParticipantSupport<Self::Store>;
     /// Returns a mutable reference to the embedded saga support state.
     fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store>;
-}
 
-/// Convenience methods for participants that embed [`SagaParticipantSupport`].
-pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {
-    /// Attaches a choreography bus to the embedded saga support instance.
-    fn attach_saga_bus(&mut self, bus: SagaChoreographyBus) {
-        self.saga_support_mut().attach_bus(bus);
+    /// Attaches a choreography bus to the embedded saga support instance, failing
+    /// closed on durable namespace lease conflicts.
+    fn attach_saga_bus(&mut self, bus: SagaChoreographyBus) -> Result<(), crate::SagaBindError> {
+        self.saga_support_mut().try_attach_bus(bus)
     }
 
     /// Strictly publishes `event` through the embedded saga support bus.
@@ -1829,6 +1822,9 @@ pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {
         self.saga_support_mut().take_startup_recovery_events()
     }
 }
+
+/// Compatibility supertrait; methods now live directly on [`HasSagaParticipantSupport`].
+pub trait SagaParticipantSupportExt: HasSagaParticipantSupport {}
 
 impl<T> SagaParticipantSupportExt for T where T: HasSagaParticipantSupport {}
 
@@ -1970,7 +1966,7 @@ mod tests {
         );
 
         let qid = SagaId::new(50);
-        let ctx = SagaContext::from_parts(
+        let ctx = SagaContext::from_parts_unchecked(
             qid,
             "wf",
             "step",
@@ -2009,7 +2005,7 @@ mod tests {
         let mut support =
             SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(2);
         let sid = SagaId::new(77);
-        let r1 = SagaContext::from_parts(
+        let r1 = SagaContext::from_parts_unchecked(
             sid,
             "wf",
             "step",
@@ -2047,7 +2043,7 @@ mod tests {
 
         // Newer run quarantine while older run state is active transitions coherently.
         let sid2 = SagaId::new(78);
-        let r_old = SagaContext::from_parts(
+        let r_old = SagaContext::from_parts_unchecked(
             sid2,
             "wf",
             "step",
@@ -2060,7 +2056,7 @@ mod tests {
             100,
             100,
         );
-        let r_new = SagaContext::from_parts(
+        let r_new = SagaContext::from_parts_unchecked(
             sid2,
             "wf",
             "step",
@@ -2153,7 +2149,7 @@ mod tests {
             .expect("valid topic");
 
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
-        support.attach_bus(bus);
+        support.attach_bus(bus).unwrap();
         let published = support.publish(SagaChoreographyEvent::SagaCompleted {
             context: SagaContext {
                 saga_id: SagaId::new(11),
@@ -2181,7 +2177,7 @@ mod tests {
 
         // PB-05: Ordinary terminal latch also clears accepted work and active_accepted.
         let s1 = SagaId::new(101);
-        let ctx1 = SagaContext::from_parts(
+        let ctx1 = SagaContext::from_parts_unchecked(
             s1,
             "wf",
             "step",
@@ -2220,7 +2216,7 @@ mod tests {
 
         // PB-07: Nested async guards keep independent flags, and healthy accepted step survives drop.
         let s2 = SagaId::new(102);
-        let ctx2 = SagaContext::from_parts(
+        let ctx2 = SagaContext::from_parts_unchecked(
             s2,
             "wf",
             "step",
@@ -2330,9 +2326,9 @@ mod tests {
             .expect("valid topic");
 
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
-        support.attach_bus(bus);
+        support.attach_bus(bus).unwrap();
         let sid = SagaId::new(401);
-        let ctx = SagaContext::from_parts(
+        let ctx = SagaContext::from_parts_unchecked(
             sid,
             "wf",
             "charge",
@@ -2370,7 +2366,7 @@ mod tests {
     fn pb11_accepted_workflow_steps_filters_resolved_and_ignores_unrelated_cancelled_phase() {
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
         let sid = SagaId::new(501);
-        let ctx = SagaContext::from_parts(
+        let ctx = SagaContext::from_parts_unchecked(
             sid,
             "wf",
             "charge",
@@ -2453,6 +2449,15 @@ mod tests {
                 e: Vec<crate::ParticipantEvent>,
             ) -> Result<Vec<u64>, JournalError> {
                 self.0.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected_last_seq: Option<u64>,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                self.0
+                    .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
             }
             fn read_for_saga_type(
                 &self,

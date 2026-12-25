@@ -68,14 +68,15 @@
 //!     }
 //! }
 //!
-//! fn main() {
+//! fn main() -> Result<(), icanact_saga_choreography::SagaBindError> {
 //!     let bus = SagaChoreographyBus::new();
 //!     let mut actor = MyActor {
 //!         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
 //!     };
 //!     // 4. Attach the bus so ingress can republish emitted events
 //!     //    (bus.spawn_sync / bus.spawn_async and SagaTestWorld::spawn_* do this automatically):
-//!     actor.attach_saga_bus(bus);
+//!     actor.attach_saga_bus(bus)?;
+//!     Ok(())
 //! }
 //! ```
 
@@ -119,6 +120,10 @@ pub mod storage {
     pub use crate::journal::{
         InMemoryParticipantStore, JournalEntry, JournalError, ParticipantStore, StoreAdmission,
     };
+    #[cfg(feature = "lmdb")]
+    pub use crate::lmdb_owner::LmdbConfigError;
+    #[cfg(feature = "lmdb")]
+    pub use shared_lmdb::DurabilityMode;
 }
 
 /// Participant typestate containers and runtime admission/support types.
@@ -126,29 +131,44 @@ pub mod state;
 
 /// Convenient glob-import bundle for actor authors.
 pub mod prelude {
-    pub use crate::binding::{ChannelMode, SagaBindError, SagaParticipantChannel};
-    pub use crate::bus::{SagaBusConfig, SagaChoreographyBus};
-    pub use crate::context::{PeerId, SagaContext, SagaId};
-    pub use crate::contracts::{
-        SagaWorkflowContract, SagaWorkflowStepContract, define_saga_workflow_contract,
+    pub use crate::binding::{
+        ChannelMode, SagaBindError, SagaBoundParticipant, SagaParticipantChannel, SagaTellEnvelope,
     };
-    pub use crate::durability::SagaIngress;
+    pub use crate::bus::{
+        SagaBusConfig, SagaBusPublishError, SagaBusQueryError, SagaBusSetupError,
+        SagaChoreographyBus, WorkflowContractRegistered, WorkflowResolverAttached, WorkflowSetup,
+    };
+    pub use crate::context::{PeerId, SagaContext, SagaContextError, SagaId};
+    pub use crate::contracts::{
+        SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract,
+        define_saga_workflow_contract,
+    };
+    pub use crate::durability::{
+        AcceptedWorkflowCompensation, AcceptedWorkflowStep, IntoSagaIngressEvent, SagaIngress,
+    };
     pub use crate::errors::{
         AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
         CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
         EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
     };
-    pub use crate::events::{SagaChoreographyEvent, SagaTerminalOutcome};
+    pub use crate::events::{
+        SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
+        SagaReplyToResult, SagaTerminalOutcome, SagaTerminalReply, SagaTerminalReplyResult,
+    };
     #[cfg(feature = "lmdb")]
     pub use crate::resolver::LmdbTerminalResolverJournal;
     pub use crate::resolver::{
         FailureAuthority, InMemoryTerminalResolverJournal, SuccessCriteria, TerminalPolicy,
-        TerminalResolverJournal,
+        TerminalPolicyError, TerminalResolverJournal, TerminalResolverJournalEntry,
+        TerminalResolverJournalError,
     };
     pub use crate::state_ext::SagaStateExt;
-    pub use crate::storage::{InMemoryParticipantStore, ParticipantStore};
+    pub use crate::storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
     #[cfg(feature = "lmdb")]
-    pub use crate::storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
+    pub use crate::storage::{
+        DurabilityMode, LmdbConfigError, LmdbMaintenanceConfig, LmdbOpenOptions,
+        LmdbParticipantStore,
+    };
     pub use crate::support::{
         HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
         SagaSupportPublishError,
@@ -161,14 +181,18 @@ pub mod prelude {
 }
 
 // === Curated Crate-Root Re-exports ===
-pub use binding::{ChannelMode, SagaBindError, SagaParticipantChannel};
+pub use binding::{
+    ChannelMode, SagaBindError, SagaBoundParticipant, SagaParticipantChannel, SagaTellEnvelope,
+};
 pub use bus::{
-    SagaBusConfig, SagaBusPublishError, SagaBusReleaseWaiter, SagaBusSetupError,
-    SagaChoreographyBus,
+    SagaBusConfig, SagaBusPublishError, SagaBusQueryError, SagaBusReleaseWaiter, SagaBusSetupError,
+    SagaChoreographyBus, WorkflowContractRegistered, WorkflowResolverAttached, WorkflowSetup,
 };
 pub use context::{PeerId, SagaContext, SagaContextError, SagaId};
-pub use contracts::{SagaWorkflowContract, SagaWorkflowStepContract};
-pub use durability::SagaIngress;
+pub use contracts::{SagaContractError, SagaWorkflowContract, SagaWorkflowStepContract};
+pub use durability::{
+    AcceptedWorkflowCompensation, AcceptedWorkflowStep, IntoSagaIngressEvent, SagaIngress,
+};
 pub use errors::{
     AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
     CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
@@ -176,18 +200,21 @@ pub use errors::{
 };
 pub use events::{
     SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
-    SagaReplyToResult, SagaTerminalOutcome,
+    SagaReplyToResult, SagaTerminalOutcome, SagaTerminalReply, SagaTerminalReplyResult,
 };
 #[cfg(feature = "lmdb")]
 pub use resolver::LmdbTerminalResolverJournal;
 pub use resolver::{
     FailureAuthority, InMemoryTerminalResolverJournal, SuccessCriteria, TerminalPolicy,
-    TerminalResolverJournal,
+    TerminalPolicyError, TerminalResolverJournal, TerminalResolverJournalEntry,
+    TerminalResolverJournalError,
 };
 pub use state_ext::SagaStateExt;
-pub use storage::{InMemoryParticipantStore, ParticipantStore};
+pub use storage::{InMemoryParticipantStore, JournalError, ParticipantStore};
 #[cfg(feature = "lmdb")]
-pub use storage::{LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore};
+pub use storage::{
+    DurabilityMode, LmdbConfigError, LmdbMaintenanceConfig, LmdbOpenOptions, LmdbParticipantStore,
+};
 pub use support::{
     HasSagaParticipantSupport, SagaParticipantSupport, SagaParticipantSupportExt,
     SagaSupportPublishError,
@@ -204,15 +231,12 @@ pub(crate) use durability::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepFailure, ActiveSagaExecutionPhase,
 };
-pub(crate) use resolver::{
-    TERMINAL_RESOLVER_STEP, TerminalResolver, TerminalResolverJournalEntry,
-    TerminalResolverJournalError,
-};
+pub(crate) use resolver::{TERMINAL_RESOLVER_STEP, TerminalResolver};
 pub(crate) use state::{Executing, SagaParticipantState, SagaStateEntry};
 pub(crate) use state_ext::ParticipantAdmission;
 pub(crate) use storage::{
-    JournalEntry, JournalError, ParticipantEvent, ParticipantForwardOutcome,
-    ParticipantTerminalKind, StoreAdmission,
+    JournalEntry, ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
+    StoreAdmission,
 };
 #[cfg(test)]
 pub(crate) use testkit::{DeterministicContextBuilder, saga_started};

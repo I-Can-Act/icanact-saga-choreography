@@ -66,6 +66,32 @@ fn invoke_event_hook_contained(
     }
 }
 
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed trait implemented for [`SagaChoreographyEvent`] and
+/// [`crate::binding::SagaTellEnvelope`] so handlers can pass either directly
+/// into [`SagaIngress`].
+pub trait IntoSagaIngressEvent: private::Sealed {
+    /// Unwraps this ingress value into its underlying [`SagaChoreographyEvent`].
+    fn into_saga_event(self) -> SagaChoreographyEvent;
+}
+
+impl private::Sealed for SagaChoreographyEvent {}
+impl IntoSagaIngressEvent for SagaChoreographyEvent {
+    fn into_saga_event(self) -> SagaChoreographyEvent {
+        self
+    }
+}
+
+impl private::Sealed for crate::binding::SagaTellEnvelope {}
+impl IntoSagaIngressEvent for crate::binding::SagaTellEnvelope {
+    fn into_saga_event(self) -> SagaChoreographyEvent {
+        self.into_event()
+    }
+}
+
 /// Marker mode for single-participant sync ingress.
 pub struct SyncParticipantIngress;
 /// Marker mode for multi-workflow sync ingress.
@@ -94,10 +120,10 @@ where
     A: SagaParticipant + SagaStateExt,
 {
     /// Starts managed ingress for a single synchronous participant.
-    pub fn sync_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn sync_participant(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: SyncParticipantIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -113,10 +139,10 @@ where
     A: HasSagaParticipantSupport + HasSagaWorkflowParticipants + Send + 'static,
 {
     /// Starts managed ingress for a synchronous multi-workflow actor.
-    pub fn sync_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn sync_workflow(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: SyncWorkflowIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -132,10 +158,10 @@ where
     A: AsyncSagaParticipant + SagaStateExt,
 {
     /// Starts managed ingress for a single asynchronous participant.
-    pub fn async_participant(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn async_participant(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: AsyncParticipantIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,
@@ -151,10 +177,10 @@ where
     A: HasSagaParticipantSupport + HasAsyncSagaWorkflowParticipants + Send + 'static,
 {
     /// Starts managed ingress for an asynchronous multi-workflow actor.
-    pub fn async_workflow(actor: &'a mut A, event: SagaChoreographyEvent) -> Self {
+    pub fn async_workflow(actor: &'a mut A, event: impl IntoSagaIngressEvent) -> Self {
         Self {
             actor,
-            event,
+            event: event.into_saga_event(),
             _kind: AsyncWorkflowIngress,
             require_attached_bus: true,
             on_terminal: noop_actor_hook,

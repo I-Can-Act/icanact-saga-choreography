@@ -285,51 +285,15 @@ mod private {
 /// [`crate::HasSagaParticipantSupport`]. Manual `SagaStateExt` implementations
 /// are intentionally not supported.
 pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
-    /// Clears per-run in-memory tracking for one `(saga_type, saga_id)` before a new run or prune.
-    fn clear_in_memory_saga_run_tracking_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
-        let support = self.saga_support_mut();
-        if let Some(run) = support.run_state_mut(saga_type, saga_id) {
-            run.clear_run_tracking();
-        }
-        support.maybe_remove_if_empty(saga_type, saga_id);
-    }
-
     /// Returns true when `(saga_type, saga_id)` is currently latched as terminal.
     fn is_terminal_saga_latched_for_type(&self, saga_type: &str, saga_id: SagaId) -> bool {
         self.saga_support()
             .is_terminal_latched_for_type(saga_type, saga_id)
     }
 
-    /// Records the start timestamp in memory for one `(saga_type, saga_id)` run.
-    fn record_saga_run_start_for_type(
-        &mut self,
-        saga_type: &str,
-        saga_id: SagaId,
-        started_at_millis: u64,
-    ) {
-        let support = self.saga_support_mut();
-        support
-            .ensure_run_state(saga_type, saga_id)
-            .run_started_at_millis = Some(started_at_millis);
-        support.track_orphan_candidate(saga_type, saga_id);
-    }
-
     /// Returns the maximum number of non-quarantined terminal and orphan volatile entries retained.
     fn terminal_latch_retention_limit(&self) -> usize {
         self.saga_support().latch_retention_limit()
-    }
-
-    /// Latches `(saga_type, saga_id)` as terminal. Quarantined runs are pinned and
-    /// never enqueued into the FIFO eviction queue; their volatile payloads are dropped.
-    fn latch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId, is_quarantined: bool) {
-        self.saga_support_mut()
-            .latch_terminal_scope(saga_type, saga_id, is_quarantined);
-    }
-
-    /// Clears the in-memory terminal and quarantine latches for `(saga_type, saga_id)`.
-    fn unlatch_terminal_for_type(&mut self, saga_type: &str, saga_id: SagaId) {
-        self.saga_support_mut()
-            .unlatch_terminal_scope(saga_type, saga_id);
     }
 
     /// Evicts a volatile quarantined run entry after operator reconciliation.
@@ -1509,8 +1473,8 @@ mod tests {
         let s1 = SagaId::new(1);
         let s2 = SagaId::new(2);
         for id in [s1, s2] {
-            actor.record_saga_run_start_for_type(wf, id, 100);
-            actor.latch_terminal_for_type(wf, id, false);
+            actor.saga_support_mut().record_saga_run_start_for_type(wf, id, 100);
+            actor.saga_support_mut().latch_terminal_scope(wf, id, false);
             let run = actor.saga.ensure_run_state(wf, id);
             run.resolved_steps
                 .insert(crate::StepExecutionId::new("one"));
@@ -1536,7 +1500,7 @@ mod tests {
         );
         assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
         assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
-        actor.clear_in_memory_saga_run_tracking_for_type(wf, s2);
+        actor.saga_support_mut().clear_in_memory_saga_run_tracking_for_type(wf, s2);
         assert_eq!(actor.saga.resolved_workflow_step_count(), 0);
         assert!(
             actor.saga.is_terminal_latched_for_type(wf, s2),
@@ -1549,9 +1513,9 @@ mod tests {
         let mut actor = DummyParticipant::new();
         let cap = actor.terminal_latch_retention_limit();
         let pinned_id = SagaId::new(999_999);
-        actor.latch_terminal_for_type("wf", pinned_id, true);
+        actor.saga_support_mut().latch_terminal_scope("wf", pinned_id, true);
         for i in 0..(cap + 5) {
-            actor.latch_terminal_for_type("wf", SagaId::new(i as u64 + 1), false);
+            actor.saga_support_mut().latch_terminal_scope("wf", SagaId::new(i as u64 + 1), false);
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
         assert!(actor.saga.terminal_fifo.live_count <= cap);

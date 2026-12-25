@@ -245,34 +245,6 @@ impl SagaContext {
         })
     }
 
-    /// Construct a root context for a new saga run with a fresh run identity and trace ID.
-    ///
-    /// Retained for deterministic tests and existing callers; production callers should prefer
-    /// [`Self::try_new_root`].
-    #[must_use]
-    pub fn new_root(
-        saga_id: SagaId,
-        saga_type: impl Into<Box<str>>,
-        first_step: impl Into<Box<str>>,
-    ) -> Self {
-        let started_at = Self::next_run_start_millis();
-        let now = Self::now_millis();
-        let trace_id = Self::next_trace_id();
-        Self {
-            saga_id,
-            saga_type: saga_type.into(),
-            step_name: first_step.into(),
-            correlation_id: saga_id.get(),
-            causation_id: trace_id,
-            trace_id,
-            step_index: 0,
-            attempt: 0,
-            initiator_peer_id: [0; 32],
-            saga_started_at_millis: started_at,
-            event_timestamp_millis: now,
-        }
-    }
-
     /// Construct a validated explicit saga context without mutating the global run-token counter.
     ///
     /// Permits `step_name == TERMINAL_RESOLVER_STEP` so durable resolver replay fixtures remain valid.
@@ -306,7 +278,7 @@ impl SagaContext {
         if saga_started_at_millis > MAX_OBSERVABLE_RUN_START_MILLIS {
             return Err(SagaContextError::ExhaustedRunStart);
         }
-        Ok(Self {
+        Ok(Self::from_parts_raw(
             saga_id,
             saga_type,
             step_name,
@@ -318,17 +290,11 @@ impl SagaContext {
             initiator_peer_id,
             saga_started_at_millis,
             event_timestamp_millis,
-        })
+        ))
     }
 
-    /// Construct an explicit saga context with caller-specified fields (for deterministic replay/recovery).
-    ///
-    /// Does not advance the process-global run-start token counter; crate-owned durable store
-    /// loaders advance high-water tokens during store initialization. Production callers should
-    /// prefer [`Self::try_from_parts`].
-    #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn from_parts(
+    fn from_parts_raw(
         saga_id: SagaId,
         saga_type: impl Into<Box<str>>,
         step_name: impl Into<Box<str>>,
@@ -354,6 +320,70 @@ impl SagaContext {
             saga_started_at_millis,
             event_timestamp_millis,
         }
+    }
+
+    /// Construct an unvalidated `SagaContext` strictly for adversarial malformed-context testing.
+    ///
+    /// Production callers must use [`Self::try_new_root`] or [`Self::try_from_parts`].
+    #[cfg(any(test, feature = "test-harness"))]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_unchecked(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        step_name: impl Into<Box<str>>,
+        correlation_id: u64,
+        causation_id: u64,
+        trace_id: u64,
+        step_index: usize,
+        attempt: u32,
+        initiator_peer_id: PeerId,
+        saga_started_at_millis: u64,
+        event_timestamp_millis: u64,
+    ) -> Self {
+        Self::from_parts_raw(
+            saga_id,
+            saga_type,
+            step_name,
+            correlation_id,
+            causation_id,
+            trace_id,
+            step_index,
+            attempt,
+            initiator_peer_id,
+            saga_started_at_millis,
+            event_timestamp_millis,
+        )
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn from_parts_unchecked(
+        saga_id: SagaId,
+        saga_type: impl Into<Box<str>>,
+        step_name: impl Into<Box<str>>,
+        correlation_id: u64,
+        causation_id: u64,
+        trace_id: u64,
+        step_index: usize,
+        attempt: u32,
+        initiator_peer_id: PeerId,
+        saga_started_at_millis: u64,
+        event_timestamp_millis: u64,
+    ) -> Self {
+        Self::from_parts_raw(
+            saga_id,
+            saga_type,
+            step_name,
+            correlation_id,
+            causation_id,
+            trace_id,
+            step_index,
+            attempt,
+            initiator_peer_id,
+            saga_started_at_millis,
+            event_timestamp_millis,
+        )
     }
 
     /// Returns the saga execution identifier.
@@ -433,16 +463,6 @@ impl SagaContext {
         Ok(self)
     }
 
-    /// Returns a copy of this context with an updated `step_name`.
-    ///
-    /// Retained for deterministic replay and adversarial forged-context tests; production callers
-    /// should prefer [`Self::try_with_step_name`].
-    #[must_use]
-    pub fn with_step_name(mut self, step_name: impl Into<Box<str>>) -> Self {
-        self.step_name = step_name.into();
-        self
-    }
-
     /// Returns a copy of this context with an updated `correlation_id`.
     #[must_use]
     pub fn with_correlation_id(mut self, correlation_id: u64) -> Self {
@@ -497,23 +517,10 @@ impl SagaContext {
     /// Rejects empty step names and the reserved terminal resolver step name.
     pub fn try_next_step(&self, step_name: impl Into<Box<str>>) -> Result<Self, SagaContextError> {
         let step_name = validate_non_reserved_step_name(step_name.into())?;
-        Ok(Self {
-            step_name,
-            causation_id: self.trace_id,
-            trace_id: Self::next_trace_id(),
-            step_index: self.step_index.saturating_add(1),
-            attempt: 0,
-            event_timestamp_millis: Self::now_millis(),
-            ..self.clone()
-        })
+        Ok(self.next_step_raw(step_name))
     }
 
-    /// Create a context for the next step in sequence.
-    ///
-    /// Retained for deterministic replay and adversarial forged-context tests; production callers
-    /// should prefer [`Self::try_next_step`].
-    #[must_use]
-    pub fn next_step(&self, step_name: impl Into<Box<str>>) -> Self {
+    fn next_step_raw(&self, step_name: impl Into<Box<str>>) -> Self {
         Self {
             step_name: step_name.into(),
             causation_id: self.trace_id,
@@ -523,6 +530,21 @@ impl SagaContext {
             event_timestamp_millis: Self::now_millis(),
             ..self.clone()
         }
+    }
+
+    /// Creates an unvalidated next-step context strictly for internal resolver authority
+    /// and adversarial malformed-context testing.
+    ///
+    /// Production callers must use [`Self::try_next_step`].
+    #[cfg(any(test, feature = "test-harness"))]
+    #[must_use]
+    pub fn next_step_unchecked(&self, step_name: impl Into<Box<str>>) -> Self {
+        self.next_step_raw(step_name)
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    pub(crate) fn next_step_unchecked(&self, step_name: impl Into<Box<str>>) -> Self {
+        self.next_step_raw(step_name)
     }
 
     /// Allocates the next process-local trace ID.
@@ -622,8 +644,8 @@ mod tests {
 
     #[test]
     fn new_root_allocates_monotonic_run_tokens_and_next_step_saturates_index() {
-        let first = SagaContext::new_root(SagaId::new(42), "order_flow", "reserve");
-        let second = SagaContext::new_root(SagaId::new(42), "order_flow", "reserve");
+        let first = SagaContext::try_new_root(SagaId::new(42), "order_flow", "reserve").unwrap();
+        let second = SagaContext::try_new_root(SagaId::new(42), "order_flow", "reserve").unwrap();
         assert!(second.saga_started_at_millis > first.saga_started_at_millis);
         assert!(second.trace_id > first.trace_id);
         assert_eq!(first.correlation_id, 42);
@@ -633,22 +655,22 @@ mod tests {
 
         let mut maxed = first;
         maxed.step_index = usize::MAX;
-        let next = maxed.next_step("capture");
+        let next = maxed.next_step_unchecked("capture");
         assert_eq!(next.step_index, usize::MAX);
         assert_eq!(next.causation_id, maxed.trace_id);
         assert_eq!(next.step_name.as_ref(), "capture");
         assert_eq!(next.attempt, 0);
 
-        let from_string = maxed.next_step(String::from("settle"));
+        let from_string = maxed.next_step_unchecked(String::from("settle"));
         assert_eq!(from_string.step_name(), "settle");
-        let from_boxed = maxed.next_step(Box::<str>::from("archive"));
+        let from_boxed = maxed.next_step_unchecked(Box::<str>::from("archive"));
         assert_eq!(from_boxed.step_name(), "archive");
     }
 
     #[test]
     fn from_parts_and_high_water_rejection_never_poison_run_tokens() {
         let before = SagaContext::current_run_start_millis();
-        let ctx_near_max = SagaContext::from_parts(
+        let ctx_near_max = SagaContext::from_parts_unchecked(
             SagaId::new(1),
             "wf",
             "step",
@@ -661,7 +683,7 @@ mod tests {
             u64::MAX - 1,
             10,
         );
-        let ctx_max = SagaContext::from_parts(
+        let ctx_max = SagaContext::from_parts_unchecked(
             SagaId::new(2),
             "wf",
             "step",

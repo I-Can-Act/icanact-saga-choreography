@@ -19,6 +19,12 @@ pub enum TerminalResolverJournalError {
     /// Underlying storage or validation error.
     #[error("terminal resolver journal storage error: {0}")]
     Storage(Box<str>),
+    /// A per-saga or per-run lookup exceeded the configured maximum row count.
+    #[error("terminal resolver journal lookup capacity exceeded: max_entries={max_entries}")]
+    LookupCapacityExceeded {
+        /// Maximum number of entries permitted by the lookup budget.
+        max_entries: usize,
+    },
     /// The `u64` journal sequence counter has reached its maximum value.
     #[error("terminal resolver journal sequence space exhausted")]
     SequenceExhausted,
@@ -340,7 +346,7 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             .sum::<usize>()
             > max_entries
         {
-            return Err(storage("per-saga lookup capacity exceeded"));
+            return Err(TerminalResolverJournalError::LookupCapacityExceeded { max_entries });
         }
         let mut rows: Vec<_> = keys
             .into_iter()
@@ -362,7 +368,7 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             return Ok(Vec::new());
         };
         if run.rows.len() > max_entries {
-            return Err(storage("per-saga lookup capacity exceeded"));
+            return Err(TerminalResolverJournalError::LookupCapacityExceeded { max_entries });
         }
         let mut rows: Vec<_> = run.rows.values().cloned().collect();
         rows.sort_by_key(|e| e.sequence);
@@ -634,9 +640,9 @@ pub mod lmdb {
                     {
                         let (key, bytes) = row.map_err(LmdbTxError::Heed)?;
                         if rows.len() == max_entries {
-                            return Err(LmdbTxError::Other(
-                                "per-saga lookup capacity exceeded".into(),
-                            ));
+                            return Ok(Err(TerminalResolverJournalError::LookupCapacityExceeded {
+                                max_entries,
+                            }));
                         }
                         rows.push(
                             decode_indexed_entry(
@@ -649,9 +655,9 @@ pub mod lmdb {
                         );
                     }
                     rows.sort_by_key(|e| e.sequence);
-                    Ok(rows)
+                    Ok(Ok(rows))
                 })
-                .map_err(storage)
+                .map_err(storage)?
         }
         fn read_run_for_type_bounded(
             &self,
@@ -677,9 +683,9 @@ pub mod lmdb {
                     {
                         let (key, bytes) = row.map_err(LmdbTxError::Heed)?;
                         if rows.len() == max_entries {
-                            return Err(LmdbTxError::Other(
-                                "per-saga lookup capacity exceeded".into(),
-                            ));
+                            return Ok(Err(TerminalResolverJournalError::LookupCapacityExceeded {
+                                max_entries,
+                            }));
                         }
                         rows.push(
                             decode_indexed_entry(
@@ -692,9 +698,9 @@ pub mod lmdb {
                         );
                     }
                     rows.sort_by_key(|e| e.sequence);
-                    Ok(rows)
+                    Ok(Ok(rows))
                 })
-                .map_err(storage)
+                .map_err(storage)?
         }
         fn read_all(
             &self,

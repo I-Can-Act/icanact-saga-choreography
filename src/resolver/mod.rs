@@ -127,8 +127,7 @@ pub struct TerminalPolicy {
 }
 
 impl TerminalPolicy {
-    /// Creates a terminal policy from static workflow step descriptors.
-    pub fn new(
+    fn new_raw(
         saga_type: Box<str>,
         policy_id: Box<str>,
         failure_authority: FailureAuthority,
@@ -148,6 +147,53 @@ impl TerminalPolicy {
         }
     }
 
+    /// Creates an unvalidated [`TerminalPolicy`] strictly for negative policy-validation tests.
+    ///
+    /// Production callers must use [`Self::try_new`].
+    #[cfg(any(test, feature = "test-harness"))]
+    #[must_use]
+    pub fn new_unchecked(
+        saga_type: Box<str>,
+        policy_id: Box<str>,
+        failure_authority: FailureAuthority,
+        success_criteria: SuccessCriteria,
+        overall_timeout: Duration,
+        stalled_timeout: Duration,
+        workflow_steps: &'static [SagaWorkflowStepContract],
+    ) -> Self {
+        Self::new_raw(
+            saga_type,
+            policy_id,
+            failure_authority,
+            success_criteria,
+            overall_timeout,
+            stalled_timeout,
+            workflow_steps,
+        )
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    #[allow(dead_code)]
+    pub(crate) fn new_unchecked(
+        saga_type: Box<str>,
+        policy_id: Box<str>,
+        failure_authority: FailureAuthority,
+        success_criteria: SuccessCriteria,
+        overall_timeout: Duration,
+        stalled_timeout: Duration,
+        workflow_steps: &'static [SagaWorkflowStepContract],
+    ) -> Self {
+        Self::new_raw(
+            saga_type,
+            policy_id,
+            failure_authority,
+            success_criteria,
+            overall_timeout,
+            stalled_timeout,
+            workflow_steps,
+        )
+    }
+
     /// Creates and validates a terminal policy, returning `TerminalPolicyError` if invalid.
     pub fn try_new(
         saga_type: Box<str>,
@@ -158,7 +204,7 @@ impl TerminalPolicy {
         stalled_timeout: Duration,
         workflow_steps: &'static [SagaWorkflowStepContract],
     ) -> Result<Self, TerminalPolicyError> {
-        let policy = Self::new(
+        let policy = Self::new_raw(
             saga_type,
             policy_id,
             failure_authority,
@@ -201,30 +247,58 @@ impl TerminalPolicy {
         self.stalled_timeout
     }
 
-    /// Returns a copy of this policy with an updated overall timeout.
-    #[must_use]
-    pub fn with_overall_timeout(mut self, overall_timeout: Duration) -> Self {
+    /// Returns a validated copy of this policy with an updated overall timeout.
+    pub fn try_with_overall_timeout(
+        mut self,
+        overall_timeout: Duration,
+    ) -> Result<Self, TerminalPolicyError> {
         self.overall_timeout = overall_timeout;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
-    /// Returns a copy of this policy with an updated stalled timeout.
-    #[must_use]
-    pub fn with_stalled_timeout(mut self, stalled_timeout: Duration) -> Self {
+    /// Returns a validated copy of this policy with an updated stalled timeout.
+    pub fn try_with_stalled_timeout(
+        mut self,
+        stalled_timeout: Duration,
+    ) -> Result<Self, TerminalPolicyError> {
         self.stalled_timeout = stalled_timeout;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
-    /// Returns a copy of this policy with an updated failure authority rule.
-    #[must_use]
-    pub fn with_failure_authority(mut self, failure_authority: FailureAuthority) -> Self {
+    /// Returns a validated copy of this policy with an updated failure authority rule.
+    pub fn try_with_failure_authority(
+        mut self,
+        failure_authority: FailureAuthority,
+    ) -> Result<Self, TerminalPolicyError> {
         self.failure_authority = failure_authority;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
-    /// Returns a copy of this policy borrowing static workflow step descriptors.
-    #[must_use]
-    pub fn with_workflow_steps(
+    /// Returns a validated copy of this policy borrowing static workflow step descriptors.
+    pub fn try_with_workflow_steps(
+        mut self,
+        workflow_steps: &'static [SagaWorkflowStepContract],
+    ) -> Result<Self, TerminalPolicyError> {
+        self.workflow_steps = Cow::Borrowed(workflow_steps);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Returns a validated copy of this policy owning workflow step descriptors.
+    pub fn try_with_owned_workflow_steps(
+        mut self,
+        workflow_steps: Vec<SagaWorkflowStepContract>,
+    ) -> Result<Self, TerminalPolicyError> {
+        self.workflow_steps = Cow::Owned(workflow_steps);
+        self.validate()?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_workflow_steps_unchecked(
         mut self,
         workflow_steps: &'static [SagaWorkflowStepContract],
     ) -> Self {
@@ -232,13 +306,21 @@ impl TerminalPolicy {
         self
     }
 
-    /// Returns a copy of this policy owning workflow step descriptors.
-    #[must_use]
-    pub fn with_owned_workflow_steps(
+    #[cfg(test)]
+    pub(crate) fn with_owned_workflow_steps_unchecked(
         mut self,
         workflow_steps: Vec<SagaWorkflowStepContract>,
     ) -> Self {
         self.workflow_steps = Cow::Owned(workflow_steps);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_failure_authority_unchecked(
+        mut self,
+        failure_authority: FailureAuthority,
+    ) -> Self {
+        self.failure_authority = failure_authority;
         self
     }
 
@@ -343,7 +425,7 @@ impl TerminalPolicy {
     pub fn order_lifecycle_default() -> Self {
         let mut required_steps: HashSet<Box<str>> = HashSet::new();
         required_steps.insert("create_order".into());
-        Self::new(
+        Self::new_unchecked(
             "order_lifecycle".into(),
             "order_lifecycle/default".into(),
             FailureAuthority::AnyParticipant,
@@ -2696,7 +2778,7 @@ fn read_terminal_latch_retention_env() -> usize {
 }
 
 fn terminal_context(context: &SagaContext) -> SagaContext {
-    context.next_step(TERMINAL_RESOLVER_STEP)
+    context.next_step_unchecked(TERMINAL_RESOLVER_STEP)
 }
 
 fn make_terminal_context(context: &SagaContext, timestamp_override: Option<u64>) -> SagaContext {
@@ -2849,7 +2931,7 @@ fn accepted_step_timeout_events(
     let mut timeout_events = Vec::new();
     for (_, step_name, accepted, hard_timeout) in expired {
         let timeout_kind = timeout_kind_label(hard_timeout);
-        let mut context = state.last_context.next_step(step_name.clone());
+        let mut context = state.last_context.next_step_unchecked(step_name.clone());
         context.event_timestamp_millis = now_millis;
         let reason: Box<str> = format!(
             "accepted step {timeout_kind} timeout: step={} execution_id={} deadline_at_millis={} hard_deadline_at_millis={}",

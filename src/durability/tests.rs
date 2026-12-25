@@ -67,7 +67,7 @@ async fn terminal_callbacks_require_persisted_tombstone_in_every_mode() {
     for mode in 0..3 {
         for failed in [false, true] {
             let mut actor = WorkflowTestActor::default();
-            actor.saga.attach_bus(crate::SagaChoreographyBus::new());
+            actor.saga.attach_bus(crate::SagaChoreographyBus::new()).unwrap();
             let context = DeterministicContextBuilder::default()
                 .with_saga_type("alpha_workflow")
                 .build();
@@ -81,7 +81,7 @@ async fn terminal_callbacks_require_persisted_tombstone_in_every_mode() {
                     },
                 )
                 .unwrap();
-            actor.record_saga_run_start_for_type(
+            actor.saga_support_mut().record_saga_run_start_for_type(
                 &context.saga_type,
                 context.saga_id,
                 context.saga_started_at_millis,
@@ -1542,7 +1542,7 @@ fn unpublished_non_panic_quarantine_does_not_consume_key_until_published() {
         })
         .unwrap();
     let mut support = SagaParticipantSupport::new(raw_store);
-    support.attach_bus(bus);
+    support.attach_bus(bus).unwrap();
     // Non-publishing recover MUST NOT consume PANIC_QUARANTINE_PUBLISH_KEY.
     let first = super::recover_participant_startup_for_saga_type(
         &mut support,
@@ -2458,7 +2458,7 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
     use crate::SagaStateExt;
 
     let mut actor = WorkflowTestActor::default();
-    actor.saga.attach_bus(crate::SagaChoreographyBus::new());
+    actor.saga.attach_bus(crate::SagaChoreographyBus::new()).unwrap();
     let now = actor.now_millis();
     let policy = crate::AcceptedStepPolicy {
         idle_timeout: std::time::Duration::from_secs(60),
@@ -2528,7 +2528,7 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
             },
         )
         .unwrap();
-    actor.unlatch_terminal_for_type("alpha_workflow", saga_id);
+    actor.saga_support_mut().unlatch_terminal_scope("alpha_workflow", saga_id);
     let _ = actor
         .accept_step(
             ctx2.clone(),
@@ -2609,7 +2609,7 @@ fn late_accepted_step_quarantine_of_failed_older_run_fences_active_successor() {
 fn pb01_workflow_resolution_failure_emits_quarantine_and_ignores_terminal() {
     let mut actor = WorkflowTestActor::default();
     let bus = crate::SagaChoreographyBus::new();
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let ctx = DeterministicContextBuilder::default()
         .with_saga_type("dup_wf")
         .with_step_name("step_a")
@@ -2735,7 +2735,7 @@ fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_reg
             true
         })
         .unwrap();
-    actor.saga.attach_bus(bus.clone());
+    actor.saga.attach_bus(bus.clone()).unwrap();
 
     let ctx = DeterministicContextBuilder::default()
         .with_saga_id(601)
@@ -2798,7 +2798,7 @@ fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_reg
 
     // Tombstoned quarantine replays and preserves participant_id.
     let mut restarted = SagaParticipantSupport::new(std::mem::take(&mut actor.saga.store));
-    restarted.attach_bus(bus);
+    restarted.attach_bus(bus).unwrap();
     let recovered =
         super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
             .unwrap();
@@ -2927,7 +2927,7 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
             }]
         }
         fn terminal_policy() -> crate::TerminalPolicy {
-            crate::TerminalPolicy::new(
+            crate::TerminalPolicy::new_unchecked(
                 "alpha_workflow".into(),
                 "pb10".into(),
                 crate::FailureAuthority::AnyParticipant,
@@ -2944,7 +2944,7 @@ fn pb10_accepted_lifecycle_publish_failed_detached_bus_and_mark_failed_guard() {
     let _sub = bus
         .subscribe_workflow_step_fn("alpha_workflow", "alpha_step", |_| false)
         .unwrap();
-    detached.saga.attach_bus(bus);
+    detached.saga.attach_bus(bus).unwrap();
     let completed_at = detached.now_millis();
     let err = detached
         .accepted_step("alpha_workflow", ctx.saga_id, exec.clone())
@@ -3399,7 +3399,7 @@ fn wave2a_pb05_accepted_compensation_guards_and_pb08c_ambiguous_returns_quaranti
     // Guard returns AlreadyTerminal when terminal latched.
     let (mut actor2, ctx2, _) = accepted_actor();
     let exec2 = crate::StepExecutionId::new("comp_term");
-    actor2.latch_terminal_for_type(&ctx2.saga_type, ctx2.saga_id, false);
+    actor2.saga_support_mut().latch_terminal_scope(&ctx2.saga_type, ctx2.saga_id, false);
     let now2 = actor2.now_millis();
     let err2 = actor2
         .accepted_compensation(&ctx2.saga_type, ctx2.saga_id, exec2)
@@ -3495,7 +3495,7 @@ fn wave2a_pb06_unconfirmed_result_quarantines_persisted_and_non_aborting_publish
             }]
         }
         fn terminal_policy() -> crate::TerminalPolicy {
-            crate::TerminalPolicy::new(
+            crate::TerminalPolicy::new_unchecked(
                 "beta_workflow".into(),
                 "pb06".into(),
                 crate::FailureAuthority::AnyParticipant,
@@ -3523,7 +3523,7 @@ fn wave2a_pb06_unconfirmed_result_quarantines_persisted_and_non_aborting_publish
         .subscribe_workflow_step_fn("beta_workflow", "beta_step", |_ev| false)
         .unwrap();
     let mut pub_support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
-    pub_support.attach_bus(bus);
+    pub_support.attach_bus(bus).unwrap();
     let bad_ctx = DeterministicContextBuilder::default()
         .with_saga_id(1)
         .with_saga_type("beta_workflow")
@@ -3597,7 +3597,7 @@ fn wave2a_pb08b_ingress_hook_panics_are_contained_and_panic_quarantine_skips_com
     let _sub = bus
         .subscribe_checked_fn("alpha_workflow", |_| true)
         .unwrap();
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let ctx = DeterministicContextBuilder::default()
         .with_saga_id(970)
         .with_saga_type("alpha_workflow")
@@ -3699,7 +3699,7 @@ fn pb09a_failed_publish_leaves_quarantine_publish_key_unmarked() {
         .subscribe_checked_fn("pb09_wf", |_| false)
         .unwrap();
     let mut support_fail = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
-    support_fail.attach_bus(bus_fail);
+    support_fail.attach_bus(bus_fail).unwrap();
     assert_eq!(
         super::recover_and_publish_participant_startup(
             &mut support_fail,
@@ -3727,7 +3727,7 @@ fn pb09a_failed_publish_leaves_quarantine_publish_key_unmarked() {
         })
         .unwrap();
     let mut support_ok = crate::SagaParticipantSupport::new(std::sync::Arc::clone(&store));
-    support_ok.attach_bus(bus_ok);
+    support_ok.attach_bus(bus_ok).unwrap();
     assert_eq!(
         super::recover_and_publish_participant_startup(
             &mut support_ok,
@@ -3947,7 +3947,7 @@ fn pb10a_unpersisted_volatile_quarantine_survives_newer_run_after_recovery() {
     let _sub = bus
         .subscribe_checked_fn("alpha_workflow", |_| true)
         .unwrap();
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let t1_ctx = DeterministicContextBuilder::default()
         .with_saga_id(9901)
         .with_saga_type("alpha_workflow")
@@ -4073,6 +4073,15 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
         ) -> Result<bool, crate::JournalError> {
             self.0.is_processed_for_run(c, k)
         }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected_last_seq: Option<u64>,
+            events: Vec<crate::ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.0
+                .append_batch_for_run_if_unchanged(c, expected_last_seq, events)
+        }
         fn mark_processed_for_run(
             &self,
             c: &crate::SagaContext,
@@ -4127,7 +4136,7 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
             true
         })
         .unwrap();
-    support.attach_bus(bus);
+    support.attach_bus(bus).unwrap();
 
     let ctx = DeterministicContextBuilder::default()
         .with_saga_id(9902)

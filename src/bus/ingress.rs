@@ -206,7 +206,7 @@ fn fence_and_broadcast(
     } else {
         let _ = gate.raise(context, RunPhase::Quarantined);
         for start in gate.successor_starts(context) {
-            let mut successor = context.next_step(TERMINAL_RESOLVER_STEP);
+            let mut successor = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
             successor.saga_started_at_millis = start;
             let _ = gate.raise(&successor, RunPhase::Quarantined);
         }

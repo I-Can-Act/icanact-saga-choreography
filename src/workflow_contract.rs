@@ -72,12 +72,11 @@ pub trait SagaWorkflowContract {
 
     /// Returns `Self::terminal_policy()`, attaching `Self::steps()` when none are set.
     fn effective_terminal_policy() -> TerminalPolicy {
-        let policy = Self::terminal_policy();
+        let mut policy = Self::terminal_policy();
         if policy.workflow_steps().is_empty() {
-            policy.with_workflow_steps(Self::steps())
-        } else {
-            policy
+            policy.workflow_steps = std::borrow::Cow::Borrowed(Self::steps());
         }
+        policy
     }
 
     /// Validates this workflow contract and its effective terminal policy.
@@ -768,7 +767,7 @@ macro_rules! define_saga_workflow_contract {
             }
 
             fn terminal_policy() -> $crate::TerminalPolicy {
-                $crate::TerminalPolicy::new(
+                $crate::TerminalPolicy::try_new(
                     Self::saga_type().into(),
                     ::std::format!("{}/default", Self::saga_type()).into(),
                     $crate::define_saga_workflow_contract!(@auth $failure_authority $( [ $($fa_brackets)* ] )?),
@@ -783,6 +782,7 @@ macro_rules! define_saga_workflow_contract {
                     },
                     Self::steps(),
                 )
+                .expect("define_saga_workflow_contract! produced an invalid terminal policy")
             }
         }
     };

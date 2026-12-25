@@ -574,7 +574,7 @@ mod tests {
             })
             .expect("saga start should be admitted");
             bus.publish_strict(SagaChoreographyEvent::StepCompleted {
-                context: start.next_step("first_effect"),
+                context: start.next_step_unchecked("first_effect"),
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: true,
@@ -582,7 +582,7 @@ mod tests {
             })
             .expect("first effect completion should publish");
             bus.publish_strict(SagaChoreographyEvent::StepAccepted {
-                context: start.next_step("second_effect"),
+                context: start.next_step_unchecked("second_effect"),
                 participant_id: "second-participant".into(),
                 execution_id: StepExecutionId::new("external-812"),
                 deadline_at_millis: SagaContext::now_millis().saturating_add(30_000),
@@ -624,7 +624,7 @@ mod tests {
         bus.activate_terminal_resolver_recovery("durable_multi_step")
             .unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: start.next_step("second_effect"),
+            context: start.next_step_unchecked("second_effect"),
             participant_id: "second-participant".into(),
             error_code: Some("exchange_reject".into()),
             error: "authoritative exchange failure".into(),
@@ -646,7 +646,7 @@ mod tests {
             Some([Box::<str>::from("second_effect")].as_slice())
         );
         bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-            context: start.next_step("second_effect"),
+            context: start.next_step_unchecked("second_effect"),
         })
         .unwrap();
         wait_until(Instant::now() + Duration::from_secs(5), || {
@@ -672,7 +672,7 @@ mod tests {
             .expect("saga start should be journaled");
         journal
             .append(SagaChoreographyEvent::StepCompleted {
-                context: start.next_step("create_order"),
+                context: start.next_step_unchecked("create_order"),
                 output: Vec::new(),
                 saga_input: Vec::new(),
                 compensation_available: false,
@@ -1050,7 +1050,7 @@ mod tests {
         fn terminal_policy() -> TerminalPolicy {
             let mut required = HashSet::new();
             required.insert(Box::<str>::from("finalize"));
-            TerminalPolicy::new(
+            TerminalPolicy::new_unchecked(
                 "durable_multi_step".into(),
                 "durable_multi_step/test".into(),
                 FailureAuthority::AnyParticipant,
@@ -1839,7 +1839,7 @@ mod tests {
         assert!(bus.unsubscribe(finalize_sub));
 
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: start_ctx.next_step("second_effect"),
+            context: start_ctx.next_step_unchecked("second_effect"),
             participant_id: "second-participant".into(),
             error_code: None,
             error: "downstream boom".into(),
@@ -1852,7 +1852,7 @@ mod tests {
             .expect("compensation owner must receive CompensationRequested");
 
         bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-            context: start_ctx.next_step("first_effect"),
+            context: start_ctx.next_step_unchecked("first_effect"),
         })
         .expect("CompensationCompleted must not quarantine when downstream forward step is dead");
 
@@ -2189,7 +2189,7 @@ mod admission_tests {
         fn terminal_policy() -> TerminalPolicy {
             let mut required: HashSet<Box<str>> = HashSet::new();
             required.insert("b".into());
-            TerminalPolicy::new(
+            TerminalPolicy::new_unchecked(
                 "adm_chain".into(),
                 "adm_chain/policy".into(),
                 FailureAuthority::AnyParticipant,
@@ -2227,7 +2227,7 @@ mod admission_tests {
             let mut any: HashSet<Box<str>> = HashSet::new();
             any.insert("a".into());
             any.insert("b".into());
-            TerminalPolicy::new(
+            TerminalPolicy::new_unchecked(
                 "adm_any".into(),
                 "adm_any/policy".into(),
                 FailureAuthority::AnyParticipant,
@@ -2339,7 +2339,7 @@ mod admission_tests {
         trace: u64,
         compensable: bool,
     ) -> SagaChoreographyEvent {
-        let mut context = c.next_step(step);
+        let mut context = c.next_step_unchecked(step);
         context.trace_id = trace;
         SagaChoreographyEvent::StepCompleted {
             context,
@@ -2352,7 +2352,7 @@ mod admission_tests {
 
     fn accepted(c: &SagaContext, step: &str, execution: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepAccepted {
-            context: c.next_step(step),
+            context: c.next_step_unchecked(step),
             participant_id: step.into(),
             execution_id: StepExecutionId::new(execution),
             deadline_at_millis: u64::MAX / 2,
@@ -2367,7 +2367,7 @@ mod admission_tests {
 
     fn saga_failed(c: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaFailed {
-            context: c.next_step(TERMINAL_RESOLVER_STEP),
+            context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: "ordinary".into(),
             failure: None,
         }
@@ -2629,7 +2629,7 @@ mod admission_tests {
         let rows = journal.inner.read_all().unwrap().len();
         let outputs = count(&seen, |_| true);
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: ctx("adm_chain", 101, "a", base).next_step("a"),
+            context: ctx("adm_chain", 101, "a", base).next_step_unchecked("a"),
             participant_id: "a".into(),
             error: "late".into(),
             error_code: None,
@@ -3237,7 +3237,7 @@ mod admission_tests {
         journal
             .inner
             .append(SagaChoreographyEvent::SagaQuarantined {
-                context: new.next_step(TERMINAL_RESOLVER_STEP),
+                context: new.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 reason: "original durable quarantine".into(),
                 step: "a".into(),
                 participant_id: "a".into(),
@@ -3348,7 +3348,7 @@ mod admission_tests {
 
     fn participant_quarantine(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaQuarantined {
-            context: c.next_step("a"),
+            context: c.next_step_unchecked("a"),
             reason: reason.into(),
             step: "a".into(),
             participant_id: "a".into(),
@@ -3473,7 +3473,7 @@ mod admission_tests {
         journal
             .inner
             .append(SagaChoreographyEvent::SagaCompleted {
-                context: run.next_step(TERMINAL_RESOLVER_STEP),
+                context: run.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             })
             .unwrap();
         let global_reads = journal.history_scans.load(Ordering::SeqCst);
@@ -3736,7 +3736,7 @@ mod admission_tests {
         let c = ctx("adm_chain", 9501, "a", SagaContext::now_millis());
         bus.publish_strict(started(&c)).unwrap();
         let spoofed = SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("a"),
+            context: c.next_step_unchecked("a"),
         };
         let err = bus
             .publish_strict(spoofed)
@@ -3746,7 +3746,7 @@ mod admission_tests {
 
         assert!(bus.detach_terminal_resolver("adm_chain"));
         let spoofed_after_detach = SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("a"),
+            context: c.next_step_unchecked("a"),
         };
         let err = bus
             .publish_strict(spoofed_after_detach)
@@ -3762,7 +3762,7 @@ mod admission_tests {
         bus.publish_strict(started(&c)).unwrap();
         bus.publish_strict(completed(&c, "a", 1, true)).unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: c.next_step("b"),
+            context: c.next_step_unchecked("b"),
             participant_id: "b".into(),
             error_code: None,
             error: "boom".into(),
@@ -4062,7 +4062,7 @@ mod admission_tests {
             .unwrap();
 
         let pre_activation_quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: active.next_step("a"),
+            context: active.next_step_unchecked("a"),
             reason: "pre-activation participant quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -4090,7 +4090,7 @@ mod admission_tests {
         ));
 
         let spoofed_quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: spoofed.next_step("a"),
+            context: spoofed.next_step_unchecked("a"),
             reason: "spoofed unknown run quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -4354,7 +4354,7 @@ mod wave1b_tests {
     fn quarantine_escalation_replaces_cached_reply_before_notifying() {
         let bus = SagaChoreographyBus::new();
         let c = context(99);
-        let ordinary = SagaReplyTo {
+        let ordinary = SagaTerminalReply {
             responder: "ordinary".into(),
             outcome: SagaTerminalOutcome::Completed { context: c.clone() },
         };
@@ -4542,7 +4542,7 @@ mod wave1b_tests {
                 );
                 assert!(bus.complete_terminal_reply_for_run(
                     &first,
-                    SagaReplyTo {
+                    SagaTerminalReply {
                         responder: "qa".into(),
                         outcome: SagaTerminalOutcome::Completed {
                             context: first.clone(),
@@ -4594,7 +4594,7 @@ mod wave1b_tests {
         let (probe, handle) = local_sync::mpsc::spawn(8, move |(): ()| {
             bus.complete_terminal_reply_for_run(
                 &c,
-                SagaReplyTo {
+                SagaTerminalReply {
                     responder: "qa".into(),
                     outcome: SagaTerminalOutcome::Completed { context: c.clone() },
                 },
@@ -4854,7 +4854,7 @@ mod wave3_tests {
         fn terminal_policy() -> TerminalPolicy {
             let mut criteria = HashSet::new();
             criteria.insert("b".into());
-            TerminalPolicy::new(
+            TerminalPolicy::new_unchecked(
                 Self::saga_type().into(),
                 "w3-policy".into(),
                 FailureAuthority::AnyParticipant,
@@ -4867,7 +4867,7 @@ mod wave3_tests {
     }
 
     fn ctx(id: u64, step: &str, started_at: u64) -> SagaContext {
-        SagaContext::from_parts(
+        SagaContext::from_parts_unchecked(
             SagaId::new(id),
             W3Chain::saga_type(),
             step,
@@ -4890,7 +4890,7 @@ mod wave3_tests {
     }
 
     fn completed(c: &SagaContext, step: &str, trace: u64, comp: bool) -> SagaChoreographyEvent {
-        let mut next = c.next_step(step);
+        let mut next = c.next_step_unchecked(step);
         next.trace_id = trace;
         SagaChoreographyEvent::StepCompleted {
             context: next,
@@ -4953,7 +4953,7 @@ mod wave3_tests {
         bus.publish_strict(started(&c)).unwrap();
 
         let spoofed_completed = SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step(TERMINAL_RESOLVER_STEP),
+            context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         };
         let err = bus
             .publish_strict(spoofed_completed)
@@ -4962,7 +4962,7 @@ mod wave3_tests {
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
 
         let spoofed_failed = SagaChoreographyEvent::SagaFailed {
-            context: c.next_step(TERMINAL_RESOLVER_STEP),
+            context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: "spoof".into(),
             failure: None,
         };
@@ -4986,14 +4986,14 @@ mod wave3_tests {
         let _ = bus.publish_to_saga_type(
             W3Chain::saga_type(),
             SagaChoreographyEvent::SagaCompleted {
-                context: c.next_step(TERMINAL_RESOLVER_STEP),
+                context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             },
         );
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
 
         // publish_from_resolver carries PublishOrigin::Resolver and commits terminal outcome.
         let _ = bus.publish_from_resolver(SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step(TERMINAL_RESOLVER_STEP),
+            context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         });
         assert!(matches!(
             bus.take_terminal_outcome_for_run(&c),
@@ -5013,7 +5013,7 @@ mod wave3_tests {
         assert_eq!(index.fence(&completed(&r2, "b", 1, false)), Fence::Escalate);
         assert_eq!(
             index.fence(&SagaChoreographyEvent::SagaQuarantined {
-                context: r2.next_step(TERMINAL_RESOLVER_STEP),
+                context: r2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 reason: "q".into(),
                 step: "a".into(),
                 participant_id: "pa".into(),
@@ -5034,7 +5034,7 @@ mod wave3_tests {
         assert!(index.raise(rf.saga_id, rf.saga_started_at_millis, RunPhase::Failed));
         assert_eq!(
             index.fence(&SagaChoreographyEvent::StepFailed {
-                context: rf.next_step("a"),
+                context: rf.next_step_unchecked("a"),
                 participant_id: "pa".into(),
                 error_code: None,
                 error: "late".into(),
@@ -5044,7 +5044,7 @@ mod wave3_tests {
         );
         assert_eq!(
             index.fence(&SagaChoreographyEvent::CompensationFailed {
-                context: rf.next_step("a"),
+                context: rf.next_step_unchecked("a"),
                 participant_id: "pa".into(),
                 error: "comp boom".into(),
                 is_ambiguous: false,
@@ -5112,7 +5112,7 @@ mod wave3_tests {
         assert!(bus.detach_terminal_resolver(W3Chain::saga_type()));
 
         // Mismatched non-empty workflow_steps rejected.
-        let wrong_policy = W3Chain::terminal_policy().with_owned_workflow_steps(vec![W3_STEPS[0]]);
+        let wrong_policy = W3Chain::terminal_policy().with_owned_workflow_steps_unchecked(vec![W3_STEPS[0]]);
         assert!(matches!(
             bus.attach_terminal_resolver(wrong_policy, "w3"),
             Err(SagaBusSetupError::ConflictingPolicy { .. })
@@ -5559,7 +5559,7 @@ mod wave3_tests {
         let unknown = ctx(701, "a", base);
         let err = bus
             .publish_strict(SagaChoreographyEvent::SagaQuarantined {
-                context: unknown.next_step("a"),
+                context: unknown.next_step_unchecked("a"),
                 reason: "spoofed".into(),
                 step: "a".into(),
                 participant_id: "pa".into(),
@@ -5574,7 +5574,7 @@ mod wave3_tests {
         let outage_run = ctx(702, "a", base + 1);
         journal.fail_lookup.store(true, Ordering::SeqCst);
         let res = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
-            context: outage_run.next_step("a"),
+            context: outage_run.next_step_unchecked("a"),
             reason: "real outage quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -5621,7 +5621,7 @@ mod wave3_tests {
         let seen_before = seen.lock().unwrap().len();
         let err = bus
             .publish_strict(SagaChoreographyEvent::SagaQuarantined {
-                context: detached_q.next_step("a"),
+                context: detached_q.next_step_unchecked("a"),
                 reason: "after detach".into(),
                 step: "a".into(),
                 participant_id: "pa".into(),
@@ -5892,7 +5892,7 @@ mod wave3_tests {
         let delivered: HashSet<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
         journal.fail_append.store(true, Ordering::SeqCst);
         let incoming_q = SagaChoreographyEvent::SagaQuarantined {
-            context: old_run.next_step("a"),
+            context: old_run.next_step_unchecked("a"),
             reason: "older run failed".into(),
             step: "a".into(),
             participant_id: "pa".into(),
@@ -5993,7 +5993,7 @@ mod wave3_tests {
         assert!(gate.check_start_admissible(&c, 2).is_err());
         assert!(journal.read_all().unwrap().is_empty());
         assert!(
-            bus.read_durable_run_events(W3Chain::saga_type(), c.saga_id, c.saga_started_at_millis)
+            bus.read_durable_run_events(&c)
                 .is_err()
         );
     }
@@ -6053,16 +6053,16 @@ mod wave3_tests {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
             recovery_events: vec![
                 SagaChoreographyEvent::SagaCompleted {
-                    context: r1.next_step(TERMINAL_RESOLVER_STEP),
+                    context: r1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 },
                 SagaChoreographyEvent::SagaQuarantined {
-                    context: r1.next_step(TERMINAL_RESOLVER_STEP),
+                    context: r1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                     reason: "late uncertainty".into(),
                     step: "a".into(),
                     participant_id: "pa".into(),
                 },
                 SagaChoreographyEvent::SagaCompleted {
-                    context: r2.next_step(TERMINAL_RESOLVER_STEP),
+                    context: r2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 },
             ],
             held_events: Vec::new(),
@@ -6116,14 +6116,14 @@ mod wave3_tests {
         assert!(index.observe(&started(&rf)));
         assert!(index.observe(&completed(&rf, "a", 10, true)));
         assert!(index.observe(&SagaChoreographyEvent::CompensationCompleted {
-            context: rf.next_step("a"),
+            context: rf.next_step_unchecked("a"),
         }));
         assert!(index.raise(rf.saga_id, rf.saga_started_at_millis, RunPhase::Failed));
 
         // Duplicate StepFailed(requires_compensation=true) for an already-compensated step drops.
         assert_eq!(
             index.fence(&SagaChoreographyEvent::StepFailed {
-                context: rf.next_step("a"),
+                context: rf.next_step_unchecked("a"),
                 participant_id: "pa".into(),
                 error_code: None,
                 error: "dup".into(),
@@ -6142,7 +6142,7 @@ mod wave3_tests {
         assert!(index.raise(rc.saga_id, rc.saga_started_at_millis, RunPhase::Completed));
         assert_eq!(
             index.fence(&SagaChoreographyEvent::CompensationFailed {
-                context: rc.next_step("a"),
+                context: rc.next_step_unchecked("a"),
                 participant_id: "pa".into(),
                 error: "late comp fail".into(),
                 is_ambiguous: false,
@@ -6151,7 +6151,7 @@ mod wave3_tests {
         );
         assert_eq!(
             index.fence(&SagaChoreographyEvent::StepFailed {
-                context: rc.next_step("a"),
+                context: rc.next_step_unchecked("a"),
                 participant_id: "pa".into(),
                 error_code: None,
                 error: "late uncompensated fail".into(),
@@ -6306,7 +6306,7 @@ mod wave3_tests {
         // Any external event with reserved step_name is rejected.
         let err = bus
             .publish_strict(SagaChoreographyEvent::StepFailed {
-                context: c.next_step(TERMINAL_RESOLVER_STEP),
+                context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 participant_id: "pa".into(),
                 error_code: None,
                 error: "spoof".into(),
@@ -6318,7 +6318,7 @@ mod wave3_tests {
         // Any external event with reserved participant_id is rejected.
         let err = bus
             .publish_strict(SagaChoreographyEvent::StepFailed {
-                context: c.next_step("a"),
+                context: c.next_step_unchecked("a"),
                 participant_id: TERMINAL_RESOLVER_STEP.into(),
                 error_code: None,
                 error: "spoof".into(),
@@ -6330,7 +6330,7 @@ mod wave3_tests {
         // External CompensationRequested is rejected while resolver is activated.
         let err = bus
             .publish_strict(SagaChoreographyEvent::CompensationRequested {
-                context: c.next_step("a"),
+                context: c.next_step_unchecked("a"),
                 failed_step: "a".into(),
                 reason: "spoof".into(),
                 failure: crate::SagaFailureDetails {
@@ -6405,18 +6405,14 @@ mod wave3_tests {
         assert!(gate.is_quarantined(&c));
 
         assert!(
-            bus.evict_reconciled_quarantine(W3Chain::saga_type(), c.saga_id, c.saga_started_at_millis)
+            bus.evict_reconciled_quarantine(&c)
                 .unwrap()
         );
         assert!(!gate.is_quarantined(&c));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
         assert!(
-            !bus.evict_reconciled_quarantine(
-                W3Chain::saga_type(),
-                c.saga_id,
-                c.saga_started_at_millis
-            )
-            .unwrap()
+            !bus.evict_reconciled_quarantine(&c)
+                .unwrap()
         );
     }
 
@@ -6493,7 +6489,7 @@ mod wave3_tests {
                 STEPS
             }
             fn terminal_policy() -> TerminalPolicy {
-                TerminalPolicy::new(
+                TerminalPolicy::new_unchecked(
                     "bad_attach_wf".into(),
                     "bad_attach_wf/default".into(),
                     FailureAuthority::AnyParticipant,
@@ -6538,5 +6534,69 @@ mod wave3_tests {
         );
         assert_eq!(index.phase(&c2), None);
         assert_eq!(index.fingerprints, 1);
+    }
+
+    #[test]
+    fn wave4a_read_durable_run_events_returns_typed_query_errors() {
+        let bus = SagaChoreographyBus::new();
+
+        let empty_type = SagaContext::from_parts_unchecked(
+            SagaId::new(1),
+            "",
+            "a",
+            1,
+            1,
+            1,
+            0,
+            0,
+            [0; 32],
+            100,
+            100,
+        );
+        assert!(matches!(
+            bus.read_durable_run_events(&empty_type),
+            Err(super::super::SagaBusQueryError::InvalidContext { .. })
+        ));
+
+        let zero_start = SagaContext::from_parts_unchecked(
+            SagaId::new(1),
+            W3Chain::saga_type(),
+            "a",
+            1,
+            1,
+            1,
+            0,
+            0,
+            [0; 32],
+            0,
+            100,
+        );
+        assert!(matches!(
+            bus.read_durable_run_events(&zero_start),
+            Err(super::super::SagaBusQueryError::InvalidContext { .. })
+        ));
+
+        let valid = ctx(42, "a", 1_000);
+        assert!(matches!(
+            bus.read_durable_run_events(&valid),
+            Err(super::super::SagaBusQueryError::ResolverNotAttached { .. })
+        ));
+
+        let setup = bus
+            .workflow::<W3Chain>()
+            .unwrap()
+            .attach_in_memory_resolver("w3")
+            .unwrap();
+        setup.activate().unwrap();
+        assert!(matches!(
+            bus.read_durable_run_events(&valid),
+            Err(super::super::SagaBusQueryError::NotDurable { .. })
+        ));
+
+        assert!(bus.detach_terminal_resolver(W3Chain::saga_type()));
+        assert!(matches!(
+            bus.read_durable_run_events(&valid),
+            Err(super::super::SagaBusQueryError::ResolverDetached { .. })
+        ));
     }
 }
