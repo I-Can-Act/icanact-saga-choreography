@@ -58,21 +58,20 @@ fn allocate_run_start(counter: &AtomicU64, now_millis: u64) -> u64 {
 }
 
 fn try_allocate_run_start(counter: &AtomicU64, now_millis: u64) -> Result<u64, SagaContextError> {
-    let mut next_token = 0u64;
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
-            if previous >= MAX_OBSERVABLE_RUN_START_MILLIS {
-                return None;
-            }
-            let next = now_millis.max(previous.saturating_add(1));
-            if next > MAX_OBSERVABLE_RUN_START_MILLIS {
-                return None;
-            }
-            next_token = next;
-            Some(next)
-        })
-        .map(|_| next_token)
-        .map_err(|_| SagaContextError::ExhaustedRunStart)
+    let mut previous = counter.load(Ordering::Relaxed);
+    loop {
+        if previous >= MAX_OBSERVABLE_RUN_START_MILLIS {
+            return Err(SagaContextError::ExhaustedRunStart);
+        }
+        let next = now_millis.max(previous.saturating_add(1));
+        if next > MAX_OBSERVABLE_RUN_START_MILLIS {
+            return Err(SagaContextError::ExhaustedRunStart);
+        }
+        match counter.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(next),
+            Err(observed) => previous = observed,
+        }
+    }
 }
 
 fn validate_non_reserved_step_name(step_name: Box<str>) -> Result<Box<str>, SagaContextError> {
