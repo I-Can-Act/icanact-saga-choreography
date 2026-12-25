@@ -120,8 +120,10 @@ fn first_undeclared_in_set<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StepGraphError<'a> {
     EmptyStepName,
+    InvalidStepName(&'static str),
     ReservedStepName(&'static str),
     EmptyParticipantId(&'static str),
+    InvalidParticipantId(&'static str),
     DuplicateStepName(&'static str),
     EmptyDependencyGroup(&'static str),
     UndeclaredDependency {
@@ -137,8 +139,14 @@ impl StepGraphError<'_> {
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::EmptyStepName => "step_name cannot be empty",
+            Self::InvalidStepName(_) => {
+                "step_name must be ASCII without whitespace or control characters and at most 100 bytes"
+            }
             Self::ReservedStepName(_) => "step_name is reserved for terminal resolver",
             Self::EmptyParticipantId(_) => "participant_id cannot be empty",
+            Self::InvalidParticipantId(_) => {
+                "participant_id must be ASCII without whitespace or control characters and at most 100 bytes"
+            }
             Self::DuplicateStepName(_) => "duplicate step_name",
             Self::EmptyDependencyGroup(_) => "step has empty dependency group",
             Self::UndeclaredDependency { .. } => "dependency references undeclared step",
@@ -151,6 +159,22 @@ impl StepGraphError<'_> {
     }
 }
 
+fn validate_identifier(value: &str) -> Result<(), &'static str> {
+    if value.len() > MAX_SAGA_TYPE_BYTES {
+        return Err("exceeds maximum length (100 bytes)");
+    }
+    if !value.is_ascii() {
+        return Err("must be ASCII");
+    }
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("cannot contain whitespace or control characters");
+    }
+    Ok(())
+}
+
 fn validate_step_descriptors(
     steps: &[SagaWorkflowStepContract],
 ) -> Result<HashMap<&'static str, &SagaWorkflowStepContract>, StepGraphError<'static>> {
@@ -160,11 +184,17 @@ fn validate_step_descriptors(
         if step.step_name.is_empty() {
             return Err(StepGraphError::EmptyStepName);
         }
+        if validate_identifier(step.step_name).is_err() {
+            return Err(StepGraphError::InvalidStepName(step.step_name));
+        }
         if step.step_name == crate::TERMINAL_RESOLVER_STEP {
             return Err(StepGraphError::ReservedStepName(step.step_name));
         }
         if step.participant_id.is_empty() {
             return Err(StepGraphError::EmptyParticipantId(step.step_name));
+        }
+        if validate_identifier(step.participant_id).is_err() {
+            return Err(StepGraphError::InvalidParticipantId(step.step_name));
         }
         if by_step.insert(step.step_name, step).is_some() {
             return Err(StepGraphError::DuplicateStepName(step.step_name));
@@ -235,11 +265,17 @@ fn format_step_graph_error(saga_type: &str, err: StepGraphError<'_>) -> SagaCont
         StepGraphError::EmptyStepName => SagaContractError::validation(format!(
             "workflow contract contains empty step_name: saga_type={saga_type}"
         )),
+        StepGraphError::InvalidStepName(step) => SagaContractError::validation(format!(
+            "workflow contract step_name is invalid (must be ASCII without whitespace/control chars and <= {MAX_SAGA_TYPE_BYTES} bytes): saga_type={saga_type} step={step}"
+        )),
         StepGraphError::ReservedStepName(step) => SagaContractError::validation(format!(
             "workflow contract step_name is reserved for terminal resolver: saga_type={saga_type} step={step}"
         )),
         StepGraphError::EmptyParticipantId(step) => SagaContractError::validation(format!(
             "workflow contract contains empty participant_id: saga_type={saga_type} step={step}"
+        )),
+        StepGraphError::InvalidParticipantId(step) => SagaContractError::validation(format!(
+            "workflow contract participant_id is invalid (must be ASCII without whitespace/control chars and <= {MAX_SAGA_TYPE_BYTES} bytes): saga_type={saga_type} step={step}"
         )),
         StepGraphError::DuplicateStepName(step) => SagaContractError::validation(format!(
             "workflow contract duplicate step_name: saga_type={saga_type} step={step}"

@@ -46,15 +46,7 @@ pub enum SagaContextError {
 }
 
 fn allocate_run_start(counter: &AtomicU64, now_millis: u64) -> u64 {
-    let mut previous = counter.load(Ordering::Relaxed);
-    loop {
-        assert_ne!(previous, u64::MAX, "run start token exhausted");
-        let next = now_millis.max(previous.saturating_add(1));
-        match counter.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(observed) => previous = observed,
-        }
-    }
+    try_allocate_run_start(counter, now_millis).expect("run start token exhausted")
 }
 
 fn try_allocate_run_start(counter: &AtomicU64, now_millis: u64) -> Result<u64, SagaContextError> {
@@ -620,8 +612,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "run start token exhausted")]
     fn exhausted_run_tokens_fail_closed_instead_of_reusing_identity() {
-        let counter = AtomicU64::new(u64::MAX - 1);
-        assert_eq!(allocate_run_start(&counter, 0), u64::MAX);
+        let counter = AtomicU64::new(MAX_OBSERVABLE_RUN_START_MILLIS - 1);
+        assert_eq!(
+            allocate_run_start(&counter, 0),
+            MAX_OBSERVABLE_RUN_START_MILLIS
+        );
         allocate_run_start(&counter, 0);
     }
 

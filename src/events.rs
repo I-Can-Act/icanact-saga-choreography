@@ -34,6 +34,17 @@ impl SagaReplyError {
             Self::Closed(message) => message.as_ref(),
         }
     }
+
+    /// Returns a stable variant identifier distinguishing all error kinds.
+    #[must_use]
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::BusShutdown => "bus_shutdown",
+            Self::StartRejected { .. } => "start_rejected",
+            Self::Closed(_) => "closed",
+        }
+    }
 }
 
 /// Result delivered to a saga terminal outcome waiter.
@@ -200,6 +211,7 @@ pub enum SagaChoreographyEvent {
 }
 
 /// Terminal outcome reported for a completed, failed, or quarantined saga.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SagaTerminalOutcome {
     /// The saga completed successfully.

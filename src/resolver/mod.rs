@@ -56,32 +56,32 @@ pub enum SuccessCriteria {
 }
 
 impl SuccessCriteria {
-    fn is_satisfied(&self, completed: &HashSet<Box<str>>) -> bool {
+    fn is_satisfied_with(&self, is_completed: impl Fn(&str) -> bool) -> bool {
         match self {
-            Self::AllOf(steps) => steps.iter().all(|step| completed.contains(step)),
-            Self::AnyOf(steps) => steps.iter().any(|step| completed.contains(step)),
+            Self::AllOf(steps) => steps.iter().all(|step| is_completed(step.as_ref())),
+            Self::AnyOf(steps) => steps.iter().any(|step| is_completed(step.as_ref())),
             Self::Quorum {
                 group_steps,
                 required_count,
             } => {
                 let count = group_steps
                     .iter()
-                    .filter(|step| completed.contains(*step))
+                    .filter(|step| is_completed(step.as_ref()))
                     .count();
                 count >= *required_count
             }
         }
     }
 
-    fn missing_required_steps(&self, completed: &HashSet<Box<str>>) -> Vec<Box<str>> {
+    fn missing_required_steps_with(&self, is_completed: impl Fn(&str) -> bool) -> Vec<Box<str>> {
         match self {
             Self::AllOf(steps) => steps
                 .iter()
-                .filter(|step| !completed.contains(*step))
+                .filter(|step| !is_completed(step.as_ref()))
                 .cloned()
                 .collect(),
             Self::AnyOf(steps) => {
-                if steps.iter().any(|step| completed.contains(step)) {
+                if steps.iter().any(|step| is_completed(step.as_ref())) {
                     Vec::new()
                 } else {
                     steps.iter().cloned().collect()
@@ -93,14 +93,14 @@ impl SuccessCriteria {
             } => {
                 let count = group_steps
                     .iter()
-                    .filter(|step| completed.contains(*step))
+                    .filter(|step| is_completed(step.as_ref()))
                     .count();
                 if count >= *required_count {
                     Vec::new()
                 } else {
                     group_steps
                         .iter()
-                        .filter(|step| !completed.contains(*step))
+                        .filter(|step| !is_completed(step.as_ref()))
                         .cloned()
                         .collect()
                 }
@@ -381,21 +381,55 @@ enum ResolutionPhase {
     },
 }
 
+/// Compact per-step lifecycle bitflags replacing 8 separate `HashSet<Box<str>>`s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StepFlags(u8);
+
+impl StepFlags {
+    const STARTED: Self = Self(1 << 0);
+    const COMPLETED: Self = Self(1 << 1);
+    const FAILED: Self = Self(1 << 2);
+    const COMPENSABLE: Self = Self(1 << 3);
+    const IRREVERSIBLE_EFFECT: Self = Self(1 << 4);
+    const COMP_STARTED: Self = Self(1 << 5);
+    const COMP_COMPLETED: Self = Self(1 << 6);
+    const EXPECTED: Self = Self(1 << 7);
+
+    const POST_FAILURE_MASK: u8 = Self::COMPLETED.0
+        | Self::COMPENSABLE.0
+        | Self::IRREVERSIBLE_EFFECT.0
+        | Self::COMP_COMPLETED.0;
+
+    #[inline]
+    const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, flag: Self) -> bool {
+        let was_set = self.contains(flag);
+        self.0 |= flag.0;
+        !was_set
+    }
+
+    #[inline]
+    fn remove(&mut self, flag: Self) -> bool {
+        let was_set = self.contains(flag);
+        self.0 &= !flag.0;
+        was_set
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SagaResolutionState {
     saga_started_seen: bool,
-    started_steps: HashSet<Box<str>>,
-    completed_steps: HashSet<Box<str>>,
-    failed_steps: HashSet<Box<str>>,
+    step_flags: HashMap<Box<str>, StepFlags>,
     compensable_steps: Vec<Box<str>>,
-    compensable_steps_set: HashSet<Box<str>>,
-    /// Steps that completed with a declared effect and no compensation handler.
-    irreversible_effect_steps: HashSet<Box<str>>,
-    started_compensation_steps: HashSet<Box<str>>,
-    completed_compensation_steps: HashSet<Box<str>>,
-    /// Steps whose trigger was delivered with every dependency satisfied. They
-    /// will run even if their `StepStarted` has not arrived yet.
-    expected_steps: HashSet<Box<str>>,
     /// Participants that reported acceptance, kept as quarantine evidence.
     accepted_participants: HashMap<Box<str>, Box<str>>,
     accepted_steps: HashMap<Box<str>, AcceptedStepResolverState>,
@@ -474,15 +508,8 @@ impl SagaResolutionState {
     fn new(seed_context: &SagaContext, now_millis: u64) -> Self {
         Self {
             saga_started_seen: false,
-            started_steps: HashSet::new(),
-            completed_steps: HashSet::new(),
-            failed_steps: HashSet::new(),
+            step_flags: HashMap::new(),
             compensable_steps: Vec::new(),
-            compensable_steps_set: HashSet::new(),
-            irreversible_effect_steps: HashSet::new(),
-            started_compensation_steps: HashSet::new(),
-            completed_compensation_steps: HashSet::new(),
-            expected_steps: HashSet::new(),
             accepted_participants: HashMap::new(),
             accepted_steps: HashMap::new(),
             accepted_compensations: HashMap::new(),
@@ -500,6 +527,55 @@ impl SagaResolutionState {
             indexed_deadline: None,
             latch_gen: 0,
         }
+    }
+
+    #[inline]
+    fn flags(&self, step: &str) -> StepFlags {
+        self.step_flags.get(step).copied().unwrap_or_default()
+    }
+
+    #[inline]
+    fn has_flag(&self, step: &str, flag: StepFlags) -> bool {
+        self.flags(step).contains(flag)
+    }
+
+    #[inline]
+    fn set_flag(&mut self, step: &str, flag: StepFlags) -> bool {
+        if let Some(flags) = self.step_flags.get_mut(step) {
+            flags.insert(flag)
+        } else {
+            let mut flags = StepFlags::default();
+            flags.insert(flag);
+            self.step_flags.insert(Box::from(step), flags);
+            true
+        }
+    }
+
+    #[inline]
+    fn clear_flag(&mut self, step: &str, flag: StepFlags) -> bool {
+        let Some(flags) = self.step_flags.get_mut(step) else {
+            return false;
+        };
+        let removed = flags.remove(flag);
+        if flags.is_empty() {
+            self.step_flags.remove(step);
+        }
+        removed
+    }
+
+    #[inline]
+    fn has_any_flag(&self, flag: StepFlags) -> bool {
+        self.step_flags.values().any(|f| f.contains(flag))
+    }
+
+    fn sorted_steps_with(&self, flag: StepFlags) -> String {
+        let mut sorted: Vec<&str> = self
+            .step_flags
+            .iter()
+            .filter_map(|(step, flags)| flags.contains(flag).then_some(step.as_ref()))
+            .collect();
+        sorted.sort_unstable();
+        sorted.join(",")
     }
 
     fn terminal_kind(&self) -> Option<ParticipantTerminalKind> {
@@ -532,11 +608,11 @@ impl SagaResolutionState {
     }
 
     fn has_compensable_step(&self, step: &str) -> bool {
-        self.compensable_steps_set.contains(step)
+        self.has_flag(step, StepFlags::COMPENSABLE)
     }
 
     fn add_compensable_step(&mut self, step: Box<str>) -> bool {
-        if self.compensable_steps_set.insert(step.clone()) {
+        if self.set_flag(step.as_ref(), StepFlags::COMPENSABLE) {
             self.compensable_steps.push(step);
             true
         } else {
@@ -545,7 +621,7 @@ impl SagaResolutionState {
     }
 
     fn remove_compensable_step(&mut self, step: &str) -> bool {
-        if self.compensable_steps_set.remove(step) {
+        if self.clear_flag(step, StepFlags::COMPENSABLE) {
             self.compensable_steps
                 .retain(|candidate| candidate.as_ref() != step);
             true
@@ -589,20 +665,18 @@ impl SagaResolutionState {
     }
 
     fn release_step_tracking(&mut self, keep_post_failure_evidence: bool) {
-        self.started_steps = HashSet::new();
-        self.failed_steps = HashSet::new();
-        self.started_compensation_steps = HashSet::new();
-        self.expected_steps = HashSet::new();
         self.accepted_steps = HashMap::new();
         self.accepted_compensations = HashMap::new();
         self.seen_accepted_comp_executions = HashMap::new();
         self.restored_live_expected = None;
-        if !keep_post_failure_evidence {
-            self.completed_steps = HashSet::new();
+        if keep_post_failure_evidence {
+            self.step_flags.retain(|_, flags| {
+                flags.0 &= StepFlags::POST_FAILURE_MASK;
+                !flags.is_empty()
+            });
+        } else {
+            self.step_flags = HashMap::new();
             self.compensable_steps = Vec::new();
-            self.compensable_steps_set = HashSet::new();
-            self.irreversible_effect_steps = HashSet::new();
-            self.completed_compensation_steps = HashSet::new();
             self.accepted_participants = HashMap::new();
             self.seen_accepted_executions = HashMap::new();
         }
@@ -671,6 +745,7 @@ pub(crate) fn post_failure_event_escalates(
 #[derive(Debug)]
 pub struct TerminalResolver {
     policy: TerminalPolicy,
+    step_indices: HashMap<Box<str>, usize>,
     states: HashMap<SagaId, SagaResolutionState>,
     active_ids: HashSet<SagaId>,
     deadline_index: BTreeSet<(u64, SagaId)>,
@@ -697,8 +772,15 @@ impl TerminalResolver {
     /// terminal runs. Clamped to at least 1 so a newly latched run is not
     /// immediately evicted.
     pub fn with_latch_retention(policy: TerminalPolicy, latch_retention: usize) -> Self {
+        let step_indices = policy
+            .workflow_steps
+            .iter()
+            .enumerate()
+            .map(|(idx, step)| (Box::from(step.step_name), idx))
+            .collect();
         Self {
             policy,
+            step_indices,
             states: HashMap::new(),
             active_ids: HashSet::new(),
             deadline_index: BTreeSet::new(),
@@ -725,14 +807,38 @@ impl TerminalResolver {
         self.states.remove(&saga_id).is_some()
     }
 
-    /// Clamps future-skewed timeout anchors on active runs down to `now_millis`
-    /// so NTP backward jumps or ahead-of-wall-clock peer timestamps cannot
-    /// disable timeouts indefinitely.
+    /// Explicitly removes a quarantined saga run matching `started_at_millis`
+    /// after out-of-band operator reconciliation.
+    pub(crate) fn evict_reconciled_quarantine_for_run(
+        &mut self,
+        saga_id: SagaId,
+        started_at_millis: u64,
+    ) -> bool {
+        let matches_quarantined = self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == started_at_millis
+                && state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
+        });
+        if !matches_quarantined {
+            return false;
+        }
+        self.remove_deadline_entry(saga_id);
+        self.active_ids.remove(&saga_id);
+        self.unlatch_terminal(saga_id);
+        self.states.remove(&saga_id).is_some()
+    }
+
+    /// Clamps future-skewed timeout anchors and accepted deadlines on active
+    /// runs down to `now_millis` so NTP backward jumps or ahead-of-wall-clock
+    /// peer timestamps cannot disable timeouts indefinitely.
     pub(crate) fn clamp_anchors_to_now(&mut self, now_millis: u64) {
         let ids: Vec<SagaId> = self.active_ids.iter().copied().collect();
         for saga_id in ids {
             let mut changed = false;
             if let Some(state) = self.states.get_mut(&saga_id) {
+                let skew = state
+                    .overall_anchor_millis
+                    .max(state.last_progress_at_millis)
+                    .saturating_sub(now_millis);
                 if state.overall_anchor_millis > now_millis {
                     state.overall_anchor_millis = now_millis;
                     changed = true;
@@ -740,6 +846,30 @@ impl TerminalResolver {
                 if state.last_progress_at_millis > now_millis {
                     state.last_progress_at_millis = now_millis;
                     changed = true;
+                }
+                if skew > 0 {
+                    for step in state.accepted_steps.values_mut() {
+                        let new_deadline = step.deadline_at_millis.saturating_sub(skew);
+                        let new_hard = step.hard_deadline_at_millis.saturating_sub(skew);
+                        if new_deadline != step.deadline_at_millis
+                            || new_hard != step.hard_deadline_at_millis
+                        {
+                            step.deadline_at_millis = new_deadline;
+                            step.hard_deadline_at_millis = new_hard;
+                            changed = true;
+                        }
+                    }
+                    for comp in state.accepted_compensations.values_mut() {
+                        let new_deadline = comp.deadline_at_millis.saturating_sub(skew);
+                        let new_hard = comp.hard_deadline_at_millis.saturating_sub(skew);
+                        if new_deadline != comp.deadline_at_millis
+                            || new_hard != comp.hard_deadline_at_millis
+                        {
+                            comp.deadline_at_millis = new_deadline;
+                            comp.hard_deadline_at_millis = new_hard;
+                            changed = true;
+                        }
+                    }
                 }
             }
             if changed {
@@ -880,12 +1010,16 @@ impl TerminalResolver {
             if let Some(state) = self.states.get_mut(&saga_id)
                 && let Some(live_expected) = state.restored_live_expected.take()
             {
-                let started_steps = &state.started_steps;
                 let accepted_steps = &state.accepted_steps;
-                state.expected_steps.retain(|step| {
-                    started_steps.contains(step)
-                        || accepted_steps.contains_key(step)
-                        || live_expected.contains(step)
+                state.step_flags.retain(|step, flags| {
+                    if flags.contains(StepFlags::EXPECTED)
+                        && !flags.contains(StepFlags::STARTED)
+                        && !accepted_steps.contains_key(step)
+                        && !live_expected.contains(step)
+                    {
+                        flags.remove(StepFlags::EXPECTED);
+                    }
+                    !flags.is_empty()
                 });
                 if matches!(
                     state.phase,
@@ -1054,13 +1188,14 @@ impl TerminalResolver {
                 had_rollback,
                 event,
                 |step| {
-                    state.completed_steps.contains(step)
-                        && (state.has_compensable_step(step)
-                            || state.completed_compensation_steps.contains(step))
+                    let f = state.flags(step);
+                    f.contains(StepFlags::COMPLETED)
+                        && (f.contains(StepFlags::COMPENSABLE)
+                            || f.contains(StepFlags::COMP_COMPLETED))
                 },
-                |step| state.irreversible_effect_steps.contains(step),
+                |step| state.has_flag(step, StepFlags::IRREVERSIBLE_EFFECT),
                 |step, execution_id| state.has_seen_execution(step, execution_id),
-                |step| state.completed_compensation_steps.contains(step),
+                |step| state.has_flag(step, StepFlags::COMP_COMPLETED),
             );
             if escalates {
                 let (step, participant_id, reason) = match event {
@@ -1178,10 +1313,11 @@ impl TerminalResolver {
                 if state.saga_started_seen {
                     ActiveEventFlow::EarlyReturn
                 } else {
-                    let progress = state.started_steps.is_empty()
-                        && state.completed_steps.is_empty()
-                        && state.failed_steps.is_empty()
-                        && state.accepted_steps.is_empty();
+                    let progress = !state.step_flags.values().any(|f| {
+                        f.contains(StepFlags::STARTED)
+                            || f.contains(StepFlags::COMPLETED)
+                            || f.contains(StepFlags::FAILED)
+                    }) && state.accepted_steps.is_empty();
                     state.saga_started_seen = true;
                     ActiveEventFlow::Continue {
                         made_progress: progress,
@@ -1190,13 +1326,14 @@ impl TerminalResolver {
             }
             SagaChoreographyEvent::StepStarted { context } => {
                 let step = &context.step_name;
-                let is_new = !state.started_steps.contains(step)
-                    && !state.completed_steps.contains(step)
-                    && !state.failed_steps.contains(step);
+                let f = state.flags(step);
+                let is_new = !f.contains(StepFlags::STARTED)
+                    && !f.contains(StepFlags::COMPLETED)
+                    && !f.contains(StepFlags::FAILED);
                 if !is_new {
                     ActiveEventFlow::EarlyReturn
                 } else {
-                    state.started_steps.insert(step.clone());
+                    state.set_flag(step, StepFlags::STARTED);
                     ActiveEventFlow::Continue {
                         made_progress: true,
                     }
@@ -1274,12 +1411,8 @@ impl TerminalResolver {
                     ResolutionPhase::RollingBack { plan, .. } if plan.owns(&context.step_name)
                 );
                 if !is_active_owner
-                    || state
-                        .completed_compensation_steps
-                        .contains(&context.step_name)
-                    || !state
-                        .started_compensation_steps
-                        .insert(context.step_name.clone())
+                    || state.has_flag(&context.step_name, StepFlags::COMP_COMPLETED)
+                    || !state.set_flag(&context.step_name, StepFlags::COMP_STARTED)
                 {
                     ActiveEventFlow::EarlyReturn
                 } else {
@@ -1314,9 +1447,8 @@ impl TerminalResolver {
                     state
                         .accepted_compensations
                         .remove(context.step_name.as_ref());
-                    let newly_completed = state
-                        .completed_compensation_steps
-                        .insert(context.step_name.clone());
+                    let newly_completed =
+                        state.set_flag(&context.step_name, StepFlags::COMP_COMPLETED);
                     if !newly_completed {
                         ActiveEventFlow::EarlyReturn
                     } else {
@@ -1400,7 +1532,12 @@ impl TerminalResolver {
             release_settled_failure(state, now_millis, &mut out);
 
             if evaluate_timeouts && !state.is_terminal() {
-                out.extend(timeout_events(&self.policy, state, now_millis));
+                out.extend(timeout_events(
+                    &self.policy,
+                    &self.step_indices,
+                    state,
+                    now_millis,
+                ));
             }
         }
 
@@ -1437,7 +1574,12 @@ impl TerminalResolver {
                 self.latch_terminal(saga_id);
                 continue;
             }
-            out.extend(timeout_events(&self.policy, state, now_millis));
+            out.extend(timeout_events(
+                &self.policy,
+                &self.step_indices,
+                state,
+                now_millis,
+            ));
             self.finalize_state_index(saga_id);
         }
         out
@@ -1614,10 +1756,10 @@ fn handle_step_accepted(
 ) -> ActiveEventFlow {
     let step_name = input.context.step_name.clone();
     let rollback_owned = state.rollback_owns(&step_name);
+    let flags = state.flags(&step_name);
     let settled_during_rollback =
-        state.is_rolling_back() && state.completed_compensation_steps.contains(&step_name);
-    let settled_forward =
-        state.completed_steps.contains(&step_name) || state.failed_steps.contains(&step_name);
+        state.is_rolling_back() && flags.contains(StepFlags::COMP_COMPLETED);
+    let settled_forward = flags.contains(StepFlags::COMPLETED) || flags.contains(StepFlags::FAILED);
     if rollback_owned || settled_during_rollback || settled_forward {
         if state.has_seen_execution(&step_name, input.execution_id) {
             return ActiveEventFlow::EarlyReturn;
@@ -1673,11 +1815,10 @@ fn handle_step_accepted(
         .entry(step_name.clone())
         .or_insert_with(|| input.participant_id.into());
     state.record_seen_execution(&step_name, input.execution_id);
-    state.started_steps.insert(step_name.clone());
-    if input.compensation_available
-        && state.add_compensable_step(step_name.clone())
-        && state.is_rolling_back()
-    {
+    state.set_flag(&step_name, StepFlags::STARTED);
+    let newly_compensable =
+        input.compensation_available && state.add_compensable_step(step_name.clone());
+    if newly_compensable && state.is_rolling_back() {
         // Late owned effect: it joins the remaining rollback.
         state.last_context = input.context.clone();
         state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
@@ -1702,7 +1843,7 @@ fn handle_step_accepted(
                 }
             }
             prev.timeouts_enabled |= input.timeouts_enabled;
-            if !strictly_extended && !rearmed {
+            if !strictly_extended && !rearmed && !newly_compensable {
                 ActiveEventFlow::EarlyReturn
             } else {
                 ActiveEventFlow::Continue {
@@ -1742,8 +1883,8 @@ fn handle_step_completed(
     if state.rollback_owns(&step_name) {
         if !compensation_available && has_declared_effect {
             state.accepted_steps.remove(step_name.as_ref());
-            state.completed_steps.insert(step_name.clone());
-            state.irreversible_effect_steps.insert(step_name.clone());
+            state.set_flag(&step_name, StepFlags::COMPLETED);
+            state.set_flag(&step_name, StepFlags::IRREVERSIBLE_EFFECT);
             state.remove_compensable_step(&step_name);
             out.push(SagaChoreographyEvent::SagaQuarantined {
                 context: terminal_context(context),
@@ -1758,30 +1899,30 @@ fn handle_step_completed(
             ActiveEventFlow::Continue {
                 made_progress: false,
             }
-        } else if state.completed_steps.insert(step_name) {
+        } else if state.set_flag(&step_name, StepFlags::COMPLETED) {
             state.last_context = context.clone();
             state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
             ActiveEventFlow::EarlyReturn
         } else {
             ActiveEventFlow::EarlyReturn
         }
-    } else if state.failed_steps.contains(&step_name) {
+    } else if state.has_flag(&step_name, StepFlags::FAILED) {
         if !compensation_available && !has_declared_effect {
             return ActiveEventFlow::EarlyReturn;
         }
-        let first_completion = !state.completed_steps.contains(&step_name);
+        let first_completion = !state.has_flag(&step_name, StepFlags::COMPLETED);
         if !first_completion && !state.is_rolling_back() {
             return ActiveEventFlow::EarlyReturn;
         }
         state.accepted_steps.remove(step_name.as_ref());
-        state.started_steps.insert(step_name.clone());
-        state.completed_steps.insert(step_name.clone());
+        state.set_flag(&step_name, StepFlags::STARTED);
+        state.set_flag(&step_name, StepFlags::COMPLETED);
         match &state.phase {
             ResolutionPhase::Forward { .. } => {
                 if compensation_available {
                     state.add_compensable_step(step_name.clone());
                 } else if has_declared_effect {
-                    state.irreversible_effect_steps.insert(step_name.clone());
+                    state.set_flag(&step_name, StepFlags::IRREVERSIBLE_EFFECT);
                 }
                 out.push(SagaChoreographyEvent::SagaQuarantined {
                     context: terminal_context(context),
@@ -1818,21 +1959,22 @@ fn handle_step_completed(
             ResolutionPhase::Terminal { .. } => ActiveEventFlow::EarlyReturn,
         }
     } else {
-        let first_completion = !state.completed_steps.contains(&step_name);
+        let f = state.flags(&step_name);
+        let first_completion = !f.contains(StepFlags::COMPLETED);
         if !first_completion {
             let newly_compensable = compensation_available
-                && !state.has_compensable_step(&step_name)
-                && !state.completed_compensation_steps.contains(&step_name);
+                && !f.contains(StepFlags::COMPENSABLE)
+                && !f.contains(StepFlags::COMP_COMPLETED);
             let newly_irreversible = !compensation_available
                 && has_declared_effect
-                && !state.irreversible_effect_steps.contains(&step_name);
+                && !f.contains(StepFlags::IRREVERSIBLE_EFFECT);
             if !newly_compensable && !newly_irreversible {
                 return ActiveEventFlow::EarlyReturn;
             }
         }
         state.accepted_steps.remove(step_name.as_ref());
-        state.started_steps.insert(step_name.clone());
-        state.completed_steps.insert(step_name.clone());
+        state.set_flag(&step_name, StepFlags::STARTED);
+        state.set_flag(&step_name, StepFlags::COMPLETED);
 
         match &state.phase {
             ResolutionPhase::RollingBack { .. } => {
@@ -1856,17 +1998,21 @@ fn handle_step_completed(
             ResolutionPhase::Forward { held_failure, .. } => {
                 let held_is_none = held_failure.is_none();
                 if compensation_available {
-                    if !state.completed_compensation_steps.contains(&step_name) {
+                    if !state.has_flag(&step_name, StepFlags::COMP_COMPLETED) {
                         state.add_compensable_step(step_name);
                     }
                 } else {
                     state.remove_compensable_step(&step_name);
                     if has_declared_effect {
-                        state.irreversible_effect_steps.insert(step_name);
+                        state.set_flag(&step_name, StepFlags::IRREVERSIBLE_EFFECT);
                     }
                 }
                 // A failure of record absorbs later forward success.
-                if held_is_none && policy.success_criteria.is_satisfied(&state.completed_steps) {
+                if held_is_none
+                    && policy
+                        .success_criteria
+                        .is_satisfied_with(|s| state.has_flag(s, StepFlags::COMPLETED))
+                {
                     if let Some(failed_step) = uncompensated_failed_step(state).map(Box::from) {
                         let failure = match &mut state.phase {
                             ResolutionPhase::Forward {
@@ -1915,10 +2061,7 @@ fn handle_compensation_accepted(
     hard_deadline_at_millis: u64,
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> ActiveEventFlow {
-    if state
-        .completed_compensation_steps
-        .contains(&context.step_name)
-    {
+    if state.has_flag(&context.step_name, StepFlags::COMP_COMPLETED) {
         if state.has_seen_comp_execution(&context.step_name, execution_id) {
             return ActiveEventFlow::EarlyReturn;
         }
@@ -2032,20 +2175,22 @@ fn handle_compensation_requested(
         changed = true;
     }
     for step in steps_to_compensate {
+        if step.is_empty() || step.as_ref() == TERMINAL_RESOLVER_STEP {
+            continue;
+        }
         if state.accepted_steps.remove(step.as_ref()).is_some() {
             changed = true;
         }
-        if state.completed_compensation_steps.contains(step) {
+        if state.has_flag(step.as_ref(), StepFlags::COMP_COMPLETED) {
             continue;
         }
         if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-            let before_len = plan.queue.len();
-            plan.queue.retain(|queued| queued != step);
-            if plan.queue.len() != before_len {
-                changed = true;
-            }
-            if !plan.requested.contains(step) {
+            if plan.requested.is_empty() {
+                plan.queue.retain(|queued| queued != step);
                 plan.requested.push(step.clone());
+                changed = true;
+            } else if !plan.requested.contains(step) && !plan.queue.contains(step) {
+                plan.queue.push_back(step.clone());
                 changed = true;
             }
         }
@@ -2071,11 +2216,11 @@ fn handle_step_completed_during_rollback(
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> bool {
     if !compensation_available && has_declared_effect {
-        if !first_completion && state.irreversible_effect_steps.contains(step_name) {
+        if !first_completion && state.has_flag(step_name, StepFlags::IRREVERSIBLE_EFFECT) {
             return false;
         }
         state.remove_compensable_step(step_name);
-        state.irreversible_effect_steps.insert(Box::from(step_name));
+        state.set_flag(step_name, StepFlags::IRREVERSIBLE_EFFECT);
         let suffix = if after_failure {
             "after reporting failure during rollback"
         } else {
@@ -2100,7 +2245,7 @@ fn handle_step_completed_during_rollback(
         state.remove_compensable_step(step_name);
         return true;
     }
-    if state.completed_compensation_steps.contains(step_name) {
+    if state.has_flag(step_name, StepFlags::COMP_COMPLETED) {
         if !first_completion {
             return false;
         }
@@ -2128,8 +2273,8 @@ fn uncompensated_failed_step(state: &SagaResolutionState) -> Option<&str> {
         .compensable_steps
         .iter()
         .find(|step| {
-            state.failed_steps.contains(*step)
-                && !state.completed_compensation_steps.contains(*step)
+            let f = state.flags(step.as_ref());
+            f.contains(StepFlags::FAILED) && !f.contains(StepFlags::COMP_COMPLETED)
         })
         .map(AsRef::as_ref)
 }
@@ -2150,24 +2295,25 @@ fn apply_step_failure(
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> bool {
     let step_name = &input.context.step_name;
-    if state.completed_steps.contains(step_name.as_ref()) {
-        let has_prior_effect = state.has_compensable_step(step_name)
-            || state.irreversible_effect_steps.contains(step_name)
-            || state.completed_compensation_steps.contains(step_name);
+    let f = state.flags(step_name.as_ref());
+    if f.contains(StepFlags::COMPLETED) {
+        let has_prior_effect = f.contains(StepFlags::COMPENSABLE)
+            || f.contains(StepFlags::IRREVERSIBLE_EFFECT)
+            || f.contains(StepFlags::COMP_COMPLETED);
         if !has_prior_effect && !input.requires_compensation {
             return false;
         }
         let added_compensable = if input.requires_compensation
-            && !state.completed_compensation_steps.contains(step_name)
-            && !state.irreversible_effect_steps.contains(step_name)
+            && !f.contains(StepFlags::COMP_COMPLETED)
+            && !f.contains(StepFlags::IRREVERSIBLE_EFFECT)
         {
             state.add_compensable_step(step_name.clone())
         } else {
             false
         };
         if state.is_rolling_back()
-            && !state.irreversible_effect_steps.contains(step_name)
-            && !state.completed_compensation_steps.contains(step_name)
+            && !f.contains(StepFlags::IRREVERSIBLE_EFFECT)
+            && !f.contains(StepFlags::COMP_COMPLETED)
         {
             if added_compensable {
                 adopt_late_effect(state, step_name, input.context, out);
@@ -2189,8 +2335,8 @@ fn apply_step_failure(
         return true;
     }
     let was_accepted = state.accepted_steps.remove(step_name.as_ref()).is_some();
-    state.started_steps.insert(step_name.clone());
-    let newly_failed = state.failed_steps.insert(step_name.clone());
+    state.set_flag(step_name.as_ref(), StepFlags::STARTED);
+    let newly_failed = state.set_flag(step_name.as_ref(), StepFlags::FAILED);
     close_definitive_accepted_potential(state, input.context, input.requires_compensation);
     let authorized = policy.failure_authority.is_authorized(step_name.as_ref());
     let upgrades_pending_failure = match &mut state.phase {
@@ -2223,7 +2369,7 @@ fn apply_step_failure(
     let mut newly_compensable = false;
     if input.requires_compensation
         && (!authorized || is_secondary_failure || was_accepted || upgrades_pending_failure)
-        && !state.completed_compensation_steps.contains(step_name)
+        && !state.has_flag(step_name.as_ref(), StepFlags::COMP_COMPLETED)
         && state.add_compensable_step(step_name.clone())
     {
         newly_compensable = true;
@@ -2246,8 +2392,7 @@ fn apply_step_failure(
         }
     }
     let should_hold = authorized
-        || (input.check_unwinnable_dag
-            && is_workflow_unwinnable(policy, &state.failed_steps, &state.completed_steps));
+        || (input.check_unwinnable_dag && is_workflow_unwinnable(policy, &state.step_flags));
     if should_hold {
         hold_step_failure(
             state,
@@ -2263,8 +2408,7 @@ fn apply_step_failure(
 
 fn is_workflow_unwinnable(
     policy: &TerminalPolicy,
-    failed_steps: &HashSet<Box<str>>,
-    completed_steps: &HashSet<Box<str>>,
+    step_flags: &HashMap<Box<str>, StepFlags>,
 ) -> bool {
     if policy.workflow_steps.is_empty() {
         return false;
@@ -2272,8 +2416,15 @@ fn is_workflow_unwinnable(
     !crate::workflow_contract::workflow_satisfiable_with_completed(
         &policy.workflow_steps,
         &policy.success_criteria,
-        |step_name| !failed_steps.contains(step_name) || completed_steps.contains(step_name),
-        |step_name| completed_steps.contains(step_name),
+        |step_name| {
+            let f = step_flags.get(step_name).copied().unwrap_or_default();
+            !f.contains(StepFlags::FAILED) || f.contains(StepFlags::COMPLETED)
+        },
+        |step_name| {
+            step_flags
+                .get(step_name)
+                .is_some_and(|f| f.contains(StepFlags::COMPLETED))
+        },
     )
 }
 
@@ -2336,7 +2487,7 @@ fn advance_rollback(
         Some(tp) => format!("{tp}; {reason}"),
         None => reason.to_string(),
     };
-    if !state.irreversible_effect_steps.is_empty() {
+    if state.has_any_flag(StepFlags::IRREVERSIBLE_EFFECT) {
         quarantine_irreversible(
             state,
             make_terminal_context(context, timestamp_override),
@@ -2391,7 +2542,7 @@ fn begin_rollback(
         .compensable_steps
         .iter()
         .rev()
-        .filter(|step| !state.completed_compensation_steps.contains(*step))
+        .filter(|step| !state.has_flag(step.as_ref(), StepFlags::COMP_COMPLETED))
         .cloned()
         .collect();
     for step in &queue {
@@ -2598,6 +2749,7 @@ fn timeout_kind_label(hard_timeout: bool) -> &'static str {
 
 fn timeout_events(
     policy: &TerminalPolicy,
+    step_indices: &HashMap<Box<str>, usize>,
     state: &mut SagaResolutionState,
     now_millis: u64,
 ) -> Vec<SagaChoreographyEvent> {
@@ -2616,7 +2768,7 @@ fn timeout_events(
         }
         return Vec::new();
     }
-    resolve_generic_timeout(policy, state, now_millis)
+    resolve_generic_timeout(policy, step_indices, state, now_millis)
 }
 
 fn accepted_compensation_overall_timeout_event(
@@ -2765,7 +2917,7 @@ fn close_definitive_accepted_potential(
 ) {
     if requires_compensation
         || !state.accepted_participants.contains_key(&context.step_name)
-        || state.completed_steps.contains(&context.step_name)
+        || state.has_flag(&context.step_name, StepFlags::COMPLETED)
     {
         return;
     }
@@ -2832,7 +2984,7 @@ fn expect_ready_steps(
         };
         if triggered
             && delivered_steps.contains(step.step_name)
-            && !has_missing_dependencies(step.depends_on, &state.completed_steps)
+            && !has_missing_dependencies(step.depends_on, state)
         {
             let step_name: Box<str> = step.step_name.into();
             if record_live_expected
@@ -2840,7 +2992,7 @@ fn expect_ready_steps(
             {
                 live_expected.insert(step_name.clone());
             }
-            state.expected_steps.insert(step_name);
+            state.set_flag(step_name.as_ref(), StepFlags::EXPECTED);
         }
     }
 }
@@ -2852,22 +3004,28 @@ fn has_unsettled_work(state: &SagaResolutionState) -> bool {
     let resolved_failure = state
         .primary_failure()
         .map(|failure| failure.step_name.as_ref());
-    state.expected_steps.iter().any(|step| {
-        !state.started_steps.contains(step)
-            && !state.completed_steps.contains(step)
-            && !state.failed_steps.contains(step)
-    }) || state
-        .started_steps
-        .iter()
-        .chain(state.accepted_steps.keys())
-        .any(|step| {
-            !state.completed_steps.contains(step)
-                && !state.failed_steps.contains(step)
-                && !state.completed_compensation_steps.contains(step)
-                && Some(step.as_ref()) != resolved_failure
-                && step.as_ref() != TERMINAL_RESOLVER_STEP
-                && !(state.accepted_steps.contains_key(step) && state.has_compensable_step(step))
-        })
+    state.step_flags.iter().any(|(step, f)| {
+        let expected_unstarted = f.contains(StepFlags::EXPECTED)
+            && !f.contains(StepFlags::STARTED)
+            && !f.contains(StepFlags::COMPLETED)
+            && !f.contains(StepFlags::FAILED);
+        let started_unsettled = f.contains(StepFlags::STARTED)
+            && !f.contains(StepFlags::COMPLETED)
+            && !f.contains(StepFlags::FAILED)
+            && !f.contains(StepFlags::COMP_COMPLETED)
+            && Some(step.as_ref()) != resolved_failure
+            && step.as_ref() != TERMINAL_RESOLVER_STEP
+            && !(state.accepted_steps.contains_key(step) && f.contains(StepFlags::COMPENSABLE));
+        expected_unstarted || started_unsettled
+    }) || state.accepted_steps.keys().any(|step| {
+        let f = state.flags(step.as_ref());
+        !f.contains(StepFlags::COMPLETED)
+            && !f.contains(StepFlags::FAILED)
+            && !f.contains(StepFlags::COMP_COMPLETED)
+            && Some(step.as_ref()) != resolved_failure
+            && step.as_ref() != TERMINAL_RESOLVER_STEP
+            && !f.contains(StepFlags::COMPENSABLE)
+    })
 }
 
 /// Lets a held failure decide the saga once no forward work is in flight, so a
@@ -2944,7 +3102,7 @@ fn has_pending_effects(state: &SagaResolutionState) -> bool {
     state
         .compensable_steps
         .iter()
-        .any(|step| !state.completed_compensation_steps.contains(step))
+        .any(|step| !state.has_flag(step.as_ref(), StepFlags::COMP_COMPLETED))
 }
 
 /// Forward work whose outcome is unknown: started, accepted or acked but
@@ -2955,19 +3113,31 @@ fn uncertain_steps(state: &SagaResolutionState) -> Vec<Box<str>> {
         .primary_failure()
         .map(|failure| failure.step_name.as_ref());
     let mut steps: Vec<Box<str>> = state
-        .started_steps
+        .step_flags
         .iter()
-        .chain(state.accepted_steps.keys())
-        .filter(|step| {
-            !state.completed_steps.contains(*step)
-                && !state.failed_steps.contains(*step)
-                // An undone accepted effect is resolved; a later completion
-                // is escalated by the terminal-absorption path.
-                && !state.completed_compensation_steps.contains(*step)
+        .filter(|&(step, f)| {
+            f.contains(StepFlags::STARTED)
+                && !f.contains(StepFlags::COMPLETED)
+                && !f.contains(StepFlags::FAILED)
+                && !f.contains(StepFlags::COMP_COMPLETED)
                 && Some(step.as_ref()) != resolved_failure
                 && step.as_ref() != TERMINAL_RESOLVER_STEP
         })
-        .cloned()
+        .map(|(step, _)| step.clone())
+        .chain(
+            state
+                .accepted_steps
+                .keys()
+                .filter(|step| {
+                    let f = state.flags(step.as_ref());
+                    !f.contains(StepFlags::COMPLETED)
+                        && !f.contains(StepFlags::FAILED)
+                        && !f.contains(StepFlags::COMP_COMPLETED)
+                        && Some(step.as_ref()) != resolved_failure
+                        && step.as_ref() != TERMINAL_RESOLVER_STEP
+                })
+                .cloned(),
+        )
         .collect();
     steps.sort_unstable();
     steps.dedup();
@@ -2982,7 +3152,12 @@ fn quarantine_irreversible(
     uncertain: &[Box<str>],
     out: &mut Vec<SagaChoreographyEvent>,
 ) {
-    let mut irreversible: Vec<Box<str>> = state.irreversible_effect_steps.iter().cloned().collect();
+    let mut irreversible: Vec<Box<str>> = state
+        .step_flags
+        .iter()
+        .filter(|&(_, f)| f.contains(StepFlags::IRREVERSIBLE_EFFECT))
+        .map(|(step, _)| step.clone())
+        .collect();
     irreversible.sort_unstable();
     let step = irreversible
         .first()
@@ -3053,7 +3228,7 @@ fn resolve_without_undo(
         Some(tp) => format!("{tp}; {reason}"),
         None => reason.to_string(),
     };
-    if !state.irreversible_effect_steps.is_empty() {
+    if state.has_any_flag(StepFlags::IRREVERSIBLE_EFFECT) {
         quarantine_irreversible(state, term_ctx, &q_prefix, &uncertain, out);
     } else if !uncertain.is_empty() {
         quarantine_uncertain(state, term_ctx, &uncertain, &q_prefix, out);
@@ -3103,48 +3278,44 @@ fn push_non_empty(parts: &mut Vec<String>, key: &str, value: &str) {
     }
 }
 
-fn sorted_set_values(values: &HashSet<Box<str>>) -> String {
-    let mut sorted = values
-        .iter()
-        .map(|value| value.as_ref())
-        .collect::<Vec<_>>();
-    sorted.sort_unstable();
-    sorted.join(",")
-}
-
 fn step_label(step: &SagaWorkflowStepContract) -> String {
     format!("{}({})", step.step_name, step.participant_id)
 }
 
-fn has_missing_dependencies(
-    depends_on: DependencySpec,
-    completed_steps: &HashSet<Box<str>>,
-) -> bool {
+fn has_missing_dependencies(depends_on: DependencySpec, state: &SagaResolutionState) -> bool {
     match depends_on {
         DependencySpec::OnSagaStart => false,
-        DependencySpec::After(step) => !completed_steps.contains(step),
+        DependencySpec::After(step) => !state.has_flag(step, StepFlags::COMPLETED),
         DependencySpec::AnyOf(steps) => {
-            !steps.is_empty() && !steps.iter().any(|step| completed_steps.contains(*step))
+            !steps.is_empty()
+                && !steps
+                    .iter()
+                    .any(|step| state.has_flag(step, StepFlags::COMPLETED))
         }
-        DependencySpec::AllOf(steps) => steps.iter().any(|step| !completed_steps.contains(*step)),
+        DependencySpec::AllOf(steps) => steps
+            .iter()
+            .any(|step| !state.has_flag(step, StepFlags::COMPLETED)),
     }
 }
 
 fn missing_dependencies(
     depends_on: DependencySpec,
-    completed_steps: &HashSet<Box<str>>,
+    state: &SagaResolutionState,
 ) -> Vec<&'static str> {
     match depends_on {
         DependencySpec::OnSagaStart => Vec::new(),
         DependencySpec::After(step) => {
-            if completed_steps.contains(step) {
+            if state.has_flag(step, StepFlags::COMPLETED) {
                 Vec::new()
             } else {
                 vec![step]
             }
         }
         DependencySpec::AnyOf(steps) => {
-            if steps.iter().any(|step| completed_steps.contains(*step)) {
+            if steps
+                .iter()
+                .any(|step| state.has_flag(step, StepFlags::COMPLETED))
+            {
                 Vec::new()
             } else {
                 steps.to_vec()
@@ -3152,103 +3323,96 @@ fn missing_dependencies(
         }
         DependencySpec::AllOf(steps) => steps
             .iter()
-            .filter(|step| !completed_steps.contains(**step))
+            .filter(|step| !state.has_flag(step, StepFlags::COMPLETED))
             .copied()
             .collect(),
     }
 }
 
+struct BlockerScan {
+    ready_not_started: Vec<String>,
+    started_not_completed: Vec<String>,
+    blocked_steps: Vec<String>,
+    visited: HashSet<Box<str>>,
+}
+
 fn collect_step_blockers(
     step_name: &str,
-    by_step: &HashMap<&'static str, &SagaWorkflowStepContract>,
+    workflow_steps: &[SagaWorkflowStepContract],
+    step_indices: &HashMap<Box<str>, usize>,
     state: &SagaResolutionState,
-    ready_not_started: &mut Vec<String>,
-    started_not_completed: &mut Vec<String>,
-    blocked_steps: &mut Vec<String>,
-    visited: &mut HashSet<Box<str>>,
+    scan: &mut BlockerScan,
 ) {
-    if state.completed_steps.contains(step_name) || state.failed_steps.contains(step_name) {
+    let f = state.flags(step_name);
+    if f.contains(StepFlags::COMPLETED) || f.contains(StepFlags::FAILED) {
         return;
     }
-    if !visited.insert(step_name.into()) {
+    if !scan.visited.insert(step_name.into()) {
         return;
     }
 
-    let Some(step) = by_step.get(step_name) else {
-        ready_not_started.push(step_name.to_string());
+    let Some(&idx) = step_indices.get(step_name) else {
+        scan.ready_not_started.push(step_name.to_string());
         return;
     };
+    let step = &workflow_steps[idx];
 
-    if state.started_steps.contains(step_name) {
-        started_not_completed.push(step_label(step));
+    if f.contains(StepFlags::STARTED) {
+        scan.started_not_completed.push(step_label(step));
         return;
     }
 
-    let missing_deps = missing_dependencies(step.depends_on, &state.completed_steps);
+    let missing_deps = missing_dependencies(step.depends_on, state);
     if missing_deps.is_empty() {
-        ready_not_started.push(step_label(step));
+        scan.ready_not_started.push(step_label(step));
         return;
     }
 
-    blocked_steps.push(format!("{}<-{}", step_label(step), missing_deps.join("+")));
+    scan.blocked_steps
+        .push(format!("{}<-{}", step_label(step), missing_deps.join("+")));
     for &dependency in crate::workflow_contract::dependency_steps(&step.depends_on) {
-        collect_step_blockers(
-            dependency,
-            by_step,
-            state,
-            ready_not_started,
-            started_not_completed,
-            blocked_steps,
-            visited,
-        );
+        collect_step_blockers(dependency, workflow_steps, step_indices, state, scan);
     }
 }
 
-fn timeout_diagnostics(policy: &TerminalPolicy, state: &SagaResolutionState) -> TimeoutDiagnostics {
+fn timeout_diagnostics(
+    policy: &TerminalPolicy,
+    step_indices: &HashMap<Box<str>, usize>,
+    state: &SagaResolutionState,
+) -> TimeoutDiagnostics {
     let mut missing = policy
         .success_criteria
-        .missing_required_steps(&state.completed_steps)
+        .missing_required_steps_with(|s| state.has_flag(s, StepFlags::COMPLETED))
         .iter()
         .map(|step| step.to_string())
         .collect::<Vec<_>>();
     missing.sort_unstable();
 
-    let mut by_step: HashMap<&'static str, &SagaWorkflowStepContract> = HashMap::new();
-    for step in policy.workflow_steps.iter() {
-        by_step.insert(step.step_name, step);
-    }
-
-    let mut ready_not_started = Vec::new();
-    let mut started_not_completed = Vec::new();
-    let mut blocked_steps = Vec::new();
-    let mut visited = HashSet::new();
+    let mut scan = BlockerScan {
+        ready_not_started: Vec::new(),
+        started_not_completed: Vec::new(),
+        blocked_steps: Vec::new(),
+        visited: HashSet::new(),
+    };
     for step in &missing {
-        collect_step_blockers(
-            step,
-            &by_step,
-            state,
-            &mut ready_not_started,
-            &mut started_not_completed,
-            &mut blocked_steps,
-            &mut visited,
-        );
+        collect_step_blockers(step, &policy.workflow_steps, step_indices, state, &mut scan);
     }
 
-    ready_not_started.sort_unstable();
-    ready_not_started.dedup();
-    started_not_completed.sort_unstable();
-    started_not_completed.dedup();
-    blocked_steps.sort_unstable();
-    blocked_steps.dedup();
+    scan.ready_not_started.sort_unstable();
+    scan.ready_not_started.dedup();
+    scan.started_not_completed.sort_unstable();
+    scan.started_not_completed.dedup();
+    scan.blocked_steps.sort_unstable();
+    scan.blocked_steps.dedup();
 
     TimeoutDiagnostics {
         missing_steps: missing.join(","),
-        ready_not_started: ready_not_started.join(","),
-        started_not_completed: started_not_completed.join(","),
-        blocked_steps: blocked_steps.join(","),
-        completed_steps: sorted_set_values(&state.completed_steps),
-        started_steps: sorted_set_values(&state.started_steps),
-        failed_steps: sorted_set_values(&state.failed_steps),
+        ready_not_started: scan.ready_not_started.join(","),
+        started_not_completed: scan.started_not_completed.join(","),
+        blocked_steps: scan.blocked_steps.join(","),
+        completed_steps: state.sorted_steps_with(StepFlags::COMPLETED),
+        started_steps: state.sorted_steps_with(StepFlags::STARTED),
+        failed_steps: state.sorted_steps_with(StepFlags::FAILED),
     }
 }
 
@@ -3310,13 +3474,14 @@ fn expired_budget(
 /// - otherwise: plain failure.
 fn resolve_generic_timeout(
     policy: &TerminalPolicy,
+    step_indices: &HashMap<Box<str>, usize>,
     state: &mut SagaResolutionState,
     now_millis: u64,
 ) -> Vec<SagaChoreographyEvent> {
     let Some((kind, prefix)) = expired_budget(policy, state, now_millis) else {
         return Vec::new();
     };
-    let diagnostic = timeout_diagnostics(policy, state);
+    let diagnostic = timeout_diagnostics(policy, step_indices, state);
     emit_timeout_diagnostic(policy, state, kind, &diagnostic);
     let reason: Box<str> = diagnostic.reason(prefix, &policy.policy_id).into();
     let context = terminal_context_at(&state.last_context, now_millis);
@@ -3389,7 +3554,7 @@ fn resolve_generic_timeout(
 
     let uncertain = uncertain_steps(state);
     let mut out = Vec::new();
-    if !state.irreversible_effect_steps.is_empty() {
+    if state.has_any_flag(StepFlags::IRREVERSIBLE_EFFECT) {
         quarantine_irreversible(state, context, &reason, &uncertain, &mut out);
     } else if !uncertain.is_empty() {
         quarantine_uncertain(state, context, &uncertain, &reason, &mut out);
