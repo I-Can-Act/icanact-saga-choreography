@@ -1147,3 +1147,418 @@ fn wave2a_pb08b_build_quarantine_batch_preserves_completed_tombstone() {
         "Completed tombstone must not be overwritten"
     );
 }
+
+struct ToggleFailStore {
+    inner: InMemoryParticipantStore,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ParticipantStore for ToggleFailStore {
+    fn append_for_run(
+        &self,
+        c: &SagaContext,
+        e: ParticipantEvent,
+    ) -> Result<u64, crate::JournalError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::JournalError::Storage("store unavailable".into()));
+        }
+        self.inner.append_for_run(c, e)
+    }
+    fn append_batch_for_run(
+        &self,
+        c: &SagaContext,
+        e: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, crate::JournalError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::JournalError::Storage("store unavailable".into()));
+        }
+        self.inner.append_batch_for_run(c, e)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        c: &SagaContext,
+        expected_last_seq: Option<u64>,
+        e: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::JournalError::Storage("store unavailable".into()));
+        }
+        self.inner
+            .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+    }
+    fn read_for_saga_type(
+        &self,
+        t: &str,
+        id: SagaId,
+    ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::JournalError::Storage("store unavailable".into()));
+        }
+        self.inner.read_for_saga_type(t, id)
+    }
+    fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+        self.inner.prune_for_saga_type(t, id)
+    }
+    fn check_and_mark_for_run(
+        &self,
+        c: &SagaContext,
+        k: &str,
+    ) -> Result<bool, crate::JournalError> {
+        self.inner.check_and_mark_for_run(c, k)
+    }
+    fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, crate::JournalError> {
+        self.inner.is_processed_for_run(c, k)
+    }
+    fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), crate::JournalError> {
+        self.inner.mark_processed_for_run(c, k)
+    }
+    fn remove_processed_for_run(
+        &self,
+        c: &SagaContext,
+        k: &str,
+    ) -> Result<(), crate::JournalError> {
+        self.inner.remove_processed_for_run(c, k)
+    }
+    fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+        self.inner.list_sagas()
+    }
+    fn admit_and_record_intent(
+        &self,
+        c: &SagaContext,
+        k: &str,
+        t: &str,
+    ) -> Result<StoreAdmission, crate::JournalError> {
+        self.inner.admit_and_record_intent(c, k, t)
+    }
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+        self.inner.unresolved_saga_ids()
+    }
+    fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+        self.inner.compact_terminal_detail(limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff: u64,
+        limit: usize,
+    ) -> Result<usize, crate::JournalError> {
+        self.inner.prune_resolved_before(cutoff, limit)
+    }
+    fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+        self.inner.max_run_start_millis()
+    }
+}
+
+struct ToggleTestParticipant {
+    saga: SagaParticipantSupport<ToggleFailStore>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    compensation_error: Option<CompensationError>,
+    quarantined_hooks: usize,
+}
+
+impl HasSagaParticipantSupport for ToggleTestParticipant {
+    type Store = ToggleFailStore;
+    fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+        &self.saga
+    }
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+        &mut self.saga
+    }
+}
+
+impl SagaParticipant for ToggleTestParticipant {
+    fn step_name(&self) -> &str {
+        "risk_check"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["order_lifecycle"]
+    }
+    fn execute_step(
+        &mut self,
+        _context: &SagaContext,
+        _input: &[u8],
+    ) -> Result<StepOutput, StepError> {
+        Ok(StepOutput::Completed {
+            output: vec![1, 2, 3],
+            compensation_data: vec![9],
+        })
+    }
+    fn compensate_step(
+        &mut self,
+        _context: &SagaContext,
+        _compensation_data: &[u8],
+    ) -> Result<CompensationOutput, CompensationError> {
+        if let Some(err) = self.compensation_error.clone() {
+            return Err(err);
+        }
+        Ok(CompensationOutput::Completed)
+    }
+    fn on_quarantined(&mut self, _context: &SagaContext, _reason: &str) {
+        self.quarantined_hooks += 1;
+    }
+}
+
+impl ToggleTestParticipant {
+    fn new(compensation_error: Option<CompensationError>) -> Self {
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self {
+            saga: SagaParticipantSupport::new(ToggleFailStore {
+                inner: InMemoryParticipantStore::new(),
+                fail: std::sync::Arc::clone(&fail),
+            }),
+            fail,
+            compensation_error,
+            quarantined_hooks: 0,
+        }
+    }
+}
+
+#[test]
+fn round1_admit_event_retry_failure_preserves_run1_fence_and_calls_on_quarantined() {
+    let mut participant = ToggleTestParticipant::new(None);
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(501)
+        .with_saga_type("order_lifecycle")
+        .with_started_at_millis(100)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(501)
+        .with_saga_type("order_lifecycle")
+        .with_started_at_millis(200)
+        .build();
+    participant
+        .fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    participant
+        .saga
+        .ensure_run_state(&r1.saga_type, r1.saga_id)
+        .unpersisted_quarantine_fence = Some((r1.clone(), "r1 original fence".into(), 101));
+
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut participant,
+        SagaChoreographyEvent::SagaStarted {
+            context: r2,
+            payload: vec![1],
+        },
+        |e| emitted.push(e),
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
+    let fence = participant
+        .saga
+        .run_state("order_lifecycle", r1.saga_id)
+        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .expect("r1 fence must stay intact");
+    assert_eq!(fence.0.saga_started_at_millis, 100);
+    assert_eq!(fence.1.as_ref(), "r1 original fence");
+    assert_eq!(
+        participant.quarantined_hooks, 1,
+        "admit_event quarantine must invoke on_quarantined"
+    );
+}
+
+#[test]
+fn round1_fail_compensation_ambiguous_sets_unpersisted_fence_on_store_failure() {
+    let mut participant = ToggleTestParticipant::new(Some(CompensationError::Ambiguous {
+        reason: "maybe refunded".into(),
+    }));
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(&mut participant, started_event(), |e| emitted.push(e));
+    let ctx = started_event().context().clone();
+    participant
+        .fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut comp_emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut participant,
+        SagaChoreographyEvent::CompensationRequested {
+            context: ctx.clone(),
+            failed_step: "downstream".into(),
+            reason: "boom".into(),
+            failure: SagaFailureDetails::new("downstream", "downstream", None, "boom", 10),
+            steps_to_compensate: vec!["risk_check".into()],
+        },
+        |e| comp_emitted.push(e),
+    );
+    let fence = participant
+        .saga
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .expect(
+            "ambiguous compensation with store failure must latch unpersisted_quarantine_fence",
+        );
+    assert_eq!(fence.0.saga_started_at_millis, ctx.saga_started_at_millis);
+    // Also exercise fail_compensation directly with write-only failure so admit_event read succeeds.
+    let mut participant2 = TestParticipant {
+        compensation_error: Some(CompensationError::Ambiguous {
+            reason: "maybe refunded".into(),
+        }),
+        ..TestParticipant::default()
+    };
+    let mut e2 = Vec::new();
+    let ev2 = SagaChoreographyEvent::SagaStarted {
+        context: DeterministicContextBuilder::default()
+            .with_saga_id(502)
+            .with_saga_type("order_lifecycle")
+            .build(),
+        payload: vec![7],
+    };
+    let ctx2 = ev2.context().clone();
+    handle_saga_event_with_emit(&mut participant2, ev2, |e| e2.push(e));
+    struct AppendFailStore(InMemoryParticipantStore);
+    impl ParticipantStore for AppendFailStore {
+        fn append_for_run(
+            &self,
+            _: &SagaContext,
+            _: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            Err(crate::JournalError::Storage("write failed".into()))
+        }
+        fn append_batch_for_run(
+            &self,
+            _: &SagaContext,
+            _: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            Err(crate::JournalError::Storage("write failed".into()))
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            _: &SagaContext,
+            _: Option<u64>,
+            _: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            Err(crate::JournalError::Storage("write failed".into()))
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: SagaId,
+        ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+            self.0.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+            self.0.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.is_processed_for_run(c, k)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.0.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<StoreAdmission, crate::JournalError> {
+            self.0.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.0.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.0.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.0.prune_resolved_before(cutoff, limit)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.0.max_run_start_millis()
+        }
+    }
+    struct DirectActor(SagaParticipantSupport<AppendFailStore>);
+    impl HasSagaParticipantSupport for DirectActor {
+        type Store = AppendFailStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.0
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.0
+        }
+    }
+    let mut direct = DirectActor(SagaParticipantSupport::new(AppendFailStore(
+        InMemoryParticipantStore::new(),
+    )));
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    let mut out = Vec::new();
+    let notif = fail_compensation(
+        &mut direct,
+        &who,
+        &ctx2,
+        CompensationError::Ambiguous {
+            reason: "maybe refunded".into(),
+        },
+        200,
+        &mut |e| out.push(e),
+    );
+    assert!(matches!(notif, Notification::Quarantined(_)));
+    let direct_fence = direct
+        .0
+        .run_state(&ctx2.saga_type, ctx2.saga_id)
+        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .expect(
+            "fail_compensation ambiguous on write outage must latch unpersisted_quarantine_fence",
+        );
+    assert_eq!(direct_fence.1.as_ref(), "maybe refunded");
+}
+
+#[test]
+fn round1_begin_step_quarantine_invokes_on_quarantined() {
+    let mut participant = TestParticipant::default();
+    let ev = started_event();
+    let ctx = ev.context().clone();
+    // Seed forward execution marker so begin_step quarantines on duplicate forward intent.
+    participant.admit_participant_event_strict(&ctx).unwrap();
+    participant
+        .record_event_for_run_strict(
+            &ctx,
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 10,
+            },
+        )
+        .unwrap();
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(&mut participant, ev, |e| emitted.push(e));
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
+    assert_eq!(
+        participant.quarantined_hooks, 1,
+        "begin_step quarantine must invoke on_quarantined"
+    );
+}

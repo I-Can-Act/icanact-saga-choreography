@@ -60,6 +60,15 @@ fn accepted_store_error(
     }
 }
 
+fn validate_execution_id(execution_id: &StepExecutionId) -> Result<(), AcceptedStepError> {
+    execution_id
+        .validate()
+        .map_err(|source| AcceptedStepError::InvalidExecutionId {
+            execution_id: execution_id.clone(),
+            source,
+        })
+}
+
 fn validate_accepted_policy(
     policy: &AcceptedStepPolicy,
     execution_id: &StepExecutionId,
@@ -613,7 +622,8 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
             .saga_support_mut()
             .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
     {
-        run.unpersisted_quarantine_fence = Some((accepted.context.clone(), reason.into(), now));
+        run.unpersisted_quarantine_fence
+            .get_or_insert_with(|| (accepted.context.clone(), reason.into(), now));
     }
 }
 
@@ -657,6 +667,7 @@ where
     actor.saga_support_mut().reconcile_cancelled_async();
     let saga_id = context.saga_id;
     let saga_type = context.saga_type.clone();
+    validate_execution_id(&execution_id)?;
     validate_accepted_policy(&policy, &execution_id)?;
 
     let has_run_record = admit_low_level_accept(actor, &context, &execution_id)?;
@@ -767,6 +778,7 @@ where
 {
     let saga_id = context.saga_id;
     let saga_type = context.saga_type.clone();
+    validate_execution_id(&execution_id)?;
     validate_accepted_policy(&policy, &execution_id)?;
     if actor
         .saga_support()
@@ -883,6 +895,7 @@ where
     let evidence = &analysis.evidence;
     if evidence.forward_definitively_rejected
         || !evidence.accepted_forward_pending
+        || evidence.undo_required
         || evidence.quarantined
         || evidence.needs_reconciliation
     {
@@ -1053,16 +1066,44 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
     }
     let reason =
         "accepted completion arrived after terminal/uncertain ownership; reconciliation required";
-    actor
-        .retain_reconciliation_evidence_strict(
-            &context,
-            &completion.output,
-            &completion.compensation_data,
-            reason,
-        )
-        .map_err(durability)?;
     let now = actor.now_millis();
-    persist_quarantine_batch(actor, &context, reason, now, Some(entries), Some(analysis));
+    let mut batch = vec![ParticipantEvent::ParticipantReconciliationEvidence {
+        context: context.clone(),
+        output: completion.output.clone(),
+        compensation_data: completion.compensation_data.clone(),
+        reason: reason.into(),
+        recorded_at_millis: now,
+    }];
+    batch.extend(crate::helpers::build_quarantine_batch_from_analysis(
+        Some(analysis),
+        &context,
+        reason,
+        now,
+        true,
+    ));
+    actor
+        .record_batch_for_run_strict(&context, batch)
+        .map_err(durability)?;
+    actor.saga_support_mut().apply_volatile_quarantine(
+        &context.saga_type,
+        context.saga_id,
+        reason,
+        now,
+        Some(context.saga_started_at_millis),
+        None,
+    );
+    if let Some(run) = actor
+        .saga_support_mut()
+        .run_state_mut(&context.saga_type, context.saga_id)
+        && run
+            .unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(|(fence_ctx, _, _)| {
+                fence_ctx.saga_started_at_millis == context.saga_started_at_millis
+            })
+    {
+        run.unpersisted_quarantine_fence = None;
+    }
     Ok(SagaChoreographyEvent::SagaQuarantined {
         step: context.step_name.clone(),
         participant_id,
@@ -1136,6 +1177,7 @@ where
     read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
         ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)?;
         if !analysis.evidence.accepted_forward_pending
+            || analysis.evidence.undo_required
             || analysis.evidence.forward_result_recorded
             || analysis.evidence.forward_outcome.is_some()
         {
@@ -1172,6 +1214,7 @@ where
 {
     let saga_id = context.saga_id;
     let saga_type = context.saga_type.clone();
+    validate_execution_id(&execution_id)?;
     validate_accepted_policy(&policy, &execution_id)?;
     if actor
         .saga_support()
@@ -1779,7 +1822,7 @@ fn persist_deadline_renewal<A: SagaStateExt>(
                     execution_id: execution_id.clone(),
                 });
             }
-        } else if !analysis.evidence.accepted_forward_pending {
+        } else if !analysis.evidence.accepted_forward_pending || analysis.evidence.undo_required {
             return Err(AcceptedStepError::AlreadyResolved {
                 saga_id,
                 execution_id: execution_id.clone(),
@@ -1969,7 +2012,14 @@ where
     let accepted = accepted_step_from_volatile(actor, saga_type, saga_id, &execution_id)?;
     let entries =
         read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
-            ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)
+            ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)?;
+            if analysis.evidence.undo_required {
+                return Err(AcceptedStepError::AlreadyResolved {
+                    saga_id,
+                    execution_id: execution_id.clone(),
+                });
+            }
+            Ok(())
         })?;
     let timeout_kind = if hard_timeout { "hard" } else { "idle" };
     let reason: Box<str> = format!(

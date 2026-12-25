@@ -18,6 +18,9 @@ fn observe_high_water(counter: &AtomicU64, retained: u64) -> Result<(), &'static
     Ok(())
 }
 
+/// Upper bound for `step_index` matching `rkyv`'s 32-bit `ArchivedUsize` wire format.
+pub(crate) const MAX_STEP_INDEX: usize = u32::MAX as usize;
+
 /// Validation errors returned when constructing a [`SagaContext`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -36,6 +39,12 @@ pub enum SagaContextError {
     ReservedStepName {
         /// Reserved step name that was rejected.
         step_name: Box<str>,
+    },
+    /// The `step_index` exceeded `u32::MAX`, which truncates in `rkyv`'s default 32-bit `ArchivedUsize`.
+    #[error("step_index {step_index} exceeds maximum representable value {max}", max = u32::MAX)]
+    StepIndexOutOfRange {
+        /// Out-of-range step index that was rejected.
+        step_index: usize,
     },
     /// The `saga_started_at_millis` run-start token was zero.
     #[error("saga_started_at_millis must be greater than zero")]
@@ -272,6 +281,9 @@ impl SagaContext {
         if step_name.is_empty() {
             return Err(SagaContextError::EmptyStepName);
         }
+        if u32::try_from(step_index).is_err() {
+            return Err(SagaContextError::StepIndexOutOfRange { step_index });
+        }
         if saga_started_at_millis == 0 {
             return Err(SagaContextError::ZeroRunStart);
         }
@@ -484,10 +496,11 @@ impl SagaContext {
         self
     }
 
-    /// Returns a copy of this context with an updated `step_index`.
+    /// Returns a copy of this context with an updated `step_index`, clamped to `u32::MAX`
+    /// to preserve lossless `rkyv` serialization.
     #[must_use]
     pub fn with_step_index(mut self, step_index: usize) -> Self {
-        self.step_index = step_index;
+        self.step_index = step_index.min(MAX_STEP_INDEX);
         self
     }
 
@@ -525,7 +538,7 @@ impl SagaContext {
             step_name: step_name.into(),
             causation_id: self.trace_id,
             trace_id: Self::next_trace_id(),
-            step_index: self.step_index.saturating_add(1),
+            step_index: self.step_index.saturating_add(1).min(MAX_STEP_INDEX),
             attempt: 0,
             event_timestamp_millis: Self::now_millis(),
             ..self.clone()
@@ -656,7 +669,7 @@ mod tests {
         let mut maxed = first;
         maxed.step_index = usize::MAX;
         let next = maxed.next_step_unchecked("capture");
-        assert_eq!(next.step_index, usize::MAX);
+        assert_eq!(next.step_index, MAX_STEP_INDEX);
         assert_eq!(next.causation_id, maxed.trace_id);
         assert_eq!(next.step_name.as_ref(), "capture");
         assert_eq!(next.attempt, 0);
@@ -895,5 +908,63 @@ mod tests {
         assert_eq!(next.step_index(), 1);
         assert_eq!(next.causation_id(), root.trace_id());
         assert_eq!(next.attempt(), 0);
+    }
+
+    #[test]
+    fn step_index_rejects_above_u32_max_and_clamps_mutators_for_rkyv_roundtrip() {
+        let max_idx = u32::MAX as usize;
+        let ok = SagaContext::try_from_parts(
+            SagaId::new(1),
+            "wf",
+            "step",
+            1,
+            1,
+            1,
+            max_idx,
+            0,
+            [0; 32],
+            100,
+            100,
+        )
+        .expect("u32::MAX must be accepted");
+        assert_eq!(ok.step_index(), max_idx);
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ok).expect("serialize");
+        let decoded =
+            rkyv::from_bytes::<SagaContext, rkyv::rancor::Error>(&bytes).expect("deserialize");
+        assert_eq!(decoded, ok);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let overflow = max_idx + 1;
+            assert_eq!(
+                SagaContext::try_from_parts(
+                    SagaId::new(1),
+                    "wf",
+                    "step",
+                    1,
+                    1,
+                    1,
+                    overflow,
+                    0,
+                    [0; 32],
+                    100,
+                    100
+                ),
+                Err(SagaContextError::StepIndexOutOfRange {
+                    step_index: overflow,
+                })
+            );
+            let clamped = ok.clone().with_step_index(usize::MAX);
+            assert_eq!(clamped.step_index(), max_idx);
+            let clamped_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&clamped).expect("serialize");
+            let clamped_decoded =
+                rkyv::from_bytes::<SagaContext, rkyv::rancor::Error>(&clamped_bytes)
+                    .expect("deserialize");
+            assert_eq!(clamped_decoded, clamped);
+        }
+
+        let next = ok.next_step_unchecked("next");
+        assert_eq!(next.step_index(), max_idx);
     }
 }

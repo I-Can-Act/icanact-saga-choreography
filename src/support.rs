@@ -168,6 +168,7 @@ pub(crate) struct RunVolatileState {
     pub(crate) dependency_completions: HashSet<Box<str>>,
     pub(crate) dependency_fired: bool,
     pub(crate) terminal_latched: bool,
+    pub(crate) terminal_completed: bool,
     pub(crate) quarantined: bool,
     /// Set when volatile quarantine could not be durably persisted (PB-10).
     /// Blocks any newer run from unlatching or clearing this quarantine fence
@@ -285,6 +286,7 @@ impl RunVolatileState {
             && self.dependency_completions.is_empty()
             && !self.dependency_fired
             && !self.terminal_latched
+            && !self.terminal_completed
             && !self.quarantined
             && self.unpersisted_quarantine_fence.is_none()
             && self.accepted_step.is_none()
@@ -534,9 +536,16 @@ where
         saga_type: &str,
         saga_id: SagaId,
     ) {
-        if let Some(run) = self.run_state_mut(saga_type, saga_id) {
+        let dropped_completed = if let Some(run) = self.run_state_mut(saga_type, saga_id) {
             run.clear_run_tracking();
+            run.completed_gen.take().is_some()
+        } else {
+            false
+        };
+        if dropped_completed {
+            self.completed_fifo.dec();
         }
+        self.sync_active_accepted(saga_type, saga_id);
         self.maybe_remove_if_empty(saga_type, saga_id);
     }
 
@@ -746,10 +755,38 @@ where
             let saga_type = key.saga_type();
             let saga_id = key.saga_id();
             let lookup: (&str, SagaId) = (saga_type, saga_id);
-            let Some(run) = self.runs.get_mut(&lookup as &dyn ScopeKeyRef) else {
-                continue;
+            let (
+                cancelled_effect,
+                already_closed,
+                has_accepted,
+                has_pending_accepted,
+                accepted_ctx,
+            ) = match self.runs.get_mut(&lookup as &dyn ScopeKeyRef) {
+                Some(run) => {
+                    let cancelled_effect = run.in_flight_effect.take();
+                    let already_closed = run.quarantined || run.terminal_latched;
+                    let has_accepted = run.has_accepted();
+                    let has_pending_accepted = run.has_active_accepted_for_polling();
+                    let accepted_ctx = run
+                        .accepted_step
+                        .as_ref()
+                        .map(|a| (a.context.clone(), a.participant_id.clone()))
+                        .or_else(|| {
+                            run.accepted_compensation
+                                .as_ref()
+                                .map(|a| (a.context.clone(), a.participant_id.clone()))
+                        });
+                    (
+                        cancelled_effect,
+                        already_closed,
+                        has_accepted,
+                        has_pending_accepted,
+                        accepted_ctx,
+                    )
+                }
+                None if entry.context.is_some() => (None, false, false, false, None),
+                None => continue,
             };
-            let cancelled_effect = run.in_flight_effect.take();
             if let Some(effect) = cancelled_effect.as_deref() {
                 tracing::warn!(
                     target: "core::saga",
@@ -759,18 +796,6 @@ where
                     effect = %effect
                 );
             }
-            let already_closed = run.quarantined || run.terminal_latched;
-            let has_accepted = run.has_accepted();
-            let has_pending_accepted = run.has_active_accepted_for_polling();
-            let accepted_ctx = run
-                .accepted_step
-                .as_ref()
-                .map(|a| (a.context.clone(), a.participant_id.clone()))
-                .or_else(|| {
-                    run.accepted_compensation
-                        .as_ref()
-                        .map(|a| (a.context.clone(), a.participant_id.clone()))
-                });
 
             if !already_closed {
                 struct PendingCancelQuarantine {
@@ -844,15 +869,17 @@ where
                             });
                         }
                     }
-                } else if should_check_store
-                    && has_effect
-                    && let Some(ctx) = entry.context.clone()
-                {
-                    let reason: Box<str> = format!(
-                        "async effect dispatch '{}' cancelled mid-flight",
-                        cancelled_effect.as_deref().unwrap_or_default()
-                    )
-                    .into();
+                } else if should_check_store && let Some(ctx) = entry.context.clone() {
+                    let reason: Box<str> = if has_effect {
+                        format!(
+                            "async effect dispatch '{}' cancelled mid-flight",
+                            cancelled_effect.as_deref().unwrap_or_default()
+                        )
+                        .into()
+                    } else {
+                        "async execution cancelled and journal could not be read to verify durable intent"
+                            .into()
+                    };
                     let pid = entry
                         .participant_id
                         .clone()
@@ -1038,12 +1065,7 @@ where
             run.orphan_gen = None;
             self.orphan_fifo.dec();
             if run.is_evictable_orphan() {
-                let had_accepted = run.has_accepted();
-                self.runs.remove(&candidate);
-                if had_accepted {
-                    self.active_accepted.remove(&candidate);
-                    self.retained_accepted_steps.remove(&candidate);
-                }
+                let _ = self.remove_run_state(candidate.saga_type(), candidate.saga_id());
             }
         }
     }
@@ -1143,6 +1165,7 @@ where
             dropped_completed = run.completed_gen.take().is_some();
             if is_quarantined {
                 run.quarantined = true;
+                run.terminal_completed = false;
                 dropped_terminal = run.terminal_gen.take().is_some();
                 if matches!(run.state, Some(SagaStateEntry::Completed(_)))
                     && let Some(entry) = run.state.take()
@@ -1235,11 +1258,11 @@ where
         saga_type: &str,
         saga_id: SagaId,
         started_at_millis: u64,
-        is_quarantined: bool,
+        outcome: crate::ParticipantTerminalKind,
         reason: &str,
         at_millis: u64,
     ) {
-        if is_quarantined {
+        if outcome == crate::ParticipantTerminalKind::Quarantined {
             self.apply_volatile_quarantine(
                 saga_type,
                 saga_id,
@@ -1249,8 +1272,20 @@ where
                 None,
             );
         } else {
-            self.ensure_run_state(saga_type, saga_id)
-                .run_started_at_millis = Some(started_at_millis);
+            if let Some(existing_started) = self
+                .run_state(saga_type, saga_id)
+                .and_then(|run| run.run_started_at_millis)
+                && existing_started > started_at_millis
+            {
+                return;
+            }
+            {
+                let run = self.ensure_run_state(saga_type, saga_id);
+                run.run_started_at_millis = Some(started_at_millis);
+                if !run.quarantined {
+                    run.terminal_completed = outcome == crate::ParticipantTerminalKind::Completed;
+                }
+            }
             self.latch_terminal_scope(saga_type, saga_id, false);
         }
     }
@@ -1262,6 +1297,7 @@ where
                 return;
             }
             run.terminal_latched = false;
+            run.terminal_completed = false;
             run.quarantined = false;
             if run.terminal_gen.take().is_some() {
                 self.terminal_fifo.dec();
@@ -1358,27 +1394,41 @@ where
         } else {
             None
         };
-        let batch = if let Some(analysis) = opts.loaded_analysis {
-            crate::helpers::build_quarantine_batch_from_analysis(
-                Some(analysis),
-                context,
-                reason,
-                at_millis,
-                opts.include_terminal_tombstone,
+        let (batch, target_already_quarantined) = if let Some(analysis) = opts.loaded_analysis {
+            let q = analysis.terminal_of(context).map(|(k, _)| k)
+                == Some(crate::ParticipantTerminalKind::Quarantined);
+            (
+                crate::helpers::build_quarantine_batch_from_analysis(
+                    Some(analysis),
+                    context,
+                    reason,
+                    at_millis,
+                    opts.include_terminal_tombstone,
+                ),
+                q,
             )
         } else {
             let entries_slice = opts.loaded_entries.or(fetched.as_deref());
-            crate::helpers::build_quarantine_batch_from_entries(
-                entries_slice,
-                context,
-                reason,
-                at_millis,
-                opts.include_terminal_tombstone,
+            let analysis = entries_slice
+                .map(|entries| crate::state_ext::analyze_entries(entries, Some(context)));
+            let q = analysis
+                .as_ref()
+                .and_then(|a| a.terminal_of(context))
+                .map(|(k, _)| k)
+                == Some(crate::ParticipantTerminalKind::Quarantined);
+            (
+                crate::helpers::build_quarantine_batch_from_analysis(
+                    analysis.as_ref(),
+                    context,
+                    reason,
+                    at_millis,
+                    opts.include_terminal_tombstone,
+                ),
+                q,
             )
         };
-        if !batch.is_empty()
-            && let Err(error) = self.store.append_batch_for_run(context, batch)
-        {
+        let batch_non_empty = !batch.is_empty();
+        if batch_non_empty && let Err(error) = self.store.append_batch_for_run(context, batch) {
             if opts.strict_persistence {
                 return Err(error);
             }
@@ -1403,11 +1453,18 @@ where
         );
         if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
             if persist_failed {
-                run.unpersisted_quarantine_fence =
-                    Some((context.clone(), reason.into(), at_millis));
-            } else if fetched.is_some()
+                run.unpersisted_quarantine_fence
+                    .get_or_insert_with(|| (context.clone(), reason.into(), at_millis));
+            } else if (fetched.is_some()
                 || opts.loaded_entries.is_some()
-                || opts.loaded_analysis.is_some()
+                || opts.loaded_analysis.is_some())
+                && (batch_non_empty || target_already_quarantined)
+                && run
+                    .unpersisted_quarantine_fence
+                    .as_ref()
+                    .is_some_and(|(fence_ctx, _, _)| {
+                        fence_ctx.saga_started_at_millis == context.saga_started_at_millis
+                    })
             {
                 run.unpersisted_quarantine_fence = None;
             }
@@ -2530,5 +2587,272 @@ mod tests {
         second
             .try_attach_bus(bus)
             .expect("lease released once first drops");
+    }
+
+    #[test]
+    fn round1_reconcile_cancelled_async_fails_closed_on_read_error_and_missing_volatile_entry() {
+        struct ReadFailStore(InMemoryParticipantStore);
+        impl ParticipantStore for ReadFailStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: crate::ParticipantEvent,
+            ) -> Result<u64, JournalError> {
+                self.0.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Vec<u64>, JournalError> {
+                self.0.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected_last_seq: Option<u64>,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                self.0
+                    .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                _: &str,
+                _: SagaId,
+            ) -> Result<Vec<JournalEntry>, JournalError> {
+                Err(JournalError::Storage("read outage".into()))
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
+                self.0.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
+                self.0.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+                self.0.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+                self.0.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
+                self.0.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.0.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, JournalError> {
+                self.0.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.0.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, limit: usize) -> Result<usize, JournalError> {
+                self.0.compact_terminal_detail(limit)
+            }
+            fn prune_resolved_before(
+                &self,
+                cutoff: u64,
+                limit: usize,
+            ) -> Result<usize, JournalError> {
+                self.0.prune_resolved_before(cutoff, limit)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+                self.0.max_run_start_millis()
+            }
+        }
+
+        let mut support =
+            SagaParticipantSupport::new(ReadFailStore(InMemoryParticipantStore::new()));
+        let ctx = SagaContext::from_parts_unchecked(
+            SagaId::new(701),
+            "wf",
+            "step",
+            701,
+            701,
+            701,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        // Non-effect Step phase with NO volatile run entry at all.
+        let guard = support.arm_async_in_flight_with_phase(
+            &ctx,
+            Some("pid".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard);
+        support.reconcile_cancelled_async();
+        assert!(
+            support.is_terminal_latched_for_type("wf", SagaId::new(701)),
+            "must fail closed and quarantine on read outage even without volatile entry or effect"
+        );
+        assert!(support.has_unpersisted_quarantine_for_type("wf", SagaId::new(701)));
+    }
+
+    #[test]
+    fn round1_fifo_and_active_indexes_do_not_leak_on_orphan_eviction_or_clear() {
+        let mut support =
+            SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(1);
+        let s1 = SagaId::new(801);
+        let s2 = SagaId::new(802);
+        let completed = crate::SagaParticipantState::new(
+            s1,
+            "wf".into(),
+            "step".into(),
+            801,
+            801,
+            PeerId::default(),
+            100,
+        )
+        .trigger("start", 100)
+        .start_execution(101)
+        .complete(vec![1], vec![2], 102);
+        let run1 = support.ensure_run_state("wf", s1);
+        run1.state = Some(SagaStateEntry::Completed(completed));
+        support.track_completed_candidate("wf", s1);
+        assert_eq!(support.completed_fifo.live_count, 1);
+
+        // Simulate clearing tracking on s1: completed_fifo must decrement.
+        let ctx1 = SagaContext::from_parts_unchecked(
+            s1,
+            "wf",
+            "step",
+            801,
+            801,
+            801,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        support.set_accepted_step(
+            "wf",
+            s1,
+            AcceptedWorkflowStep {
+                context: ctx1,
+                participant_id: "p".into(),
+                execution_id: StepExecutionId::new("e801"),
+                policy: AcceptedStepPolicy::try_new(
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(10),
+                    crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                )
+                .unwrap(),
+                saga_input: vec![],
+                compensation_data: vec![],
+                accepted_at_millis: 100,
+                deadline_at_millis: 1100,
+                hard_deadline_at_millis: 10100,
+            },
+        );
+        support.clear_in_memory_saga_run_tracking_for_type("wf", s1);
+        assert_eq!(support.completed_fifo.live_count, 0);
+        assert!(support.active_accepted.is_empty());
+        assert!(support.retained_accepted_steps.is_empty());
+
+        // Simulate orphan eviction of a run that also holds completed_gen.
+        let run2 = support.ensure_run_state("wf", s2);
+        run2.run_started_at_millis = Some(200);
+        support.track_orphan_candidate("wf", s2);
+        let generation = support.bump_queue_gen();
+        support.ensure_run_state("wf", s2).completed_gen = Some(generation);
+        support.completed_fifo.inc();
+        assert_eq!(support.completed_fifo.live_count, 1);
+        let s3 = SagaId::new(803);
+        support.ensure_run_state("wf", s3).run_started_at_millis = Some(300);
+        support.track_orphan_candidate("wf", s3);
+        assert_eq!(support.completed_fifo.live_count, 0);
+    }
+
+    #[test]
+    fn round1_finalize_volatile_terminal_does_not_regress_newer_run() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(901);
+        let run = support.ensure_run_state("wf", sid);
+        run.run_started_at_millis = Some(200);
+        support.finalize_volatile_terminal(
+            "wf",
+            sid,
+            100,
+            crate::ParticipantTerminalKind::Completed,
+            "older done",
+            101,
+        );
+        assert_eq!(support.run_started_at_for_type("wf", sid), Some(200));
+        assert!(!support.is_terminal_latched_for_type("wf", sid));
+    }
+
+    #[test]
+    fn round1_quarantine_support_run_preserves_earlier_unpersisted_fence() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(902);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            902,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            902,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        support
+            .ensure_run_state("wf", sid)
+            .unpersisted_quarantine_fence = Some((r1.clone(), "r1 fence".into(), 101));
+        // Quarantining r2 successfully must NOT clear r1's unpersisted fence.
+        support
+            .quarantine_support_run(
+                &r2,
+                "r2 reason",
+                201,
+                QuarantinePersistOptions {
+                    loaded_entries: None,
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: None,
+                    strict_persistence: false,
+                    log_event_prefix: "test",
+                },
+            )
+            .unwrap();
+        let fence = support
+            .run_state("wf", sid)
+            .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+            .expect("r1 fence must remain until r1 itself is persisted");
+        assert_eq!(fence.0.saga_started_at_millis, 100);
+        assert_eq!(fence.1.as_ref(), "r1 fence");
     }
 }

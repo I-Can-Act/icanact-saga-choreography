@@ -2,6 +2,29 @@
 
 use std::time::Duration;
 
+/// Maximum permitted byte length for a [`StepExecutionId`].
+const MAX_STEP_EXECUTION_ID_LEN: usize = 256;
+
+/// Validation error returned by [`StepExecutionId::try_new`] and [`StepExecutionId::validate`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StepExecutionIdError {
+    /// The step execution identifier was empty.
+    #[error("step execution id must not be empty")]
+    Empty,
+    /// The step execution identifier exceeded the maximum permitted byte length.
+    #[error("step execution id length ({len}) exceeds maximum ({max})")]
+    TooLong {
+        /// Byte length of the rejected identifier.
+        len: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
+    /// The step execution identifier contained non-ASCII, whitespace, or control characters.
+    #[error("step execution id must contain only printable non-whitespace ASCII characters")]
+    InvalidCharacters,
+}
+
 /// Stable identifier for an accepted step or compensation execution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StepExecutionId(Box<str>);
@@ -10,6 +33,34 @@ impl StepExecutionId {
     /// Creates a new step execution identifier from the given string value.
     pub fn new(value: impl Into<Box<str>>) -> Self {
         Self(value.into())
+    }
+
+    /// Constructs and validates a [`StepExecutionId`].
+    pub fn try_new(value: impl Into<Box<str>>) -> Result<Self, StepExecutionIdError> {
+        let id = Self(value.into());
+        id.validate()?;
+        Ok(id)
+    }
+
+    /// Validates that this identifier is non-empty, printable non-whitespace ASCII, and at most 256 bytes.
+    pub fn validate(&self) -> Result<(), StepExecutionIdError> {
+        let raw = self.0.as_ref();
+        if raw.is_empty() {
+            return Err(StepExecutionIdError::Empty);
+        }
+        if raw.len() > MAX_STEP_EXECUTION_ID_LEN {
+            return Err(StepExecutionIdError::TooLong {
+                len: raw.len(),
+                max: MAX_STEP_EXECUTION_ID_LEN,
+            });
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_whitespace() && !b.is_ascii_control())
+        {
+            return Err(StepExecutionIdError::InvalidCharacters);
+        }
+        Ok(())
     }
 }
 
@@ -200,6 +251,15 @@ pub enum AcceptedStepError {
         saga_id: super::SagaId,
         /// Identifier of the step execution.
         execution_id: StepExecutionId,
+    },
+    /// The supplied execution identifier failed validation.
+    #[error("invalid execution id `{execution_id}`: {source}")]
+    InvalidExecutionId {
+        /// Identifier of the step execution.
+        execution_id: StepExecutionId,
+        /// Underlying execution identifier validation error.
+        #[source]
+        source: StepExecutionIdError,
     },
     /// The supplied timeout policy failed validation.
     #[error("invalid policy for step execution {execution_id}: {source}")]
@@ -418,6 +478,36 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(b, c);
         assert_eq!(a.as_ref(), "exec-1");
+    }
+
+    #[test]
+    fn round1_step_execution_id_validation_rejects_invalid_values() {
+        assert!(StepExecutionId::try_new("exec-1_OK:foo/bar").is_ok());
+        assert_eq!(
+            StepExecutionId::try_new(""),
+            Err(StepExecutionIdError::Empty)
+        );
+        assert_eq!(
+            StepExecutionId::try_new("exec 1"),
+            Err(StepExecutionIdError::InvalidCharacters)
+        );
+        assert_eq!(
+            StepExecutionId::try_new("exec\t1"),
+            Err(StepExecutionIdError::InvalidCharacters)
+        );
+        assert_eq!(
+            StepExecutionId::try_new("exec\n1"),
+            Err(StepExecutionIdError::InvalidCharacters)
+        );
+        assert_eq!(
+            StepExecutionId::try_new("exec-\u{00e9}"),
+            Err(StepExecutionIdError::InvalidCharacters)
+        );
+        assert_eq!(
+            StepExecutionId::try_new("a".repeat(257)),
+            Err(StepExecutionIdError::TooLong { len: 257, max: 256 })
+        );
+        assert!(StepExecutionId::try_new("a".repeat(256)).is_ok());
     }
 
     #[test]

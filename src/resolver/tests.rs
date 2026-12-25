@@ -4689,3 +4689,381 @@ fn wave2_pb12_clamp_anchors_shifts_future_skewed_accepted_deadlines() {
         "clamped accepted deadline must fire after NTP rewind"
     );
 }
+
+#[test]
+fn duplicate_primary_step_failed_requiring_compensation_after_failed_does_not_quarantine() {
+    // Path 1: resolve_without_undo (no pending compensations).
+    {
+        let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+        let base = ctx_at("risk_check", 3101, 1_000, 1_000);
+        let primary_fail = SagaChoreographyEvent::StepFailed {
+            context: base.clone(),
+            participant_id: "account-balance".into(),
+            error_code: None,
+            error: "boom".into(),
+            requires_compensation: true,
+        };
+        let out = resolver.ingest_at(&primary_fail, 1_001);
+        assert!(
+            matches!(out.as_slice(), [SagaChoreographyEvent::SagaFailed { .. }]),
+            "expected SagaFailed, got {out:?}"
+        );
+        // Exact duplicate redelivery must NOT escalate to quarantine.
+        assert!(resolver.ingest_at(&primary_fail, 1_002).is_empty());
+        // Late StepCompleted for the same step MUST still quarantine.
+        let late_complete = completed_effect(&base, "risk_check");
+        let escalated = resolver.ingest_at(&late_complete, 1_003);
+        assert!(
+            matches!(
+                escalated.as_slice(),
+                [SagaChoreographyEvent::SagaQuarantined { .. }]
+            ),
+            "late StepCompleted must still quarantine, got {escalated:?}"
+        );
+    }
+
+    // Path 2: rollback completed after primary failure with requires_compensation=true.
+    {
+        let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+        let base = ctx_at("risk_check", 3102, 1_000, 1_000);
+        assert!(
+            resolver
+                .ingest_at(&completed_effect(&base, "positions_check"), 1_001)
+                .is_empty()
+        );
+        let primary_fail = SagaChoreographyEvent::StepFailed {
+            context: base.next_step_unchecked("risk_check"),
+            participant_id: "account-balance".into(),
+            error_code: None,
+            error: "boom".into(),
+            requires_compensation: true,
+        };
+        let comp_req = resolver.ingest_at(&primary_fail, 1_002);
+        assert!(matches!(
+            comp_req.as_slice(),
+            [SagaChoreographyEvent::CompensationRequested { .. }]
+        ));
+        let failed = resolver.ingest_at(
+            &SagaChoreographyEvent::CompensationCompleted {
+                context: base.next_step_unchecked("positions_check"),
+            },
+            1_003,
+        );
+        assert!(matches!(
+            failed.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { .. }]
+        ));
+        assert!(resolver.ingest_at(&primary_fail, 1_004).is_empty());
+    }
+
+    // Path 3: contradictory upgrade from requires_compensation=false to true MUST quarantine.
+    {
+        let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+        let base = ctx_at("risk_check", 3103, 1_000, 1_000);
+        let out = resolver.ingest_at(
+            &SagaChoreographyEvent::StepFailed {
+                context: base.clone(),
+                participant_id: "account-balance".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: false,
+            },
+            1_001,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { .. }]
+        ));
+        let escalated = resolver.ingest_at(
+            &SagaChoreographyEvent::StepFailed {
+                context: base.clone(),
+                participant_id: "account-balance".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: true,
+            },
+            1_002,
+        );
+        assert!(
+            matches!(
+                escalated.as_slice(),
+                [SagaChoreographyEvent::SagaQuarantined { .. }]
+            ),
+            "upgrade from requires_compensation=false to true must quarantine, got {escalated:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_for_recovery_preserves_timeout_reason_on_replayed_compensation_requested() {
+    let policy = open_position_policy(Duration::from_secs(5));
+    let base = ctx_at("risk_check", 3104, 1_000, 1_000);
+    let timeout_reason = "saga stalled timeout";
+    let events = vec![
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: Vec::new(),
+        },
+        completed_effect(&base, "positions_check"),
+        SagaChoreographyEvent::CompensationRequested {
+            context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            failed_step: TERMINAL_RESOLVER_STEP.into(),
+            reason: timeout_reason.into(),
+            failure: crate::SagaFailureDetails::new(
+                TERMINAL_RESOLVER_STEP,
+                TERMINAL_RESOLVER_STEP,
+                Some("stalled_timeout".into()),
+                timeout_reason,
+                6_500,
+            ),
+            steps_to_compensate: vec!["positions_check".into()],
+        },
+    ];
+    let mut resolver = TerminalResolver::new(policy);
+    let _ = resolver.restore_for_recovery(&events);
+    let out = resolver.ingest_at(
+        &SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("positions_check"),
+        },
+        6_600,
+    );
+    match out.as_slice() {
+        [
+            SagaChoreographyEvent::SagaFailed {
+                reason, failure, ..
+            },
+        ] => {
+            assert_eq!(reason.as_ref(), timeout_reason);
+            assert!(
+                failure.is_none(),
+                "timeout-initiated rollback should resolve with failure=None, got {failure:?}"
+            );
+        }
+        other => panic!("expected timeout SagaFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn step_completed_with_uncompensated_failed_step_waits_for_unsettled_sibling() {
+    static STEPS: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "a",
+            participant_id: "pa",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "b",
+            participant_id: "pb",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "c",
+            participant_id: "pc",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+    ];
+    let policy = TerminalPolicy {
+        saga_type: "order_lifecycle".into(),
+        policy_id: "any_of_hold/default".into(),
+        failure_authority: FailureAuthority::OnlySteps(HashSet::from(["c".into()])),
+        success_criteria: SuccessCriteria::AnyOf(HashSet::from(["b".into()])),
+        overall_timeout: Duration::from_secs(30),
+        stalled_timeout: Duration::from_secs(30),
+        workflow_steps: std::borrow::Cow::Borrowed(STEPS),
+    };
+    let mut resolver = TerminalResolver::new(policy);
+    let base = ctx_at("a", 3105, 1_000, 1_000);
+    // Sibling `c` is started and unsettled.
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::StepStarted {
+                    context: base.next_step_unchecked("c"),
+                },
+                1_001,
+            )
+            .is_empty()
+    );
+    // Unauthorized step `a` fails with requires_compensation=true (not authorized, so held in pending_failed_compensation).
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "a failed with effect".into(),
+                    requires_compensation: true,
+                },
+                1_002,
+            )
+            .is_empty()
+    );
+    // Completing `b` satisfies success_criteria while `c` is still unsettled:
+    // rollback MUST wait for `c` to settle rather than starting immediately!
+    let out = resolver.ingest_at(&completed_effect(&base, "b"), 1_003);
+    assert!(
+        out.is_empty(),
+        "rollback must wait for unsettled sibling `c`, got {out:?}"
+    );
+    // Once `c` completes, rollback starts and compensates `c`, `b`, `a`.
+    let out = resolver.ingest_at(&completed_effect(&base, "c"), 1_004);
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::CompensationRequested { failed_step, .. }]
+                if failed_step.as_ref() == "a"
+        ),
+        "expected rollback for primary failed step `a` after `c` settled, got {out:?}"
+    );
+}
+
+#[test]
+fn non_resolver_ordinary_terminal_for_newer_run_does_not_evict_existing_terminal() {
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let run1 = ctx_at("risk_check", 3106, 1_000, 1_000);
+    let out = resolver.ingest_at(&safe_rejection(&run1, "risk_check"), 1_001);
+    assert!(matches!(
+        out.as_slice(),
+        [SagaChoreographyEvent::SagaFailed { .. }]
+    ));
+
+    // A spoofed non-resolver-authored SagaCompleted for a newer run must be rejected
+    // without evicting run1's terminal state.
+    let run2 = ctx_at("not_resolver", 3106, 2_000, 2_000);
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::SagaCompleted { context: run2 },
+                2_001
+            )
+            .is_empty()
+    );
+    let state = resolver
+        .states
+        .get(&SagaId::new(3106))
+        .expect("run1 terminal state must not be evicted");
+    assert_eq!(state.run_started_at_millis, 1_000);
+    assert_eq!(state.terminal_kind(), Some(ParticipantTerminalKind::Failed));
+}
+
+#[test]
+fn restore_for_recovery_clears_stale_pre_terminal_unpublished_outputs_on_terminal_replay() {
+    static TWO_STEPS: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "a",
+            participant_id: "pa",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "b",
+            participant_id: "pb",
+            depends_on: DependencySpec::After("a"),
+        },
+    ];
+    let make_policy = || TerminalPolicy {
+        saga_type: "order_lifecycle".into(),
+        policy_id: "two_step/default".into(),
+        failure_authority: FailureAuthority::AnyParticipant,
+        success_criteria: SuccessCriteria::AllOf(HashSet::from(["b".into()])),
+        overall_timeout: Duration::from_secs(60),
+        stalled_timeout: Duration::from_secs(60),
+        workflow_steps: std::borrow::Cow::Borrowed(TWO_STEPS),
+    };
+    let base = ctx_at("a", 3107, 1_000, 1_000);
+    // Case 1: unpersisted CompensationRequested followed by persisted SagaQuarantined.
+    {
+        let events = vec![
+            SagaChoreographyEvent::SagaStarted {
+                context: base.clone(),
+                payload: Vec::new(),
+            },
+            completed_effect(&base, "a"),
+            SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: false,
+            },
+            // Terminal quarantine supersedes the unpublished CompensationRequested.
+            SagaChoreographyEvent::SagaQuarantined {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "manual quarantine".into(),
+                step: "b".into(),
+                participant_id: "pb".into(),
+            },
+        ];
+        let mut resolver = TerminalResolver::new(make_policy());
+        let unpublished = resolver.restore_for_recovery(&events);
+        assert!(
+            unpublished.is_empty(),
+            "stale pre-terminal unpublished outputs must be cleared on SagaQuarantined, got {unpublished:?}"
+        );
+    }
+
+    // Case 2: unpersisted CompensationRequested followed by authoritative SagaFailed.
+    {
+        let events = vec![
+            SagaChoreographyEvent::SagaStarted {
+                context: base.clone(),
+                payload: Vec::new(),
+            },
+            completed_effect(&base, "a"),
+            SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: false,
+            },
+            SagaChoreographyEvent::SagaFailed {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "reconciled failure".into(),
+                failure: None,
+            },
+        ];
+        let mut resolver = TerminalResolver::new(make_policy());
+        let unpublished = resolver.restore_for_recovery(&events);
+        assert!(
+            unpublished.is_empty(),
+            "stale pre-terminal unpublished outputs must be cleared on SagaFailed, got {unpublished:?}"
+        );
+    }
+
+    // Case 3: ordinary SagaCompleted MUST NOT erase an earlier unpublished SagaQuarantined.
+    {
+        let base_q = ctx_at("a", 3108, 1_000, 1_000);
+        let events = vec![
+            SagaChoreographyEvent::SagaStarted {
+                context: base_q.clone(),
+                payload: Vec::new(),
+            },
+            completed_effect(&base_q, "a"),
+            SagaChoreographyEvent::StepFailed {
+                context: base_q.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: false,
+            },
+            SagaChoreographyEvent::CompensationFailed {
+                context: base_q.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                is_ambiguous: false,
+                error: "undo failed".into(),
+            },
+            SagaChoreographyEvent::SagaCompleted {
+                context: base_q.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            },
+        ];
+        let mut resolver = TerminalResolver::new(make_policy());
+        let unpublished = resolver.restore_for_recovery(&events);
+        assert!(
+            unpublished
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "ordinary terminal must not clear unpublished SagaQuarantined, got {unpublished:?}"
+        );
+    }
+}

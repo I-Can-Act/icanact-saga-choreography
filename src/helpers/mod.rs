@@ -406,7 +406,7 @@ where
     if !relevant {
         return Prepared::Ignore;
     }
-    admit_event(
+    match admit_event(
         actor,
         event,
         who,
@@ -427,7 +427,7 @@ where
             match event {
                 SagaChoreographyEvent::SagaStarted { payload, .. } => {
                     let exec_context = context.next_step_unchecked(who.step.clone());
-                    if begin_step(
+                    match begin_step(
                         actor,
                         who,
                         &context,
@@ -439,13 +439,17 @@ where
                         emit,
                         start,
                     ) {
-                        Prepared::Step {
+                        BeginStepOutcome::Started => Prepared::Step {
                             exec_context,
                             input: payload.clone(),
                             saga_input: payload,
-                        }
-                    } else {
-                        Prepared::Ignore
+                        },
+                        BeginStepOutcome::Ignored => Prepared::Ignore,
+                        BeginStepOutcome::Quarantined(reason) => Prepared::Notify {
+                            context: exec_context,
+                            notification: Notification::Quarantined(reason),
+                            terminal: false,
+                        },
                     }
                 }
                 SagaChoreographyEvent::StepCompleted {
@@ -465,7 +469,7 @@ where
                         output
                     };
                     let exec_context = context.next_step_unchecked(who.step.clone());
-                    if begin_step(
+                    match begin_step(
                         actor,
                         who,
                         &context,
@@ -477,13 +481,17 @@ where
                         emit,
                         start,
                     ) {
-                        Prepared::Step {
+                        BeginStepOutcome::Started => Prepared::Step {
                             exec_context,
                             input,
                             saga_input,
-                        }
-                    } else {
-                        Prepared::Ignore
+                        },
+                        BeginStepOutcome::Ignored => Prepared::Ignore,
+                        BeginStepOutcome::Quarantined(reason) => Prepared::Notify {
+                            context: exec_context,
+                            notification: Notification::Quarantined(reason),
+                            terminal: false,
+                        },
                     }
                 }
                 SagaChoreographyEvent::CompensationRequested {
@@ -549,8 +557,15 @@ where
                 _ => Prepared::Ignore,
             }
         },
-    )
-    .unwrap_or(Prepared::Ignore)
+    ) {
+        AdmitOutcome::Admitted(prepared) => prepared,
+        AdmitOutcome::Ignored => Prepared::Ignore,
+        AdmitOutcome::Quarantined { context, reason } => Prepared::Notify {
+            context,
+            notification: Notification::Quarantined(reason),
+            terminal: false,
+        },
+    }
 }
 
 fn commit_terminal<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
@@ -611,7 +626,7 @@ fn commit_terminal<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
 }
 
 /// Validate and strictly publish the start before invoking business code.
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn publish_start<A: SagaStateExt>(
     actor: &mut A,
     event: SagaChoreographyEvent,
@@ -899,7 +914,7 @@ where
     terminal
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn handle_saga_event_core<P, F, S>(
     participant: &mut P,
     event: SagaChoreographyEvent,
@@ -914,7 +929,7 @@ where
     handle_sync_step_core(participant, &SelfSyncParticipant, event, emit, start)
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn handle_saga_event_with_emit<P, F>(
     participant: &mut P,
     event: SagaChoreographyEvent,
@@ -1086,10 +1101,26 @@ fn owns_compensation(step: &str, steps_to_compensate: &[Box<str>]) -> bool {
         .is_some_and(|head| &**head == step)
 }
 
+enum AdmitOutcome<R> {
+    Admitted(R),
+    Ignored,
+    Quarantined {
+        context: SagaContext,
+        reason: Box<str>,
+    },
+}
+
+enum BeginStepOutcome {
+    Started,
+    Ignored,
+    Quarantined(Box<str>),
+}
+
 /// Single-read, single-analysis durable admission. Invokes `on_admitted` with the
-/// loaded run entries and their zero-clone [`JournalAnalysis`], or returns `None`
-/// when the event must be ignored/refused (quarantining on storage failure, legacy
-/// history, or `QuarantinedReuse` of a run that already has durable rows).
+/// loaded run entries and their zero-clone [`JournalAnalysis`], or returns
+/// [`AdmitOutcome::Ignored`] / [`AdmitOutcome::Quarantined`] when the event must
+/// be ignored/refused (quarantining on storage failure, legacy history, or
+/// `QuarantinedReuse` of a run that already has durable rows).
 fn admit_event<A, F, R>(
     actor: &mut A,
     event: SagaChoreographyEvent,
@@ -1103,7 +1134,7 @@ fn admit_event<A, F, R>(
         &JournalAnalysis<'_>,
         &mut F,
     ) -> R,
-) -> Option<R>
+) -> AdmitOutcome<R>
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -1134,18 +1165,32 @@ where
             reason
         );
         if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
-            quarantine_run(
-                actor,
-                who,
-                context,
-                None,
-                None,
-                reason.into(),
-                actor.now_millis(),
-                emit,
-            );
+            let reason_box: Box<str> = reason.into();
+            if retry_res.is_err() {
+                emit(SagaChoreographyEvent::SagaQuarantined {
+                    context: context.clone(),
+                    reason: reason_box.clone(),
+                    step: who.step.clone(),
+                    participant_id: who.participant_id.clone(),
+                });
+            } else {
+                quarantine_run(
+                    actor,
+                    who,
+                    context,
+                    None,
+                    None,
+                    reason_box.clone(),
+                    actor.now_millis(),
+                    emit,
+                );
+            }
+            return AdmitOutcome::Quarantined {
+                context: context.clone(),
+                reason: reason_box,
+            };
         }
-        return None;
+        return AdmitOutcome::Ignored;
     }
     if let Err(error) = check_high_water_healthy(actor) {
         tracing::error!(
@@ -1155,18 +1200,23 @@ where
             error = %error
         );
         if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
+            let reason: Box<str> = format!("participant high-water check failed: {error}").into();
             quarantine_run(
                 actor,
                 who,
                 context,
                 None,
                 None,
-                format!("participant high-water check failed: {error}").into(),
+                reason.clone(),
                 actor.now_millis(),
                 emit,
             );
+            return AdmitOutcome::Quarantined {
+                context: context.clone(),
+                reason,
+            };
         }
-        return None;
+        return AdmitOutcome::Ignored;
     }
     let mut entries = match actor
         .saga_store()
@@ -1181,23 +1231,29 @@ where
                 error = %error
             );
             if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
+                let reason: Box<str> = format!("participant admission failed: {error}").into();
                 quarantine_run(
                     actor,
                     who,
                     context,
                     None,
                     None,
-                    format!("participant admission failed: {error}").into(),
+                    reason.clone(),
                     actor.now_millis(),
                     emit,
                 );
+                return AdmitOutcome::Quarantined {
+                    context: context.clone(),
+                    reason,
+                };
             }
-            return None;
+            return AdmitOutcome::Ignored;
         }
     };
     let mut analysis = analyze_entries(&entries, Some(context));
     let admission = analysis.inspect_admission(context);
-    let already_has_run_record = analysis.contains(context);
+    let already_has_run_record = analysis.target_has_run_record;
+    let target_present_in_runs = analysis.contains(context);
     let seen_has_step = analysis
         .completed_dependencies
         .contains(context.step_name.as_ref());
@@ -1207,10 +1263,10 @@ where
         ParticipantAdmission::TerminalReplay { .. }
             if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) =>
         {
-            return Some(on_admitted(actor, event, &entries, &analysis, emit));
+            return AdmitOutcome::Admitted(on_admitted(actor, event, &entries, &analysis, emit));
         }
         ParticipantAdmission::TerminalReplay { .. } | ParticipantAdmission::StaleRun { .. } => {
-            return None;
+            return AdmitOutcome::Ignored;
         }
         other => {
             tracing::warn!(
@@ -1222,26 +1278,31 @@ where
             );
             let quarantine_existing_reuse =
                 matches!(other, ParticipantAdmission::QuarantinedReuse { .. })
-                    && already_has_run_record;
+                    && target_present_in_runs;
             if quarantine_existing_reuse
                 || (matches!(other, ParticipantAdmission::LegacyHistory) && !event.is_terminal())
             {
+                let reason: Box<str> = format!("participant admission refused: {other:?}").into();
                 quarantine_run(
                     actor,
                     who,
                     context,
                     Some(&entries),
                     Some(&analysis),
-                    format!("participant admission refused: {other:?}").into(),
+                    reason.clone(),
                     actor.now_millis(),
                     emit,
                 );
+                return AdmitOutcome::Quarantined {
+                    context: context.clone(),
+                    reason,
+                };
             }
-            return None;
+            return AdmitOutcome::Ignored;
         }
     }
     if event.is_terminal() {
-        return Some(on_admitted(actor, event, &entries, &analysis, emit));
+        return AdmitOutcome::Admitted(on_admitted(actor, event, &entries, &analysis, emit));
     }
     // Persist a relevant AllOf input (and run record if absent) in one batch.
     if matches!(event, SagaChoreographyEvent::StepCompleted { .. })
@@ -1270,17 +1331,22 @@ where
             {
                 Ok(sequences) => sequences,
                 Err(error) => {
+                    let reason: Box<str> =
+                        format!("dependency observation unavailable; step not run: {error}").into();
                     quarantine_run(
                         actor,
                         who,
                         context,
                         Some(&entries),
                         Some(&analysis),
-                        format!("dependency observation unavailable; step not run: {error}").into(),
+                        reason.clone(),
                         now,
                         emit,
                     );
-                    return None;
+                    return AdmitOutcome::Quarantined {
+                        context: context.clone(),
+                        reason,
+                    };
                 }
             };
             drop(analysis);
@@ -1295,7 +1361,7 @@ where
         }
     }
     reset_in_memory_run_if_changed(actor, event.context());
-    Some(on_admitted(actor, event, &entries, &analysis, emit))
+    AdmitOutcome::Admitted(on_admitted(actor, event, &entries, &analysis, emit))
 }
 
 /// Per-run in-memory dependency/state tracking must never leak across runs that
@@ -1514,7 +1580,7 @@ fn begin_step<A, F, S>(
     now: u64,
     emit: &mut F,
     start: &mut S,
-) -> bool
+) -> BeginStepOutcome
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -1531,39 +1597,45 @@ where
         || analysis.evidence.accepted_forward_pending
         || clean_rejection
     {
-        return false;
+        return BeginStepOutcome::Ignored;
     }
     if analysis.target_forward_execution_recorded {
+        let reason: Box<str> =
+            "forward execution already has durable intent/evidence; reconciliation required".into();
         quarantine_run(
             actor,
             who,
             exec_context,
             Some(entries),
             Some(analysis),
-            "forward execution already has durable intent/evidence; reconciliation required".into(),
+            reason.clone(),
             now,
             emit,
         );
-        return false;
+        return BeginStepOutcome::Quarantined(reason);
     }
     match actor
         .saga_store()
         .admit_and_record_intent(context, "forward", trigger)
     {
         Ok(StoreAdmission::Admitted) => {}
-        Ok(StoreAdmission::Duplicate | StoreAdmission::Rejected(_)) => return false,
+        Ok(StoreAdmission::Duplicate | StoreAdmission::Rejected(_)) => {
+            return BeginStepOutcome::Ignored;
+        }
         Err(error) => {
+            let reason: Box<str> =
+                format!("step intent persistence failed; effect not run: {error}").into();
             quarantine_run(
                 actor,
                 who,
                 exec_context,
                 Some(entries),
                 Some(analysis),
-                format!("step intent persistence failed; effect not run: {error}").into(),
+                reason.clone(),
                 now,
                 emit,
             );
-            return false;
+            return BeginStepOutcome::Quarantined(reason);
         }
     }
 
@@ -1586,11 +1658,20 @@ where
         context: exec_context.clone(),
     };
     if let Err(reason) = start(actor, started.clone()) {
-        quarantine_run(actor, who, exec_context, None, None, reason, now, emit);
-        return false;
+        quarantine_run(
+            actor,
+            who,
+            exec_context,
+            None,
+            None,
+            reason.clone(),
+            now,
+            emit,
+        );
+        return BeginStepOutcome::Quarantined(reason);
     }
     emit(started);
-    true
+    BeginStepOutcome::Started
 }
 
 fn split_output(output: StepOutput) -> Result<StepResult, AcceptedOutput> {
@@ -1869,23 +1950,6 @@ pub(crate) fn build_quarantine_batch_from_analysis(
         });
     }
     batch
-}
-
-pub(crate) fn build_quarantine_batch_from_entries(
-    entries: Option<&[JournalEntry]>,
-    context: &SagaContext,
-    reason: &str,
-    at_millis: u64,
-    include_terminal_tombstone: bool,
-) -> Vec<ParticipantEvent> {
-    let analysis = entries.map(|entries| analyze_entries(entries, Some(context)));
-    build_quarantine_batch_from_analysis(
-        analysis.as_ref(),
-        context,
-        reason,
-        at_millis,
-        include_terminal_tombstone,
-    )
 }
 
 /// Evidence-preserving quarantine delegating persist-and-latch to
@@ -2772,7 +2836,7 @@ where
     ctx.event_timestamp_millis = now;
 
     if is_ambiguous {
-        if let Err(store_error) = actor.saga_support_mut().quarantine_support_run(
+        let _ = actor.saga_support_mut().quarantine_support_run(
             &ctx,
             &reason,
             now,
@@ -2781,25 +2845,10 @@ where
                 loaded_analysis: None,
                 include_terminal_tombstone: true,
                 resolved_execution_id: None,
-                strict_persistence: true,
+                strict_persistence: false,
                 log_event_prefix: "ambiguous_compensation_quarantine",
             },
-        ) {
-            tracing::error!(
-                target: "core::saga",
-                event = "ambiguous_compensation_quarantine_persistence_failed",
-                saga_id = ctx.saga_id.get(),
-                error = %store_error
-            );
-            actor.saga_support_mut().apply_volatile_quarantine(
-                &ctx.saga_type,
-                ctx.saga_id,
-                &reason,
-                now,
-                Some(ctx.saga_started_at_millis),
-                None,
-            );
-        }
+        );
         emit(SagaChoreographyEvent::SagaQuarantined {
             context: ctx,
             reason: reason.clone(),

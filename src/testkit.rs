@@ -14,7 +14,6 @@ use crate::durability::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
     AcceptedStepFailure, SagaIngress,
 };
-use crate::helpers::handle_saga_event_with_emit;
 use crate::traits::HasAsyncSagaWorkflowParticipants;
 use crate::{
     AcceptedStepError, AcceptedStepPolicy, AllowsSagaTellIngress, AsyncSagaParticipant,
@@ -205,14 +204,21 @@ pub fn compensation_requested(
 }
 
 /// Replay a deterministic event sequence against one participant.
+/// Runs detached when no bus is attached, and in normal attached mode otherwise.
 pub fn drive_scenario<P>(
     participant: &mut P,
     events: impl IntoIterator<Item = SagaChoreographyEvent>,
 ) where
     P: SagaParticipant + SagaStateExt,
 {
+    let detached = participant.saga_support().bus().is_none();
     for event in events {
-        handle_saga_event_with_emit(participant, event, |_| {});
+        let ingress = SagaIngress::sync_participant(participant, event);
+        if detached {
+            ingress.detached().apply();
+        } else {
+            ingress.apply();
+        }
     }
 }
 
@@ -1280,6 +1286,46 @@ mod tests {
         let ctx = DeterministicContextBuilder::default().build();
         drive_scenario(&mut participant, [saga_started(ctx, vec![1, 2, 3])]);
         assert!(participant.called);
+    }
+
+    #[test]
+    fn drive_scenario_publishes_all_emitted_events_when_bus_attached() {
+        let bus = SagaChoreographyBus::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_sub = Arc::clone(&seen);
+        let sub = bus
+            .subscribe_checked_fn("order_lifecycle", move |event| {
+                seen_sub
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(event.clone());
+                true
+            })
+            .expect("subscribe should succeed");
+
+        let mut participant = TestParticipant::default();
+        participant
+            .saga_support_mut()
+            .attach_bus(bus.clone())
+            .expect("attach bus");
+        let ctx = DeterministicContextBuilder::default().build();
+        drive_scenario(&mut participant, [saga_started(ctx, vec![1, 2, 3])]);
+        assert!(participant.called);
+
+        let events = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::StepStarted { .. })),
+            "StepStarted must be published, got: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::StepCompleted { .. })),
+            "StepCompleted must be published (not silently dropped), got: {events:?}"
+        );
+        bus.unsubscribe(sub);
     }
 
     #[test]

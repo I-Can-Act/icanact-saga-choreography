@@ -348,7 +348,15 @@ pub(crate) struct MaintenanceHandle {
 
 impl Drop for MaintenanceHandle {
     fn drop(&mut self) {
-        let _ = self.alive.take();
+        {
+            let mut state = self
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let _ = self.alive.take();
+            state.retain_live();
+        }
         self.shared.1.notify_all();
     }
 }
@@ -915,49 +923,99 @@ fn verify_live_data_inode(canonical_dir: &Path, expected: (u64, u64)) -> Result<
     Ok(())
 }
 
+fn durability_env_flags(durability: DurabilityMode) -> Result<heed::EnvFlags, String> {
+    match durability {
+        DurabilityMode::NoSync => Ok(heed::EnvFlags::NO_SYNC),
+        DurabilityMode::Sync => Ok(heed::EnvFlags::empty()),
+        DurabilityMode::NoMetaSync => Ok(heed::EnvFlags::NO_META_SYNC),
+        other => Err(format!("unsupported LMDB durability mode: {other:?}")),
+    }
+}
+
+fn clear_stale_readers_read_only(key: &Path, max_readers: u32) -> Result<(), String> {
+    let env = unsafe {
+        EnvOpenOptions::new()
+            .read_txn_without_tls()
+            .flags(heed::EnvFlags::READ_ONLY)
+            .max_dbs(16)
+            .max_readers(max_readers)
+            .open(key)
+    }
+    .map_err(|e| e.to_string())?;
+    let result = env
+        .clear_stale_readers()
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    close_env_safely(env);
+    result
+}
+
+fn probe_env_schema(
+    env: &Env,
+    cleared_readers: &mut bool,
+) -> Result<Option<(bool, usize)>, String> {
+    let on_disk_map_size = env.info().map_size;
+    let rtxn = match env.read_txn() {
+        Ok(txn) => txn,
+        Err(err) if is_readers_full(&err) && !*cleared_readers => {
+            *cleared_readers = true;
+            let _ = env.clear_stale_readers();
+            return Ok(None);
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let exists = check_existing_schema(env, &rtxn)?;
+    rtxn.commit().map_err(|e| e.to_string())?;
+    Ok(Some((exists, on_disk_map_size)))
+}
+
 /// Probes an existing `data.mdb` read-only via `shared_lmdb::LmdbMultiDbStore`
 /// (with a raw read-only fallback when `"meta"` does not yet exist so legacy/unversioned
 /// databases still fail closed with `INCOMPATIBLE_SCHEMA_MSG` instead of being mutated).
-fn probe_existing_schema_read_only(key: &Path, max_readers: u32) -> Result<bool, String> {
-    let ro_config = MultiDbStoreConfig::new(["meta"]).with_on_disk_map_size();
-    let ro_config = MultiDbStoreConfig {
-        max_dbs: SAGA_LMDB_MAX_DBS,
-        max_readers,
-        ..ro_config
-    };
-    match LmdbMultiDbStore::open_existing_read_only(key, ro_config, "saga-lmdb-probe") {
-        Ok(ro_store) => {
-            let result = {
-                let rtxn = ro_store.env().read_txn().map_err(|e| e.to_string())?;
-                let exists = check_existing_schema(ro_store.env(), &rtxn)?;
-                rtxn.commit().map_err(|e| e.to_string())?;
-                Ok(exists)
-            };
-            close_store_safely(ro_store);
-            result
-        }
-        Err(LmdbError::Validation(msg)) if msg.contains("does not exist") => {
-            // `meta` table is absent: inspect root DB read-only to distinguish an
-            // empty freshly-created env from an unversioned/legacy database.
-            let probe_env = unsafe {
-                EnvOpenOptions::new()
-                    .read_txn_without_tls()
-                    .flags(heed::EnvFlags::READ_ONLY)
-                    .max_dbs(16)
-                    .max_readers(max_readers)
-                    .open(key)
+///
+/// Clears stale reader slots and retries once on `MDB_READERS_FULL`.
+/// Returns `(has_v4_schema, on_disk_map_size)`.
+fn probe_existing_schema_read_only(key: &Path, max_readers: u32) -> Result<(bool, usize), String> {
+    let mut cleared_readers = false;
+    loop {
+        let ro_config = MultiDbStoreConfig::new(["meta"]).with_on_disk_map_size();
+        let ro_config = MultiDbStoreConfig {
+            max_dbs: SAGA_LMDB_MAX_DBS,
+            max_readers,
+            ..ro_config
+        };
+        match LmdbMultiDbStore::open_existing_read_only(key, ro_config, "saga-lmdb-probe") {
+            Ok(ro_store) => {
+                let res = probe_env_schema(ro_store.env(), &mut cleared_readers);
+                close_store_safely(ro_store);
+                if let Some(found) = res? {
+                    return Ok(found);
+                }
             }
-            .map_err(|e| e.to_string())?;
-            let result = {
-                let rtxn = probe_env.read_txn().map_err(|e| e.to_string())?;
-                let exists = check_existing_schema(&probe_env, &rtxn)?;
-                rtxn.commit().map_err(|e| e.to_string())?;
-                Ok(exists)
-            };
-            close_env_safely(probe_env);
-            result
+            Err(err) if err.is_readers_full() && !cleared_readers => {
+                cleared_readers = true;
+                clear_stale_readers_read_only(key, max_readers)?;
+            }
+            Err(LmdbError::Validation(msg)) if msg.contains("does not exist") => {
+                // `meta` table is absent: inspect root DB read-only to distinguish an
+                // empty freshly-created env from an unversioned/legacy database.
+                let probe_env = unsafe {
+                    EnvOpenOptions::new()
+                        .read_txn_without_tls()
+                        .flags(heed::EnvFlags::READ_ONLY)
+                        .max_dbs(16)
+                        .max_readers(max_readers)
+                        .open(key)
+                }
+                .map_err(|e| e.to_string())?;
+                let res = probe_env_schema(&probe_env, &mut cleared_readers);
+                close_env_safely(probe_env);
+                if let Some(found) = res? {
+                    return Ok(found);
+                }
+            }
+            Err(err) => return Err(err.to_string()),
         }
-        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1071,13 +1129,21 @@ impl LmdbEnvOwner {
                             active.max_readers
                         ));
                     }
-                    if let Some(req) = explicit_durability
-                        && req != active.durability
-                    {
+                    let required_durability = explicit_durability.unwrap_or(DurabilityMode::Sync);
+                    if required_durability != active.durability {
                         return Err(format!(
-                            "shared LMDB path already open with durability={:?} (requested {req:?})",
+                            "shared LMDB path already open with durability={:?} (requested {required_durability:?})",
                             active.durability
                         ));
+                    }
+                    if let Some(req_initial) = validated_explicit_map_size {
+                        let req_max = validated_explicit_max_map_size.unwrap_or(req_initial);
+                        if req_max != active.shared.max_map_size {
+                            return Err(format!(
+                                "shared LMDB path already open with max_map_size={} (requested {req_max})",
+                                active.shared.max_map_size
+                            ));
+                        }
                     }
                     active.count += 1;
                     let mut owner = Self {
@@ -1122,31 +1188,59 @@ impl LmdbEnvOwner {
 
         let (store, raw_env, tables) = if init_schema {
             let data_mdb = key.join("data.mdb");
-            let has_v4 = if data_mdb.try_exists().map_err(|e| e.to_string())? {
+            let (has_v4, on_disk_map_size) = if data_mdb.try_exists().map_err(|e| e.to_string())? {
                 probe_existing_schema_read_only(&key, effective_max_readers)?
             } else {
-                false
+                (false, 0)
             };
-            let mut config = MultiDbStoreConfig::new(SCHEMA_TABLES).with_durability(durability);
-            config.map_size_bytes = initial_map_size;
-            config.max_dbs = SAGA_LMDB_MAX_DBS;
-            config.max_readers = effective_max_readers;
-            let store =
-                LmdbMultiDbStore::open(&key, config, "saga-lmdb").map_err(|e| e.to_string())?;
-            let tables = if has_v4 {
-                let rtxn = store.env().read_txn().map_err(|e| e.to_string())?;
-                let tables = open_existing_schema_tables(store.env(), &rtxn);
-                let _ = rtxn.commit();
-                tables
-            } else {
-                seed_new_schema_tables(store.env())
-            };
-            match tables {
-                Ok(tables) => (Some(store), None, Some(tables)),
-                Err(err) => {
-                    close_store_safely(store);
-                    return Err(err);
+            if has_v4 {
+                let page_size = os_page_size();
+                let capped = on_disk_map_size.min(max_map_size);
+                let aligned = capped - (capped % page_size);
+                let open_map_size = initial_map_size.max(aligned);
+                let mut config = MultiDbStoreConfig::new(SCHEMA_TABLES).with_durability(durability);
+                config.map_size_bytes = open_map_size;
+                config.max_dbs = SAGA_LMDB_MAX_DBS;
+                config.max_readers = effective_max_readers;
+                let store =
+                    LmdbMultiDbStore::open(&key, config, "saga-lmdb").map_err(|e| e.to_string())?;
+                let tables = {
+                    let rtxn = store.env().read_txn().map_err(|e| e.to_string())?;
+                    let tables = open_existing_schema_tables(store.env(), &rtxn);
+                    let _ = rtxn.commit();
+                    tables
+                };
+                match tables {
+                    Ok(tables) => (Some(store), None, Some(tables)),
+                    Err(err) => {
+                        close_store_safely(store);
+                        return Err(err);
+                    }
                 }
+            } else {
+                let flags = durability_env_flags(durability)?;
+                let env = unsafe {
+                    let mut opts = EnvOpenOptions::new().read_txn_without_tls();
+                    opts.max_dbs(16)
+                        .map_size(initial_map_size)
+                        .max_readers(effective_max_readers);
+                    if !flags.is_empty() {
+                        opts.flags(flags);
+                    }
+                    opts.open(&key)
+                }
+                .map_err(|e| e.to_string())?;
+                let _ = env.clear_stale_readers();
+                let tables = match initialize_schema_tables(&env) {
+                    Ok(tables) => tables,
+                    Err(err) => {
+                        close_env_safely(env);
+                        return Err(err);
+                    }
+                };
+                let store = LmdbMultiDbStore::from_env(env, SCHEMA_TABLES, "saga-lmdb")
+                    .map_err(|e| e.to_string())?;
+                (Some(store), None, Some(tables))
             }
         } else {
             let env = unsafe {
@@ -1160,6 +1254,14 @@ impl LmdbEnvOwner {
             let _ = env.clear_stale_readers();
             (None, Some(env), None)
         };
+
+        let actual_map_size = store
+            .as_ref()
+            .map(LmdbMultiDbStore::env)
+            .or(raw_env.as_ref())
+            .expect("store or raw_env present")
+            .info()
+            .map_size;
 
         #[cfg(unix)]
         let data_dev_ino = {
@@ -1187,7 +1289,7 @@ impl LmdbEnvOwner {
             store,
             raw_env,
             gate: RwLock::new(()),
-            map_size: AtomicUsize::new(initial_map_size),
+            map_size: AtomicUsize::new(actual_map_size),
             max_map_size,
             retired: AtomicBool::new(false),
             #[cfg(unix)]
@@ -1508,44 +1610,6 @@ fn open_existing_schema_tables(env: &Env, txn: &heed::RoTxn<'_>) -> Result<Schem
         resolver_runs: open_bytes("resolver_runs")?,
         resolver_unresolved: open_bytes("resolver_unresolved")?,
     })
-}
-
-/// Initializes `schema_version = "4"` on a fresh environment whose 8 tables were
-/// just created by `LmdbMultiDbStore::open` after `probe_existing_schema_read_only`
-/// confirmed no incompatible/legacy schema existed.
-fn seed_new_schema_tables(env: &Env) -> Result<SchemaTables, String> {
-    let mut txn = env.write_txn().map_err(|e| e.to_string())?;
-    let meta = env
-        .open_database::<Str, Str>(&txn, Some("meta"))
-        .map_err(|e| e.to_string())?
-        .ok_or("missing database: meta")?;
-    match meta
-        .get(&txn, "schema_version")
-        .map_err(|e| e.to_string())?
-    {
-        None => meta
-            .put(&mut txn, "schema_version", SCHEMA_VERSION)
-            .map_err(|e| e.to_string())?,
-        Some(SCHEMA_VERSION) => {}
-        Some(_) => return Err(INCOMPATIBLE_SCHEMA_MSG.into()),
-    }
-    let open_bytes = |name: &str| {
-        env.open_database::<Str, Bytes>(&txn, Some(name))
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("missing database: {name}"))
-    };
-    let tables = SchemaTables {
-        meta,
-        participant_dedupe: open_bytes("participant_dedupe")?,
-        participant_events: open_bytes("participant_events")?,
-        participant_runs: open_bytes("participant_runs")?,
-        participant_unresolved: open_bytes("participant_unresolved")?,
-        resolver_events: open_bytes("resolver_events")?,
-        resolver_runs: open_bytes("resolver_runs")?,
-        resolver_unresolved: open_bytes("resolver_unresolved")?,
-    };
-    txn.commit().map_err(|e| e.to_string())?;
-    Ok(tables)
 }
 
 /// Shared v4 schema. Read-only validation avoids taking a write transaction
@@ -2828,13 +2892,9 @@ fn maintain_with_tables(
                         if key == fence_key {
                             return Ok(None);
                         }
-                        if is_prune {
-                            Ok(Some(RowDisposition::Delete))
-                        } else {
-                            keep(key, bytes, &summary, &mut scratch)
-                                .map(Some)
-                                .map_err(RunFailure::Poison)
-                        }
+                        keep(key, bytes, &summary, &mut scratch)
+                            .map(Some)
+                            .map_err(RunFailure::Poison)
                     },
                     |marker_budget| {
                         let mut markers = Vec::new();

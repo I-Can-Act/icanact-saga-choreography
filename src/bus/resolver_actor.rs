@@ -305,6 +305,9 @@ impl TerminalResolverActor {
         for event in terminal_events {
             let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
             if !is_quarantine && self.gate.is_quarantined(event.context()) {
+                let ctx = event.context();
+                self.resolver
+                    .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
                 continue;
             }
             if !already_persisted {
@@ -418,6 +421,9 @@ impl TerminalResolverActor {
                 SagaChoreographyEvent::SagaQuarantined { .. }
             );
             if !is_quarantine && self.gate.is_quarantined(terminal_event.context()) {
+                let ctx = terminal_event.context();
+                self.resolver
+                    .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
                 continue;
             }
             let is_terminal = terminal_event.is_terminal();
@@ -863,14 +869,26 @@ impl SyncActor for TerminalResolverActor {
                 started_at_millis,
                 ack,
             } => {
-                let evicted_resolver = self
-                    .resolver
-                    .evict_reconciled_quarantine_for_run(saga_id, started_at_millis);
                 let evicted_admission = self
                     .gate
                     .evict_reconciled_quarantine(saga_id, started_at_millis);
-                self.held_quarantine_replies
-                    .remove(&(saga_id, started_at_millis));
+                let evicted_resolver = if evicted_admission {
+                    self.resolver
+                        .evict_reconciled_run(saga_id, started_at_millis)
+                } else {
+                    self.resolver
+                        .evict_reconciled_quarantine_for_run(saga_id, started_at_millis)
+                };
+                if evicted_admission || evicted_resolver {
+                    let is_evicted = |event: &SagaChoreographyEvent| {
+                        let c = event.context();
+                        c.saga_id == saga_id && c.saga_started_at_millis == started_at_millis
+                    };
+                    self.recovery_events.retain(|e| !is_evicted(e));
+                    self.held_events.retain(|e| !is_evicted(e));
+                    self.held_quarantine_replies
+                        .remove(&(saga_id, started_at_millis));
+                }
                 ack.finish(evicted_resolver || evicted_admission);
                 return;
             }
@@ -901,6 +919,11 @@ impl TerminalResolverActor {
                 // Retain (and raise the index) first; only then is the successor
                 // check ordered against concurrent start admission.
                 self.retain_evidence(event);
+                if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                    let ctx = event.context();
+                    self.resolver
+                        .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
+                }
                 self.fence_successors(event);
                 return;
             }
@@ -942,6 +965,9 @@ impl TerminalResolverActor {
         for output in outputs {
             let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
             if persist_outputs && !is_quarantine && self.gate.is_quarantined(output.context()) {
+                let ctx = output.context();
+                self.resolver
+                    .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
                 continue;
             }
             if persist_outputs {

@@ -1045,3 +1045,84 @@ fn lmdb_append_if_unchanged_rev_lookup_and_zero_copy_compaction() {
         ParticipantEvent::ParticipantTerminalRecorded { .. }
     ));
 }
+
+fn exercise_multibatch_prune_holds_run_header(store: &impl ParticipantStore) {
+    let c = typed_context("wf_prune", 970, 500);
+    let exec_id = crate::StepExecutionId::new("exec-1");
+    let mut events = vec![
+        ParticipantEvent::ParticipantRunRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            recorded_at_millis: 500,
+        },
+        ParticipantEvent::StepExecutionStarted {
+            attempt: 1,
+            started_at_millis: 501,
+        },
+        ParticipantEvent::AcceptedStepRecorded {
+            context: c.clone(),
+            participant_id: "worker".into(),
+            execution_id: exec_id.clone(),
+            idle_timeout_millis: 100,
+            hard_timeout_millis: 200,
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+            saga_input: Vec::new(),
+            compensation_data: Vec::new(),
+            accepted_at_millis: 502,
+            deadline_at_millis: 602,
+            hard_deadline_at_millis: 702,
+        },
+    ];
+    for i in 0..253u64 {
+        events.push(ParticipantEvent::AcceptedDeadlineRenewed {
+            context: c.clone(),
+            execution_id: exec_id.clone(),
+            is_compensation: false,
+            deadline_at_millis: 700 + i,
+            renewed_at_millis: 503 + i,
+        });
+    }
+    events.push(ParticipantEvent::StepExecutionFailed {
+        error: "boom".into(),
+        requires_compensation: false,
+        failed_at_millis: 900,
+    });
+    events.push(terminal(&c, ParticipantTerminalKind::Failed));
+    store.append_batch_for_run(&c, events).unwrap();
+
+    // Batch 1 deletes 256 rows and must hold ParticipantRunRecorded until the final batch.
+    assert_eq!(store.prune_resolved_before(11, 1).unwrap(), 1);
+    let mid = store.read_for_saga_type(&c.saga_type, c.saga_id).unwrap();
+    assert!(
+        mid.iter()
+            .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. })),
+        "ParticipantRunRecorded must survive non-final prune batches"
+    );
+    let analysis = crate::state_ext::analyze_entries(&mid, None);
+    assert!(
+        !analysis.has_legacy,
+        "partial multi-batch prune must not turn run history into LegacyHistory"
+    );
+
+    while store.prune_resolved_before(11, 1).unwrap() != 0 {}
+    assert!(
+        store
+            .read_for_saga_type(&c.saga_type, c.saga_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn memory_multibatch_prune_holds_run_header_until_final_batch() {
+    exercise_multibatch_prune_holds_run_header(&InMemoryParticipantStore::new());
+}
+
+#[cfg(feature = "lmdb")]
+#[test]
+fn lmdb_multibatch_prune_holds_run_header_until_final_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    exercise_multibatch_prune_holds_run_header(
+        &lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap(),
+    );
+}

@@ -460,6 +460,8 @@ enum ResolutionPhase {
         kind: ParticipantTerminalKind,
         /// True when the run reached terminal after entering rollback.
         had_rollback: bool,
+        /// Primary failure step settled with `requires_compensation: true` when entering `Failed`.
+        settled_primary_failure: Option<Box<str>>,
     },
 }
 
@@ -765,12 +767,38 @@ impl SagaResolutionState {
     }
 
     fn enter_terminal(&mut self, kind: ParticipantTerminalKind) {
-        let had_rollback = match self.phase {
-            ResolutionPhase::RollingBack { .. } => true,
-            ResolutionPhase::Terminal { had_rollback, .. } => had_rollback,
-            ResolutionPhase::Forward { .. } => false,
+        let (had_rollback, settled_primary_failure) = match &self.phase {
+            ResolutionPhase::RollingBack {
+                failure,
+                primary_requires_compensation,
+                ..
+            } => (
+                true,
+                (kind == ParticipantTerminalKind::Failed && *primary_requires_compensation)
+                    .then(|| failure.step_name.clone()),
+            ),
+            ResolutionPhase::Forward {
+                held_failure: Some(held),
+                ..
+            } => (
+                false,
+                (kind == ParticipantTerminalKind::Failed && held.requires_compensation)
+                    .then(|| held.failure.step_name.clone()),
+            ),
+            ResolutionPhase::Terminal {
+                had_rollback,
+                settled_primary_failure,
+                ..
+            } => (*had_rollback, settled_primary_failure.clone()),
+            ResolutionPhase::Forward {
+                held_failure: None, ..
+            } => (false, None),
         };
-        self.phase = ResolutionPhase::Terminal { kind, had_rollback };
+        self.phase = ResolutionPhase::Terminal {
+            kind,
+            had_rollback,
+            settled_primary_failure,
+        };
         let keep_post_failure_evidence = kind == ParticipantTerminalKind::Failed
             || (kind == ParticipantTerminalKind::Completed && had_rollback);
         self.release_step_tracking(keep_post_failure_evidence);
@@ -909,6 +937,44 @@ impl TerminalResolver {
         self.states.remove(&saga_id).is_some()
     }
 
+    /// Explicitly removes any tracked run matching `started_at_millis` after
+    /// operator reconciliation of an admission-level quarantine.
+    pub(crate) fn evict_reconciled_run(&mut self, saga_id: SagaId, started_at_millis: u64) -> bool {
+        let matches = self
+            .states
+            .get(&saga_id)
+            .is_some_and(|state| state.run_started_at_millis == started_at_millis);
+        if !matches {
+            return false;
+        }
+        self.remove_deadline_entry(saga_id);
+        self.active_ids.remove(&saga_id);
+        self.unlatch_terminal(saga_id);
+        self.states.remove(&saga_id).is_some()
+    }
+
+    /// Latches a tracked run matching `(saga_id, started_at_millis)` as
+    /// quarantined so suppressed/retained delivery-side quarantines stop
+    /// churning `PollTimeouts`.
+    pub(crate) fn latch_quarantined_for_run(
+        &mut self,
+        saga_id: SagaId,
+        started_at_millis: u64,
+    ) -> bool {
+        let needs_latch = self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == started_at_millis
+                && state.terminal_kind() != Some(ParticipantTerminalKind::Quarantined)
+        });
+        if !needs_latch {
+            return false;
+        }
+        if let Some(state) = self.states.get_mut(&saga_id) {
+            state.enter_terminal(ParticipantTerminalKind::Quarantined);
+        }
+        self.latch_terminal(saga_id);
+        true
+    }
+
     /// Clamps future-skewed timeout anchors and accepted deadlines on active
     /// runs down to `now_millis` so NTP backward jumps or ahead-of-wall-clock
     /// peer timestamps cannot disable timeouts indefinitely.
@@ -1026,6 +1092,34 @@ impl TerminalResolver {
                     unpublished_by_key.remove(&key);
                 }
             }
+            let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+            let is_auth_ordinary_terminal = matches!(
+                event,
+                SagaChoreographyEvent::SagaCompleted { .. }
+                    | SagaChoreographyEvent::SagaFailed { .. }
+            ) && ctx.step_name.as_ref() == TERMINAL_RESOLVER_STEP;
+            if is_quarantine || is_auth_ordinary_terminal {
+                let run_id = ctx.saga_id;
+                let run_started = ctx.saga_started_at_millis;
+                let existing_terminal = self
+                    .states
+                    .get(&run_id)
+                    .filter(|s| s.run_started_at_millis == run_started)
+                    .and_then(SagaResolutionState::terminal_kind);
+                let clears_prior = is_quarantine
+                    || existing_terminal.is_none()
+                    || existing_terminal == event.terminal_kind();
+                if clears_prior {
+                    for (entry_key, bucket) in &mut unpublished_by_key {
+                        if entry_key.0 == run_id && entry_key.1 == run_started {
+                            for idx in bucket.drain(..) {
+                                unpublished[idx] = None;
+                            }
+                        }
+                    }
+                    unpublished_by_key.retain(|_, bucket| !bucket.is_empty());
+                }
+            }
             // Replay facts first: elapsed deadlines cannot override a later
             // recorded completion or terminal outcome in this same history.
             for emitted in self.ingest_event_internal(
@@ -1139,6 +1233,24 @@ impl TerminalResolver {
 
         let saga_id = event.context().saga_id;
         let run_started_at = event.context().saga_started_at_millis;
+
+        // Ignore non-resolver-authored ordinary terminals before allocating state
+        // or mutating/evicting an active or terminal run.
+        if matches!(
+            event,
+            SagaChoreographyEvent::SagaCompleted { .. } | SagaChoreographyEvent::SagaFailed { .. }
+        ) && event.context().step_name.as_ref() != TERMINAL_RESOLVER_STEP
+        {
+            tracing::warn!(
+                event = "saga_non_resolver_terminal_ignored",
+                saga_id = %saga_id,
+                step_name = event.context().step_name.as_ref(),
+                event_type = event.event_type(),
+                "ignoring ordinary terminal event not authored by terminal_resolver"
+            );
+            return Vec::new();
+        }
+
         if let Some(existing) = self.states.get(&saga_id) {
             if run_started_at != existing.run_started_at_millis
                 && let SagaChoreographyEvent::SagaQuarantined {
@@ -1231,23 +1343,6 @@ impl TerminalResolver {
             }
         }
 
-        // Ignore non-resolver-authored ordinary terminals before allocating state
-        // or mutating an active/terminal run.
-        if matches!(
-            event,
-            SagaChoreographyEvent::SagaCompleted { .. } | SagaChoreographyEvent::SagaFailed { .. }
-        ) && event.context().step_name.as_ref() != TERMINAL_RESOLVER_STEP
-        {
-            tracing::warn!(
-                event = "saga_non_resolver_terminal_ignored",
-                saga_id = %saga_id,
-                step_name = event.context().step_name.as_ref(),
-                event_type = event.event_type(),
-                "ignoring ordinary terminal event not authored by terminal_resolver"
-            );
-            return Vec::new();
-        }
-
         let is_new_state = !self.states.contains_key(&saga_id);
         let state = self
             .states
@@ -1257,7 +1352,12 @@ impl TerminalResolver {
             self.active_ids.insert(saga_id);
         }
 
-        if let ResolutionPhase::Terminal { kind, had_rollback } = state.phase {
+        if let ResolutionPhase::Terminal {
+            kind,
+            had_rollback,
+            ref settled_primary_failure,
+        } = state.phase
+        {
             if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
                 if kind != ParticipantTerminalKind::Quarantined {
                     state.enter_terminal(ParticipantTerminalKind::Quarantined);
@@ -1277,7 +1377,10 @@ impl TerminalResolver {
                 },
                 |step| state.has_flag(step, StepFlags::IRREVERSIBLE_EFFECT),
                 |step, execution_id| state.has_seen_execution(step, execution_id),
-                |step| state.has_flag(step, StepFlags::COMP_COMPLETED),
+                |step| {
+                    state.has_flag(step, StepFlags::COMP_COMPLETED)
+                        || settled_primary_failure.as_deref() == Some(step)
+                },
             );
             if escalates {
                 let (step, participant_id, reason) = match event {
@@ -2115,9 +2218,22 @@ fn handle_step_completed(
                             .into(),
                             at_millis: context.event_timestamp_millis,
                         });
-                        let reason = failure.error_message.clone();
-                        begin_rollback(state, failure, true, reason, None, now_millis);
-                        advance_rollback(state, context, None, None, out);
+                        hold_step_failure(
+                            state,
+                            context,
+                            failure.participant_id,
+                            failure.error_code,
+                            failure.error_message,
+                            true,
+                        );
+                        if let ResolutionPhase::Forward {
+                            held_failure: Some(held),
+                            ..
+                        } = &mut state.phase
+                        {
+                            held.failure.step_name = failure.step_name;
+                            held.failure.at_millis = failure.at_millis;
+                        }
                     } else {
                         out.push(SagaChoreographyEvent::SagaCompleted {
                             context: terminal_context(context),
@@ -2245,13 +2361,15 @@ fn handle_compensation_requested(
             } => held.requires_compensation,
             _ => state.has_compensable_step(&primary_failure.step_name),
         };
+        let timeout_reason = (primary_failure.step_name.as_ref() == TERMINAL_RESOLVER_STEP)
+            .then(|| Box::from(reason));
         let anchor = state.overall_anchor_millis.max(now_millis);
         begin_rollback(
             state,
             primary_failure,
             primary_requires_compensation,
             reason.into(),
-            None,
+            timeout_reason,
             anchor,
         );
         changed = true;
@@ -3168,6 +3286,7 @@ fn release_held_failure(
         } else {
             error
         };
+        let settled_step = requires_compensation.then(|| failure.step_name.clone());
         resolve_without_undo(
             state,
             &context,
@@ -3177,6 +3296,14 @@ fn release_held_failure(
             failure,
             out,
         );
+        if let ResolutionPhase::Terminal {
+            kind: ParticipantTerminalKind::Failed,
+            settled_primary_failure,
+            ..
+        } = &mut state.phase
+        {
+            *settled_primary_failure = settled_step;
+        }
     }
 }
 
