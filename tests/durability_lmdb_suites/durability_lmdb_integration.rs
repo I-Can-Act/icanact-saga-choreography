@@ -15,7 +15,7 @@ use shared_lmdb::heed::EnvOpenOptions;
 use shared_lmdb::heed::types::{Bytes, Str};
 
 fn test_ctx(saga_id: SagaId, saga_type: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         saga_id,
         saga_type,
         "test_participant",
@@ -28,6 +28,7 @@ fn test_ctx(saga_id: SagaId, saga_type: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .expect("valid test context")
 }
 
 #[test]
@@ -521,7 +522,9 @@ fn open_support_replays_panic_quarantine_once() {
     let mut first = SagaParticipantSupport::new(
         LmdbParticipantStore::open(&base, "risk_gate").expect("journal should reopen"),
     );
-    first.attach_bus(bus.clone());
+    first
+        .attach_bus(bus.clone())
+        .expect("first attach should succeed");
     let first_published =
         icanact_saga_choreography::durability::recover_and_publish_participant_startup(
             &mut first,
@@ -542,7 +545,14 @@ fn open_support_replays_panic_quarantine_once() {
     let mut second = SagaParticipantSupport::new(
         LmdbParticipantStore::open(&base, "risk_gate").expect("journal should reopen"),
     );
-    second.attach_bus(bus);
+    assert!(matches!(
+        second.attach_bus(bus.clone()),
+        Err(icanact_saga_choreography::SagaBindError::DuplicateParticipantNamespace { .. })
+    ));
+    drop(first);
+    second
+        .attach_bus(bus)
+        .expect("second attach after first owner drops should succeed");
     let second_published =
         icanact_saga_choreography::durability::recover_and_publish_participant_startup(
             &mut second,
@@ -734,7 +744,7 @@ mod workflow_reopen {
     }
 
     fn ctx(started_at: u64) -> SagaContext {
-        SagaContext::from_parts(
+        SagaContext::try_from_parts(
             SagaId::new(61),
             "wf_pay",
             "pay",
@@ -747,6 +757,24 @@ mod workflow_reopen {
             started_at,
             started_at,
         )
+        .expect("valid context")
+    }
+
+    fn resolver_ctx(run: &SagaContext) -> SagaContext {
+        SagaContext::try_from_parts(
+            run.saga_id(),
+            run.saga_type(),
+            TERMINAL_RESOLVER_STEP,
+            run.correlation_id(),
+            run.trace_id(),
+            SagaContext::next_trace_id(),
+            run.step_index().saturating_add(1),
+            0,
+            run.initiator_peer_id(),
+            run.saga_started_at_millis(),
+            SagaContext::now_millis(),
+        )
+        .expect("valid resolver context")
     }
 
     fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -768,16 +796,12 @@ mod workflow_reopen {
 
     fn undo_request(run: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::CompensationRequested {
-            context: run.next_step("terminal_resolver"),
+            context: resolver_ctx(run),
             failed_step: "later".into(),
             reason: "rollback".into(),
-            failure: icanact_saga_choreography::SagaFailureDetails {
-                step_name: "later".into(),
-                participant_id: "p".into(),
-                error_code: None,
-                error_message: "rollback".into(),
-                at_millis: 100,
-            },
+            failure: icanact_saga_choreography::SagaFailureDetails::new(
+                "later", "p", None, "rollback", 100,
+            ),
             steps_to_compensate: vec!["pay".into()],
         }
     }
@@ -916,7 +940,7 @@ mod workflow_reopen {
         drop(reopened);
 
         // Partial failure: the result landed but the confirming proof did not.
-        let other = SagaContext::from_parts(
+        let other = SagaContext::try_from_parts(
             SagaId::new(62),
             "wf_pay",
             "pay",
@@ -928,7 +952,8 @@ mod workflow_reopen {
             PeerId::default(),
             300,
             300,
-        );
+        )
+        .expect("valid context");
         {
             let actor = Actor::open(temp.path());
             actor.admit_participant_event_strict(&other).expect("admit");
@@ -989,7 +1014,7 @@ mod workflow_reopen {
             deliver(
                 &mut actor,
                 SagaChoreographyEvent::SagaCompleted {
-                    context: run.next_step(TERMINAL_RESOLVER_STEP),
+                    context: resolver_ctx(&run),
                 },
             );
             assert_eq!(actor.pay_calls, 1);
@@ -1209,7 +1234,7 @@ mod workflow_reopen {
         deliver(
             &mut reopened,
             SagaChoreographyEvent::SagaFailed {
-                context: run.next_step("terminal_resolver"),
+                context: resolver_ctx(&run),
                 reason: "rolled back".into(),
                 failure: None,
             },
@@ -1495,7 +1520,7 @@ mod allof_reopen {
     }
 
     fn ctx(started_at: u64) -> SagaContext {
-        SagaContext::from_parts(
+        SagaContext::try_from_parts(
             SagaId::new(81),
             "wf_join",
             "join",
@@ -1508,6 +1533,7 @@ mod allof_reopen {
             started_at,
             started_at,
         )
+        .expect("valid context")
     }
 
     fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -1521,7 +1547,10 @@ mod allof_reopen {
     }
 
     fn dependency(run: &SagaContext, step: &str) -> SagaChoreographyEvent {
-        let context = run.clone().with_step_name(step);
+        let context = run
+            .clone()
+            .try_with_step_name(step)
+            .expect("valid step name");
         SagaChoreographyEvent::step_completed(context, b"in".to_vec(), b"input".to_vec(), false)
     }
 
@@ -1599,7 +1628,7 @@ fn open_lmdb_participant_support_for_saga_type(
 
 fn lmdb_v3_ctx(saga_id: u64, saga_type: &str, step_name: &str) -> SagaContext {
     let ts = SagaContext::next_run_start_millis();
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         saga_type,
         step_name,
@@ -1612,6 +1641,7 @@ fn lmdb_v3_ctx(saga_id: u64, saga_type: &str, step_name: &str) -> SagaContext {
         ts,
         ts,
     )
+    .expect("valid context")
 }
 
 #[test]
@@ -1850,13 +1880,9 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
                         context: undo.clone(),
                         failed_step: "work".into(),
                         reason: "rollback".into(),
-                        failure: icanact_saga_choreography::SagaFailureDetails {
-                            step_name: "work".into(),
-                            participant_id: "worker".into(),
-                            error_code: None,
-                            error_message: "rollback".into(),
-                            at_millis: now,
-                        },
+                        failure: icanact_saga_choreography::SagaFailureDetails::new(
+                            "work", "worker", None, "rollback", now,
+                        ),
                         steps_to_compensate: vec!["work".into()],
                         requested_at_millis: now,
                     },

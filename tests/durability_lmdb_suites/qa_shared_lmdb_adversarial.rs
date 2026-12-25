@@ -43,6 +43,23 @@ define_saga_workflow_contract! {
     }
 }
 
+fn resolver_ctx(run: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        run.saga_id(),
+        run.saga_type(),
+        TERMINAL_RESOLVER_STEP,
+        run.correlation_id(),
+        run.trace_id(),
+        SagaContext::next_trace_id(),
+        run.step_index().saturating_add(1),
+        0,
+        run.initiator_peer_id(),
+        run.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .expect("valid resolver context")
+}
+
 // ---------------------------------------------------------------------------
 // SLMDB-01: Concurrent shared-dir open/drop + participant + resolver traffic
 // ---------------------------------------------------------------------------
@@ -74,7 +91,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                 gate.wait();
                 for i in 0..40u64 {
                     let saga_id = SagaId::new(worker_idx * 1_000 + i + 1);
-                    let ctx = SagaContext::new_root(saga_id, "wf_shared", "step_a");
+                    let ctx = SagaContext::try_new_root(saga_id, "wf_shared", "step_a").unwrap();
                     assert_eq!(
                         store
                             .admit_and_record_intent(&ctx, "forward", "saga_started")
@@ -114,7 +131,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                 gate.wait();
                 for i in 0..40u64 {
                     let saga_id = SagaId::new((wf_idx as u64 + 10) * 1_000 + i + 1);
-                    let ctx = SagaContext::new_root(saga_id, wf_type, "step_a");
+                    let ctx = SagaContext::try_new_root(saga_id, wf_type, "step_a").unwrap();
                     journal
                         .append(SagaChoreographyEvent::SagaStarted {
                             context: ctx.clone(),
@@ -123,7 +140,7 @@ fn slmdb01_concurrent_shared_dir_open_drop_read_write_compact_and_prune_stress()
                         .unwrap();
                     journal
                         .append(SagaChoreographyEvent::SagaCompleted {
-                            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
+                            context: resolver_ctx(&ctx),
                         })
                         .unwrap();
                     if i % 10 == 0 {
@@ -193,8 +210,8 @@ impl<S: ParticipantStore> HasSagaParticipantSupport for ProbeActor<S> {
 fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let shared_id = SagaId::new(42);
-    let ctx_a = SagaContext::new_root(shared_id, "wf_alpha", "shared_step");
-    let ctx_b = SagaContext::new_root(shared_id, "wf_beta", "shared_step");
+    let ctx_a = SagaContext::try_new_root(shared_id, "wf_alpha", "shared_step").unwrap();
+    let ctx_b = SagaContext::try_new_root(shared_id, "wf_beta", "shared_step").unwrap();
 
     {
         let store = LmdbParticipantStore::open_with_options(
@@ -356,7 +373,7 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
         LmdbOpenOptions::new(32 * 1024 * 1024),
     )
     .unwrap();
-    let typed_ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+    let typed_ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
     store
         .append_for_run(
             &typed_ctx,
@@ -370,7 +387,7 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
     let actor = ProbeActor {
         saga: SagaParticipantSupport::new(store),
     };
-    let next_ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+    let next_ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
     assert_eq!(
         actor.inspect_participant_event_strict(&next_ctx).unwrap(),
         ParticipantAdmission::LegacyHistory
@@ -398,7 +415,7 @@ fn slmdb03_tag17_reconciliation_evidence_survives_compaction_and_pruning() {
     )
     .unwrap();
     let id = SagaId::new(515);
-    let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+    let ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
     store
         .admit_and_record_intent(&ctx, "forward", "saga_started")
         .unwrap();
@@ -500,7 +517,7 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
     let scoped_refunds =
         Arc::new(LmdbTerminalResolverJournal::open(&alias_db, "refunds_lmdb").unwrap());
     // And attempting to append a foreign `orders_lmdb` event directly into `scoped_refunds` fails closed!
-    let foreign_ctx = SagaContext::new_root(SagaId::new(1), "orders_lmdb", "step_a");
+    let foreign_ctx = SagaContext::try_new_root(SagaId::new(1), "orders_lmdb", "step_a").unwrap();
     assert!(
         scoped_refunds
             .append(SagaChoreographyEvent::SagaStarted {
@@ -564,15 +581,31 @@ fn slmdb05_pre_open_validation_overlong_marker_skip_and_post_prune_high_water() 
     )
     .unwrap();
     let id = SagaId::new(808);
-    let short_run = SagaContext::new_root(id, "short_wf", "step_a");
-    let overlong_run = SagaContext::new_root(id, "x".repeat(101).as_str(), "step_a");
-    assert!(
-        store
-            .admit_and_record_intent(&overlong_run, "fwd", "saga_started")
-            .is_err()
-    );
+    let short_run = SagaContext::try_new_root(id, "short_wf", "step_a").unwrap();
+    assert!(SagaContext::try_new_root(id, "x".repeat(101).as_str(), "step_a").is_err());
+    #[cfg(feature = "test-harness")]
+    {
+        let overlong_run = SagaContext::from_parts_unchecked(
+            id,
+            "x".repeat(101),
+            "step_a",
+            id.get(),
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            SagaContext::next_run_start_millis(),
+            SagaContext::now_millis(),
+        );
+        assert!(
+            store
+                .admit_and_record_intent(&overlong_run, "fwd", "saga_started")
+                .is_err()
+        );
+    }
     let max_type = "x".repeat(100);
-    let long_run = SagaContext::new_root(id, max_type.as_str(), "step_a");
+    let long_run = SagaContext::try_new_root(id, max_type.as_str(), "step_a").unwrap();
 
     store
         .admit_and_record_intent(&short_run, "fwd", "saga_started")
@@ -654,13 +687,7 @@ fn hex_encode(s: &str) -> String {
 }
 
 fn sample_failure(step: &str) -> SagaFailureDetails {
-    SagaFailureDetails {
-        step_name: step.into(),
-        participant_id: "p-b".into(),
-        error_code: None,
-        error_message: "boom".into(),
-        at_millis: 1,
-    }
+    SagaFailureDetails::new(step, "p-b", None, "boom", 1)
 }
 
 struct CompensatingProbeActor<S: ParticipantStore> {
@@ -707,7 +734,7 @@ impl<S: ParticipantStore> SagaParticipant for CompensatingProbeActor<S> {
 
 fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantStore>(store: S) {
     let ok_id = SagaId::new(601);
-    let ok_ctx = SagaContext::new_root(ok_id, "orders_lmdb", "step_a");
+    let ok_ctx = SagaContext::try_new_root(ok_id, "orders_lmdb", "step_a").unwrap();
     store
         .admit_and_record_intent(&ok_ctx, "forward", "saga_started")
         .unwrap();
@@ -725,7 +752,7 @@ fn assert_compact_preserves_failed_undo_and_compacts_completed<S: ParticipantSto
         .unwrap();
 
     let fail_id = SagaId::new(602);
-    let fail_ctx = SagaContext::new_root(fail_id, "orders_lmdb", "step_a");
+    let fail_ctx = SagaContext::try_new_root(fail_id, "orders_lmdb", "step_a").unwrap();
     store
         .admit_and_record_intent(&fail_ctx, "forward", "saga_started")
         .unwrap();
@@ -857,7 +884,7 @@ fn slmdb06_compact_terminal_detail_preserves_failed_undo_proof_and_resends_dupli
 
 fn assert_multibatch_compaction_holds_back_run_identity<S: ParticipantStore>(store: S) {
     let id = SagaId::new(701);
-    let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+    let ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
     let mut events = Vec::with_capacity(262);
     events.push(ParticipantEvent::ParticipantRunRecorded {
         saga_type: ctx.saga_type().into(),
@@ -956,7 +983,7 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
             LmdbOpenOptions::new(32 * 1024 * 1024),
         )
         .unwrap();
-        let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+        let ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
         store
             .admit_and_record_intent(&ctx, "forward", "saga_started")
             .unwrap();
@@ -1054,7 +1081,7 @@ fn slmdb09_decode_indexed_entry_rejects_multibyte_utf8_split_without_panic() {
             LmdbOpenOptions::new(32 * 1024 * 1024),
         )
         .unwrap();
-        let ctx = SagaContext::new_root(id, "orders_lmdb", "step_a");
+        let ctx = SagaContext::try_new_root(id, "orders_lmdb", "step_a").unwrap();
         store
             .admit_and_record_intent(&ctx, "forward", "saga_started")
             .unwrap();
