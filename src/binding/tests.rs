@@ -998,3 +998,237 @@ fn wave4a_bound_participant_drop_unsubscribes_and_verify_bus_attached_checks_ide
     assert_eq!(env.context(), ev.context());
     assert_eq!(crate::IntoSagaIngressEvent::into_saga_event(env), ev);
 }
+
+#[test]
+fn channel_forwarder_concurrent_lazy_init_registers_once() {
+    use std::sync::Barrier;
+
+    let reg_calls = Arc::new(AtomicUsize::new(0));
+    let reg_c = Arc::clone(&reg_calls);
+    // Mimic AsyncActorRef::add_channel: first registration succeeds, duplicate returns None.
+    let forward = Arc::new(
+        super::channel_forwarder(
+            "concurrent_lazy",
+            true,
+            move || {
+                let n = reg_c.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                (n == 0).then_some(1usize)
+            },
+            |_, _| super::ChannelSendOutcome::Delivered,
+        )
+        .unwrap(),
+    );
+
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let fwd = Arc::clone(&forward);
+            let bar = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let event = SagaChoreographyEvent::SagaCompleted {
+                    context: context("gate_step", 8100 + i),
+                };
+                bar.wait();
+                fwd(&event)
+            })
+        })
+        .collect();
+    let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results, vec![true, true]);
+    assert_eq!(
+        reg_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent lazy init must register channel exactly once"
+    );
+}
+
+#[test]
+fn channel_forwarder_concurrent_reconnect_registers_once() {
+    use std::sync::Barrier;
+
+    let reg_calls = Arc::new(AtomicUsize::new(0));
+    let reg_c = Arc::clone(&reg_calls);
+    let closed_seen = Arc::new(Barrier::new(2));
+    let closed_c = Arc::clone(&closed_seen);
+    // Mimic AsyncActorRef::add_channel after actor restart:
+    // gen 0 is closed; both threads observe gen 0 Closed before either enters registrar.
+    // Reconnect succeeds once (gen 1); duplicate registration returns None.
+    let forward = Arc::new(
+        super::channel_forwarder(
+            "concurrent_reconnect",
+            false,
+            move || {
+                let n = reg_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Some(0usize)
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    (n == 1).then_some(1usize)
+                }
+            },
+            move |generation, _| {
+                if *generation == 0 {
+                    closed_c.wait();
+                    super::ChannelSendOutcome::Closed
+                } else {
+                    super::ChannelSendOutcome::Delivered
+                }
+            },
+        )
+        .unwrap(),
+    );
+
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let fwd = Arc::clone(&forward);
+            std::thread::spawn(move || {
+                let event = SagaChoreographyEvent::SagaCompleted {
+                    context: context("gate_step", 8200 + i),
+                };
+                fwd(&event)
+            })
+        })
+        .collect();
+    let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results, vec![true, true]);
+    assert_eq!(
+        reg_calls.load(Ordering::SeqCst),
+        2,
+        "concurrent reconnect must re-register channel exactly once"
+    );
+}
+
+#[test]
+fn channel_forwarder_clears_stale_closed_sender_when_reregister_fails() {
+    let deliver_calls = Arc::new(AtomicUsize::new(0));
+    let del_c = Arc::clone(&deliver_calls);
+    let reg_calls = Arc::new(AtomicUsize::new(0));
+    let reg_c = Arc::clone(&reg_calls);
+    let forward = super::channel_forwarder(
+        "stale_closed",
+        false,
+        move || (reg_c.fetch_add(1, Ordering::SeqCst) == 0).then_some(0usize),
+        move |_, _| {
+            del_c.fetch_add(1, Ordering::SeqCst);
+            super::ChannelSendOutcome::Closed
+        },
+    )
+    .unwrap();
+    let event = SagaChoreographyEvent::SagaCompleted {
+        context: context("gate_step", 8300),
+    };
+    assert!(!forward(&event));
+    assert_eq!(deliver_calls.load(Ordering::SeqCst), 1);
+    assert!(!forward(&event));
+    assert_eq!(
+        deliver_calls.load(Ordering::SeqCst),
+        1,
+        "stale closed sender must be cleared when re-registration returns None"
+    );
+}
+
+#[tokio::test]
+async fn bound_participant_drop_stops_sync_and_async_actors_and_shutdown_works() {
+    let bus = bus_with_contract();
+
+    // Sync drop stops actor and unsubscribes.
+    let sync_bound = bus
+        .spawn_sync(SyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .expect("spawn_sync should succeed");
+    let sync_ref = sync_bound.actor_ref();
+    assert!(sync_ref.ask(true).expect("sync actor running before drop"));
+    drop(sync_bound);
+    assert!(
+        sync_ref.ask(true).is_err(),
+        "dropping sync SagaBoundParticipant must stop actor"
+    );
+
+    // Sync shutdown() stops actor and unsubscribes.
+    let sync_bound2 = bus
+        .spawn_sync(SyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .expect("spawn_sync should succeed");
+    let sync_ref2 = sync_bound2.actor_ref();
+    assert!(sync_ref2.ask(true).expect("sync actor running"));
+    sync_bound2.shutdown();
+    assert!(
+        sync_ref2.ask(true).is_err(),
+        "sync shutdown() must stop actor"
+    );
+
+    // Async drop aborts actor task and unsubscribes.
+    let async_bound = bus
+        .spawn_async(AsyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .await
+        .expect("spawn_async should succeed");
+    let async_ref = async_bound.actor_ref();
+    assert!(
+        async_ref
+            .ask(true)
+            .await
+            .expect("async actor running before drop")
+    );
+    drop(async_bound);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while async_ref.try_tell(TestTell).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping async SagaBoundParticipant must abort actor task");
+
+    // Async shutdown().await stops actor gracefully.
+    let async_bound2 = bus
+        .spawn_async(AsyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .await
+        .expect("spawn_async should succeed");
+    let async_ref2 = async_bound2.actor_ref();
+    assert!(async_ref2.ask(true).await.expect("async actor running"));
+    async_bound2.shutdown().await;
+    assert!(
+        async_ref2.try_tell(TestTell).is_err(),
+        "async shutdown().await must stop actor"
+    );
+
+    // Cancelling async shutdown() future must still abort actor.
+    let async_bound3 = bus
+        .spawn_async(AsyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .await
+        .expect("spawn_async should succeed");
+    let async_ref3 = async_bound3.actor_ref();
+    {
+        let shutdown_fut = async_bound3.shutdown();
+        drop(shutdown_fut);
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while async_ref3.try_tell(TestTell).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping cancelled async shutdown() future must still stop actor");
+
+    // unsubscribe() detaches handle without stopping actor.
+    let sync_detached = bus
+        .spawn_sync(SyncTestActor::default())
+        .channel::<()>("saga", 8)
+        .bind_workflow()
+        .expect("spawn_sync should succeed");
+    let (detached_ref, detached_handle) = sync_detached.unsubscribe();
+    assert!(
+        detached_ref
+            .ask(true)
+            .expect("unsubscribe() must leave actor running")
+    );
+    detached_handle.shutdown();
+}

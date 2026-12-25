@@ -52,14 +52,16 @@ impl SagaTellEnvelope {
 
 /// RAII guard owning a spawned actor handle and its saga bus subscriptions.
 ///
-/// Dropping this guard unsubscribes all owned subscriptions from the bus.
-/// Call [`Self::into_parts`] to detach the handle and subscriptions without
-/// unsubscribing.
-#[must_use = "dropping SagaBoundParticipant unsubscribes the participant from the saga bus"]
+/// Dropping this guard unsubscribes all owned subscriptions from the bus and
+/// stops the spawned actor (sync: `shutdown()`, async: `abort()`).
+/// Call [`Self::into_parts`] or [`Self::unsubscribe`] to detach the handle so
+/// it remains running.
+#[must_use = "dropping SagaBoundParticipant unsubscribes and stops the participant"]
 pub struct SagaBoundParticipant<H> {
     bus: Option<SagaChoreographyBus>,
     handle: Option<H>,
     subscriptions: Vec<FirehoseSubscription>,
+    stop_on_drop: fn(H),
 }
 
 impl<H> SagaBoundParticipant<H> {
@@ -67,11 +69,21 @@ impl<H> SagaBoundParticipant<H> {
         bus: SagaChoreographyBus,
         handle: H,
         subscriptions: Vec<FirehoseSubscription>,
+        stop_on_drop: fn(H),
     ) -> Self {
         Self {
             bus: Some(bus),
             handle: Some(handle),
             subscriptions,
+            stop_on_drop,
+        }
+    }
+
+    fn unsubscribe_all(&mut self) {
+        if let Some(bus) = self.bus.take() {
+            for subscription in self.subscriptions.drain(..) {
+                bus.unsubscribe(subscription);
+            }
         }
     }
 
@@ -89,7 +101,8 @@ impl<H> SagaBoundParticipant<H> {
         &self.subscriptions
     }
 
-    /// Detaches and returns the underlying handle and subscriptions without unsubscribing.
+    /// Detaches and returns the underlying handle and subscriptions without unsubscribing
+    /// or stopping the actor.
     #[must_use]
     pub fn into_parts(mut self) -> (H, Vec<FirehoseSubscription>) {
         self.bus = None;
@@ -101,14 +114,11 @@ impl<H> SagaBoundParticipant<H> {
         (handle, subscriptions)
     }
 
-    /// Unsubscribes all owned subscriptions from the bus and returns the underlying handle.
+    /// Unsubscribes all owned subscriptions from the bus and returns the underlying handle
+    /// without stopping the actor.
     #[must_use]
     pub fn unsubscribe(mut self) -> H {
-        if let Some(bus) = self.bus.take() {
-            for subscription in self.subscriptions.drain(..) {
-                bus.unsubscribe(subscription);
-            }
-        }
+        self.unsubscribe_all();
         self.handle
             .take()
             .expect("SagaBoundParticipant handle present until consumed")
@@ -117,10 +127,9 @@ impl<H> SagaBoundParticipant<H> {
 
 impl<H> Drop for SagaBoundParticipant<H> {
     fn drop(&mut self) {
-        if let Some(bus) = self.bus.take() {
-            for subscription in self.subscriptions.drain(..) {
-                bus.unsubscribe(subscription);
-            }
+        self.unsubscribe_all();
+        if let Some(handle) = self.handle.take() {
+            (self.stop_on_drop)(handle);
         }
     }
 }
@@ -131,6 +140,14 @@ impl<A: SyncActor> SagaBoundParticipant<SyncActorHandle<A>> {
     pub fn actor_ref(&self) -> SyncActorRef<A> {
         self.handle().0.clone()
     }
+
+    /// Unsubscribes all owned subscriptions from the bus and shuts down the sync actor.
+    pub fn shutdown(mut self) {
+        self.unsubscribe_all();
+        if let Some((_, handle)) = self.handle.take() {
+            handle.shutdown();
+        }
+    }
 }
 
 impl<A: AsyncActor> SagaBoundParticipant<AsyncActorHandle<A>> {
@@ -138,6 +155,16 @@ impl<A: AsyncActor> SagaBoundParticipant<AsyncActorHandle<A>> {
     #[must_use]
     pub fn actor_ref(&self) -> AsyncActorRef<A> {
         self.handle().0.clone()
+    }
+
+    /// Unsubscribes all owned subscriptions from the bus and gracefully shuts down the async actor.
+    ///
+    /// Cancelling the returned future still aborts the underlying actor task.
+    pub async fn shutdown(mut self) {
+        self.unsubscribe_all();
+        if let Some((_, handle)) = self.handle.take() {
+            handle.abort_on_drop().shutdown().await;
+        }
     }
 }
 
@@ -341,10 +368,12 @@ fn validate_channel_capacity(capacity: usize) -> Result<usize, SagaBindError> {
     Ok(capacity)
 }
 
-// `Sync` senders (e.g. `local_async::ChannelSender`) use a `RwLock<Option<S>>`:
+// `Sync` senders (e.g. `local_async::ChannelSender`) use a `RwLock<(u64, Option<S>)>`:
 // steady-state sends take only a shared `read()` lock (zero mutex bottleneck),
-// upgrading to `write()` only on lazy initialization or when a supervised actor
-// restart closes the previous channel lane and requires re-registration.
+// upgrading to the serialized `registrar` slow path only on lazy initialization or
+// when a supervised actor restart closes the previous channel lane. The generation
+// counter enables double-checked locking so concurrent slow-path entrants reuse
+// a single fresh registration instead of triggering duplicate-channel rejection.
 fn channel_forwarder<S, R, D>(
     channel_name: &str,
     lazy: bool,
@@ -368,15 +397,19 @@ where
             })?,
         )
     };
-    let slot = RwLock::new(initial);
+    let slot = RwLock::new((0u64, initial));
     let registrar = Mutex::new(register);
     let channel_name: Box<str> = channel_name.into();
     Ok(move |event: &SagaChoreographyEvent| {
         let cloned = event.clone();
         // Fast path: concurrent shared read.
-        let outcome = {
+        let (observed_gen, outcome) = {
             let guard = read_or_recover(&slot);
-            guard.as_ref().map(|sender| deliver(sender, cloned.clone()))
+            let outcome = guard
+                .1
+                .as_ref()
+                .map(|sender| deliver(sender, cloned.clone()));
+            (guard.0, outcome)
         };
         match outcome {
             Some(ChannelSendOutcome::Delivered) => return true,
@@ -389,8 +422,39 @@ where
 
         // Slow path: lazy init or supervised restart closed the previous sender.
         let mut reg = lock_or_recover(&registrar);
+        let (current_gen, refreshed_outcome) = {
+            let guard = read_or_recover(&slot);
+            if guard.0 != observed_gen {
+                let outcome = guard
+                    .1
+                    .as_ref()
+                    .map(|sender| deliver(sender, cloned.clone()));
+                (guard.0, Some(outcome))
+            } else {
+                (guard.0, None)
+            }
+        };
+        if let Some(refreshed) = refreshed_outcome {
+            match refreshed {
+                Some(ChannelSendOutcome::Delivered) => return true,
+                Some(ChannelSendOutcome::Full) => {
+                    log_forward_failure(&channel_name, event, "channel_full");
+                    return false;
+                }
+                Some(ChannelSendOutcome::Closed) | None => {}
+            }
+        }
         let Some(fresh) = reg() else {
-            let reason = if matches!(outcome, Some(ChannelSendOutcome::Closed)) {
+            let mut guard = write_or_recover(&slot);
+            if guard.0 == current_gen {
+                guard.1 = None;
+            }
+            drop(guard);
+            let closed = match refreshed_outcome {
+                Some(inner) => matches!(inner, Some(ChannelSendOutcome::Closed)),
+                None => matches!(outcome, Some(ChannelSendOutcome::Closed)),
+            };
+            let reason = if closed {
                 "channel_closed"
             } else {
                 "registration_failed"
@@ -399,7 +463,11 @@ where
             return false;
         };
         let retry = deliver(&fresh, cloned);
-        *write_or_recover(&slot) = Some(fresh);
+        {
+            let mut guard = write_or_recover(&slot);
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = Some(fresh);
+        }
         drop(reg);
         match retry {
             ChannelSendOutcome::Delivered => true,
@@ -808,6 +876,7 @@ where
             bus.clone(),
             (actor_ref, handle),
             subs,
+            |(_, handle)| handle.shutdown(),
         )),
         Err(err) => {
             handle.shutdown();
@@ -836,6 +905,7 @@ where
             bus.clone(),
             (actor_ref, handle),
             subs,
+            |(_, handle)| handle.abort(),
         )),
         Err(err) => {
             handle.shutdown().await;
