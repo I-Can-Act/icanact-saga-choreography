@@ -6666,4 +6666,403 @@ mod wave3_tests {
             Err(SagaBusPublishError::AdmissionRejected { .. })
         ));
     }
+
+    fn register_run_waiter(
+        bus: &SagaChoreographyBus,
+        context: &SagaContext,
+    ) -> std::sync::mpsc::Receiver<Result<crate::SagaReplyToResult, String>> {
+        let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+        let (probe, handle) = local_sync::mpsc::spawn(
+            8,
+            move |(bus, context, reply): (
+                SagaChoreographyBus,
+                SagaContext,
+                crate::events::SagaReplyToHandle,
+            )| {
+                let _ = registered_tx.send(bus.register_terminal_reply_for_run(&context, reply));
+            },
+        );
+        let pending = probe
+            .ask_delegated(|reply| (bus.clone(), context.clone(), reply))
+            .expect("run waiter enqueued");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _keep = handle;
+            let _ = tx.send(pending.wait().map_err(|error| format!("{error:?}")));
+        });
+        registered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("run waiter registration observed")
+            .expect("run waiter registered");
+        rx
+    }
+
+    #[test]
+    fn evict_reconciled_quarantine_after_delivery_shortfall_allows_successor_run() {
+        let bus = SagaChoreographyBus::new();
+        let _ = bus.workflow::<W3Chain>().unwrap();
+        bus.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+            .unwrap();
+        let sub_b = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+
+        let r1 = ctx(9601, "a", 1_000);
+        let r1_waiter = register_run_waiter(&bus, &r1);
+        bus.publish_strict(started(&r1)).unwrap();
+
+        // Drop step `b` subscriber so `StepCompleted(a)` triggers a delivery-side
+        // shortfall quarantine without latching TerminalResolver directly.
+        assert!(bus.unsubscribe(sub_b));
+        let err = bus
+            .publish_strict(completed(&r1, "a", 1, true))
+            .expect_err("missing step b must trigger delivery shortfall");
+        assert!(matches!(
+            err,
+            SagaBusPublishError::RequiredPathDeliveryShortfall { .. }
+        ));
+        let r1_outcome = r1_waiter
+            .recv_timeout(Duration::from_secs(3))
+            .expect("R1 quarantine must be observed before eviction")
+            .expect("R1 waiter reply ok");
+        assert!(matches!(
+            r1_outcome.unwrap().outcome,
+            SagaTerminalOutcome::Quarantined { .. }
+        ));
+
+        // Reconcile and evict R1.
+        assert!(bus.evict_reconciled_quarantine(&r1).unwrap());
+
+        // Re-bind step `b` and run successor R2 for the same saga_id.
+        let _sb2 = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+        let r2 = ctx(9601, "a", 2_000);
+        let waiter = register_run_waiter(&bus, &r2);
+        bus.publish_strict(started(&r2)).unwrap();
+        bus.publish_strict(completed(&r2, "a", 1, true)).unwrap();
+        bus.publish_strict(completed(&r2, "b", 2, false)).unwrap();
+
+        let outcome = waiter
+            .recv_timeout(Duration::from_secs(3))
+            .expect("R2 must complete instead of hanging behind stale R1 in TerminalResolver")
+            .expect("R2 waiter reply ok");
+        assert!(
+            matches!(
+                outcome.unwrap().outcome,
+                SagaTerminalOutcome::Completed { .. }
+            ),
+            "expected R2 Completed"
+        );
+    }
+
+    #[test]
+    fn resolver_emitted_step_failed_does_not_trigger_delivery_shortfall() {
+        let bus = SagaChoreographyBus::new();
+        let _ = bus.workflow::<W3Chain>().unwrap();
+        bus.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+            .unwrap();
+        // Neither step `a` nor step `b` is subscribed when resolver emits StepFailed
+        // (e.g. AcceptedStepTimeoutOutcome::FailStep); only external publishes enforce
+        // workflow_satisfiable_with shortfall.
+        let c = ctx(9602, TERMINAL_RESOLVER_STEP, 1_000);
+        let resolver_step_failed = SagaChoreographyEvent::StepFailed {
+            context: c,
+            participant_id: "pa".into(),
+            error_code: Some("timeout".into()),
+            error: "accepted step timed out".into(),
+            requires_compensation: false,
+        };
+        let (stats, err) = bus.fanout_with_resolver(
+            W3Chain::saga_type(),
+            resolver_step_failed,
+            false,
+            super::super::PublishOrigin::Resolver,
+        );
+        assert!(
+            err.is_none(),
+            "resolver-emitted StepFailed must not trigger RequiredPathDeliveryShortfall, got {err:?} (stats={stats:?})"
+        );
+    }
+
+    #[test]
+    fn admission_fence_escalates_post_rollback_step_completed_for_accepted_then_compensated_step() {
+        let mut index = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
+        let base = ctx(9603, "a", 1_000);
+        assert!(index.observe(&started(&base)));
+        assert!(index.observe(&SagaChoreographyEvent::StepAccepted {
+            context: base.next_step_unchecked("a"),
+            participant_id: "pa".into(),
+            execution_id: crate::StepExecutionId::new("exec-1"),
+            deadline_at_millis: 10_000,
+            hard_deadline_at_millis: 20_000,
+            timeouts_enabled: true,
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+            compensation_available: true,
+        }));
+        assert!(index.observe(&SagaChoreographyEvent::StepFailed {
+            context: base.next_step_unchecked("b"),
+            participant_id: "pb".into(),
+            error_code: None,
+            error: "sibling failed".into(),
+            requires_compensation: false,
+        }));
+        assert!(
+            index.observe(&SagaChoreographyEvent::CompensationRequested {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                failed_step: "b".into(),
+                reason: "rollback".into(),
+                failure: crate::SagaFailureDetails::new("b", "pb", None, "sibling failed", 1_001),
+                steps_to_compensate: vec!["a".into()],
+            })
+        );
+        assert!(
+            index.observe(&SagaChoreographyEvent::CompensationCompleted {
+                context: base.next_step_unchecked("a"),
+            })
+        );
+        assert!(index.observe(&SagaChoreographyEvent::SagaFailed {
+            context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            reason: "rollback finished".into(),
+            failure: None,
+        }));
+
+        // Step `a` was accepted and compensated, NEVER completed before rollback.
+        // A late StepCompleted(a, compensation_available: true) must escalate!
+        assert_eq!(
+            index.fence(&completed(&base, "a", 1, true)),
+            Fence::Escalate,
+            "late StepCompleted for accepted-then-compensated step must escalate"
+        );
+    }
+
+    #[test]
+    fn admission_fence_drops_duplicate_primary_step_failed_after_saga_failed_and_escalates_upgrade()
+    {
+        // Case 1: primary failure had requires_compensation=true before SagaFailed.
+        {
+            let mut index = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
+            let base = ctx(9604, "a", 1_000);
+            let fail = SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: true,
+            };
+            assert!(index.observe(&started(&base)));
+            assert!(index.observe(&fail));
+            assert!(index.observe(&SagaChoreographyEvent::SagaFailed {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "failed".into(),
+                failure: Some(crate::SagaFailureDetails::new(
+                    "a", "pa", None, "boom", 1_001
+                )),
+            }));
+            assert_eq!(index.fence(&fail), Fence::Drop);
+            assert_eq!(
+                index.fence(&completed(&base, "a", 1, true)),
+                Fence::Escalate,
+                "late StepCompleted must still escalate"
+            );
+        }
+
+        // Case 2: primary failure had requires_compensation=false before SagaFailed;
+        // late upgrade to requires_compensation=true must escalate.
+        {
+            let mut index = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
+            let base = ctx(9605, "a", 1_000);
+            assert!(index.observe(&started(&base)));
+            assert!(index.observe(&SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                error_code: None,
+                error: "boom".into(),
+                requires_compensation: false,
+            }));
+            assert!(index.observe(&SagaChoreographyEvent::SagaFailed {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "failed".into(),
+                failure: Some(crate::SagaFailureDetails::new(
+                    "a", "pa", None, "boom", 1_001
+                )),
+            }));
+            assert_eq!(
+                index.fence(&SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "boom".into(),
+                    requires_compensation: true,
+                }),
+                Fence::Escalate,
+                "upgrade from requires_compensation=false to true must escalate"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_saga_started_during_backlog_overload_does_not_kill_active_waiter() {
+        let bus = SagaChoreographyBus::new();
+        let _ = bus.workflow::<W3Chain>().unwrap();
+        bus.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+            .unwrap();
+        let _sb = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+
+        let r1 = ctx(9606, "a", 1_000);
+        let waiter = register_run_waiter(&bus, &r1);
+        bus.publish_strict(started(&r1)).unwrap();
+
+        // Simulate resolver backlog overload.
+        let gate = bus.gate(W3Chain::saga_type()).expect("attached gate");
+        let saved = gate
+            .backlog
+            .swap(gate.start_backlog_limit(), Ordering::AcqRel);
+        let dup_err = bus
+            .publish_strict(started(&r1))
+            .expect_err("duplicate start during overload must be refused");
+        assert!(matches!(
+            dup_err,
+            SagaBusPublishError::AdmissionRejected { .. }
+        ));
+        gate.backlog.store(saved, Ordering::Release);
+
+        // Waiter must still be alive and receive Completed.
+        bus.publish_strict(completed(&r1, "a", 1, true)).unwrap();
+        bus.publish_strict(completed(&r1, "b", 2, false)).unwrap();
+        let outcome = waiter
+            .recv_timeout(Duration::from_secs(3))
+            .expect("active waiter must not be killed by duplicate start under overload")
+            .expect("waiter reply ok");
+        assert!(matches!(
+            outcome.unwrap().outcome,
+            SagaTerminalOutcome::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn losing_concurrent_attach_does_not_reject_healthy_pending_waiters() {
+        // Test concurrent attach races with a pre-registered healthy waiter on
+        // the same saga_type: losing actors must mark their gate detached before
+        // shutdown so they never reject healthy waiters belonging to the winner.
+        for run_idx in 0..8u64 {
+            let bus = SagaChoreographyBus::new();
+            let _ = bus.workflow::<W3Chain>().unwrap();
+            let _sa = bus
+                .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+                .unwrap();
+            let _sb = bus
+                .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+                .unwrap();
+
+            let r = ctx(9610 + run_idx, "a", 1_000 + run_idx);
+            let waiter = register_run_waiter(&bus, &r);
+
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let b = bus.clone();
+                let bar = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    bar.wait();
+                    b.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+                }));
+            }
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+
+            bus.publish_strict(started(&r)).unwrap();
+            bus.publish_strict(completed(&r, "a", 1, true)).unwrap();
+            bus.publish_strict(completed(&r, "b", 2, false)).unwrap();
+            let outcome = waiter
+                .recv_timeout(Duration::from_secs(3))
+                .expect("healthy waiter must not be rejected by losing concurrent attach")
+                .expect("waiter must complete cleanly");
+            assert!(matches!(
+                outcome.unwrap().outcome,
+                SagaTerminalOutcome::Completed { .. }
+            ));
+        }
+
+        // Also confirm BusInner::drop marks runtime gates detached before actor shutdown.
+        let gate = {
+            let bus = SagaChoreographyBus::new();
+            let _ = bus.workflow::<W3Chain>().unwrap();
+            bus.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+                .unwrap();
+            bus.gate(W3Chain::saga_type()).unwrap()
+        };
+        assert!(
+            gate.is_detached(),
+            "BusInner::drop must mark runtime gate detached before shutting down actor"
+        );
+    }
+
+    #[test]
+    fn unbounded_bus_config_durations_do_not_panic() {
+        let cfg = SagaBusConfig {
+            waiter_ttl: Duration::MAX,
+            watchdog_tick_interval: Duration::MAX,
+            ..SagaBusConfig::default()
+        };
+        let bus = SagaChoreographyBus::with_config(cfg);
+        let _ = bus.workflow::<W3Chain>().unwrap();
+        bus.attach_terminal_resolver(W3Chain::effective_terminal_policy(), "w3")
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+            .unwrap();
+        let _sb = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+
+        let r1 = ctx(9608, "a", 1_000);
+        let waiter = register_run_waiter(&bus, &r1);
+        bus.publish_strict(started(&r1)).unwrap();
+        bus.publish_strict(completed(&r1, "a", 1, true)).unwrap();
+        bus.publish_strict(completed(&r1, "b", 2, false)).unwrap();
+        let outcome = waiter
+            .recv_timeout(Duration::from_secs(3))
+            .expect("waiter must complete without Duration::MAX Instant overflow panic")
+            .expect("waiter ok");
+        assert!(matches!(
+            outcome.unwrap().outcome,
+            SagaTerminalOutcome::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn register_workflow_contract_provider_rejects_mismatched_attached_resolver_steps() {
+        let bus = SagaChoreographyBus::new();
+        // Attach a resolver with different workflow_steps (empty steps slice) first.
+        let policy = TerminalPolicy::try_new(
+            W3Chain::saga_type().into(),
+            "w3/mismatch".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from(["b".into()])),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            &[],
+        )
+        .unwrap();
+        bus.attach_terminal_resolver(policy, "w3").unwrap();
+        let err = bus
+            .register_workflow_contract_provider::<W3Chain>()
+            .expect_err(
+                "registering contract with different steps than attached resolver must fail",
+            );
+        assert!(
+            matches!(err, SagaBusSetupError::ConflictingPolicy { .. }),
+            "expected ConflictingPolicy, got {err:?}"
+        );
+    }
 }

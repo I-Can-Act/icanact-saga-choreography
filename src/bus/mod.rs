@@ -480,7 +480,7 @@ impl PendingRunWaiters {
             return Err(RegisterRunWaiterError::AtCapacity(reply, expired));
         }
         let was_empty = self.entries.is_empty();
-        let expires_at = Instant::now() + self.ttl;
+        let expires_at = checked_deadline(Instant::now(), self.ttl);
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
         self.entries
@@ -820,6 +820,21 @@ pub(super) struct WatchdogControl {
     work_epoch: u64,
 }
 
+/// Adds `duration` to `now` without panicking on platform `Instant` overflow.
+fn checked_deadline(now: Instant, duration: Duration) -> Instant {
+    if let Some(deadline) = now.checked_add(duration) {
+        return deadline;
+    }
+    let mut step = duration / 2;
+    while !step.is_zero() {
+        if let Some(deadline) = now.checked_add(step) {
+            return deadline;
+        }
+        step /= 2;
+    }
+    now
+}
+
 pub(super) fn wake_watchdog_control(watchdog: &(Mutex<WatchdogControl>, Condvar)) {
     let (control, wake) = watchdog;
     let mut control = control
@@ -867,6 +882,7 @@ impl Drop for BusInner {
             (std::mem::take(&mut state.runtimes), run_replies)
         };
         for (_, runtime) in runtimes {
+            runtime.gate.detached.store(true, Ordering::Release);
             self.bus.unsubscribe(runtime.subscription);
             shutdown_resolver_handle(&runtime.handle);
         }
@@ -1360,7 +1376,7 @@ impl SagaChoreographyBus {
             .name("saga-terminal-watchdog".into())
             .spawn(move || {
                 let (signal, wake) = &*control;
-                let mut next_tick_at = Instant::now() + tick_interval;
+                let mut next_tick_at = checked_deadline(Instant::now(), tick_interval);
                 loop {
                     let observed_epoch = {
                         let mut guard = signal
@@ -1370,7 +1386,7 @@ impl SagaChoreographyBus {
                             guard = wake
                                 .wait(guard)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            next_tick_at = Instant::now() + tick_interval;
+                            next_tick_at = checked_deadline(Instant::now(), tick_interval);
                         }
                         if guard.stopped {
                             break;
@@ -1430,7 +1446,7 @@ impl SagaChoreographyBus {
                     if !has_work && guard.work_epoch == observed_epoch {
                         guard.active = false;
                     }
-                    next_tick_at = Instant::now() + tick_interval;
+                    next_tick_at = checked_deadline(Instant::now(), tick_interval);
                 }
             }) {
             Ok(handle) => {
@@ -1963,7 +1979,8 @@ impl SagaChoreographyBus {
                 | SagaChoreographyEvent::CompensationCompleted { .. }
                 | SagaChoreographyEvent::CompensationFailed { .. } => {
                     receipt.overflowed
-                        || (resolver.is_none()
+                        || (origin != PublishOrigin::Resolver
+                            && resolver.is_none()
                             && !crate::workflow_contract::workflow_satisfiable_with(
                                 contract.steps,
                                 &contract.criteria,
@@ -2112,6 +2129,16 @@ impl SagaChoreographyBus {
         });
 
         let mut state = self.write_state();
+        if let Some(runtime) = state.runtimes.get(C::saga_type())
+            && runtime.policy.workflow_steps() != C::steps()
+        {
+            return Err(SagaBusSetupError::ConflictingPolicy {
+                saga_type: C::saga_type().into(),
+                detail:
+                    "workflow contract steps do not match attached terminal resolver workflow_steps"
+                        .into(),
+            });
+        }
         let mut unknown: Vec<_> = state
             .step_subscriptions
             .values()
@@ -2857,6 +2884,7 @@ impl SagaChoreographyBus {
             }
         };
         if let Some((loser, detaching, unshared)) = loser {
+            loser.gate.detached.store(true, Ordering::Release);
             self.inner.bus.unsubscribe(loser.subscription);
             shutdown_resolver_handle(&loser.handle);
             unshared?;

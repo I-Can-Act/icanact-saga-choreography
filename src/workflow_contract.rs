@@ -123,6 +123,7 @@ pub(crate) enum StepGraphError<'a> {
     ReservedStepName(&'static str),
     EmptyParticipantId(&'static str),
     InvalidParticipantId(&'static str),
+    ReservedParticipantId(&'static str),
     DuplicateStepName(&'static str),
     EmptyDependencyGroup(&'static str),
     UndeclaredDependency {
@@ -146,6 +147,7 @@ impl StepGraphError<'_> {
             Self::InvalidParticipantId(_) => {
                 "participant_id must be ASCII without whitespace or control characters and at most 100 bytes"
             }
+            Self::ReservedParticipantId(_) => "participant_id is reserved for terminal resolver",
             Self::DuplicateStepName(_) => "duplicate step_name",
             Self::EmptyDependencyGroup(_) => "step has empty dependency group",
             Self::UndeclaredDependency { .. } => "dependency references undeclared step",
@@ -194,6 +196,9 @@ fn validate_step_descriptors(
         }
         if validate_identifier(step.participant_id).is_err() {
             return Err(StepGraphError::InvalidParticipantId(step.step_name));
+        }
+        if step.participant_id == crate::TERMINAL_RESOLVER_STEP {
+            return Err(StepGraphError::ReservedParticipantId(step.step_name));
         }
         if by_step.insert(step.step_name, step).is_some() {
             return Err(StepGraphError::DuplicateStepName(step.step_name));
@@ -275,6 +280,9 @@ fn format_step_graph_error(saga_type: &str, err: StepGraphError<'_>) -> SagaCont
         )),
         StepGraphError::InvalidParticipantId(step) => SagaContractError::validation(format!(
             "workflow contract participant_id is invalid (must be ASCII without whitespace/control chars and <= {MAX_SAGA_TYPE_BYTES} bytes): saga_type={saga_type} step={step}"
+        )),
+        StepGraphError::ReservedParticipantId(step) => SagaContractError::validation(format!(
+            "workflow contract participant_id is reserved for terminal resolver: saga_type={saga_type} step={step}"
         )),
         StepGraphError::DuplicateStepName(step) => SagaContractError::validation(format!(
             "workflow contract duplicate step_name: saga_type={saga_type} step={step}"
@@ -1480,5 +1488,46 @@ mod tests {
             |n| n != "end",
             |n| n == "mid",
         ));
+    }
+
+    #[test]
+    fn rejects_reserved_terminal_resolver_participant_id() {
+        static STEPS: &[SagaWorkflowStepContract] = &[SagaWorkflowStepContract {
+            step_name: "a",
+            participant_id: crate::TERMINAL_RESOLVER_STEP,
+            depends_on: DependencySpec::OnSagaStart,
+        }];
+        let policy = crate::TerminalPolicy::try_new(
+            "reserved_pid_test".into(),
+            "reserved_pid_test/default".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from(["a".into()])),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            STEPS,
+        );
+        assert!(
+            matches!(
+                policy,
+                Err(crate::TerminalPolicyError::InvalidWorkflowGraph(msg))
+                    if msg.contains("participant_id") && msg.contains("reserved")
+            ),
+            "expected reserved participant_id error, got {policy:?}"
+        );
+        let contract_policy = crate::TerminalPolicy::new_unchecked(
+            "reserved_pid_test".into(),
+            "reserved_pid_test/default".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from(["a".into()])),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            &[],
+        );
+        let err = validate_workflow_contract("reserved_pid_test", "a", STEPS, &contract_policy)
+            .expect_err("contract validation must reject reserved participant_id");
+        assert!(
+            err.as_str().contains("participant_id") && err.as_str().contains("reserved"),
+            "unexpected error message: {err}"
+        );
     }
 }

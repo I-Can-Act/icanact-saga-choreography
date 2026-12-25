@@ -233,6 +233,11 @@ pub(super) struct RunEntry {
     /// Steps whose compensation obligation is settled (`CompensationCompleted`,
     /// or `StepFailed { requires_compensation: false }` during rollback).
     compensated_steps: HashSet<Box<str>>,
+    /// Steps with pre-failure `StepFailed { requires_compensation: true }`.
+    pending_compensating_failures: HashSet<Box<str>>,
+    /// Primary failure step whose `requires_compensation: true` was already
+    /// recorded before `SagaFailed` (without setting `completed_compensable`).
+    settled_primary_failure: Option<Box<str>>,
     accepted: HashMap<Box<str>, HashSet<crate::StepExecutionId>>,
     fingerprint_count: usize,
 }
@@ -248,6 +253,8 @@ impl RunEntry {
             completed_compensable: HashSet::new(),
             completed_irreversible: HashSet::new(),
             compensated_steps: HashSet::new(),
+            pending_compensating_failures: HashSet::new(),
+            settled_primary_failure: None,
             accepted: HashMap::new(),
             fingerprint_count: 0,
         }
@@ -786,6 +793,8 @@ impl AdmissionIndex {
             self.fingerprints = self.fingerprints.saturating_sub(cleared);
             if run.phase == RunPhase::Quarantined {
                 run.compensated_steps.clear();
+                run.pending_compensating_failures.clear();
+                run.settled_primary_failure = None;
             }
         }
         if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
@@ -926,6 +935,30 @@ impl AdmissionIndex {
                 ..
             } if run.had_rollback => {
                 run.compensated_steps.insert(context.step_name.clone());
+            }
+            SagaChoreographyEvent::StepFailed {
+                context,
+                requires_compensation: true,
+                ..
+            } if run.phase == RunPhase::Active => {
+                run.pending_compensating_failures
+                    .insert(context.step_name.clone());
+            }
+            SagaChoreographyEvent::SagaFailed {
+                failure: Some(failure),
+                ..
+            } if run.phase == RunPhase::Failed
+                && run.settled_primary_failure.is_none()
+                && run
+                    .pending_compensating_failures
+                    .contains(failure.step_name.as_ref()) =>
+            {
+                run.settled_primary_failure = Some(failure.step_name.clone());
+                run.pending_compensating_failures.clear();
+            }
+            SagaChoreographyEvent::SagaFailed { .. }
+            | SagaChoreographyEvent::SagaCompleted { .. } => {
+                run.pending_compensating_failures.clear();
             }
             _ => {}
         }
@@ -1234,13 +1267,13 @@ impl AdmissionIndex {
                     kind,
                     run.had_rollback,
                     event,
-                    |step| {
-                        run.completed_compensable.contains(step)
-                            || run.compensated_steps.contains(step)
-                    },
+                    |step| run.completed_compensable.contains(step),
                     |step| run.completed_irreversible.contains(step),
                     |step, execution_id| run.has_accepted_fingerprint(step, execution_id),
-                    |step| run.compensated_steps.contains(step),
+                    |step| {
+                        run.compensated_steps.contains(step)
+                            || run.settled_primary_failure.as_deref() == Some(step)
+                    },
                 ) {
                     Fence::Escalate
                 } else {
@@ -1350,6 +1383,8 @@ impl ResolverGate {
                         staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
                         if staged_run.phase == RunPhase::Quarantined {
                             staged_run.compensated_steps.clear();
+                            staged_run.pending_compensating_failures.clear();
+                            staged_run.settled_primary_failure = None;
                         }
                     } else {
                         for step in &existing_run.completed_compensable {
@@ -1364,6 +1399,15 @@ impl ResolverGate {
                         }
                         for step in &existing_run.compensated_steps {
                             staged_run.compensated_steps.insert(step.clone());
+                        }
+                        for step in &existing_run.pending_compensating_failures {
+                            staged_run
+                                .pending_compensating_failures
+                                .insert(step.clone());
+                        }
+                        if staged_run.settled_primary_failure.is_none() {
+                            staged_run.settled_primary_failure =
+                                existing_run.settled_primary_failure.clone();
                         }
                         for (step, exec_ids) in &existing_run.accepted {
                             for exec_id in exec_ids {
@@ -1702,6 +1746,13 @@ impl ResolverGate {
         self.index().take_prejournaled(context)
     }
 
+    fn is_already_admitted(&self, context: &SagaContext) -> bool {
+        self.admission
+            .lock()
+            .ok()
+            .is_some_and(|index| index.phase(context).is_some())
+    }
+
     fn check_start_preconditions(&self, context: &SagaContext) -> Result<(), Refusal> {
         if self.is_detached() {
             return Err(Refusal {
@@ -1711,7 +1762,7 @@ impl ResolverGate {
                     context.saga_id.get()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !self.is_already_admitted(context),
             });
         }
         if !self.is_alive() {
@@ -1722,7 +1773,7 @@ impl ResolverGate {
                     context.saga_id.get()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !self.is_already_admitted(context),
             });
         }
         if !self.activated.load(Ordering::Acquire) {
@@ -1733,7 +1784,7 @@ impl ResolverGate {
                     context.saga_id.get()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !self.is_already_admitted(context),
             });
         }
         let backlog = self.backlog.load(Ordering::Acquire);
@@ -1746,7 +1797,7 @@ impl ResolverGate {
                     context.saga_id.get()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !self.is_already_admitted(context),
             });
         }
         Ok(())
@@ -1831,7 +1882,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: true,
+                    reject_run_waiter: index.phase(context).is_none(),
                 });
             }
             self.check_index_admissible(&mut index, context, step_count, &mut woke)
@@ -1866,7 +1917,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: true,
+                    reject_run_waiter: index.phase(context).is_none(),
                 });
             }
             if !self.is_alive() {
@@ -1877,7 +1928,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: true,
+                    reject_run_waiter: index.phase(context).is_none(),
                 });
             }
             match self.check_index_admissible(&mut index, context, step_count, &mut woke) {
