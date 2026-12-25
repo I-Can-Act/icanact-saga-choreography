@@ -1596,7 +1596,7 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
                     completed_at_millis: past + 1,
                 },
                 ParticipantEvent::CompensationRequestRecorded {
-                    context: ctx.clone(),
+                    context: ctx.next_step_unchecked("terminal_resolver"),
                     failed_step: "other".into(),
                     reason: "rollback".into(),
                     failure: sample_failure("other", "other-p", "rollback"),

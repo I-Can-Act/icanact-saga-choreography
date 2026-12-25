@@ -1343,20 +1343,19 @@ pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
     Ok(true)
 }
 
-/// Recovers all registered participants, hydrates volatile state, and strictly publishes
-/// recovered events to the attached bus, consuming `PANIC_QUARANTINE_PUBLISH_KEY` only
-/// *after* `publish_strict` confirms delivery (`stats.delivered > 0`).
+/// Publishes previously collected startup recovery events to `bus` through the
+/// authenticated recovery publication path, consuming `PANIC_QUARANTINE_PUBLISH_KEY`
+/// only *after* delivery is confirmed (`stats.delivered > 0`).
 ///
-/// Publication continues across all recovered events even if one event fails strictly,
-/// returning the first failure after attempting the remaining events.
-pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
+/// Use this when separating [`recover_participants_startup`] (before actor spawn/bind)
+/// from publication (after binding and before resolver activation). Publication
+/// continues across all recovered events even if one event fails strictly, returning
+/// the first failure after attempting the remaining events.
+pub fn publish_recovered_participant_events<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
-    registrations: &[(&str, &str)],
+    bus: &crate::SagaChoreographyBus,
+    events: Vec<SagaChoreographyEvent>,
 ) -> Result<usize, RecoveryCollectionError> {
-    let Some(bus) = support.bus.clone() else {
-        return Err(RecoveryCollectionError::BusNotAttached);
-    };
-    let events = recover_participants_startup(support, registrations)?;
     let mut published = 0usize;
     let mut first_error: Option<RecoveryCollectionError> = None;
     for event in events {
@@ -1380,7 +1379,7 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
                 }
             }
         }
-        match bus.publish_strict(event) {
+        match bus.publish_participant_recovery(event) {
             Ok(stats) => {
                 if is_quarantine {
                     if stats.delivered > 0 {
@@ -1420,6 +1419,24 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
         return Err(err);
     }
     Ok(published)
+}
+
+/// Recovers all registered participants, hydrates volatile state, and strictly publishes
+/// recovered events to the attached bus through the authenticated recovery path,
+/// consuming `PANIC_QUARANTINE_PUBLISH_KEY` only *after* delivery is confirmed
+/// (`stats.delivered > 0`).
+///
+/// Publication continues across all recovered events even if one event fails strictly,
+/// returning the first failure after attempting the remaining events.
+pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
+    support: &mut SagaParticipantSupport<S>,
+    registrations: &[(&str, &str)],
+) -> Result<usize, RecoveryCollectionError> {
+    let Some(bus) = support.bus.clone() else {
+        return Err(RecoveryCollectionError::BusNotAttached);
+    };
+    let events = recover_participants_startup(support, registrations)?;
+    publish_recovered_participant_events(support, &bus, events)
 }
 
 #[allow(clippy::too_many_arguments)]

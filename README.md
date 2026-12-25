@@ -115,10 +115,11 @@ durable namespace fails closed with `Err(SagaBindError::DuplicateParticipantName
 to atomically persist expired rejections/recovery quarantines, hydrate volatile state, and collect
 emitted choreography events -> (3) bind all required participants (`setup.spawn_*` returning
 `SagaBoundParticipant`, or `bus.bind_*`) and publish collected startup events via
-`bus.publish_strict(event)` (or, after binding, call
+`durability::publish_recovered_participant_events(&mut support, &bus, events)` (or, after binding, call
 `setup.recover_and_publish_participant(&mut support, registrations)` /
-`durability::recover_and_publish_participant_startup`, which continues past individual publish
-errors and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) call
+`durability::recover_and_publish_participant_startup`, which uses the authenticated recovery
+publication path, continues past individual publish
+errors, and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) call
 `setup.activate()?` (low-level `activate_terminal_resolver_recovery_for_contract`), then admit
 new `SagaStarted` events.
 Shared LMDB schema v4 (backed by `shared-lmdb` / `heed 0.22 WithoutTls` and `LmdbMultiDbStore`

@@ -83,44 +83,61 @@ impl Drop for ActivationAck {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictionState {
+    Pending,
+    Completed(bool),
+    Interrupted,
+}
+
 #[derive(Debug)]
 pub(super) struct EvictionSignal {
-    evicted: AtomicBool,
-    done: Mutex<bool>,
+    state: Mutex<EvictionState>,
     wake: Condvar,
 }
 
 impl EvictionSignal {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            evicted: AtomicBool::new(false),
-            done: Mutex::new(false),
+            state: Mutex::new(EvictionState::Pending),
             wake: Condvar::new(),
         })
     }
 
     fn finish(&self, evicted: bool) {
-        self.evicted.store(evicted, Ordering::Release);
-        *self
-            .done
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.wake.notify_all();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == EvictionState::Pending {
+            *state = EvictionState::Completed(evicted);
+            self.wake.notify_all();
+        }
+    }
+
+    fn interrupt(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == EvictionState::Pending {
+            *state = EvictionState::Interrupted;
+            self.wake.notify_all();
+        }
     }
 
     pub(super) fn wait(&self) -> Option<bool> {
         let guard = self
-            .done
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let guard = self
             .wake
-            .wait_while(guard, |done| !*done)
+            .wait_while(guard, |state| *state == EvictionState::Pending)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard {
-            Some(self.evicted.load(Ordering::Acquire))
-        } else {
-            None
+        match *guard {
+            EvictionState::Completed(evicted) => Some(evicted),
+            EvictionState::Interrupted | EvictionState::Pending => None,
         }
     }
 }
@@ -148,15 +165,8 @@ impl EvictionAck {
 
 impl Drop for EvictionAck {
     fn drop(&mut self) {
-        if !self.finished.load(Ordering::Acquire) {
-            *self
-                .signal
-                .done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-            // Wake waiters on drop without reporting a completed eviction.
-            // Waiters distinguish drop from completion via `wait()`.
-            self.signal.wake.notify_all();
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.signal.interrupt();
         }
     }
 }

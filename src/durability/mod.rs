@@ -37,8 +37,8 @@ pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
     classify_recovery, is_panic_quarantine_reason, mark_recovered_quarantine_published,
     panic_message_from_payload, panic_quarantine_reason, panic_quarantine_reason_from_entries,
-    recover_and_publish_participant_startup, recover_participant_startup_for_saga_type,
-    recover_participants_startup,
+    publish_recovered_participant_events, recover_and_publish_participant_startup,
+    recover_participant_startup_for_saga_type, recover_participants_startup,
 };
 
 pub(super) struct ParsedAcceptedStepTimeout<'a> {
