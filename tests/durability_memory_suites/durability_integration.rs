@@ -125,7 +125,7 @@ impl<S: ParticipantStore> SagaParticipant for TestParticipant<S> {
 
 fn context(saga_id: u64, saga_type: &'static str, step_name: &'static str) -> SagaContext {
     let now = SagaContext::now_millis();
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         saga_type,
         step_name,
@@ -138,6 +138,7 @@ fn context(saga_id: u64, saga_type: &'static str, step_name: &'static str) -> Sa
         now,
         now,
     )
+    .unwrap()
 }
 
 #[cfg(feature = "lmdb")]
@@ -271,7 +272,7 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
     )
     .expect("multi-workflow support should open");
     let unidentified_ctx = context(192, OPEN_POSITION, TEST_STEP);
-    let typed_ctx = SagaContext::from_parts(
+    let typed_ctx = SagaContext::try_from_parts(
         SagaId::new(193),
         OPEN_POSITION,
         TEST_STEP,
@@ -283,7 +284,8 @@ fn lmdb_multi_saga_open_only_replays_stale_journal_with_exact_type_evidence() {
         [0; 32],
         9_001,
         9_001,
-    );
+    )
+    .unwrap();
     support
         .store()
         .append_for_run(
@@ -499,7 +501,7 @@ fn ingress_applies_side_effects_and_publishes_valid_emitted_events() {
             true
         })
         .unwrap();
-    participant.saga.attach_bus(bus);
+    participant.saga.attach_bus(bus).unwrap();
 
     let mut terminal_side_effect_calls = 0usize;
     let mut invalid_transition_calls = 0usize;
@@ -550,7 +552,7 @@ fn ingress_suppresses_invalid_emitted_transition_when_state_is_missing() {
             true
         })
         .unwrap();
-    participant.saga.attach_bus(bus);
+    participant.saga.attach_bus(bus).unwrap();
 
     let mut invalid_transition_calls = 0usize;
     let mut emitted_transition_calls = 0usize;
@@ -596,7 +598,7 @@ fn panic_quarantine_records_journal_marks_dedupe_and_publishes() {
             true
         })
         .unwrap();
-    participant.saga.attach_bus(bus);
+    participant.saga.attach_bus(bus).unwrap();
 
     let saga_context = context(12, ORDER_LIFECYCLE, TEST_STEP);
 
@@ -643,7 +645,7 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
     let journal = InMemoryParticipantStore::new();
 
     let saga_id = SagaId::new(13);
-    let ctx_13 = SagaContext::from_parts(
+    let ctx_13 = SagaContext::try_from_parts(
         saga_id,
         "mature_pool_refresh",
         "risk_gate",
@@ -655,7 +657,8 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         [0; 32],
         4_242,
         4_242,
-    );
+    )
+    .unwrap();
     let reason = panic_quarantine_reason(ActiveSagaExecutionPhase::CompensationExecution, "boom");
     // A panic can only follow an admitted run, whose identity the recovery must reuse.
     journal
@@ -688,7 +691,7 @@ fn recovery_collection_replays_panic_quarantine_once_and_classifies_states() {
         })
         .unwrap();
     let mut support = SagaParticipantSupport::new(journal);
-    support.attach_bus(bus);
+    support.attach_bus(bus).unwrap();
     let first = recover_and_publish_participant_startup(
         &mut support,
         &[("risk_gate", "mature_pool_refresh")],
@@ -895,6 +898,9 @@ impl ParticipantStore for ToggleFailJournal {
     ) -> Result<bool, JournalError> {
         self.inner.check_and_mark_for_run(context, key)
     }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
     fn remove_processed_for_run(
         &self,
         context: &SagaContext,
@@ -914,6 +920,21 @@ impl ParticipantStore for ToggleFailJournal {
             ));
         }
         self.inner.append_batch_for_run(context, events)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        if self.fail_appends.load(Ordering::SeqCst) {
+            self.failed_appends.fetch_add(1, Ordering::SeqCst);
+            return Err(JournalError::Storage(
+                "append failed in ToggleFailJournal".into(),
+            ));
+        }
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
     fn admit_and_record_intent(
         &self,
@@ -991,6 +1012,9 @@ impl ParticipantStore for StaticJournal {
     ) -> Result<bool, JournalError> {
         self.inner.check_and_mark_for_run(context, key)
     }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
     fn remove_processed_for_run(
         &self,
         context: &SagaContext,
@@ -1004,6 +1028,15 @@ impl ParticipantStore for StaticJournal {
         events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
         let _ = (context, events);
+        Err(JournalError::Storage("static store is read-only".into()))
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        let _ = (context, expected_last_seq, events);
         Err(JournalError::Storage("static store is read-only".into()))
     }
     fn admit_and_record_intent(
@@ -1134,7 +1167,10 @@ fn helper_and_wrapper_apis_cover_default_branches() {
     );
 
     let mut participant = TestParticipant::new(TEST_STEP, ExecuteMode::Normal);
-    participant.saga.attach_bus(SagaChoreographyBus::new());
+    participant
+        .saga
+        .attach_bus(SagaChoreographyBus::new())
+        .unwrap();
     SagaIngress::sync_participant(
         &mut participant,
         SagaChoreographyEvent::SagaStarted {
@@ -1294,7 +1330,7 @@ fn open_lmdb_participant_support_for_saga_type(
 fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
     let store = ToggleFailJournal::new();
     let mut saga = SagaParticipantSupport::new(store.clone());
-    saga.attach_bus(SagaChoreographyBus::new());
+    saga.attach_bus(SagaChoreographyBus::new()).unwrap();
     let mut participant = TestParticipant {
         step_name: TEST_STEP,
         mode: ExecuteMode::Normal,
@@ -1317,7 +1353,20 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
         .read_for_saga_type(ORDER_LIFECYCLE, ctx.saga_id())
         .unwrap();
     store.fail_appends.store(true, Ordering::SeqCst);
-    let resolver_ctx = ctx.next_step(TERMINAL_RESOLVER_STEP);
+    let resolver_ctx = SagaContext::try_from_parts(
+        ctx.saga_id(),
+        ctx.saga_type(),
+        TERMINAL_RESOLVER_STEP,
+        ctx.correlation_id(),
+        ctx.trace_id(),
+        SagaContext::next_trace_id(),
+        ctx.step_index().saturating_add(1),
+        0,
+        ctx.initiator_peer_id(),
+        ctx.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .unwrap();
     for terminal in [
         SagaChoreographyEvent::SagaCompleted {
             context: resolver_ctx.clone(),

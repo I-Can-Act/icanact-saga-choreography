@@ -257,7 +257,7 @@ fn kinds(rows: &[ParticipantEvent]) -> Vec<&'static str> {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(id),
         TYPE,
         step,
@@ -270,6 +270,7 @@ fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn ctx(step: &str, trace: u64, started_at: u64) -> SagaContext {
@@ -296,13 +297,7 @@ fn comp_request() -> SagaChoreographyEvent {
         context: ctx("start", 7, 100),
         failed_step: "z".into(),
         reason: "downstream failed".into(),
-        failure: SagaFailureDetails {
-            step_name: "z".into(),
-            participant_id: "z".into(),
-            error_code: None,
-            error_message: "downstream failed".into(),
-            at_millis: 100,
-        },
+        failure: SagaFailureDetails::new("z", "z", None, "downstream failed", 100),
         steps_to_compensate: vec!["a".into()],
     }
 }
@@ -417,7 +412,7 @@ fn start_is_visible_on_the_real_bus_while_business_work_outlives_resolver_deadli
 
         let world = World::new();
         let mut actor = world.actor();
-        actor.saga.attach_bus(bus.clone());
+        actor.saga.attach_bus(bus.clone()).unwrap();
         let visible = Arc::new(AtomicBool::new(false));
         let (probe_seen, probe_visible) = (Arc::clone(&seen), Arc::clone(&visible));
         actor.probe = Some(Arc::new(move |phase| {
@@ -469,7 +464,7 @@ fn start_is_published_after_durable_intent_and_before_the_effect() {
         let (bus, seen) = real_bus(false);
         let world = World::new();
         let mut actor = world.actor();
-        actor.saga.attach_bus(bus);
+        actor.saga.attach_bus(bus).unwrap();
         let journal = world.journal.clone();
         let observed = Arc::new(Mutex::new(None));
         let (probe_seen, probe_observed) = (Arc::clone(&seen), Arc::clone(&observed));
@@ -501,7 +496,7 @@ fn failed_start_publication_prevents_the_effect_and_quarantines_visibly() {
         let (bus, _seen) = real_bus(true);
         let world = World::new();
         let mut actor = world.actor();
-        actor.saga.attach_bus(bus);
+        actor.saga.attach_bus(bus).unwrap();
         let out = drive(mode, &mut actor, start());
         assert_eq!(
             world.effects(),

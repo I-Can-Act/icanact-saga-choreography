@@ -184,7 +184,7 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(41),
         saga_type,
         step,
@@ -197,6 +197,7 @@ fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn started(context: &SagaContext) -> SagaChoreographyEvent {
@@ -296,18 +297,31 @@ fn a_non_owned_undo_request_does_not_consume_the_owned_successor_dedupe_key() {
     let mut actor = Actor::new(&journal);
     let c = ctx("wf_pay", "pay", 100);
     deliver(&mut actor, started(&c));
-    let request_context = c.next_step("terminal_resolver");
+    let request_context = SagaContext::try_from_parts(
+        c.saga_id(),
+        c.saga_type(),
+        "terminal_resolver",
+        c.correlation_id(),
+        c.trace_id(),
+        SagaContext::next_trace_id(),
+        c.step_index().saturating_add(1),
+        0,
+        c.initiator_peer_id(),
+        c.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .unwrap();
     let request = |step: &str| SagaChoreographyEvent::CompensationRequested {
         context: request_context.clone(),
         failed_step: "failed".into(),
         reason: "rollback".into(),
-        failure: icanact_saga_choreography::SagaFailureDetails {
-            step_name: "failed".into(),
-            participant_id: "p".into(),
-            error_code: None,
-            error_message: "rollback".into(),
-            at_millis: 100,
-        },
+        failure: icanact_saga_choreography::SagaFailureDetails::new(
+            "failed",
+            "p",
+            None,
+            "rollback",
+            100,
+        ),
         steps_to_compensate: vec![step.into()],
     };
     deliver(&mut actor, request("other"));

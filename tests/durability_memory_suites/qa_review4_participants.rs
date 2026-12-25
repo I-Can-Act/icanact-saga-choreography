@@ -191,7 +191,7 @@ impl World {
 }
 
 fn context_for(ty: &str, step: &str) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(SAGA),
         ty,
         step,
@@ -204,6 +204,7 @@ fn context_for(ty: &str, step: &str) -> SagaContext {
         100,
         100,
     )
+    .unwrap()
 }
 
 fn run_ctx() -> SagaContext {
@@ -215,13 +216,7 @@ fn request_event(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
         context: c.clone(),
         failed_step: "z".into(),
         reason: "downstream failed".into(),
-        failure: SagaFailureDetails {
-            step_name: "z".into(),
-            participant_id: "z".into(),
-            error_code: None,
-            error_message: "downstream failed".into(),
-            at_millis: 100,
-        },
+        failure: SagaFailureDetails::new("z", "z", None, "downstream failed", 100),
         steps_to_compensate: vec![step.into()],
     }
 }
@@ -424,7 +419,7 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
     for mode in MODES {
         let world = World::new();
         let mut actor = world.actor();
-        let c = run_ctx().next_step("a");
+        let c = run_ctx().try_next_step("a").unwrap();
         actor
             .accept_step(
                 c.clone(),
@@ -673,13 +668,7 @@ fn startup_replays_an_unanswered_request_and_resends_a_proven_ack() {
             context: c.clone(),
             failed_step: "z".into(),
             reason: "downstream failed".into(),
-            failure: SagaFailureDetails {
-                step_name: "z".into(),
-                participant_id: "z".into(),
-                error_code: None,
-                error_message: "downstream failed".into(),
-                at_millis: 100,
-            },
+            failure: SagaFailureDetails::new("z", "z", None, "downstream failed", 100),
             steps_to_compensate: vec!["accf".into()],
             requested_at_millis: 160,
         },
@@ -730,13 +719,7 @@ fn startup_ignores_unproved_no_effect_completion_and_open_undo() {
                 context: c.clone(),
                 failed_step: "z".into(),
                 reason: "downstream failed".into(),
-                failure: SagaFailureDetails {
-                    step_name: "z".into(),
-                    participant_id: "z".into(),
-                    error_code: None,
-                    error_message: "downstream failed".into(),
-                    at_millis: 100,
-                },
+                failure: SagaFailureDetails::new("z", "z", None, "downstream failed", 100),
                 steps_to_compensate: vec!["accf".into()],
                 requested_at_millis: 160,
             },
@@ -795,13 +778,7 @@ fn accepted_compensation_completes_through_plain_sync_and_async_participants() {
                 context: c.clone(),
                 failed_step: "z".into(),
                 reason: "downstream failed".into(),
-                failure: SagaFailureDetails {
-                    step_name: "z".into(),
-                    participant_id: "z".into(),
-                    error_code: None,
-                    error_message: "downstream failed".into(),
-                    at_millis: now,
-                },
+                failure: SagaFailureDetails::new("z", "z", None, "downstream failed", now),
                 steps_to_compensate: vec!["a".into()],
                 requested_at_millis: now,
             },
@@ -872,7 +849,7 @@ fn failed_event() -> SagaChoreographyEvent {
 fn seed_healthy_run(world: &World) -> SagaId {
     let base = run_ctx();
     let id = SagaId::new(SAGA + 1);
-    let healthy = SagaContext::from_parts(
+    let healthy = SagaContext::try_from_parts(
         id,
         base.saga_type(),
         base.step_name(),
@@ -884,7 +861,8 @@ fn seed_healthy_run(world: &World) -> SagaId {
         base.initiator_peer_id(),
         base.saga_started_at_millis(),
         base.event_timestamp_millis(),
-    );
+    )
+    .unwrap();
     SagaIngress::sync_participant(
         &mut world.actor(),
         SagaChoreographyEvent::SagaStarted {

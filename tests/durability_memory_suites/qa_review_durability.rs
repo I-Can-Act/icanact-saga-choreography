@@ -23,7 +23,7 @@ use icanact_saga_choreography::{
     EffectDispatchOutcome, EffectDispatchRequest, HasSagaParticipantSupport,
     HasSagaWorkflowParticipants, InMemoryParticipantStore, ParticipantStore, PeerId, SagaBoxFuture,
     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaId, SagaIngress, SagaParticipant,
-    SagaParticipantSupport, SagaParticipantSupportExt, SagaStateExt, SagaWorkflowParticipant,
+    SagaParticipantSupport, SagaStateExt, SagaWorkflowParticipant,
     StepError, StepExecutionId, StepOutput,
 };
 use std::time::Duration;
@@ -322,7 +322,7 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(SAGA),
         saga_type,
         step,
@@ -335,6 +335,7 @@ fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn started(c: &SagaContext) -> SagaChoreographyEvent {
@@ -345,7 +346,7 @@ fn started(c: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed_from(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    let c = c.clone().with_step_name(step);
+    let c = c.clone().try_with_step_name(step).unwrap();
     SagaChoreographyEvent::StepCompleted {
         context: c,
         output: b"in".to_vec(),
@@ -355,9 +356,26 @@ fn completed_from(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
     }
 }
 
+fn resolver_ctx(c: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        c.saga_id(),
+        c.saga_type(),
+        "terminal_resolver",
+        c.correlation_id(),
+        c.trace_id(),
+        SagaContext::next_trace_id(),
+        c.step_index().saturating_add(1),
+        0,
+        c.initiator_peer_id(),
+        c.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .unwrap()
+}
+
 fn failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaFailed {
-        context: c.next_step("terminal_resolver"),
+        context: resolver_ctx(c),
         reason: reason.into(),
         failure: None,
     }
@@ -365,16 +383,16 @@ fn failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
 
 fn undo_request(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationRequested {
-        context: c.next_step("terminal_resolver"),
+        context: resolver_ctx(c),
         failed_step: "later".into(),
         reason: "rollback".into(),
-        failure: icanact_saga_choreography::SagaFailureDetails {
-            step_name: "later".into(),
-            participant_id: "p".into(),
-            error_code: None,
-            error_message: "rollback".into(),
-            at_millis: 100,
-        },
+        failure: icanact_saga_choreography::SagaFailureDetails::new(
+            "later",
+            "p",
+            None,
+            "rollback",
+            100,
+        ),
         steps_to_compensate: vec![step.into()],
     }
 }
@@ -1184,6 +1202,15 @@ impl ParticipantStore for LegacyPanicStore {
     ) -> Result<Vec<u64>, JournalError> {
         self.inner.append_batch_for_run(context, events)
     }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
+    }
     fn read_for_saga_type(
         &self,
         saga_type: &str,
@@ -1326,7 +1353,7 @@ fn workflow_local_quarantine_notification_still_reaches_the_callback() {
     let out = deliver(&mut actor, started(&c));
     assert_eq!(out.quarantines(), 1);
     let echoed = SagaChoreographyEvent::SagaQuarantined {
-        context: c.next_step("pay"),
+        context: c.try_next_step("pay").unwrap(),
         reason: "step result persistence failed".into(),
         step: "pay".into(),
         participant_id: "pay".into(),
@@ -1380,7 +1407,7 @@ fn sync_participant_terminal_callback_is_fenced_for_duplicates_and_foreign_types
     let mut p = SyncP {
         saga: SagaParticipantSupport::new(journal.clone()),
     };
-    p.attach_saga_bus(SagaChoreographyBus::new());
+    p.attach_saga_bus(SagaChoreographyBus::new()).unwrap();
     let count = Cell::new(0usize);
     let c = ctx("wf_sync", "sync_step", 100);
     for event in [
@@ -1473,7 +1500,7 @@ fn async_participant_terminal_callback_is_fenced_for_duplicates() {
     let mut p = AsyncP {
         saga: SagaParticipantSupport::new(journal.clone()),
     };
-    p.attach_saga_bus(SagaChoreographyBus::new());
+    p.attach_saga_bus(SagaChoreographyBus::new()).unwrap();
     let count = Cell::new(0usize);
     let c = ctx("wf_async", "async_step", 100);
     for event in [
@@ -1783,13 +1810,8 @@ fn workflow_terminal_append_failure_preserves_tracking_and_suppresses_callbacks_
         let mut actor = Actor::new(&journal);
         let c = ctx("wf_idle", "idle", 100);
         actor.admit_participant_event_strict(&c).unwrap();
-        actor.record_saga_run_start_for_type(
-            c.saga_type(),
-            c.saga_id(),
-            c.saga_started_at_millis(),
-        );
         actor
-            .record_dependency_completion_strict(&c.clone().with_step_name("upstream"))
+            .record_dependency_completion_strict(&c.clone().try_with_step_name("upstream").unwrap())
             .unwrap();
         let _ =
             recover_participant_startup_for_saga_type(&mut actor.saga, "idle", "wf_idle").unwrap();

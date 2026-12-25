@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn ctx(id: u64, step: &str, start: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(id),
         "integration-qa",
         step,
@@ -21,6 +21,7 @@ fn ctx(id: u64, step: &str, start: u64) -> SagaContext {
         start,
         start,
     )
+    .unwrap()
 }
 
 define_saga_workflow_contract! {
@@ -57,7 +58,7 @@ fn durable_bus(journal: Arc<InMemoryTerminalResolverJournal>, bind: bool) -> Sag
 }
 
 fn policy() -> TerminalPolicy {
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         "integration-qa".into(),
         "integration-qa".into(),
         FailureAuthority::AnyParticipant,
@@ -66,14 +67,15 @@ fn policy() -> TerminalPolicy {
         Duration::from_secs(60),
         &[],
     )
+    .unwrap()
 }
 
 fn effect(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(c.next_step(step), vec![1], vec![], true)
+    SagaChoreographyEvent::step_completed(c.try_next_step(step).unwrap(), vec![1], vec![], true)
 }
 fn failure(c: &SagaContext) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: c.next_step("failed"),
+        context: c.try_next_step("failed").unwrap(),
         participant_id: "p".into(),
         error_code: None,
         error: "failed".into(),

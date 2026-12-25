@@ -21,7 +21,7 @@ fn actor() -> Actor {
     Actor(SagaParticipantSupport::new(InMemoryParticipantStore::new()))
 }
 fn ctx(start: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(805),
         "review-state",
         "charge",
@@ -34,6 +34,7 @@ fn ctx(start: u64) -> SagaContext {
         start,
         start,
     )
+    .unwrap()
 }
 fn append(actor: &Actor, context: &SagaContext, event: ParticipantEvent) {
     actor.record_event_for_run_strict(context, event).unwrap();
@@ -305,7 +306,7 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
             .forward_outcome
             .is_none()
     );
-    let other_type = SagaContext::from_parts(
+    let other_type = SagaContext::try_from_parts(
         new.saga_id(),
         "other-type",
         new.step_name(),
@@ -317,7 +318,8 @@ fn confirmed_evidence_is_run_scoped_and_survives_cold_reconstruction() {
         new.initiator_peer_id(),
         new.saga_started_at_millis(),
         new.event_timestamp_millis(),
-    );
+    )
+    .unwrap();
     assert!(
         restarted
             .participant_run_evidence_strict(&other_type)

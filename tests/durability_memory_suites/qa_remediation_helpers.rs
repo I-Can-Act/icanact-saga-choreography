@@ -214,7 +214,7 @@ impl World {
 }
 
 fn ctx(started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(7),
         "order",
         "start",
@@ -227,6 +227,7 @@ fn ctx(started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn start(started_at: u64) -> SagaChoreographyEvent {
@@ -256,13 +257,7 @@ fn comp_request(started_at: u64, steps: &[&str]) -> SagaChoreographyEvent {
         context: ctx(started_at),
         failed_step: "b".into(),
         reason: "downstream failed".into(),
-        failure: SagaFailureDetails {
-            step_name: "b".into(),
-            participant_id: "b".into(),
-            error_code: None,
-            error_message: "downstream failed".into(),
-            at_millis: started_at,
-        },
+        failure: SagaFailureDetails::new("b", "b", None, "downstream failed", started_at),
         steps_to_compensate: steps.iter().map(|s| (*s).into()).collect(),
     }
 }
@@ -623,6 +618,15 @@ impl ParticipantStore for LegacyJournal {
         events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
         self.inner.append_batch_for_run(context, events)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
     fn read_for_saga_type(
         &self,

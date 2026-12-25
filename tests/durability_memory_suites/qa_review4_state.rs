@@ -21,7 +21,7 @@ fn actor() -> Actor {
     Actor(SagaParticipantSupport::new(InMemoryParticipantStore::new()))
 }
 fn ctx_of(id: u64, ty: &str, start: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(id),
         ty,
         "remote",
@@ -34,6 +34,7 @@ fn ctx_of(id: u64, ty: &str, start: u64) -> SagaContext {
         start,
         start,
     )
+    .unwrap()
 }
 fn ctx(start: u64) -> SagaContext {
     ctx_of(1701, "review4-state", start)
@@ -103,13 +104,7 @@ fn request(a: &Actor, c: &SagaContext) {
             context: c.clone(),
             failed_step: "other".into(),
             reason: "rollback".into(),
-            failure: SagaFailureDetails {
-                step_name: "other".into(),
-                participant_id: "other".into(),
-                error_code: None,
-                error_message: "boom".into(),
-                at_millis: 108,
-            },
+            failure: SagaFailureDetails::new("other", "other", None, "boom", 108),
             steps_to_compensate: vec!["remote".into()],
             requested_at_millis: 109,
         },

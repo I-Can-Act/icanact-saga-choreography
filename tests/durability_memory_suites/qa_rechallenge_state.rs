@@ -25,7 +25,7 @@ fn actor() -> (Actor, Journal) {
     (Actor(SagaParticipantSupport::new(journal.clone())), journal)
 }
 fn ctx_for(saga_type: &str, step: &str, start: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(1601),
         saga_type,
         step,
@@ -38,6 +38,7 @@ fn ctx_for(saga_type: &str, step: &str, start: u64) -> SagaContext {
         start,
         start,
     )
+    .unwrap()
 }
 fn ctx(start: u64) -> SagaContext {
     ctx_for("rechallenge-state", "remote", start)
@@ -274,13 +275,7 @@ fn a_definite_failure_cannot_forget_an_already_requested_undo() {
             context: c.clone(),
             failed_step: "other".into(),
             reason: "rollback".into(),
-            failure: SagaFailureDetails {
-                step_name: "other".into(),
-                participant_id: "other".into(),
-                error_code: None,
-                error_message: "rollback".into(),
-                at_millis: 109,
-            },
+            failure: SagaFailureDetails::new("other", "other", None, "rollback", 109),
             steps_to_compensate: vec!["remote".into()],
             requested_at_millis: 109,
         },
@@ -405,7 +400,7 @@ fn existing_archive_tags_zero_to_fifteen_keep_their_layout() {
 }
 
 fn dep(start: u64, step: &str) -> SagaContext {
-    ctx(start).with_step_name(step)
+    ctx(start).try_with_step_name(step).unwrap()
 }
 
 #[test]

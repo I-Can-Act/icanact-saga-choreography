@@ -49,7 +49,7 @@ fn stores() -> Journal {
 }
 
 fn ctx(saga_type: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(9),
         saga_type,
         "step",
@@ -62,6 +62,7 @@ fn ctx(saga_type: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 #[test]
@@ -520,6 +521,15 @@ impl ParticipantStore for LegacyStore {
         events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
         self.inner.append_batch_for_run(context, events)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
     }
     fn read_for_saga_type(
         &self,

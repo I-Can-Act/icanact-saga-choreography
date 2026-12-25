@@ -357,7 +357,7 @@ fn stores() -> Journal {
 }
 
 fn ctx_for(saga: u64, saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga),
         saga_type,
         step,
@@ -370,6 +370,7 @@ fn ctx_for(saga: u64, saga_type: &str, step: &str, started_at: u64) -> SagaConte
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
@@ -384,13 +385,30 @@ fn started(c: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn dependency_done(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    let c = c.clone().with_step_name(step);
+    let c = c.clone().try_with_step_name(step).unwrap();
     SagaChoreographyEvent::step_completed(c, b"in".to_vec(), b"input".to_vec(), false)
+}
+
+fn resolver_ctx(c: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        c.saga_id(),
+        c.saga_type(),
+        "terminal_resolver",
+        c.correlation_id(),
+        c.trace_id(),
+        SagaContext::next_trace_id(),
+        c.step_index().saturating_add(1),
+        0,
+        c.initiator_peer_id(),
+        c.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .unwrap()
 }
 
 fn saga_failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaFailed {
-        context: c.next_step("terminal_resolver"),
+        context: resolver_ctx(c),
         reason: reason.into(),
         failure: None,
     }
@@ -398,16 +416,16 @@ fn saga_failed(c: &SagaContext, reason: &str) -> SagaChoreographyEvent {
 
 fn undo_request(c: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationRequested {
-        context: c.next_step("terminal_resolver"),
+        context: resolver_ctx(c),
         failed_step: "later".into(),
         reason: "rollback".into(),
-        failure: icanact_saga_choreography::SagaFailureDetails {
-            step_name: "later".into(),
-            participant_id: "p".into(),
-            error_code: None,
-            error_message: "rollback".into(),
-            at_millis: 100,
-        },
+        failure: icanact_saga_choreography::SagaFailureDetails::new(
+            "later",
+            "p",
+            None,
+            "rollback",
+            100,
+        ),
         steps_to_compensate: vec![step.into()],
     }
 }
@@ -488,7 +506,7 @@ fn managed_start_is_visible_on_the_bus_while_business_work_runs() {
     let journal = stores();
     let (bus, seen) = recording_bus("wf_slow", false);
     let mut actor = Actor::new(&journal);
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     actor.probe = Some(Arc::clone(&seen));
     let c = ctx("wf_slow", "slow", 100);
 
@@ -520,7 +538,7 @@ fn failed_start_publication_prevents_the_effect_and_quarantines() {
     let journal = stores();
     let (bus, _seen) = recording_bus("wf_slow", true);
     let mut actor = Actor::new(&journal);
-    actor.saga.attach_bus(bus);
+    actor.saga.attach_bus(bus).unwrap();
     let c = ctx("wf_slow", "slow", 100);
 
     let out = deliver(&mut actor, started(&c));
@@ -551,7 +569,7 @@ fn managed_work_longer_than_the_stall_window_never_escapes_as_an_ordinary_failur
     bus.publish_strict(started(&c)).expect("start admitted");
 
     let mut actor = Actor::new(&journal);
-    actor.saga.attach_bus(bus.clone());
+    actor.saga.attach_bus(bus.clone()).unwrap();
     actor.work_millis = 1_200;
     let worker = std::thread::spawn(move || {
         deliver(&mut actor, started(&c));
@@ -818,7 +836,7 @@ fn assert_rejected_accepted_step_fails_ordinarily<
     bus.publish_strict(started(&c)).expect("start admitted");
 
     let mut actor = Actor::new(&journal);
-    actor.saga.attach_bus(bus.clone());
+    actor.saga.attach_bus(bus.clone()).unwrap();
     deliver(&mut actor, started(&c));
     let rejection = actor
         .accepted_step(c.saga_type(), c.saga_id(), StepExecutionId::new(execution))
@@ -884,7 +902,7 @@ fn real_accepted_watchdog_resolves_potential_undo_metadata_before_terminal_failu
     bus.publish_strict(started(&c)).unwrap();
     let mut actor = Actor::new(&journal);
     actor.accepted_idle_timeout = Duration::from_millis(100);
-    actor.saga.attach_bus(bus.clone());
+    actor.saga.attach_bus(bus.clone()).unwrap();
     deliver(&mut actor, started(&c));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -929,7 +947,8 @@ fn real_accepted_watchdog_resolves_potential_undo_metadata_before_terminal_failu
 
 fn resolver_timeout(c: &SagaContext) -> SagaChoreographyEvent {
     let timeout = c
-        .next_step("accf")
+        .try_next_step("accf")
+        .unwrap()
         .with_event_timestamp_millis(c.saga_started_at_millis() + 10);
     SagaChoreographyEvent::StepFailed {
         context: timeout,

@@ -299,7 +299,7 @@ impl World {
 }
 
 fn run_ctx() -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(SAGA),
         TYPE,
         "start",
@@ -312,6 +312,7 @@ fn run_ctx() -> SagaContext {
         100,
         100,
     )
+    .unwrap()
 }
 
 fn started_event() -> SagaChoreographyEvent {
@@ -326,13 +327,7 @@ fn request_event() -> SagaChoreographyEvent {
         context: run_ctx(),
         failed_step: "z".into(),
         reason: "downstream failed".into(),
-        failure: SagaFailureDetails {
-            step_name: "z".into(),
-            participant_id: "z".into(),
-            error_code: None,
-            error_message: "downstream failed".into(),
-            at_millis: 100,
-        },
+        failure: SagaFailureDetails::new("z", "z", None, "downstream failed", 100),
         steps_to_compensate: vec!["a".into()],
     }
 }

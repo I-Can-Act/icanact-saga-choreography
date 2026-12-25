@@ -109,6 +109,29 @@ impl ParticipantStore for OldJournal {
         Ok(seqs)
     }
 
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        _context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        let mut entries = self.0.lock().unwrap();
+        if entries.last().map(|entry| entry.sequence) != expected_last_seq {
+            return Ok(None);
+        }
+        let mut seqs = Vec::with_capacity(events.len());
+        for event in events {
+            let seq = entries.len() as u64 + 1;
+            entries.push(JournalEntry {
+                sequence: seq,
+                recorded_at_millis: 30,
+                event,
+            });
+            seqs.push(seq);
+        }
+        Ok(Some(seqs))
+    }
+
     fn admit_and_record_intent(
         &self,
         _context: &SagaContext,
@@ -310,7 +333,7 @@ impl SagaWorkflowParticipant<Actor> for AcceptingWorkflow {
 }
 
 fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(52),
         saga_type,
         step,
@@ -323,6 +346,7 @@ fn ctx(saga_type: &str, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .unwrap()
 }
 
 fn deliver(actor: &mut Actor, event: SagaChoreographyEvent) -> Vec<SagaChoreographyEvent> {
@@ -539,13 +563,7 @@ fn singleton_unstarted_compensation_request_is_replayed_and_executes_once() {
             context: request_ctx.clone(),
             failed_step: "ship".into(),
             reason: "ship failed".into(),
-            failure: SagaFailureDetails {
-                step_name: "ship".into(),
-                participant_id: "ship".into(),
-                error_code: None,
-                error_message: "ship failed".into(),
-                at_millis: 3,
-            },
+            failure: SagaFailureDetails::new("ship", "ship", None, "ship failed", 3),
             steps_to_compensate: vec!["pay".into()],
             requested_at_millis: 3,
         },

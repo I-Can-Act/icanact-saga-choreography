@@ -1,4 +1,6 @@
 //! Consolidated `durability_memory` integration test suite.
+// Each test crate uses only a subset of the re-exports in `tests/support/mod.rs`.
+#[allow(unused_imports)]
 mod support;
 
 #[path = "durability_memory_suites/durability_in_memory.rs"]
