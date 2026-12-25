@@ -16,3 +16,7 @@ mod qa_v3_adversarial_regressions;
 #[path = "adversarial_regressions_suites/qa_v4_adversarial_regressions.rs"]
 mod qa_v4_adversarial_regressions;
 
+#[cfg(all(feature = "lmdb", feature = "test-harness"))]
+#[path = "adversarial_regressions_suites/qa_v5_adversarial_regressions.rs"]
+mod qa_v5_adversarial_regressions;
+

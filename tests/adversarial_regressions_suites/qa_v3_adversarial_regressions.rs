@@ -26,7 +26,7 @@ use icanact_saga_choreography::{
     ParticipantStore, SagaBindError, SagaBusConfig, SagaBusPublishError, SagaBusSetupError,
     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaContextError, SagaFailureDetails,
     SagaId, SagaIngress, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport,
-    SagaParticipantSupportExt, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
+    SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
     SagaWorkflowParticipant, SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput,
     SuccessCriteria, TerminalPolicy, TerminalResolverJournal,
 };
@@ -44,13 +44,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 fn step_failure(step: &str, participant: &str, msg: &str) -> SagaFailureDetails {
-    SagaFailureDetails {
-        step_name: step.into(),
-        participant_id: participant.into(),
-        error_code: None,
-        error_message: msg.into(),
-        at_millis: SagaContext::now_millis(),
-    }
+    SagaFailureDetails::new(step, participant, None, msg, SagaContext::now_millis())
 }
 
 fn ctx_at(
@@ -60,7 +54,7 @@ fn ctx_at(
     started_at: u64,
     now: u64,
 ) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         saga_type,
         step_name,
@@ -73,6 +67,7 @@ fn ctx_at(
         started_at,
         now,
     )
+    .unwrap()
 }
 
 // ============================================================================
@@ -122,9 +117,10 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
 
     // Forged SagaQuarantined on a pre-activation unknown run must NOT populate terminal outcomes.
     let pre_act =
-        SagaContext::new_root(SagaId::new(100), TwoStepPb01Contract::saga_type(), "step_a");
+        SagaContext::try_new_root(SagaId::new(100), TwoStepPb01Contract::saga_type(), "step_a")
+            .unwrap();
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
-        context: pre_act.clone().with_step_name(TERMINAL_RESOLVER_STEP),
+        context: pre_act.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         reason: "forged pre-activation quarantine".into(),
         step: TERMINAL_RESOLVER_STEP.into(),
         participant_id: TERMINAL_RESOLVER_STEP.into(),
@@ -139,9 +135,10 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
 
     // Forged SagaQuarantined on an unknown post-activation run must also not store terminal outcome.
     let unknown =
-        SagaContext::new_root(SagaId::new(101), TwoStepPb01Contract::saga_type(), "step_a");
+        SagaContext::try_new_root(SagaId::new(101), TwoStepPb01Contract::saga_type(), "step_a")
+            .unwrap();
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
-        context: unknown.clone().with_step_name(TERMINAL_RESOLVER_STEP),
+        context: unknown.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         reason: "forged unknown-run quarantine".into(),
         step: TERMINAL_RESOLVER_STEP.into(),
         participant_id: TERMINAL_RESOLVER_STEP.into(),
@@ -152,14 +149,16 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     );
 
     // Start real run and complete step_a with compensation_available=true.
-    let root = SagaContext::new_root(SagaId::new(102), TwoStepPb01Contract::saga_type(), "step_a");
+    let root =
+        SagaContext::try_new_root(SagaId::new(102), TwoStepPb01Contract::saga_type(), "step_a")
+            .unwrap();
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: root.clone(),
         payload: b"order".to_vec(),
     })
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::step_completed(
-        root.next_step("step_a"),
+        root.next_step_unchecked("step_a"),
         b"a_out".to_vec(),
         b"order".to_vec(),
         true,
@@ -168,7 +167,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
 
     // Forged SagaCompleted and SagaFailed claiming TERMINAL_RESOLVER_STEP must be rejected.
     let forged_complete = bus.publish_strict(SagaChoreographyEvent::SagaCompleted {
-        context: root.clone().with_step_name(TERMINAL_RESOLVER_STEP),
+        context: root.next_step_unchecked(TERMINAL_RESOLVER_STEP),
     });
     assert!(
         matches!(
@@ -178,7 +177,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
         "forged SagaCompleted with TERMINAL_RESOLVER_STEP must be rejected, got {forged_complete:?}"
     );
     let forged_fail = bus.publish_strict(SagaChoreographyEvent::SagaFailed {
-        context: root.clone().with_step_name(TERMINAL_RESOLVER_STEP),
+        context: root.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         reason: "forged failure skipping rollback".into(),
         failure: Some(step_failure("step_b", "p-b", "forged")),
     });
@@ -196,7 +195,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
 
     // Real StepFailed triggers CompensationRequested for step_a instead of skipping rollback.
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: root.next_step("step_b"),
+        context: root.next_step_unchecked("step_b"),
         participant_id: "p-b".into(),
         error_code: Some("E_B".into()),
         error: "step_b failed".into(),
@@ -221,7 +220,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     );
 
     bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-        context: root.next_step("step_a"),
+        context: root.next_step_unchecked("step_a"),
     })
     .unwrap();
     assert!(
@@ -293,7 +292,8 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     let mut ambig_actor = AmbiguousActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
-    let ambig_ctx = SagaContext::new_root(SagaId::new(103), "qa_v3_ambig", "dup_step");
+    let ambig_ctx =
+        SagaContext::try_new_root(SagaId::new(103), "qa_v3_ambig", "dup_step").unwrap();
     let mut invalid = Vec::new();
     SagaIngress::sync_workflow(
         &mut ambig_actor,
@@ -328,8 +328,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
         LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_alpha", opts.clone()).unwrap();
     let j_beta =
         LmdbTerminalResolverJournal::open_with_options(dir, "qa_v3_beta", opts.clone()).unwrap();
-    let c_alpha = SagaContext::new_root(SagaId::new(201), "qa_v3_alpha", "s1");
-    let c_beta = SagaContext::new_root(SagaId::new(201), "qa_v3_beta", "s1");
+    let c_alpha = SagaContext::try_new_root(SagaId::new(201), "qa_v3_alpha", "s1").unwrap();
+    let c_beta = SagaContext::try_new_root(SagaId::new(201), "qa_v3_beta", "s1").unwrap();
     j_alpha
         .append(SagaChoreographyEvent::SagaStarted {
             context: c_alpha.clone(),
@@ -482,7 +482,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
     let mut actor = PanickingLmdbActor {
         saga: SagaParticipantSupport::new(store),
     };
-    let panic_ctx = SagaContext::new_root(SagaId::new(301), "qa_v3_pb03", "work");
+    let panic_ctx = SagaContext::try_new_root(SagaId::new(301), "qa_v3_pb03", "work").unwrap();
     let caught = catch_unwind(AssertUnwindSafe(|| {
         SagaIngress::sync_participant(
             &mut actor,
@@ -531,7 +531,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
 
     let reopened = LmdbParticipantStore::open(&panic_dir, "worker-pb03").unwrap();
     let mut rec_support = SagaParticipantSupport::new(reopened);
-    rec_support.attach_bus(bus.clone());
+    rec_support.attach_bus(bus.clone()).unwrap();
     let replayed =
         recover_and_publish_participant_startup(&mut rec_support, &[("work", "qa_v3_pb03")])
             .unwrap();
@@ -553,7 +553,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
     // --- (b) Startup-detected expired QuarantineSaga accepted step persists ParticipantEvent::Quarantined ---
     let exp_dir = tmp.path().join("expired_step");
     let exp_store = LmdbParticipantStore::open(&exp_dir, "worker-exp").unwrap();
-    let exp_ctx = SagaContext::new_root(SagaId::new(302), "qa_v3_pb03", "work");
+    let exp_ctx = SagaContext::try_new_root(SagaId::new(302), "qa_v3_pb03", "work").unwrap();
     let past = 100u64;
     exp_store
         .append_batch_for_run(
@@ -588,7 +588,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
         .unwrap();
     let exp_reopened = LmdbParticipantStore::open(&exp_dir, "worker-exp").unwrap();
     let mut exp_support = SagaParticipantSupport::new(exp_reopened);
-    exp_support.attach_bus(exp_bus);
+    exp_support.attach_bus(exp_bus).unwrap();
     let _ = recover_and_publish_participant_startup(&mut exp_support, &[("work", "qa_v3_pb03")])
         .unwrap();
     let step_rows = exp_support
@@ -605,7 +605,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
     // --- (c) Startup-detected expired QuarantineSaga accepted compensation persists ParticipantEvent::Quarantined ---
     let comp_dir = tmp.path().join("expired_comp");
     let comp_store = LmdbParticipantStore::open(&comp_dir, "worker-comp").unwrap();
-    let comp_ctx = SagaContext::new_root(SagaId::new(303), "qa_v3_pb03", "work");
+    let comp_ctx = SagaContext::try_new_root(SagaId::new(303), "qa_v3_pb03", "work").unwrap();
     comp_store
         .append_batch_for_run(
             &comp_ctx,
@@ -651,7 +651,7 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
         .unwrap();
     let comp_reopened = LmdbParticipantStore::open(&comp_dir, "worker-comp").unwrap();
     let mut comp_support = SagaParticipantSupport::new(comp_reopened);
-    comp_support.attach_bus(comp_bus);
+    comp_support.attach_bus(comp_bus).unwrap();
     let _ = recover_and_publish_participant_startup(&mut comp_support, &[("work", "qa_v3_pb03")])
         .unwrap();
     let comp_rows = comp_support
@@ -728,7 +728,7 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
     })
     .unwrap();
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: r1.next_step("step_a"),
+        context: r1.next_step_unchecked("step_a"),
         participant_id: "p-a".into(),
         error_code: None,
         error: "r1 failed cleanly".into(),
@@ -748,16 +748,17 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
 
     // Trigger late subscriber panic for older Run 1 so IngressTicket::drop fences Run 1.
     panic_r1.store(true, Ordering::SeqCst);
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        bus.publish_strict(SagaChoreographyEvent::StepStarted {
-            context: r1.next_step("step_a"),
-        })
-    }));
-    assert!(panicked.is_err());
+    let panicked = bus.publish_strict(SagaChoreographyEvent::StepStarted {
+        context: r1.next_step_unchecked("step_a"),
+    });
+    assert!(
+        matches!(panicked, Err(SagaBusPublishError::PartialDelivery { .. })),
+        "subscriber panic must return PartialDelivery, got {panicked:?}"
+    );
 
     // Now attempting to complete active Run 2 must NEVER produce SagaCompleted!
     let _ = bus.publish_strict(SagaChoreographyEvent::step_completed(
-        r2.next_step("step_a"),
+        r2.next_step_unchecked("step_a"),
         b"done".to_vec(),
         vec![2],
         false,
@@ -862,7 +863,7 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
     let mut acc_actor = IsoActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
-    acc_actor.attach_saga_bus(late_bus.clone());
+    acc_actor.attach_saga_bus(late_bus.clone()).unwrap();
 
     let acc_r1 = ctx_at("qa_v3_pb04", 403, "step_a", 100, 100);
     let acc_r2 = ctx_at("qa_v3_pb04", 403, "step_a", 200, 200);
@@ -892,7 +893,7 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
     // Run 1 fails cleanly before late accepted_step.complete publishes.
     late_bus
         .publish_strict(SagaChoreographyEvent::StepFailed {
-            context: acc_r1.next_step("step_a"),
+            context: acc_r1.next_step_unchecked("step_a"),
             participant_id: "p-a".into(),
             error_code: None,
             error: "r1 failed".into(),
@@ -936,7 +937,7 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
 
     // Run 2 must NEVER commit SagaCompleted once older Run 1 quarantined!
     let _ = late_bus.publish_strict(SagaChoreographyEvent::step_completed(
-        acc_r2.next_step("step_a"),
+        acc_r2.next_step_unchecked("step_a"),
         b"done".to_vec(),
         vec![2],
         false,
@@ -998,7 +999,12 @@ fn pb05_concurrent_detach_and_reattach_serializes_single_writer_journal_ownershi
                 );
                 let _ = bus_c.activate_terminal_resolver_recovery_for_contract::<Pb05Contract>();
                 let ctx =
-                    SagaContext::new_root(SagaId::new(500 + t * 100 + i), "qa_v3_pb05", "step_a");
+                    SagaContext::try_new_root(
+                        SagaId::new(500 + t * 100 + i),
+                        "qa_v3_pb05",
+                        "step_a",
+                    )
+                    .unwrap();
                 let _ = bus_c.publish_strict(SagaChoreographyEvent::SagaStarted {
                     context: ctx,
                     payload: vec![],
@@ -1036,14 +1042,14 @@ fn pb05_concurrent_detach_and_reattach_serializes_single_writer_journal_ownershi
     .unwrap();
     bus2.activate_terminal_resolver_recovery_for_contract::<Pb05Contract>()
         .unwrap();
-    let final_ctx = SagaContext::new_root(SagaId::new(5999), "qa_v3_pb05", "step_a");
+    let final_ctx = SagaContext::try_new_root(SagaId::new(5999), "qa_v3_pb05", "step_a").unwrap();
     bus2.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: final_ctx.clone(),
         payload: vec![],
     })
     .unwrap();
     bus2.publish_strict(SagaChoreographyEvent::step_completed(
-        final_ctx.next_step("step_a"),
+        final_ctx.next_step_unchecked("step_a"),
         b"ok".to_vec(),
         vec![],
         false,
@@ -1077,7 +1083,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             depends_on: DependencySpec::After("create_order"),
         },
     ];
-    let unwinnable_policy = TerminalPolicy::new(
+    let unwinnable_policy = TerminalPolicy::try_new(
         "qa_v3_pb06_dag".into(),
         "pb06-dag".into(),
         FailureAuthority::OnlySteps(HashSet::from([Box::<str>::from("create_order")])),
@@ -1088,15 +1094,17 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
         Duration::from_secs(60),
         Duration::from_secs(60),
         &AUTH_STEPS,
-    );
+    )
+    .unwrap();
     let mut dag_resolver = TerminalResolver::new(unwinnable_policy);
-    let dag_ctx = SagaContext::new_root(SagaId::new(601), "qa_v3_pb06_dag", "create_order");
+    let dag_ctx =
+        SagaContext::try_new_root(SagaId::new(601), "qa_v3_pb06_dag", "create_order").unwrap();
     let _ = dag_resolver.ingest(&SagaChoreographyEvent::SagaStarted {
         context: dag_ctx.clone(),
         payload: vec![],
     });
     let _ = dag_resolver.ingest(&SagaChoreographyEvent::step_completed(
-        dag_ctx.next_step("create_order"),
+        dag_ctx.next_step_unchecked("create_order"),
         vec![],
         vec![],
         false,
@@ -1150,7 +1158,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     };
     let risk_accepted = risk_actor
         .accept_step(
-            dag_ctx.next_step("risk_check"),
+            dag_ctx.next_step_unchecked("risk_check"),
             "p-risk".into(),
             StepExecutionId::new("risk-exec-1"),
             AcceptedStepPolicy::try_new(
@@ -1193,7 +1201,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             depends_on: DependencySpec::OnSagaStart,
         },
     ];
-    let any_policy = TerminalPolicy::new(
+    let any_policy = TerminalPolicy::try_new(
         "qa_v3_pb06_any".into(),
         "pb06-any".into(),
         FailureAuthority::OnlySteps(HashSet::from([Box::<str>::from("fast_ok")])),
@@ -1204,22 +1212,23 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
         Duration::from_secs(60),
         Duration::from_secs(60),
         &ANY_STEPS,
-    );
+    )
+    .unwrap();
     let mut any_resolver = TerminalResolver::new(any_policy);
-    let any_ctx = SagaContext::new_root(SagaId::new(602), "qa_v3_pb06_any", "fast_ok");
+    let any_ctx = SagaContext::try_new_root(SagaId::new(602), "qa_v3_pb06_any", "fast_ok").unwrap();
     let _ = any_resolver.ingest(&SagaChoreographyEvent::SagaStarted {
         context: any_ctx.clone(),
         payload: vec![],
     });
     let _ = any_resolver.ingest(&SagaChoreographyEvent::StepFailed {
-        context: any_ctx.next_step("side_branch"),
+        context: any_ctx.next_step_unchecked("side_branch"),
         participant_id: "p-side".into(),
         error_code: None,
         error: "partial write needs compensation".into(),
         requires_compensation: true,
     });
     let complete_out = any_resolver.ingest(&SagaChoreographyEvent::step_completed(
-        any_ctx.next_step("fast_ok"),
+        any_ctx.next_step_unchecked("fast_ok"),
         vec![],
         vec![],
         false,
@@ -1242,16 +1251,20 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     );
 
     // --- (c) Non-resettable hard_deadline_at_millis caps renewals & conflicting execution_id quarantines ---
-    let mut hard_resolver = TerminalResolver::new(TerminalPolicy::new(
-        "qa_v3_pb06_hard".into(),
-        "pb06-hard".into(),
-        FailureAuthority::AnyParticipant,
-        SuccessCriteria::AllOf(HashSet::from([Box::<str>::from("create_order")])),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        &AUTH_STEPS[..1],
-    ));
-    let hard_ctx = SagaContext::new_root(SagaId::new(603), "qa_v3_pb06_hard", "create_order");
+    let mut hard_resolver = TerminalResolver::new(
+        TerminalPolicy::try_new(
+            "qa_v3_pb06_hard".into(),
+            "pb06-hard".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from([Box::<str>::from("create_order")])),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            &AUTH_STEPS[..1],
+        )
+        .unwrap(),
+    );
+    let hard_ctx =
+        SagaContext::try_new_root(SagaId::new(603), "qa_v3_pb06_hard", "create_order").unwrap();
     let _ = hard_resolver.ingest(&SagaChoreographyEvent::SagaStarted {
         context: hard_ctx.clone(),
         payload: vec![],
@@ -1264,7 +1277,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     };
     let hard_accepted = order_actor
         .accept_step(
-            hard_ctx.next_step("create_order"),
+            hard_ctx.next_step_unchecked("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-1"),
             AcceptedStepPolicy::try_new(
@@ -1287,7 +1300,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     };
     let renew_attempt = order_actor2
         .accept_step(
-            hard_ctx.next_step("create_order"),
+            hard_ctx.next_step_unchecked("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-1"),
             AcceptedStepPolicy::try_new(
@@ -1312,16 +1325,20 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     );
 
     // Conflicting concurrent execution_id immediately quarantines.
-    let mut conflict_resolver = TerminalResolver::new(TerminalPolicy::new(
-        "qa_v3_pb06_conflict".into(),
-        "pb06-conflict".into(),
-        FailureAuthority::AnyParticipant,
-        SuccessCriteria::AllOf(HashSet::from([Box::<str>::from("create_order")])),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        &AUTH_STEPS[..1],
-    ));
-    let c_ctx = SagaContext::new_root(SagaId::new(604), "qa_v3_pb06_conflict", "create_order");
+    let mut conflict_resolver = TerminalResolver::new(
+        TerminalPolicy::try_new(
+            "qa_v3_pb06_conflict".into(),
+            "pb06-conflict".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from([Box::<str>::from("create_order")])),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            &AUTH_STEPS[..1],
+        )
+        .unwrap(),
+    );
+    let c_ctx =
+        SagaContext::try_new_root(SagaId::new(604), "qa_v3_pb06_conflict", "create_order").unwrap();
     let _ = conflict_resolver.ingest(&SagaChoreographyEvent::SagaStarted {
         context: c_ctx.clone(),
         payload: vec![],
@@ -1338,7 +1355,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
     };
     let exec_a = c_actor_a
         .accept_step(
-            c_ctx.next_step("create_order"),
+            c_ctx.next_step_unchecked("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-A"),
             AcceptedStepPolicy::try_new(
@@ -1354,7 +1371,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
         .unwrap();
     let exec_b = c_actor_b
         .accept_step(
-            c_ctx.next_step("create_order"),
+            c_ctx.next_step_unchecked("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-B"),
             AcceptedStepPolicy::try_new(
@@ -1385,7 +1402,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
 #[test]
 fn pb07_from_parts_astronomical_token_never_exhausts_process_run_allocator() {
     let before = SagaContext::current_run_start_millis();
-    let _hi1 = SagaContext::from_parts(
+    let _hi1 = SagaContext::from_parts_unchecked(
         SagaId::new(701),
         "qa_v3_pb07",
         "s1",
@@ -1398,7 +1415,7 @@ fn pb07_from_parts_astronomical_token_never_exhausts_process_run_allocator() {
         u64::MAX - 1,
         1,
     );
-    let _hi2 = SagaContext::from_parts(
+    let _hi2 = SagaContext::from_parts_unchecked(
         SagaId::new(702),
         "qa_v3_pb07",
         "s1",
@@ -1416,7 +1433,7 @@ fn pb07_from_parts_astronomical_token_never_exhausts_process_run_allocator() {
         before, after,
         "from_parts with astronomical tokens must not advance global run allocator"
     );
-    let next = SagaContext::new_root(SagaId::new(703), "qa_v3_pb07", "s1");
+    let next = SagaContext::try_new_root(SagaId::new(703), "qa_v3_pb07", "s1").unwrap();
     assert!(next.saga_started_at_millis() > 0 && next.saga_started_at_millis() < u64::MAX - 1);
 
     // try_new_root validations
@@ -1511,7 +1528,7 @@ fn pb08_async_cancellation_clears_active_panic_slot_and_evicts_orphans_and_unwin
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         slot: None,
     };
-    let cancel_ctx = SagaContext::new_root(SagaId::new(801), "qa_v3_pb08", "s1");
+    let cancel_ctx = SagaContext::try_new_root(SagaId::new(801), "qa_v3_pb08", "s1").unwrap();
     let entered = Arc::new(AtomicBool::new(false));
     let entered_cb = Arc::clone(&entered);
     {
@@ -1584,16 +1601,14 @@ fn pb08_async_cancellation_clears_active_panic_slot_and_evicts_orphans_and_unwin
         })
         .unwrap();
 
-    let panic_ctx = SagaContext::new_root(SagaId::new(802), "qa_v3_pb08_bus", "step_a");
-    let caught = catch_unwind(AssertUnwindSafe(|| {
-        bus.publish_strict(SagaChoreographyEvent::SagaStarted {
-            context: panic_ctx.clone(),
-            payload: vec![],
-        })
-    }));
+    let panic_ctx = SagaContext::try_new_root(SagaId::new(802), "qa_v3_pb08_bus", "step_a").unwrap();
+    let caught = bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: panic_ctx.clone(),
+        payload: vec![],
+    });
     assert!(
-        caught.is_err(),
-        "primary panic must unwind cleanly without double-panic SIGABRT"
+        matches!(caught, Err(SagaBusPublishError::PartialDelivery { .. })),
+        "primary panic must be caught unwind-safely without double-panic SIGABRT, got {caught:?}"
     );
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -1674,8 +1689,8 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
     let mut actor = AccActor {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
-    actor.attach_saga_bus(bus);
-    let ctx = SagaContext::new_root(SagaId::new(901), "qa_v3_pb09", "step_a");
+    actor.attach_saga_bus(bus).unwrap();
+    let ctx = SagaContext::try_new_root(SagaId::new(901), "qa_v3_pb09", "step_a").unwrap();
     let exec_id = StepExecutionId::new("exec-pb09");
     actor
         .accept_step(
@@ -2025,7 +2040,7 @@ fn pb12_fluent_spawn_prevalidates_depends_on_before_actor_on_start_and_testkit_d
         "saga",
         16,
     );
-    let c1 = SagaContext::new_root(SagaId::new(1201), "qa_v3_drop", "step_a");
+    let c1 = SagaContext::try_new_root(SagaId::new(1201), "qa_v3_drop", "step_a").unwrap();
     let stats_live = world
         .bus()
         .publish_best_effort(SagaChoreographyEvent::SagaStarted {
@@ -2047,7 +2062,7 @@ fn pb12_fluent_spawn_prevalidates_depends_on_before_actor_on_start_and_testkit_d
 
     drop(handle);
 
-    let c2 = SagaContext::new_root(SagaId::new(1202), "qa_v3_drop", "step_a");
+    let c2 = SagaContext::try_new_root(SagaId::new(1202), "qa_v3_drop", "step_a").unwrap();
     let stats_after_drop = world
         .bus()
         .publish_best_effort(SagaChoreographyEvent::SagaStarted {

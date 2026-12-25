@@ -30,7 +30,7 @@ use icanact_saga_choreography::{
     ParticipantStore, SagaBindError, SagaBoxFuture, SagaBusConfig, SagaBusPublishError,
     SagaChoreographyBus, SagaChoreographyEvent, SagaContext, SagaContextError, SagaFailureDetails,
     SagaId, SagaIngress, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport,
-    SagaParticipantSupportExt, SagaReplyError, SagaReplyToHandle, SagaStateExt,
+    SagaReplyError, SagaReplyToHandle, SagaStateExt,
     SagaSupportPublishError, SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowStepContract,
     StepError, StepExecutionId, StepOutput, SuccessCriteria, TerminalPolicy,
     TerminalResolverJournal,
@@ -55,7 +55,7 @@ fn ctx_at(
     started_at: u64,
     now: u64,
 ) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         saga_type,
         step_name,
@@ -68,16 +68,11 @@ fn ctx_at(
         started_at,
         now,
     )
+    .unwrap()
 }
 
 fn step_failure(step: &str, participant: &str, msg: &str) -> SagaFailureDetails {
-    SagaFailureDetails {
-        step_name: step.into(),
-        participant_id: participant.into(),
-        error_code: None,
-        error_message: msg.into(),
-        at_millis: SagaContext::now_millis(),
-    }
+    SagaFailureDetails::new(step, participant, None, msg, SagaContext::now_millis())
 }
 
 fn spawn_terminal_waiter(
@@ -322,12 +317,12 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
     .unwrap();
 
     let target_id = SagaId::new(1001);
-    let target_ctx = SagaContext::new_root(target_id, Pb01Contract::saga_type(), "step_a");
+    let target_ctx = SagaContext::try_new_root(target_id, Pb01Contract::saga_type(), "step_a").unwrap();
 
     // 1. Pre-activation external quarantine on unknown SagaId.
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
-            context: target_ctx.clone().with_step_name("step_a"),
+            context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
             reason: "pre-activation spoof".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
@@ -348,7 +343,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
         .unwrap();
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
-            context: target_ctx.clone().with_step_name("step_a"),
+            context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
             reason: "post-activation spoof".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
@@ -368,7 +363,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
     assert!(bus.detach_terminal_resolver(Pb01Contract::saga_type()));
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
-            context: target_ctx.clone().with_step_name("step_a"),
+            context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
             reason: "detached spoof".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
@@ -547,11 +542,12 @@ fn pb02_pre_admission_contract_violation_does_not_split_brain_half_bound_partici
             executions: Arc::clone(&exec_a),
             comp_data: vec![1],
         })
-        .tell(|ev| Pb02Msg::Saga(Box::new(ev)))
+        .tell(|env| Pb02Msg::Saga(Box::new(env.event().clone())))
         .bind_participant()
-        .unwrap();
+        .unwrap()
+        .into_parts();
 
-    let ctx = SagaContext::new_root(SagaId::new(2001), Pb02Contract::saga_type(), "step_a");
+    let ctx = SagaContext::try_new_root(SagaId::new(2001), Pb02Contract::saga_type(), "step_a").unwrap();
     let waiter1 = spawn_terminal_waiter(&bus, &ctx);
 
     let err = bus
@@ -598,9 +594,10 @@ fn pb02_pre_admission_contract_violation_does_not_split_brain_half_bound_partici
             executions: Arc::clone(&exec_b),
             comp_data: vec![2],
         })
-        .tell(|ev| Pb02Msg::Saga(Box::new(ev)))
+        .tell(|env| Pb02Msg::Saga(Box::new(env.event().clone())))
         .bind_participant()
-        .unwrap();
+        .unwrap()
+        .into_parts();
 
     let waiter2 = spawn_terminal_waiter(&bus, &ctx);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
@@ -631,12 +628,34 @@ define_saga_workflow_contract! {
         saga_type: "qa_v4_pb03",
         first_step: step_a,
         failure_authority: any,
-        success_criteria: all_of [step_a, step_b],
+        success_criteria: all_of [step_a, step_b, step_c, step_d, step_e],
         overall_timeout_ms: 10_000,
         stalled_timeout_ms: 5_000,
         steps: {
             step_a => { participant: "p-a", depends_on: on_start },
-            step_b => { participant: "p-b", depends_on: after [step_a] }
+            step_b => { participant: "p-b", depends_on: after [step_a] },
+            step_c => { participant: "p-c", depends_on: after [step_a] },
+            step_d => { participant: "p-d", depends_on: after [step_a] },
+            step_e => { participant: "p-e", depends_on: after [step_a] }
+        }
+    }
+}
+
+define_saga_workflow_contract! {
+    struct Pb03OverflowContract {
+        saga_type: "qa_v4_pb03_ovf",
+        first_step: step_a,
+        failure_authority: any,
+        success_criteria: all_of [step_a, step_b, step_c, step_d, step_e, step_f],
+        overall_timeout_ms: 10_000,
+        stalled_timeout_ms: 5_000,
+        steps: {
+            step_a => { participant: "p-a", depends_on: on_start },
+            step_b => { participant: "p-b", depends_on: after [step_a] },
+            step_c => { participant: "p-c", depends_on: after [step_a] },
+            step_d => { participant: "p-d", depends_on: after [step_a] },
+            step_e => { participant: "p-e", depends_on: after [step_a] },
+            step_f => { participant: "p-f", depends_on: after [step_a] }
         }
     }
 }
@@ -645,6 +664,7 @@ define_saga_workflow_contract! {
 fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_genuine_overflow_without_false_commit()
  {
     // Part A: Completing StepCompleted at full fingerprint capacity succeeds & commits SagaCompleted.
+    // Completed fingerprints are keyed by step_name (not (step_name, trace_id)).
     let dir_ok = tempdir().unwrap();
     let journal_ok = Arc::new(
         LmdbTerminalResolverJournal::open(dir_ok.path(), Pb03Contract::saga_type()).unwrap(),
@@ -669,7 +689,7 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
         .activate_terminal_resolver_recovery_for_contract::<Pb03Contract>()
         .unwrap();
 
-    let ctx_ok = SagaContext::new_root(SagaId::new(3001), Pb03Contract::saga_type(), "step_a");
+    let ctx_ok = SagaContext::try_new_root(SagaId::new(3001), Pb03Contract::saga_type(), "step_a").unwrap();
     let waiter_ok = spawn_terminal_waiter(&bus_ok, &ctx_ok);
     bus_ok
         .publish_strict(SagaChoreographyEvent::SagaStarted {
@@ -677,8 +697,8 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
             payload: b"go".to_vec(),
         })
         .unwrap();
-    // Fill all 4 fingerprint slots (admission_capacity=1 -> max_fingerprints=4).
-    for trace in 1..=4u64 {
+    // Duplicate StepCompleted on step_a with distinct trace_ids must NOT consume extra slots!
+    for trace in 1..=6u64 {
         let step_ctx = ctx_ok
             .clone()
             .try_with_step_name("step_a")
@@ -693,14 +713,30 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
             ))
             .unwrap();
     }
-    // Wait briefly so resolver actor has ingested the 4 compensable step_a completions.
+    // Fill remaining 3 slots (step_b, step_c, step_d) so 4/4 fingerprint slots are occupied.
+    for (idx, step_name) in ["step_b", "step_c", "step_d"].iter().enumerate() {
+        let step_ctx = ctx_ok
+            .clone()
+            .try_with_step_name(*step_name)
+            .unwrap()
+            .with_trace_id(10 + idx as u64);
+        bus_ok
+            .publish_strict(SagaChoreographyEvent::step_completed(
+                step_ctx,
+                vec![idx as u8],
+                b"go".to_vec(),
+                true,
+            ))
+            .unwrap();
+    }
+    // Wait briefly so resolver actor has ingested the 4 compensable step completions.
     std::thread::sleep(Duration::from_millis(50));
-    // Now publish completing step_b with a 5th fingerprint.
+    // Now publish completing step_e with a 5th distinct step fingerprint.
     let complete_ctx = ctx_ok
         .clone()
-        .try_with_step_name("step_b")
+        .try_with_step_name("step_e")
         .unwrap()
-        .with_trace_id(5);
+        .with_trace_id(20);
     bus_ok
         .publish_strict(SagaChoreographyEvent::step_completed(
             complete_ctx,
@@ -729,29 +765,32 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
     // Part B: Genuine overflow on a non-completing compensable step quarantines and never commits SagaCompleted.
     let dir_ovf = tempdir().unwrap();
     let journal_ovf = Arc::new(
-        LmdbTerminalResolverJournal::open(dir_ovf.path(), Pb03Contract::saga_type()).unwrap(),
+        LmdbTerminalResolverJournal::open(dir_ovf.path(), Pb03OverflowContract::saga_type())
+            .unwrap(),
     );
     let bus_ovf =
         SagaChoreographyBus::with_config(SagaBusConfig::default().with_admission_capacity(1));
     bus_ovf
-        .register_workflow_contract_provider::<Pb03Contract>()
+        .register_workflow_contract_provider::<Pb03OverflowContract>()
         .unwrap();
-    for step in Pb03Contract::steps() {
+    for step in Pb03OverflowContract::steps() {
         bus_ovf
-            .subscribe_workflow_step_fn(Pb03Contract::saga_type(), step.step_name, |_| true)
+            .subscribe_workflow_step_fn(Pb03OverflowContract::saga_type(), step.step_name, |_| true)
             .unwrap();
     }
     bus_ovf
-        .attach_durable_terminal_resolver_for_contract::<Pb03Contract, _>(
+        .attach_durable_terminal_resolver_for_contract::<Pb03OverflowContract, _>(
             "qa4-pb03-ovf",
             Arc::clone(&journal_ovf),
         )
         .unwrap();
     bus_ovf
-        .activate_terminal_resolver_recovery_for_contract::<Pb03Contract>()
+        .activate_terminal_resolver_recovery_for_contract::<Pb03OverflowContract>()
         .unwrap();
 
-    let ctx_ovf = SagaContext::new_root(SagaId::new(3002), Pb03Contract::saga_type(), "step_a");
+    let ctx_ovf =
+        SagaContext::try_new_root(SagaId::new(3002), Pb03OverflowContract::saga_type(), "step_a")
+            .unwrap();
     let waiter_ovf = spawn_terminal_waiter(&bus_ovf, &ctx_ovf);
     bus_ovf
         .publish_strict(SagaChoreographyEvent::SagaStarted {
@@ -759,15 +798,18 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
             payload: b"go".to_vec(),
         })
         .unwrap();
-    for trace in 1..=5u64 {
+    for (idx, step_name) in ["step_a", "step_b", "step_c", "step_d", "step_e"]
+        .iter()
+        .enumerate()
+    {
         let step_ctx = ctx_ovf
             .clone()
-            .try_with_step_name("step_a")
+            .try_with_step_name(*step_name)
             .unwrap()
-            .with_trace_id(trace);
+            .with_trace_id(1 + idx as u64);
         let _ = bus_ovf.publish_strict(SagaChoreographyEvent::step_completed(
             step_ctx,
-            vec![trace as u8],
+            vec![idx as u8],
             b"go".to_vec(),
             true,
         ));
@@ -786,7 +828,7 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
     // Wait for durable quarantine row, then drop bus + journal and reopen LMDB.
     assert!(wait_until(Duration::from_secs(2), || {
         journal_ovf
-            .read_saga_for_type_bounded(Pb03Contract::saga_type(), ctx_ovf.saga_id(), 32)
+            .read_saga_for_type_bounded(Pb03OverflowContract::saga_type(), ctx_ovf.saga_id(), 32)
             .unwrap()
             .iter()
             .any(|e| matches!(e.event, SagaChoreographyEvent::SagaQuarantined { .. }))
@@ -795,9 +837,10 @@ fn pb03_activated_durable_resolver_completes_at_fingerprint_ceiling_and_fences_g
     drop(journal_ovf);
 
     let reopened =
-        LmdbTerminalResolverJournal::open(dir_ovf.path(), Pb03Contract::saga_type()).unwrap();
+        LmdbTerminalResolverJournal::open(dir_ovf.path(), Pb03OverflowContract::saga_type())
+            .unwrap();
     let rows = reopened
-        .read_saga_for_type_bounded(Pb03Contract::saga_type(), ctx_ovf.saga_id(), 32)
+        .read_saga_for_type_bounded(Pb03OverflowContract::saga_type(), ctx_ovf.saga_id(), 32)
         .unwrap();
     assert!(
         !rows
@@ -1108,7 +1151,7 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
                 depends_on: DependencySpec::After("x"),
             },
         ];
-        let cyclic_policy = TerminalPolicy::try_new(
+        let _cyclic_policy = TerminalPolicy::try_new(
             "qa_v4_pb04d".into(),
             "pb04d".into(),
             FailureAuthority::AnyParticipant,
@@ -1118,11 +1161,20 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
             &[],
         )
         .unwrap()
-        .with_workflow_steps(CYCLIC);
-        assert!(
-            TerminalResolver::try_new(cyclic_policy).is_err(),
-            "TerminalResolver::try_new must reject cyclic workflow_steps"
-        );
+        .try_with_workflow_steps(CYCLIC)
+        .expect_err("try_with_workflow_steps must reject cyclic workflow_steps");
+        let _ = TerminalResolver::try_new(
+            TerminalPolicy::new_unchecked(
+                "qa_v4_pb04d".into(),
+                "pb04d".into(),
+                FailureAuthority::AnyParticipant,
+                SuccessCriteria::AllOf(["x".into()].into_iter().collect()),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                CYCLIC,
+            ),
+        )
+        .expect_err("TerminalResolver::try_new must reject cyclic workflow_steps");
     }
 }
 
@@ -1255,11 +1307,12 @@ fn pb05_resolver_watchdog_quarantine_clears_participant_active_accepted_and_stop
             quarantine_seen: Arc::clone(&quarantine_seen),
             poll_results: Arc::clone(&poll_results),
         })
-        .tell(|ev| Pb05Msg::Saga(Box::new(ev)))
+        .tell(|env| Pb05Msg::Saga(Box::new(env.event().clone())))
         .bind_participant()
-        .unwrap();
+        .unwrap()
+        .into_parts();
 
-    let ctx = SagaContext::new_root(SagaId::new(5001), Pb05Contract::saga_type(), "step_a");
+    let ctx = SagaContext::try_new_root(SagaId::new(5001), Pb05Contract::saga_type(), "step_a").unwrap();
     let waiter = spawn_terminal_waiter(&bus, &ctx);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: ctx.clone(),
@@ -1514,7 +1567,7 @@ fn pb06_startup_recovery_persists_open_intent_quarantine_blocks_unconfirmed_effe
         .unwrap();
 
     let mut pub_support = SagaParticipantSupport::new(store2);
-    pub_support.attach_bus(bus);
+    pub_support.attach_bus(bus).unwrap();
     let pub_err = recover_and_publish_participant_startup(
         &mut pub_support,
         &[
@@ -1636,9 +1689,9 @@ fn pb07_async_drop_cancellation_quarantines_open_intent_without_wiping_active_ac
         accept_id,
         hang_entered: Arc::clone(&hang_entered),
     };
-    actor.attach_saga_bus(bus);
+    actor.attach_saga_bus(bus).unwrap();
 
-    let accept_ctx = SagaContext::new_root(accept_id, "qa_v4_pb07", "async_step");
+    let accept_ctx = SagaContext::try_new_root(accept_id, "qa_v4_pb07", "async_step").unwrap();
     rt.block_on(async {
         SagaIngress::async_participant(
             &mut actor,
@@ -1652,7 +1705,7 @@ fn pb07_async_drop_cancellation_quarantines_open_intent_without_wiping_active_ac
     });
 
     // Drop the second run's execute_step future mid-await after durable intent is recorded.
-    let drop_ctx = SagaContext::new_root(drop_id, "qa_v4_pb07", "async_step");
+    let drop_ctx = SagaContext::try_new_root(drop_id, "qa_v4_pb07", "async_step").unwrap();
     {
         let mut fut = std::pin::pin!(
             SagaIngress::async_participant(
@@ -1701,7 +1754,7 @@ fn pb07_async_drop_cancellation_quarantines_open_intent_without_wiping_active_ac
     );
 
     // Also confirm run_async_phase_quarantined marks active execution slot cancelled on drop.
-    let slot_ctx = SagaContext::new_root(SagaId::new(7003), "qa_v4_pb07", "async_step");
+    let slot_ctx = SagaContext::try_new_root(SagaId::new(7003), "qa_v4_pb07", "async_step").unwrap();
     {
         let mut fut = std::pin::pin!(run_async_phase_quarantined(
             &mut actor,
@@ -1795,7 +1848,7 @@ fn pb08_clean_rejection_duplicate_trigger_hook_panic_containment_and_strict_ambi
         slot: None,
         mode: Mode::TerminalReject,
     };
-    let rej_ctx = SagaContext::new_root(SagaId::new(8001), "qa_v4_pb08", "step_p8");
+    let rej_ctx = SagaContext::try_new_root(SagaId::new(8001), "qa_v4_pb08", "step_p8").unwrap();
     let started = SagaChoreographyEvent::SagaStarted {
         context: rej_ctx.clone(),
         payload: vec![],
@@ -1829,7 +1882,7 @@ fn pb08_clean_rejection_duplicate_trigger_hook_panic_containment_and_strict_ambi
 
     // 8b: Panicking SagaIngress::on_terminal hook inside run_phase_quarantined after SagaCompleted
     //     is contained and does NOT overwrite the Completed tombstone with Quarantined.
-    let comp_ctx = SagaContext::new_root(SagaId::new(8002), "qa_v4_pb08", "step_p8");
+    let comp_ctx = SagaContext::try_new_root(SagaId::new(8002), "qa_v4_pb08", "step_p8").unwrap();
     let now_8b = SagaContext::now_millis();
     actor
         .saga
@@ -1854,7 +1907,7 @@ fn pb08_clean_rejection_duplicate_trigger_hook_panic_containment_and_strict_ambi
         .unwrap();
     let bus = SagaChoreographyBus::new();
     let _obs = bus.subscribe_checked_fn("qa_v4_pb08", |_| true).unwrap();
-    actor.attach_saga_bus(bus);
+    actor.attach_saga_bus(bus).unwrap();
     let _ = catch_unwind(AssertUnwindSafe(|| {
         run_phase_quarantined(
             &mut actor,
@@ -1902,7 +1955,7 @@ fn pb08_clean_rejection_duplicate_trigger_hook_panic_containment_and_strict_ambi
         slot: None,
         mode: Mode::AmbiguousComp,
     };
-    let amb_ctx = SagaContext::new_root(SagaId::new(8003), "qa_v4_pb08", "step_p8");
+    let amb_ctx = SagaContext::try_new_root(SagaId::new(8003), "qa_v4_pb08", "step_p8").unwrap();
     SagaIngress::sync_participant(
         &mut amb_actor,
         SagaChoreographyEvent::SagaStarted {
@@ -2001,7 +2054,7 @@ fn pb09_pb10_unsubscribe_detach_guard_participant_quarantine_eviction_and_lmdb_m
 
     // Unsubscribing participant subscription drops step coverage without disturbing resolver.
     assert!(bus.unsubscribe(sub_a));
-    let c_missing = SagaContext::new_root(SagaId::new(9001), Pb09Contract::saga_type(), "step_a");
+    let c_missing = SagaContext::try_new_root(SagaId::new(9001), Pb09Contract::saga_type(), "step_a").unwrap();
     assert!(matches!(
         bus.publish_strict(SagaChoreographyEvent::SagaStarted {
             context: c_missing,
@@ -2017,7 +2070,7 @@ fn pb09_pb10_unsubscribe_detach_guard_participant_quarantine_eviction_and_lmdb_m
     let _sub_a2 = bus
         .subscribe_workflow_step_fn(Pb09Contract::saga_type(), "step_a", |_| true)
         .unwrap();
-    let c_detached = SagaContext::new_root(SagaId::new(9002), Pb09Contract::saga_type(), "step_a");
+    let c_detached = SagaContext::try_new_root(SagaId::new(9002), Pb09Contract::saga_type(), "step_a").unwrap();
     assert!(matches!(
         bus.publish_strict(SagaChoreographyEvent::SagaStarted {
             context: c_detached,
@@ -2034,7 +2087,7 @@ fn pb09_pb10_unsubscribe_detach_guard_participant_quarantine_eviction_and_lmdb_m
         .unwrap();
 
     // Run a healthy saga end-to-end through the shared LMDB resolver journal.
-    let c_ok = SagaContext::new_root(SagaId::new(9003), Pb09Contract::saga_type(), "step_a");
+    let c_ok = SagaContext::try_new_root(SagaId::new(9003), Pb09Contract::saga_type(), "step_a").unwrap();
     let waiter = spawn_terminal_waiter(&bus, &c_ok);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
         context: c_ok.clone(),
@@ -2411,6 +2464,21 @@ impl ParticipantStore for FailingStore {
         }
         self.inner.append_batch_for_run(context, events)
     }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, JournalError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(JournalError::Storage("simulated batch failure".into()));
+        }
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
+    }
+    fn is_processed_for_run(&self, context: &SagaContext, key: &str) -> Result<bool, JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
     fn read_for_saga_type(
         &self,
         saga_type: &str,
@@ -2464,7 +2532,7 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
     );
 
     // 2. try_with_step_name rejects TERMINAL_RESOLVER_STEP.
-    let base_ctx = SagaContext::new_root(SagaId::new(10001), ApiContract::saga_type(), "step_a");
+    let base_ctx = SagaContext::try_new_root(SagaId::new(10001), ApiContract::saga_type(), "step_a").unwrap();
     assert!(matches!(
         base_ctx.clone().try_with_step_name(TERMINAL_RESOLVER_STEP),
         Err(SagaContextError::ReservedStepName { .. })
@@ -2482,7 +2550,7 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
         observed: Arc::clone(&observed),
     };
-    actor.attach_saga_bus(bus.clone());
+    actor.attach_saga_bus(bus.clone()).unwrap();
     let (actor_ref, _actor_handle) = local_sync::spawn(actor);
 
     let obs_seen = Arc::new(AtomicUsize::new(0));
@@ -2578,7 +2646,7 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
             fail_writes: Arc::clone(&fail_writes),
         }),
     };
-    let err_ctx = SagaContext::new_root(SagaId::new(10002), "qa_v4_api_err", "step_fail");
+    let err_ctx = SagaContext::try_new_root(SagaId::new(10002), "qa_v4_api_err", "step_fail").unwrap();
     SagaIngress::sync_participant(
         &mut fp,
         SagaChoreographyEvent::SagaStarted {
@@ -2639,7 +2707,7 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
             Arc::clone(&mem_journal),
         )
         .unwrap();
-    let hist_ctx = SagaContext::new_root(SagaId::new(10003), ApiContract::saga_type(), "api_step");
+    let hist_ctx = SagaContext::try_new_root(SagaId::new(10003), ApiContract::saga_type(), "api_step").unwrap();
     mem_journal
         .append(SagaChoreographyEvent::SagaStarted {
             context: hist_ctx.clone(),
@@ -2651,27 +2719,28 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
             context: hist_ctx.clone(),
         })
         .unwrap();
-    let recorded = bus_hist
-        .read_durable_run_events(
-            ApiContract::saga_type(),
-            hist_ctx.saga_id(),
-            hist_ctx.saga_started_at_millis(),
-        )
-        .unwrap();
+    let recorded = bus_hist.read_durable_run_events(&hist_ctx).unwrap();
     assert_eq!(recorded.len(), 2);
+    let shifted_ctx = SagaContext::from_parts_unchecked(
+        hist_ctx.saga_id(),
+        ApiContract::saga_type(),
+        "api_step",
+        hist_ctx.correlation_id(),
+        hist_ctx.causation_id(),
+        hist_ctx.trace_id(),
+        hist_ctx.step_index(),
+        hist_ctx.attempt(),
+        hist_ctx.initiator_peer_id(),
+        hist_ctx.saga_started_at_millis() + 1,
+        hist_ctx.event_timestamp_millis(),
+    );
     assert!(
         bus_hist
-            .read_durable_run_events(
-                ApiContract::saga_type(),
-                hist_ctx.saga_id(),
-                hist_ctx.saga_started_at_millis() + 1,
-            )
+            .read_durable_run_events(&shifted_ctx)
             .unwrap()
             .is_empty()
     );
-    assert!(
-        bus_hist
-            .read_durable_run_events("unattached_wf", hist_ctx.saga_id(), 1)
-            .is_err()
-    );
+    let unattached_ctx =
+        SagaContext::try_new_root(hist_ctx.saga_id(), "unattached_wf", "api_step").unwrap();
+    assert!(bus_hist.read_durable_run_events(&unattached_ctx).is_err());
 }
