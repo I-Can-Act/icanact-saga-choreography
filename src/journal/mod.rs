@@ -288,15 +288,13 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
         let Some(disposition) = classify(&key, &value)? else {
             continue;
         };
-        if !is_prune {
-            match disposition {
-                RowDisposition::Keep => continue,
-                RowDisposition::HoldUntilFinal if held_header.is_none() => {
-                    held_header = Some(key);
-                    continue;
-                }
-                RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
+        match disposition {
+            RowDisposition::Keep if !is_prune => continue,
+            RowDisposition::HoldUntilFinal if held_header.is_none() => {
+                held_header = Some(key);
+                continue;
             }
+            RowDisposition::Keep | RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
         }
         if deletes.len() == budget {
             remaining = true;
@@ -513,11 +511,7 @@ impl<E> MemoryRuns<E> {
                     if Some(seq) == fence {
                         return Ok(None);
                     }
-                    if is_prune {
-                        Ok(Some(RowDisposition::Delete))
-                    } else {
-                        Ok(Some(keep(entry, &summary)))
-                    }
+                    Ok(Some(keep(entry, &summary)))
                 },
                 |marker_budget| {
                     let mut iter = run.dedupe.iter();
@@ -1047,9 +1041,7 @@ impl ParticipantStore for InMemoryParticipantStore {
     ) -> Result<usize, JournalError> {
         Ok(self
             .state()?
-            .maintain(Some(cutoff_millis), batch_limit, |_e, _s| {
-                RowDisposition::Delete
-            }))
+            .maintain(Some(cutoff_millis), batch_limit, keep_participant_proof))
     }
 }
 
@@ -1755,7 +1747,15 @@ pub mod lmdb {
                 .maintain(
                     Some(cutoff_millis),
                     batch_limit,
-                    |_, _, _, _| Ok(RowDisposition::Delete),
+                    |key, bytes, summary, scratch| {
+                        decide_participant_compaction_row(
+                            &self.db.namespace,
+                            key,
+                            bytes,
+                            summary,
+                            scratch,
+                        )
+                    },
                     Some(self.dedupe),
                 )
                 .map_err(storage)

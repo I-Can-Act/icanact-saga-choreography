@@ -1357,3 +1357,198 @@ fn reuse_refuses_unlinked_or_replaced_data_mdb() {
     );
     drop(first);
 }
+
+#[test]
+fn fresh_tiny_map_full_does_not_brick_directory() {
+    use crate::journal::lmdb::LmdbParticipantStore;
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = 4 * os_page_size();
+    let err =
+        LmdbParticipantStore::open_with_options(dir.path(), "worker", LmdbOpenOptions::new(tiny));
+    assert!(
+        err.is_err(),
+        "4-page map should fail schema init with MapFull"
+    );
+    // Reopening with a normal map size must succeed instead of failing closed as incompatible schema.
+    let store = LmdbParticipantStore::open_with_options(
+        dir.path(),
+        "worker",
+        LmdbOpenOptions::new(16 * 1024 * 1024),
+    )
+    .expect("directory must not be bricked after failed fresh schema initialization");
+    drop(store);
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_existing_schema_recovers_from_stale_reader_slots() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    // Subprocess helper modes:
+    // - "holder": keeps a live env open with 0 txns so LMDB retains lock.mdb across the crash.
+    // - "crasher": fills all 8 reader slots and calls _exit(0) so the slots stay stale.
+    if let (Ok(target), Ok(role)) = (
+        std::env::var("SAGA_TEST_STALE_READERS_DIR"),
+        std::env::var("SAGA_TEST_STALE_READERS_ROLE"),
+    ) {
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .read_txn_without_tls()
+                .max_dbs(16)
+                .max_readers(8)
+                .open(Path::new(&target))
+                .unwrap()
+        };
+        if role == "holder" {
+            let mut stdout = std::io::stdout();
+            writeln!(stdout, "ready").unwrap();
+            stdout.flush().unwrap();
+            let mut buf = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut buf);
+            drop(env);
+            return;
+        }
+        let mut txns = Vec::new();
+        for _ in 0..8 {
+            txns.push(env.read_txn().unwrap());
+        }
+        unsafe extern "C" {
+            fn _exit(status: core::ffi::c_int) -> !;
+        }
+        std::mem::forget(txns);
+        std::mem::forget(env);
+        unsafe { _exit(0) };
+    }
+
+    use crate::journal::lmdb::LmdbParticipantStore;
+    let dir = tempfile::tempdir().unwrap();
+    let opts = LmdbOpenOptions::new(16 * 1024 * 1024).with_max_readers(8);
+    let store =
+        LmdbParticipantStore::open_with_options(dir.path(), "worker", opts.clone()).unwrap();
+    drop(store);
+
+    let exe = std::env::current_exe().unwrap();
+    let test_name = "lmdb_owner::tests::probe_existing_schema_recovers_from_stale_reader_slots";
+    let mut holder = Command::new(&exe)
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env("SAGA_TEST_STALE_READERS_DIR", dir.path())
+        .env("SAGA_TEST_STALE_READERS_ROLE", "holder")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(holder.stdout.take().unwrap());
+    loop {
+        line.clear();
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            panic!("holder exited before signaling ready");
+        }
+        if line.trim() == "ready" {
+            break;
+        }
+    }
+
+    let status = Command::new(&exe)
+        .arg("--exact")
+        .arg(test_name)
+        .env("SAGA_TEST_STALE_READERS_DIR", dir.path())
+        .env("SAGA_TEST_STALE_READERS_ROLE", "crasher")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Confirm probe_existing_schema_read_only clears stale reader slots and recovers.
+    let result = LmdbParticipantStore::open_with_options(dir.path(), "worker", opts);
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+    result.expect("probe_existing_schema_read_only must clear stale reader slots and recover");
+}
+
+#[test]
+fn joining_open_env_rejects_durability_downgrade() {
+    use crate::LmdbTerminalResolverJournal;
+    use crate::journal::lmdb::LmdbParticipantStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let nosync = LmdbOpenOptions::new(16 * 1024 * 1024).with_durability(DurabilityMode::NoSync);
+    let first = LmdbParticipantStore::open_with_options(dir.path(), "a", nosync).unwrap();
+
+    let err_participant = LmdbParticipantStore::open(dir.path(), "b").unwrap_err();
+    assert!(
+        err_participant.to_string().contains("durability="),
+        "expected durability conflict for participant open(), got: {err_participant}"
+    );
+    let err_resolver = LmdbTerminalResolverJournal::open(dir.path(), "wf_a").unwrap_err();
+    assert!(
+        err_resolver.to_string().contains("durability="),
+        "expected durability conflict for resolver open(), got: {err_resolver}"
+    );
+    drop(first);
+}
+
+#[test]
+fn reopen_auto_grown_env_preserves_map_size_and_rejects_max_map_size_mismatch() {
+    use crate::DeterministicContextBuilder;
+    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
+
+    let page = os_page_size();
+    let initial = (256 * 1024usize).max(page * 32);
+    let cap = (4 * 1024 * 1024usize).max(initial * 8);
+    let dir = tempfile::tempdir().unwrap();
+    let opts = LmdbOpenOptions::new(initial).with_max_map_size_bytes(cap);
+
+    let store = LmdbParticipantStore::open_with_options(dir.path(), "grow", opts.clone()).unwrap();
+    let c = DeterministicContextBuilder::default()
+        .with_saga_id(1)
+        .build();
+    store
+        .admit_and_record_intent(&c, "k1", &"x".repeat(initial * 2))
+        .unwrap();
+    let grown_size = LmdbEnvOwner::acquire_schema(dir.path())
+        .unwrap()
+        .shared_env()
+        .map_size();
+    assert!(grown_size > initial);
+
+    // Joining an active env with a different max_map_size_bytes must fail closed.
+    let err = LmdbEnvOwner::acquire_schema_with_options(
+        dir.path(),
+        &LmdbOpenOptions::new(initial).with_max_map_size_bytes(cap * 2),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("max_map_size="),
+        "expected max_map_size mismatch error, got: {err}"
+    );
+    drop(store);
+
+    // Reopening after close must adopt on-disk grown mm_mapsize instead of reverting to `initial`.
+    let reopened = LmdbParticipantStore::open_with_options(dir.path(), "grow", opts).unwrap();
+    let reopened_owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+    assert_eq!(reopened_owner.shared_env().map_size(), grown_size);
+    drop((reopened_owner, reopened));
+}
+
+#[test]
+fn maintenance_handle_drop_immediately_prunes_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+    let cfg = LmdbMaintenanceConfig {
+        compact_interval: Duration::from_secs(60),
+        runs_per_batch: 4,
+    };
+    let handle = owner
+        .register_maintenance("ns:drop_immediate".into(), &cfg, Arc::new(|_, _| {}))
+        .unwrap();
+    drop(handle);
+    let maint_guard = owner.maintenance_cell.lock().unwrap();
+    let state = maint_guard.as_ref().unwrap().shared.0.lock().unwrap();
+    assert!(
+        state.jobs.is_empty(),
+        "MaintenanceHandle::drop must prune dead jobs under the mutex before notifying"
+    );
+}

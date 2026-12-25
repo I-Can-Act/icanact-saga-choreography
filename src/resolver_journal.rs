@@ -177,15 +177,20 @@ fn phase(event: &SagaChoreographyEvent) -> u8 {
 }
 fn keep_effect(entry: &TerminalResolverJournalEntry, summary: &RunSummary) -> bool {
     summary.phase == 2
-        && matches!(
-            entry.event,
+        && match entry.event {
             SagaChoreographyEvent::StepCompleted {
                 compensation_available,
                 has_declared_effect,
                 ..
-            } if compensation_available || has_declared_effect
-        )
-        || (summary.phase == 2 && matches!(entry.event, SagaChoreographyEvent::StepAccepted { .. }))
+            } => compensation_available || has_declared_effect,
+            SagaChoreographyEvent::StepAccepted { .. }
+            | SagaChoreographyEvent::CompensationCompleted { .. } => true,
+            SagaChoreographyEvent::StepFailed {
+                requires_compensation,
+                ..
+            } => requires_compensation,
+            _ => false,
+        }
 }
 fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
     TerminalResolverJournalError::Storage(error.to_string().into())
@@ -771,12 +776,14 @@ pub mod lmdb {
                                 Some(&mut scratch),
                             )
                             .map_err(|e| LmdbTxError::Other(e.to_string()))?;
-                            visitor(&entry).map_err(|e| LmdbTxError::Other(e.to_string()))?;
+                            if let Err(err) = visitor(&entry) {
+                                return Ok(Err(err));
+                            }
                         }
                     }
-                    Ok(())
+                    Ok(Ok(()))
                 })
-                .map_err(storage)
+                .map_err(storage)?
         }
         fn compact_terminal_detail(
             &self,
@@ -869,7 +876,14 @@ pub mod lmdb {
                         has_declared_effect,
                         ..
                     } => *compensation_available || *has_declared_effect,
-                    crate::events::ArchivedSagaChoreographyEvent::StepAccepted { .. } => true,
+                    crate::events::ArchivedSagaChoreographyEvent::StepAccepted { .. }
+                    | crate::events::ArchivedSagaChoreographyEvent::CompensationCompleted {
+                        ..
+                    } => true,
+                    crate::events::ArchivedSagaChoreographyEvent::StepFailed {
+                        requires_compensation,
+                        ..
+                    } => *requires_compensation,
                     _ => false,
                 };
             Ok(if keep {
@@ -1899,6 +1913,124 @@ mod wave1c_tests {
         assert!(
             journal.read_all().is_err(),
             "decoded SagaContext with empty step_name must fail closed"
+        );
+    }
+
+    fn failed_run_compaction_keeps_comp_and_primary_failure(
+        journal: &impl TerminalResolverJournal,
+    ) {
+        let s = start_typed("wf_fail", 42, 100);
+        let ctx = s.context().clone();
+        let mut comp_ctx = ctx.clone();
+        comp_ctx.step_name = "reserve".into();
+        let mut req_fail_ctx = ctx.clone();
+        req_fail_ctx.step_name = "charge".into();
+        let mut non_req_fail_ctx = ctx.clone();
+        non_req_fail_ctx.step_name = "notify".into();
+
+        journal
+            .append_batch(&[
+                s,
+                SagaChoreographyEvent::StepCompleted {
+                    context: comp_ctx.clone(),
+                    output: vec![1],
+                    saga_input: vec![],
+                    compensation_available: true,
+                    has_declared_effect: false,
+                },
+                SagaChoreographyEvent::StepFailed {
+                    context: req_fail_ctx.clone(),
+                    participant_id: "billing".into(),
+                    error_code: None,
+                    error: "declined".into(),
+                    requires_compensation: true,
+                },
+                SagaChoreographyEvent::StepFailed {
+                    context: non_req_fail_ctx.clone(),
+                    participant_id: "notifier".into(),
+                    error_code: None,
+                    error: "ignored".into(),
+                    requires_compensation: false,
+                },
+                SagaChoreographyEvent::CompensationCompleted {
+                    context: comp_ctx.clone(),
+                },
+                SagaChoreographyEvent::SagaFailed {
+                    context: ctx.clone(),
+                    reason: "declined".into(),
+                    failure: None,
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(journal.compact_terminal_detail(16).unwrap(), 1);
+        let retained = journal
+            .read_saga_for_type_bounded("wf_fail", SagaId::new(42), usize::MAX)
+            .unwrap();
+        assert!(
+            retained
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::CompensationCompleted { .. })),
+            "CompensationCompleted must survive failed-run compaction"
+        );
+        assert!(
+            retained.iter().any(|e| matches!(
+                e.event,
+                SagaChoreographyEvent::StepFailed {
+                    requires_compensation: true,
+                    ..
+                }
+            )),
+            "StepFailed(requires_compensation=true) must survive failed-run compaction"
+        );
+        assert!(
+            !retained.iter().any(|e| matches!(
+                e.event,
+                SagaChoreographyEvent::StepFailed {
+                    requires_compensation: false,
+                    ..
+                }
+            )),
+            "StepFailed(requires_compensation=false) should be compacted away"
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::SagaFailed { .. })),
+            "SagaFailed fence must survive compaction"
+        );
+    }
+
+    #[test]
+    fn memory_failed_run_compaction_keeps_compensation_and_primary_failure() {
+        failed_run_compaction_keeps_comp_and_primary_failure(
+            &InMemoryTerminalResolverJournal::default(),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_failed_run_compaction_keeps_compensation_and_primary_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        failed_run_compaction_keeps_comp_and_primary_failure(
+            &lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_fail").unwrap(),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_visit_unresolved_preserves_typed_visitor_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_err").unwrap();
+        journal.append(start_typed("wf_err", 1, 100)).unwrap();
+        let err = journal
+            .visit_unresolved_runs_for_saga_type("wf_err", &mut |_| {
+                Err(TerminalResolverJournalError::LookupCapacityExceeded { max_entries: 7 })
+            })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            TerminalResolverJournalError::LookupCapacityExceeded { max_entries: 7 }
         );
     }
 }
