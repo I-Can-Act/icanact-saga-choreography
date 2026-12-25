@@ -626,7 +626,7 @@ fn commit_terminal<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
 }
 
 /// Validate and strictly publish the start before invoking business code.
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn publish_start<A: SagaStateExt>(
     actor: &mut A,
     event: SagaChoreographyEvent,
@@ -914,7 +914,7 @@ where
     terminal
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn handle_saga_event_core<P, F, S>(
     participant: &mut P,
     event: SagaChoreographyEvent,
@@ -929,7 +929,7 @@ where
     handle_sync_step_core(participant, &SelfSyncParticipant, event, emit, start)
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(test)]
 pub(crate) fn handle_saga_event_with_emit<P, F>(
     participant: &mut P,
     event: SagaChoreographyEvent,

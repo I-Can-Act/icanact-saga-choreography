@@ -149,7 +149,7 @@ pub mod prelude {
     pub use crate::errors::{
         AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
         CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
-        EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
+        EffectDispatchRequest, StepError, StepExecutionId, StepExecutionIdError, StepOutput,
     };
     pub use crate::events::{
         SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
@@ -196,7 +196,7 @@ pub use durability::{
 pub use errors::{
     AcceptedStepError, AcceptedStepPolicy, AcceptedStepPolicyError, AcceptedStepTimeoutOutcome,
     CompensationError, CompensationOutput, EffectDispatchError, EffectDispatchOutcome,
-    EffectDispatchRequest, StepError, StepExecutionId, StepOutput,
+    EffectDispatchRequest, StepError, StepExecutionId, StepExecutionIdError, StepOutput,
 };
 pub use events::{
     SagaChoreographyEvent, SagaFailureDetails, SagaReplyError, SagaReplyTo, SagaReplyToHandle,
