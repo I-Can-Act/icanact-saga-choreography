@@ -54,6 +54,21 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
         saga_id: SagaId,
         max_entries: usize,
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>;
+    /// Every retained row of one exact `(saga_type, saga_id, saga_started_at_millis)`
+    /// run in sequence order. Filters by `saga_started_at_millis` before counting
+    /// against `max_entries` so historical sibling runs never cause false capacity
+    /// errors. More than `max_entries` matching rows is an error, never truncation.
+    fn read_run_for_type_bounded(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        saga_started_at_millis: u64,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        let mut rows = self.read_saga_for_type_bounded(saga_type, saga_id, max_entries)?;
+        rows.retain(|entry| entry.event.context().saga_started_at_millis == saga_started_at_millis);
+        Ok(rows)
+    }
     /// Streams unresolved/quarantined evidence for one `saga_type` without
     /// loading resolved runs or unrelated workflow types. Visitors must not
     /// reenter any read, write, or `open()` method on the same journal or LMDB
@@ -110,6 +125,15 @@ impl<T: TerminalResolverJournal + ?Sized> TerminalResolverJournal for std::sync:
     ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         (**self).read_saga_for_type_bounded(saga_type, saga_id, max_entries)
     }
+    fn read_run_for_type_bounded(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        saga_started_at_millis: u64,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        (**self).read_run_for_type_bounded(saga_type, saga_id, saga_started_at_millis, max_entries)
+    }
     fn visit_unresolved_runs_for_saga_type(
         &self,
         saga_type: &str,
@@ -164,6 +188,7 @@ fn storage(error: impl std::fmt::Display) -> TerminalResolverJournalError {
 /// Bounded in-memory implementation of `TerminalResolverJournal`.
 pub struct InMemoryTerminalResolverJournal {
     state: Mutex<MemoryRuns<TerminalResolverJournalEntry>>,
+    expected_saga_type: Option<Box<str>>,
 }
 impl Default for InMemoryTerminalResolverJournal {
     fn default() -> Self {
@@ -175,7 +200,32 @@ impl InMemoryTerminalResolverJournal {
     pub fn with_capacity(terminal_capacity: usize, protected_capacity: usize) -> Self {
         Self {
             state: Mutex::new(MemoryRuns::new(terminal_capacity, protected_capacity)),
+            expected_saga_type: None,
         }
+    }
+    /// Creates an in-memory resolver journal scoped to a single validated `saga_type`,
+    /// mirroring [`LmdbTerminalResolverJournal::open`]'s topic scoping.
+    pub fn for_saga_type(saga_type: &str) -> Result<Self, TerminalResolverJournalError> {
+        crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)?;
+        Ok(Self {
+            state: Mutex::new(MemoryRuns::new(4096, 4096)),
+            expected_saga_type: Some(saga_type.into()),
+        })
+    }
+    fn validate_event_topic(
+        &self,
+        event: &SagaChoreographyEvent,
+    ) -> Result<(), TerminalResolverJournalError> {
+        let saga_type = event.context().saga_type.as_ref();
+        crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)?;
+        if let Some(expected) = self.expected_saga_type.as_deref()
+            && saga_type != expected
+        {
+            return Err(storage(format!(
+                "event saga_type={saga_type} does not match journal saga_type={expected}"
+            )));
+        }
+        Ok(())
     }
     fn state(
         &self,
@@ -194,6 +244,7 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
     }
 
     fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
+        self.validate_event_topic(&event)?;
         let mut state = self.state()?;
         let key = context_key(event.context());
         let kind = phase(&event);
@@ -219,6 +270,9 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
     ) -> Result<Vec<u64>, TerminalResolverJournalError> {
         if events.is_empty() {
             return Ok(Vec::new());
+        }
+        for event in events {
+            self.validate_event_topic(event)?;
         }
         let mut state = self.state()?;
         let next = state
@@ -253,6 +307,7 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
         for (key, kind, at, event) in staged {
             let sequence = state.next;
             state.next += 1;
+            // `MemoryRuns::insert` enforces `terminal_capacity` eviction on ordinary runs.
             state.insert(
                 key,
                 sequence,
@@ -291,6 +346,25 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             .into_iter()
             .flat_map(|key| state.runs[key].rows.values().cloned())
             .collect();
+        rows.sort_by_key(|e| e.sequence);
+        Ok(rows)
+    }
+    fn read_run_for_type_bounded(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        saga_started_at_millis: u64,
+        max_entries: usize,
+    ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+        let state = self.state()?;
+        let key = (saga_id.get(), Box::<str>::from(saga_type), saga_started_at_millis);
+        let Some(run) = state.runs.get(&key) else {
+            return Ok(Vec::new());
+        };
+        if run.rows.len() > max_entries {
+            return Err(storage("per-saga lookup capacity exceeded"));
+        }
+        let mut rows: Vec<_> = run.rows.values().cloned().collect();
         rows.sort_by_key(|e| e.sequence);
         Ok(rows)
     }
@@ -352,16 +426,15 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
 pub mod lmdb {
     use super::*;
     use crate::lmdb_owner::{
-        IndexedStore, LmdbEnvOwner, decode_rkyv_with_scratch, hex, parse_row_key, run_key,
-        run_key_matches_parts, saga_type_matches, with_archived_rkyv,
+        IndexedStore, LmdbEnvOwner, LmdbTxError, StagedRow, decode_rkyv_with_scratch, hex,
+        parse_row_key, run_key, run_key_matches_parts, saga_type_matches,
+        validate_archived_saga_context, validate_saga_context, with_archived_rkyv,
     };
     pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
     use std::path::Path;
 
     fn saga_type_namespace(saga_type: &str) -> Result<String, TerminalResolverJournalError> {
-        if saga_type.is_empty() || saga_type.len() > 100 {
-            return Err(storage("invalid saga type namespace"));
-        }
+        crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)?;
         Ok(format!("rt:{}:", hex(saga_type)))
     }
 
@@ -437,7 +510,7 @@ pub mod lmdb {
         }
         #[cfg(test)]
         pub(super) fn seed_next_sequence_for_test(&self, value: u64) {
-            let mut txn = self.db.env.write_txn().unwrap();
+            let mut txn = self.db.env().write_txn().unwrap();
             self.db
                 .meta
                 .put(&mut txn, &self.db.counter, &value.to_string())
@@ -446,7 +519,7 @@ pub mod lmdb {
         }
         #[cfg(test)]
         pub(super) fn next_sequence_for_test(&self) -> String {
-            let txn = self.db.env.read_txn().unwrap();
+            let txn = self.db.env().read_txn().unwrap();
             self.db
                 .meta
                 .get(&txn, &self.db.counter)
@@ -456,7 +529,7 @@ pub mod lmdb {
         }
         #[cfg(test)]
         pub(super) fn raw_rows_for_test(&self) -> Vec<(String, Vec<u8>)> {
-            let txn = self.db.env.read_txn().unwrap();
+            let txn = self.db.env().read_txn().unwrap();
             self.db
                 .rows
                 .prefix_iter(&txn, &self.db.namespace)
@@ -474,7 +547,7 @@ pub mod lmdb {
             if events.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut prepared = Vec::with_capacity(events.len());
+            let mut staged = Vec::with_capacity(events.len());
             for event in events {
                 let ctx = event.context();
                 if ctx.saga_type.as_ref() != self.expected_saga_type.as_ref() {
@@ -483,55 +556,43 @@ pub mod lmdb {
                         ctx.saga_type, self.expected_saga_type
                     )));
                 }
+                validate_saga_context(ctx).map_err(storage)?;
                 let key = run_key(&self.db.namespace, &context_key(ctx)).map_err(storage)?;
-                let kind = phase(&event);
-                let at = ctx.event_timestamp_millis;
-                let start_token = ctx.saga_started_at_millis;
-                prepared.push((key, kind, at, start_token, event));
+                let phase = phase(&event);
+                let at_millis = ctx.event_timestamp_millis;
+                let run_start_millis = ctx.saga_started_at_millis;
+                staged.push(StagedRow {
+                    run_key: key,
+                    known_previous: None,
+                    run_start_millis,
+                    phase,
+                    at_millis,
+                    payload: event,
+                });
             }
 
-            let mut txn = self.db.env.write_txn().map_err(storage)?;
-            let first = self.db.next(&mut txn, prepared.len()).map_err(|e| {
-                if e == "sequence space exhausted" {
-                    TerminalResolverJournalError::SequenceExhausted
-                } else {
-                    storage(e)
-                }
-            })?;
-            let mut sequences = Vec::with_capacity(prepared.len());
-            let mut pending: Vec<(String, Option<RunSummary>, RunSummary)> = Vec::new();
-            let mut max_token = 0u64;
-            for (offset, (key, kind, at, start_token, event)) in prepared.into_iter().enumerate() {
-                let sequence = first + offset as u64;
-                let entry = TerminalResolverJournalEntry { sequence, event };
-                let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&entry).map_err(storage)?;
-                self.db
-                    .put_row_bytes(&mut txn, &key, sequence, &bytes)
-                    .map_err(storage)?;
-                let idx = if let Some(idx) = pending.iter().position(|(k, _, _)| k == &key) {
-                    idx
-                } else {
-                    let prev = self.db.existing_summary(&txn, &key).map_err(storage)?;
-                    let cur = prev.clone().unwrap_or_default();
-                    pending.push((key, prev, cur));
-                    pending.len() - 1
-                };
-                pending[idx].2.observe(kind, sequence, at);
-                max_token = max_token.max(start_token);
-                sequences.push(sequence);
-            }
-            if !pending.is_empty() {
-                self.db
-                    .update_max_run_start_millis(&mut txn, max_token)
-                    .map_err(storage)?;
-            }
-            for (key, prev, summary) in pending {
-                self.db
-                    .put_summary_with_previous(&mut txn, &key, prev.as_ref(), &summary, false)
-                    .map_err(storage)?;
-            }
-            txn.commit().map_err(storage)?;
-            Ok(sequences)
+            self.db
+                .with_write_txn(|txn| {
+                    self.db.append_staged_rows(
+                        txn,
+                        &staged,
+                        |sequence, event| {
+                            let entry = TerminalResolverJournalEntry {
+                                sequence,
+                                event: event.clone(),
+                            };
+                            rkyv::to_bytes::<rkyv::rancor::Error>(&entry).map_err(|e| e.to_string())
+                        },
+                        |_| Ok(()),
+                    )
+                })
+                .map_err(|e| {
+                    if e == "sequence space exhausted" {
+                        TerminalResolverJournalError::SequenceExhausted
+                    } else {
+                        storage(e)
+                    }
+                })
         }
     }
     impl TerminalResolverJournal for LmdbTerminalResolverJournal {
@@ -560,47 +621,109 @@ pub mod lmdb {
             saga_id: SagaId,
             max_entries: usize,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            let txn = self.db.env.read_txn().map_err(storage)?;
             let prefix = self.db.saga_type_prefix(saga_type, saga_id.get());
-            let mut rows = Vec::new();
-            let mut scratch = rkyv::util::AlignedVec::<16>::new();
-            for row in self.db.rows.prefix_iter(&txn, &prefix).map_err(storage)? {
-                let (key, bytes) = row.map_err(storage)?;
-                if rows.len() == max_entries {
-                    return Err(storage("per-saga lookup capacity exceeded"));
-                }
-                rows.push(decode_indexed_entry(
-                    &self.db.namespace,
-                    key,
-                    bytes,
-                    Some(&mut scratch),
-                )?);
-            }
-            rows.sort_by_key(|e| e.sequence);
-            Ok(rows)
+            self.db
+                .with_read_txn(|txn| {
+                    let mut rows = Vec::new();
+                    let mut scratch = rkyv::util::AlignedVec::<16>::new();
+                    for row in self
+                        .db
+                        .rows
+                        .prefix_iter(txn, &prefix)
+                        .map_err(LmdbTxError::Heed)?
+                    {
+                        let (key, bytes) = row.map_err(LmdbTxError::Heed)?;
+                        if rows.len() == max_entries {
+                            return Err(LmdbTxError::Other(
+                                "per-saga lookup capacity exceeded".into(),
+                            ));
+                        }
+                        rows.push(
+                            decode_indexed_entry(
+                                &self.db.namespace,
+                                key,
+                                bytes,
+                                Some(&mut scratch),
+                            )
+                            .map_err(|e| LmdbTxError::Other(e.to_string()))?,
+                        );
+                    }
+                    rows.sort_by_key(|e| e.sequence);
+                    Ok(rows)
+                })
+                .map_err(storage)
+        }
+        fn read_run_for_type_bounded(
+            &self,
+            saga_type: &str,
+            saga_id: SagaId,
+            saga_started_at_millis: u64,
+            max_entries: usize,
+        ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
+            let prefix = run_key(
+                &self.db.namespace,
+                &(saga_id.get(), saga_type.into(), saga_started_at_millis),
+            )
+            .map_err(storage)?;
+            self.db
+                .with_read_txn(|txn| {
+                    let mut rows = Vec::new();
+                    let mut scratch = rkyv::util::AlignedVec::<16>::new();
+                    for row in self
+                        .db
+                        .rows
+                        .prefix_iter(txn, &prefix)
+                        .map_err(LmdbTxError::Heed)?
+                    {
+                        let (key, bytes) = row.map_err(LmdbTxError::Heed)?;
+                        if rows.len() == max_entries {
+                            return Err(LmdbTxError::Other(
+                                "per-saga lookup capacity exceeded".into(),
+                            ));
+                        }
+                        rows.push(
+                            decode_indexed_entry(
+                                &self.db.namespace,
+                                key,
+                                bytes,
+                                Some(&mut scratch),
+                            )
+                            .map_err(|e| LmdbTxError::Other(e.to_string()))?,
+                        );
+                    }
+                    rows.sort_by_key(|e| e.sequence);
+                    Ok(rows)
+                })
+                .map_err(storage)
         }
         fn read_all(
             &self,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
-            let txn = self.db.env.read_txn().map_err(storage)?;
-            let mut rows = Vec::new();
-            let mut scratch = rkyv::util::AlignedVec::<16>::new();
-            for row in self
-                .db
-                .rows
-                .prefix_iter(&txn, &self.db.namespace)
-                .map_err(storage)?
-            {
-                let (key, bytes) = row.map_err(storage)?;
-                rows.push(decode_indexed_entry(
-                    &self.db.namespace,
-                    key,
-                    bytes,
-                    Some(&mut scratch),
-                )?);
-            }
-            rows.sort_by_key(|e| e.sequence);
-            Ok(rows)
+            self.db
+                .with_read_txn(|txn| {
+                    let mut rows = Vec::new();
+                    let mut scratch = rkyv::util::AlignedVec::<16>::new();
+                    for row in self
+                        .db
+                        .rows
+                        .prefix_iter(txn, &self.db.namespace)
+                        .map_err(LmdbTxError::Heed)?
+                    {
+                        let (key, bytes) = row.map_err(LmdbTxError::Heed)?;
+                        rows.push(
+                            decode_indexed_entry(
+                                &self.db.namespace,
+                                key,
+                                bytes,
+                                Some(&mut scratch),
+                            )
+                            .map_err(|e| LmdbTxError::Other(e.to_string()))?,
+                        );
+                    }
+                    rows.sort_by_key(|e| e.sequence);
+                    Ok(rows)
+                })
+                .map_err(storage)
         }
         fn visit_unresolved_runs_for_saga_type(
             &self,
@@ -609,29 +732,41 @@ pub mod lmdb {
                 &TerminalResolverJournalEntry,
             ) -> Result<(), TerminalResolverJournalError>,
         ) -> Result<(), TerminalResolverJournalError> {
-            let txn = self.db.env.read_txn().map_err(storage)?;
-            let mut scratch = rkyv::util::AlignedVec::<16>::new();
-            for run in self
-                .db
-                .unresolved
-                .prefix_iter(&txn, &self.db.namespace)
-                .map_err(storage)?
-            {
-                let (key, _) = run.map_err(storage)?;
-                if !saga_type_matches(&self.db.namespace, key, saga_type).map_err(storage)? {
-                    continue;
-                }
-                for row in self.db.rows.prefix_iter(&txn, key).map_err(storage)? {
-                    let (row_key, bytes) = row.map_err(storage)?;
-                    visitor(&decode_indexed_entry(
-                        &self.db.namespace,
-                        row_key,
-                        bytes,
-                        Some(&mut scratch),
-                    )?)?;
-                }
-            }
-            Ok(())
+            self.db
+                .with_read_txn(|txn| {
+                    let mut scratch = rkyv::util::AlignedVec::<16>::new();
+                    for run in self
+                        .db
+                        .unresolved
+                        .prefix_iter(txn, &self.db.namespace)
+                        .map_err(LmdbTxError::Heed)?
+                    {
+                        let (key, _) = run.map_err(LmdbTxError::Heed)?;
+                        if !saga_type_matches(&self.db.namespace, key, saga_type)
+                            .map_err(LmdbTxError::Other)?
+                        {
+                            continue;
+                        }
+                        for row in self
+                            .db
+                            .rows
+                            .prefix_iter(txn, key)
+                            .map_err(LmdbTxError::Heed)?
+                        {
+                            let (row_key, bytes) = row.map_err(LmdbTxError::Heed)?;
+                            let entry = decode_indexed_entry(
+                                &self.db.namespace,
+                                row_key,
+                                bytes,
+                                Some(&mut scratch),
+                            )
+                            .map_err(|e| LmdbTxError::Other(e.to_string()))?;
+                            visitor(&entry).map_err(|e| LmdbTxError::Other(e.to_string()))?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(storage)
         }
         fn compact_terminal_detail(
             &self,
@@ -705,6 +840,7 @@ pub mod lmdb {
         let (run_prefix, seq) = parse_row_key(key)?;
         with_archived_rkyv::<TerminalResolverJournalEntry, _>(bytes, Some(scratch), |archived| {
             let ctx = archived_event_context(&archived.event);
+            validate_archived_saga_context(ctx)?;
             if archived.sequence.to_native() != seq
                 || !run_key_matches_parts(
                     namespace,
@@ -741,6 +877,7 @@ pub mod lmdb {
     ) -> Result<TerminalResolverJournalEntry, TerminalResolverJournalError> {
         let entry: TerminalResolverJournalEntry =
             decode_rkyv_with_scratch(bytes, scratch).map_err(storage)?;
+        validate_saga_context(entry.event.context()).map_err(storage)?;
         let (run_prefix, seq) = parse_row_key(key).map_err(storage)?;
         if seq != entry.sequence
             || !run_key_matches_parts(
@@ -1585,5 +1722,169 @@ mod wave1c_tests {
             3
         );
         assert_eq!(journal.max_run_start_millis().unwrap(), 50);
+    }
+
+    #[test]
+    fn memory_read_run_for_type_bounded_ignores_sibling_generations() {
+        let journal = InMemoryTerminalResolverJournal::for_saga_type("wf_gen").unwrap();
+        for started_at in [10u64, 20, 30] {
+            let s = start_typed("wf_gen", 7, started_at);
+            let ctx = s.context().clone();
+            journal
+                .append_batch(&[s, SagaChoreographyEvent::SagaCompleted { context: ctx }])
+                .unwrap();
+        }
+        // 6 total rows across 3 sibling runs -> saga-wide bounded read with max_entries=2 fails,
+        // while exact-run bounded read succeeds cleanly.
+        assert!(
+            journal
+                .read_saga_for_type_bounded("wf_gen", SagaId::new(7), 2)
+                .is_err()
+        );
+        let run = journal
+            .read_run_for_type_bounded("wf_gen", SagaId::new(7), 20, 2)
+            .unwrap();
+        assert_eq!(run.len(), 2);
+        assert!(
+            run.iter()
+                .all(|e| e.event.context().saga_started_at_millis == 20)
+        );
+        assert!(
+            journal
+                .read_run_for_type_bounded("wf_gen", SagaId::new(7), 20, 1)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_read_run_for_type_bounded_ignores_sibling_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_gen").unwrap();
+        for started_at in [10u64, 20, 30] {
+            let s = start_typed("wf_gen", 7, started_at);
+            let ctx = s.context().clone();
+            journal
+                .append_batch(&[s, SagaChoreographyEvent::SagaCompleted { context: ctx }])
+                .unwrap();
+        }
+        assert!(
+            journal
+                .read_saga_for_type_bounded("wf_gen", SagaId::new(7), 2)
+                .is_err()
+        );
+        let run = journal
+            .read_run_for_type_bounded("wf_gen", SagaId::new(7), 20, 2)
+            .unwrap();
+        assert_eq!(run.len(), 2);
+        assert!(
+            run.iter()
+                .all(|e| e.event.context().saga_started_at_millis == 20)
+        );
+        assert!(
+            journal
+                .read_run_for_type_bounded("wf_gen", SagaId::new(7), 20, 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_for_saga_type_and_append_batch_terminal_capacity() {
+        assert!(InMemoryTerminalResolverJournal::for_saga_type("").is_err());
+        assert!(InMemoryTerminalResolverJournal::for_saga_type("bad topic").is_err());
+        let scoped = InMemoryTerminalResolverJournal::for_saga_type("wf_only").unwrap();
+        assert!(scoped.append(start_typed("wf_other", 1, 10)).is_err());
+        assert!(scoped.append_batch(&[start_typed("wf_other", 1, 10)]).is_err());
+        assert!(scoped.append(start_typed("", 1, 10)).is_err());
+
+        let capped = InMemoryTerminalResolverJournal::with_capacity(2, 8);
+        let mut events = Vec::new();
+        for id in 1u64..=4 {
+            let s = start_typed("wf_cap", id, id * 10);
+            let mut ctx = s.context().clone();
+            ctx.event_timestamp_millis = id * 100;
+            events.push(s);
+            events.push(SagaChoreographyEvent::SagaCompleted { context: ctx });
+        }
+        capped.append_batch(&events).unwrap();
+        assert!(
+            capped
+                .read_saga_for_type_bounded("wf_cap", SagaId::new(1), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            capped
+                .read_saga_for_type_bounded("wf_cap", SagaId::new(2), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            capped
+                .read_saga_for_type_bounded("wf_cap", SagaId::new(3), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            capped
+                .read_saga_for_type_bounded("wf_cap", SagaId::new(4), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_rejects_corrupt_saga_context_invariants_on_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_inv").unwrap();
+        let good = start_typed("wf_inv", 5, 100);
+        let seq = journal.append(good).unwrap();
+
+        let owner = crate::lmdb_owner::LmdbEnvOwner::acquire(dir.path()).unwrap();
+        let key = {
+            let txn = owner.env().read_txn().unwrap();
+            let rows = owner
+                .env()
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                    &txn,
+                    Some("resolver_events"),
+                )
+                .unwrap()
+                .unwrap();
+            rows.iter(&txn)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .0
+                .to_owned()
+        };
+        let mut bad_ctx = start_typed("wf_inv", 5, 100).context().clone();
+        bad_ctx.step_name = "".into();
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&TerminalResolverJournalEntry {
+            sequence: seq,
+            event: crate::saga_started(bad_ctx, vec![]),
+        })
+        .unwrap();
+        {
+            let mut txn = owner.env().write_txn().unwrap();
+            let rows = owner
+                .env()
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                    &txn,
+                    Some("resolver_events"),
+                )
+                .unwrap()
+                .unwrap();
+            rows.put(&mut txn, &key, &encoded).unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(
+            journal.read_all().is_err(),
+            "decoded SagaContext with empty step_name must fail closed"
+        );
     }
 }
