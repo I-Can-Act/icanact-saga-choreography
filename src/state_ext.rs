@@ -503,7 +503,11 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(analyze_entries(&entries, Some(context)).completed_dependencies)
+        Ok(analyze_entries(&entries, Some(context))
+            .completed_dependencies
+            .into_iter()
+            .map(Box::from)
+            .collect())
     }
 
     /// Retains typed reconciliation data after a result-write failure.
@@ -1064,7 +1068,7 @@ pub(crate) struct JournalAnalysis<'a> {
     pub(crate) has_legacy: bool,
     pub(crate) runs: Vec<RunRecord<'a>>,
     pub(crate) evidence: BorrowedRunEvidence<'a>,
-    pub(crate) completed_dependencies: HashSet<Box<str>>,
+    pub(crate) completed_dependencies: HashSet<&'a str>,
     pub(crate) target_forward_execution_recorded: bool,
     pub(crate) target_has_run_record: bool,
     pub(crate) target_last_seq: Option<u64>,
@@ -1165,7 +1169,7 @@ pub(crate) fn analyze_entries<'a>(
 
     let mut fold = EvidenceFold::default();
     let mut pre_run_implicit_indices: Vec<usize> = Vec::new();
-    let mut completed_dependencies: HashSet<Box<str>> = HashSet::new();
+    let mut completed_dependencies: HashSet<&'a str> = HashSet::new();
     let mut target_forward_execution_recorded = false;
     let mut target_run_slice_active = false;
     let mut target_has_run_record = false;
@@ -1342,7 +1346,7 @@ pub(crate) fn analyze_entries<'a>(
         if let ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } = event
             && same_target_ctx(context)
         {
-            completed_dependencies.insert(context.step_name.clone());
+            completed_dependencies.insert(context.step_name.as_ref());
         }
         if let ParticipantEvent::CompensationRequestRecorded {
             context,
@@ -1525,10 +1529,10 @@ mod tests {
         ));
         assert_eq!(actor.saga.run_started_at_for_type(wf, s1), None);
         assert!(!actor.saga.is_terminal_latched_for_type(wf, s1));
-        assert_eq!(actor.saga.terminal_live_count, 1);
+        assert_eq!(actor.saga.terminal_fifo.live_count, 1);
         assert_eq!(
-            actor.saga.terminal_saga_order.back().unwrap().0.saga_id(),
-            s2
+            actor.saga.terminal_fifo.back_saga_id(),
+            Some(s2)
         );
         assert!(!actor.saga.has_dependency_fired_for_type(wf, s1));
         assert!(actor.saga.dependency_completions_for_type(wf, s1).is_none());
@@ -1550,7 +1554,7 @@ mod tests {
             actor.latch_terminal_for_type("wf", SagaId::new(i as u64 + 1), false);
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
-        assert!(actor.saga.terminal_live_count <= cap);
+        assert!(actor.saga.terminal_fifo.live_count <= cap);
         assert!(!actor.is_terminal_saga_latched_for_type("wf", SagaId::new(1)));
     }
 

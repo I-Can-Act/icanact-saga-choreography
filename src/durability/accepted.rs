@@ -115,6 +115,7 @@ fn build_accepted_step(
 }
 
 /// Scoped handle for resolving or heartbeating one accepted forward step.
+#[must_use = "AcceptedStepHandle does nothing until a resolution or heartbeat method is called"]
 pub struct AcceptedStepHandle<'a, A: SagaStateExt> {
     actor: &'a mut A,
     saga_type: &'a str,
@@ -224,6 +225,7 @@ impl<'a, A: SagaStateExt> AcceptedStepHandle<'a, A> {
 }
 
 /// Scoped handle for resolving or heartbeating one accepted compensation.
+#[must_use = "AcceptedCompensationHandle does nothing until a resolution or heartbeat method is called"]
 pub struct AcceptedCompensationHandle<'a, A: SagaStateExt> {
     actor: &'a mut A,
     saga_type: &'a str,
@@ -573,23 +575,61 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
     cause: &SagaStateStoreError,
 ) {
     let reason = format!("accepted step metadata persistence failed: {cause}");
-    if !accepted.compensation_data.is_empty()
-        && let Err(error) = actor.retain_reconciliation_evidence_strict(
-            &accepted.context,
-            &[],
-            &accepted.compensation_data,
-            &reason,
-        )
+    let now = actor.now_millis();
+    let entries = actor
+        .saga_store()
+        .read_for_saga_type(&accepted.context.saga_type, accepted.context.saga_id)
+        .ok();
+    let analysis = entries
+        .as_deref()
+        .map(|e| crate::state_ext::analyze_entries(e, Some(&accepted.context)));
+    let mut batch = Vec::new();
+    let mut persist_failed = entries.is_none();
+    if !accepted.compensation_data.is_empty() {
+        batch.push(ParticipantEvent::ParticipantReconciliationEvidence {
+            context: accepted.context.clone(),
+            output: Vec::new(),
+            compensation_data: accepted.compensation_data.clone(),
+            reason: reason.as_str().into(),
+            recorded_at_millis: now,
+        });
+    }
+    batch.extend(crate::helpers::build_quarantine_batch_from_analysis(
+        analysis.as_ref(),
+        &accepted.context,
+        &reason,
+        now,
+        true,
+    ));
+    if !batch.is_empty()
+        && let Err(error) = actor
+            .saga_store()
+            .append_batch_for_run(&accepted.context, batch)
     {
+        persist_failed = true;
         tracing::error!(
             target: "core::saga",
-            event = "accepted_step_reconciliation_evidence_failed",
+            event = "accepted_step_reconciliation_and_quarantine_failed",
             saga_id = accepted.context.saga_id.get(),
             error = %error
         );
     }
-    let now = actor.now_millis();
-    persist_quarantine_batch(actor, &accepted.context, &reason, now, None, None);
+    actor.saga_support_mut().apply_volatile_quarantine(
+        &accepted.context.saga_type,
+        accepted.context.saga_id,
+        &reason,
+        now,
+        Some(accepted.context.saga_started_at_millis),
+        None,
+    );
+    if persist_failed
+        && let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
+    {
+        run.unpersisted_quarantine_fence =
+            Some((accepted.context.clone(), reason.into(), now));
+    }
 }
 
 fn persist_quarantine_batch<A: SagaStateExt>(
@@ -1732,6 +1772,19 @@ fn persist_deadline_renewal<A: SagaStateExt>(
     let saga_id = context.saga_id;
     let durability =
         |source: SagaStateStoreError| accepted_store_error(saga_id, execution_id.clone(), source);
+    // PERF-02: Reject already-resolved forward steps before hitting the journal store.
+    if !is_compensation
+        && actor.saga_support().has_resolved_workflow_step_for_type(
+            &context.saga_type,
+            saga_id,
+            execution_id,
+        )
+    {
+        return Err(AcceptedStepError::AlreadyResolved {
+            saga_id,
+            execution_id: execution_id.clone(),
+        });
+    }
     read_and_check_accepted_run(actor, context, execution_id, |analysis| {
         ensure_run_open_for_accepted(context, execution_id, analysis)?;
         if is_compensation {
@@ -1749,18 +1802,6 @@ fn persist_deadline_renewal<A: SagaStateExt>(
         }
         Ok(())
     })?;
-    if !is_compensation
-        && actor.saga_support().has_resolved_workflow_step_for_type(
-            &context.saga_type,
-            saga_id,
-            execution_id,
-        )
-    {
-        return Err(AcceptedStepError::AlreadyResolved {
-            saga_id,
-            execution_id: execution_id.clone(),
-        });
-    }
     actor
         .record_event_for_run_strict(
             context,
@@ -1817,6 +1858,33 @@ where
     }
 }
 
+fn collect_expired_accepted<A: SagaStateExt>(
+    actor: &mut A,
+    now_millis: u64,
+    pick: impl Fn(&crate::support::RunVolatileState) -> Option<(&StepExecutionId, u64, u64)>,
+) -> Vec<(Box<str>, SagaId, StepExecutionId, bool)> {
+    actor.saga_support_mut().reconcile_cancelled_async();
+    let support = actor.saga_support();
+    support
+        .active_accepted
+        .iter()
+        .filter_map(|key| {
+            let run = support.run_state(key.saga_type(), key.saga_id())?;
+            let (execution_id, deadline, hard_deadline) = pick(run)?;
+            let hard_timeout = now_millis > hard_deadline;
+            if !hard_timeout && now_millis <= deadline {
+                return None;
+            }
+            Some((
+                key.saga_type().into(),
+                key.saga_id(),
+                execution_id.clone(),
+                hard_timeout,
+            ))
+        })
+        .collect()
+}
+
 pub(crate) fn poll_accepted_step_timeouts<A>(
     actor: &mut A,
     now_millis: u64,
@@ -1824,38 +1892,15 @@ pub(crate) fn poll_accepted_step_timeouts<A>(
 where
     A: SagaStateExt,
 {
-    actor.saga_support_mut().reconcile_cancelled_async();
-    let support = actor.saga_support();
-    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = support
-        .active_accepted
-        .iter()
-        .filter_map(|key| {
-            let run = support.run_state(key.saga_type(), key.saga_id())?;
-            let accepted = run.accepted_step.as_ref()?;
-            if run.resolved_steps.contains(&accepted.execution_id) {
-                return None;
-            }
-            if now_millis > accepted.hard_deadline_at_millis {
-                Some((
-                    key.saga_type().into(),
-                    key.saga_id(),
-                    accepted.execution_id.clone(),
-                    true,
-                ))
-            } else if now_millis > accepted.deadline_at_millis {
-                Some((
-                    key.saga_type().into(),
-                    key.saga_id(),
-                    accepted.execution_id.clone(),
-                    false,
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut out = Vec::new();
+    let expired = collect_expired_accepted(actor, now_millis, |run| {
+        let accepted = run.accepted_step.as_ref()?;
+        (!run.resolved_steps.contains(&accepted.execution_id)).then_some((
+            &accepted.execution_id,
+            accepted.deadline_at_millis,
+            accepted.hard_deadline_at_millis,
+        ))
+    });
+    let mut out = Vec::with_capacity(expired.len());
     for (saga_type, saga_id, execution_id, hard_timeout) in expired {
         match resolve_accepted_timeout_for_type(
             actor,
@@ -1887,35 +1932,15 @@ pub(crate) fn poll_accepted_compensation_timeouts<A>(
 where
     A: SagaStateExt,
 {
-    actor.saga_support_mut().reconcile_cancelled_async();
-    let support = actor.saga_support();
-    let expired: Vec<(Box<str>, SagaId, StepExecutionId, bool)> = support
-        .active_accepted
-        .iter()
-        .filter_map(|key| {
-            let run = support.run_state(key.saga_type(), key.saga_id())?;
-            let accepted = run.accepted_compensation.as_ref()?;
-            if now_millis > accepted.hard_deadline_at_millis {
-                Some((
-                    key.saga_type().into(),
-                    key.saga_id(),
-                    accepted.execution_id.clone(),
-                    true,
-                ))
-            } else if now_millis > accepted.deadline_at_millis {
-                Some((
-                    key.saga_type().into(),
-                    key.saga_id(),
-                    accepted.execution_id.clone(),
-                    false,
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut out = Vec::new();
+    let expired = collect_expired_accepted(actor, now_millis, |run| {
+        let accepted = run.accepted_compensation.as_ref()?;
+        Some((
+            &accepted.execution_id,
+            accepted.deadline_at_millis,
+            accepted.hard_deadline_at_millis,
+        ))
+    });
+    let mut out = Vec::with_capacity(expired.len());
     for (saga_type, saga_id, execution_id, hard_timeout) in expired {
         let timeout_kind = if hard_timeout { "hard" } else { "idle" };
         let reason: Box<str> = format!(
@@ -1926,7 +1951,7 @@ where
         .into_boxed_str();
         let failure = AcceptedCompensationFailure {
             failed_at_millis: now_millis,
-            reason: reason.clone(),
+            reason,
             is_ambiguous: true,
         };
         match fail_accepted_compensation(actor, &saga_type, saga_id, execution_id, failure) {

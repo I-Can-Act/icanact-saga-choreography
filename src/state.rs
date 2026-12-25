@@ -2,8 +2,61 @@
 
 /// Marker traits for participant typestate states.
 pub mod markers {
+    pub(crate) mod sealed {
+        pub trait Sealed {}
+    }
+
     /// Marker trait implemented by valid participant step state types.
-    pub trait StepState: Send + 'static {}
+    ///
+    /// Sealed to prevent external implementations outside this crate.
+    pub trait StepState: sealed::Sealed + Send + 'static {}
+}
+
+macro_rules! impl_step_state {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl markers::sealed::Sealed for $ty {}
+            impl markers::StepState for $ty {}
+        )*
+    };
+}
+
+macro_rules! impl_quarantine {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl SagaParticipantState<$ty> {
+                /// Transitions to `Quarantined` with the given `reason`.
+                pub fn quarantine(
+                    self,
+                    reason: Box<str>,
+                    now_millis: u64,
+                ) -> SagaParticipantState<Quarantined> {
+                    self.transition(
+                        Quarantined {
+                            quarantined_at_millis: now_millis,
+                            reason,
+                        },
+                        now_millis,
+                    )
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! delegate_state_entry {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self {
+            Self::Idle($s) => $body,
+            Self::Triggered($s) => $body,
+            Self::Executing($s) => $body,
+            Self::Completed($s) => $body,
+            Self::Failed($s) => $body,
+            Self::Compensating($s) => $body,
+            Self::Compensated($s) => $body,
+            Self::Quarantined($s) => $body,
+        }
+    };
 }
 
 // State types
@@ -134,14 +187,26 @@ impl Quarantined {
     }
 }
 
-impl markers::StepState for Idle {}
-impl markers::StepState for Triggered {}
-impl markers::StepState for Executing {}
-impl markers::StepState for Completed {}
-impl markers::StepState for Failed {}
-impl markers::StepState for Compensating {}
-impl markers::StepState for Compensated {}
-impl markers::StepState for Quarantined {}
+impl_step_state!(
+    Idle,
+    Triggered,
+    Executing,
+    Completed,
+    Failed,
+    Compensating,
+    Compensated,
+    Quarantined,
+);
+
+impl_quarantine!(
+    Idle,
+    Triggered,
+    Executing,
+    Completed,
+    Failed,
+    Compensating,
+    Compensated,
+);
 
 /// State container with typestate
 pub struct SagaParticipantState<S: markers::StepState> {
@@ -259,21 +324,6 @@ impl SagaParticipantState<Idle> {
             now_millis,
         )
     }
-
-    /// Transitions from `Idle` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
-            },
-            now_millis,
-        )
-    }
 }
 
 impl SagaParticipantState<Triggered> {
@@ -283,21 +333,6 @@ impl SagaParticipantState<Triggered> {
             Executing {
                 started_at_millis: now_millis,
                 attempt: 1,
-            },
-            now_millis,
-        )
-    }
-
-    /// Transitions from `Triggered` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
             },
             now_millis,
         )
@@ -349,21 +384,6 @@ impl SagaParticipantState<Executing> {
             now_millis,
         )
     }
-
-    /// Transitions from `Executing` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
-            },
-            now_millis,
-        )
-    }
 }
 
 impl SagaParticipantState<Completed> {
@@ -373,38 +393,6 @@ impl SagaParticipantState<Completed> {
             Compensating {
                 started_at_millis: now_millis,
                 attempt: 1,
-            },
-            now_millis,
-        )
-    }
-
-    /// Transitions from `Completed` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
-            },
-            now_millis,
-        )
-    }
-}
-
-impl SagaParticipantState<Failed> {
-    /// Transitions from `Failed` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
             },
             now_millis,
         )
@@ -438,38 +426,6 @@ impl SagaParticipantState<Compensating> {
             now_millis,
         )
     }
-
-    /// Transitions from `Compensating` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
-            },
-            now_millis,
-        )
-    }
-}
-
-impl SagaParticipantState<Compensated> {
-    /// Transitions from `Compensated` to `Quarantined` with the given `reason`.
-    pub fn quarantine(
-        self,
-        reason: Box<str>,
-        now_millis: u64,
-    ) -> SagaParticipantState<Quarantined> {
-        self.transition(
-            Quarantined {
-                quarantined_at_millis: now_millis,
-                reason,
-            },
-            now_millis,
-        )
-    }
 }
 
 /// Type-erased state entry for HashMap storage
@@ -495,58 +451,22 @@ pub enum SagaStateEntry {
 impl SagaStateEntry {
     /// Returns the saga identifier.
     pub fn saga_id(&self) -> super::SagaId {
-        match self {
-            Self::Idle(s) => s.saga_id,
-            Self::Triggered(s) => s.saga_id,
-            Self::Executing(s) => s.saga_id,
-            Self::Completed(s) => s.saga_id,
-            Self::Failed(s) => s.saga_id,
-            Self::Compensating(s) => s.saga_id,
-            Self::Compensated(s) => s.saga_id,
-            Self::Quarantined(s) => s.saga_id,
-        }
+        delegate_state_entry!(self, |s| s.saga_id)
     }
 
     /// Returns the workflow or saga type name.
     pub fn saga_type(&self) -> &str {
-        match self {
-            Self::Idle(s) => &s.saga_type,
-            Self::Triggered(s) => &s.saga_type,
-            Self::Executing(s) => &s.saga_type,
-            Self::Completed(s) => &s.saga_type,
-            Self::Failed(s) => &s.saga_type,
-            Self::Compensating(s) => &s.saga_type,
-            Self::Compensated(s) => &s.saga_type,
-            Self::Quarantined(s) => &s.saga_type,
-        }
+        delegate_state_entry!(self, |s| &s.saga_type)
     }
 
     /// Returns the timestamp in milliseconds when the saga run started.
     pub fn saga_started_at_millis(&self) -> u64 {
-        match self {
-            Self::Idle(s) => s.saga_started_at_millis,
-            Self::Triggered(s) => s.saga_started_at_millis,
-            Self::Executing(s) => s.saga_started_at_millis,
-            Self::Completed(s) => s.saga_started_at_millis,
-            Self::Failed(s) => s.saga_started_at_millis,
-            Self::Compensating(s) => s.saga_started_at_millis,
-            Self::Compensated(s) => s.saga_started_at_millis,
-            Self::Quarantined(s) => s.saga_started_at_millis,
-        }
+        delegate_state_entry!(self, |s| s.saga_started_at_millis)
     }
 
     /// Returns the timestamp in milliseconds of the last state transition.
     pub fn last_updated_at_millis(&self) -> u64 {
-        match self {
-            Self::Idle(s) => s.last_updated_at_millis,
-            Self::Triggered(s) => s.last_updated_at_millis,
-            Self::Executing(s) => s.last_updated_at_millis,
-            Self::Completed(s) => s.last_updated_at_millis,
-            Self::Failed(s) => s.last_updated_at_millis,
-            Self::Compensating(s) => s.last_updated_at_millis,
-            Self::Compensated(s) => s.last_updated_at_millis,
-            Self::Quarantined(s) => s.last_updated_at_millis,
-        }
+        delegate_state_entry!(self, |s| s.last_updated_at_millis)
     }
 
     /// Transitions any state entry into `Quarantined` with the given `reason` and timestamp.
@@ -556,13 +476,6 @@ impl SagaStateEntry {
         now_millis: u64,
     ) -> SagaParticipantState<Quarantined> {
         match self {
-            Self::Idle(s) => s.quarantine(reason, now_millis),
-            Self::Triggered(s) => s.quarantine(reason, now_millis),
-            Self::Executing(s) => s.quarantine(reason, now_millis),
-            Self::Completed(s) => s.quarantine(reason, now_millis),
-            Self::Failed(s) => s.quarantine(reason, now_millis),
-            Self::Compensating(s) => s.quarantine(reason, now_millis),
-            Self::Compensated(s) => s.quarantine(reason, now_millis),
             Self::Quarantined(mut s) => {
                 s.last_updated_at_millis = now_millis;
                 s.state = Quarantined {
@@ -571,6 +484,13 @@ impl SagaStateEntry {
                 };
                 s
             }
+            Self::Idle(s) => s.quarantine(reason, now_millis),
+            Self::Triggered(s) => s.quarantine(reason, now_millis),
+            Self::Executing(s) => s.quarantine(reason, now_millis),
+            Self::Completed(s) => s.quarantine(reason, now_millis),
+            Self::Failed(s) => s.quarantine(reason, now_millis),
+            Self::Compensating(s) => s.quarantine(reason, now_millis),
+            Self::Compensated(s) => s.quarantine(reason, now_millis),
         }
     }
 
@@ -582,16 +502,7 @@ impl SagaStateEntry {
 
     /// Returns the step name handled by this participant.
     pub fn step_name(&self) -> &str {
-        match self {
-            Self::Idle(s) => &s.step_name,
-            Self::Triggered(s) => &s.step_name,
-            Self::Executing(s) => &s.step_name,
-            Self::Completed(s) => &s.step_name,
-            Self::Failed(s) => &s.step_name,
-            Self::Compensating(s) => &s.step_name,
-            Self::Compensated(s) => &s.step_name,
-            Self::Quarantined(s) => &s.step_name,
-        }
+        delegate_state_entry!(self, |s| &s.step_name)
     }
 }
 

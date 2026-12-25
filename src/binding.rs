@@ -4,7 +4,7 @@ use icanact_core::local::FirehoseSubscription;
 use icanact_core::local_async::{self, AsyncActor, AsyncActorRef};
 use icanact_core::local_sync::{self, SyncActor, SyncActorRef};
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::bus::SagaBusSetupError;
 use crate::traits::HasAsyncSagaWorkflowParticipants;
@@ -36,6 +36,7 @@ pub struct TellDelivery<F> {
 }
 
 /// Generic fluent builder for attaching a bus, spawning an actor, and binding its saga routes.
+#[must_use = "SpawnBuilder does nothing until bind_workflow or bind_participant is called"]
 pub struct SpawnBuilder<'a, A, Opts, D = Unconfigured> {
     bus: &'a SagaChoreographyBus,
     actor: A,
@@ -44,6 +45,7 @@ pub struct SpawnBuilder<'a, A, Opts, D = Unconfigured> {
 }
 
 /// Generic fluent builder for binding saga routes onto a pre-spawned actor reference.
+#[must_use = "BindBuilder does nothing until bind_workflow, bind_participant, or bind_observer is called"]
 pub struct BindBuilder<'a, R, D = Unconfigured> {
     bus: &'a SagaChoreographyBus,
     actor_ref: &'a R,
@@ -130,6 +132,16 @@ pub enum SagaBindError {
         /// Rust type name of the offending actor.
         actor_type: &'static str,
     },
+    /// Another live `SagaParticipantSupport` already holds the durable namespace lease.
+    #[error(
+        "duplicate live participant store namespace `{namespace}` in env `{env_id}`"
+    )]
+    DuplicateParticipantNamespace {
+        /// Environment identifier owning the durable store.
+        env_id: Box<str>,
+        /// Durable participant namespace / key.
+        namespace: Box<str>,
+    },
     /// Underlying bus validation or subscription setup failed.
     #[error("{0}")]
     BusSetup(#[from] SagaBusSetupError),
@@ -141,7 +153,26 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn log_forward_failure(channel_name: &str, event: &SagaChoreographyEvent) {
+fn read_or_recover<T>(rwlock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rwlock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_or_recover<T>(rwlock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rwlock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelSendOutcome {
+    Delivered,
+    Full,
+    Closed,
+}
+
+fn log_forward_failure(channel_name: &str, event: &SagaChoreographyEvent, reason: &str) {
     let context = event.context();
     tracing::error!(
         target: "core::saga",
@@ -149,7 +180,8 @@ fn log_forward_failure(channel_name: &str, event: &SagaChoreographyEvent) {
         saga_type = context.saga_type.as_ref(),
         saga_id = context.saga_id.get(),
         step = context.step_name.as_ref(),
-        channel_name = %channel_name
+        channel_name = %channel_name,
+        reason
     );
 }
 
@@ -177,10 +209,10 @@ fn validate_channel_capacity(capacity: usize) -> Result<usize, SagaBindError> {
     Ok(capacity)
 }
 
-// Once registration succeeds for `Sync` senders (e.g. `local_async::ChannelSender`),
-// the sender is cached in a `OnceLock` so multi-topic fanouts bypass the mutex on
-// the hot path. Failed lazy registrations are not cached, so later publications retry;
-// eager registration fails at bind time.
+// `Sync` senders (e.g. `local_async::ChannelSender`) use a `RwLock<Option<S>>`:
+// steady-state sends take only a shared `read()` lock (zero mutex bottleneck),
+// upgrading to `write()` only on lazy initialization or when a supervised actor
+// restart closes the previous channel lane and requires re-registration.
 fn channel_forwarder<S, R, D>(
     channel_name: &str,
     lazy: bool,
@@ -193,43 +225,67 @@ fn channel_forwarder<S, R, D>(
 where
     S: Send + Sync + 'static,
     R: FnMut() -> Option<S> + Send + 'static,
-    D: Fn(&S, SagaChoreographyEvent) -> bool + Send + Sync + 'static,
+    D: Fn(&S, SagaChoreographyEvent) -> ChannelSendOutcome + Send + Sync + 'static,
 {
-    let cached = OnceLock::new();
-    if !lazy {
-        let sender = register().ok_or_else(|| SagaBindError::ChannelRegistrationFailed {
-            channel_name: channel_name.into(),
-        })?;
-        let _ = cached.set(sender);
-    }
+    let initial = if lazy {
+        None
+    } else {
+        Some(
+            register().ok_or_else(|| SagaBindError::ChannelRegistrationFailed {
+                channel_name: channel_name.into(),
+            })?,
+        )
+    };
+    let slot = RwLock::new(initial);
     let registrar = Mutex::new(register);
     let channel_name: Box<str> = channel_name.into();
     Ok(move |event: &SagaChoreographyEvent| {
-        let sender = match cached.get() {
-            Some(sender) => sender,
-            None => {
-                let mut reg = lock_or_recover(&registrar);
-                if let Some(sender) = cached.get() {
-                    sender
-                } else if let Some(sender) = reg() {
-                    let _ = cached.set(sender);
-                    cached.get().expect("OnceLock just initialized")
-                } else {
-                    log_forward_failure(&channel_name, event);
-                    return false;
-                }
-            }
+        let cloned = event.clone();
+        // Fast path: concurrent shared read.
+        let outcome = {
+            let guard = read_or_recover(&slot);
+            guard.as_ref().map(|sender| deliver(sender, cloned.clone()))
         };
-        let delivered = deliver(sender, event.clone());
-        if !delivered {
-            log_forward_failure(&channel_name, event);
+        match outcome {
+            Some(ChannelSendOutcome::Delivered) => return true,
+            Some(ChannelSendOutcome::Full) => {
+                log_forward_failure(&channel_name, event, "channel_full");
+                return false;
+            }
+            Some(ChannelSendOutcome::Closed) | None => {}
         }
-        delivered
+
+        // Slow path: lazy init or supervised restart closed the previous sender.
+        let mut reg = lock_or_recover(&registrar);
+        let Some(fresh) = reg() else {
+            let reason = if matches!(outcome, Some(ChannelSendOutcome::Closed)) {
+                "channel_closed"
+            } else {
+                "registration_failed"
+            };
+            log_forward_failure(&channel_name, event, reason);
+            return false;
+        };
+        let retry = deliver(&fresh, cloned);
+        *write_or_recover(&slot) = Some(fresh);
+        drop(reg);
+        match retry {
+            ChannelSendOutcome::Delivered => true,
+            ChannelSendOutcome::Full => {
+                log_forward_failure(&channel_name, event, "channel_full");
+                false
+            }
+            ChannelSendOutcome::Closed => {
+                log_forward_failure(&channel_name, event, "channel_closed");
+                false
+            }
+        }
     })
 }
 
 // `local_sync::ChannelSender` wraps an SPSC `UnsafeCell` producer (`Send + !Sync`),
-// so calls to `try_send` must be serialized by a mutex.
+// so calls to `try_send_classified` must be serialized by a mutex. On `Closed`,
+// re-register once so supervised actor restarts reconnect seamlessly.
 fn channel_forwarder_mutex<S, R, D>(
     channel_name: &str,
     lazy: bool,
@@ -242,7 +298,7 @@ fn channel_forwarder_mutex<S, R, D>(
 where
     S: Send + 'static,
     R: FnMut() -> Option<S> + Send + 'static,
-    D: Fn(&S, SagaChoreographyEvent) -> bool + Send + Sync + 'static,
+    D: Fn(&S, SagaChoreographyEvent) -> ChannelSendOutcome + Send + Sync + 'static,
 {
     let sender = if lazy {
         None
@@ -256,18 +312,49 @@ where
     let state = Mutex::new((sender, register));
     let channel_name: Box<str> = channel_name.into();
     Ok(move |event: &SagaChoreographyEvent| {
+        let cloned = event.clone();
         let mut state = lock_or_recover(&state);
         if state.0.is_none() {
             state.0 = (state.1)();
         }
-        let delivered = state
-            .0
-            .as_ref()
-            .is_some_and(|sender| deliver(sender, event.clone()));
-        if !delivered {
-            log_forward_failure(&channel_name, event);
+        let outcome = match state.0.as_ref() {
+            Some(sender) => deliver(sender, cloned.clone()),
+            None => {
+                drop(state);
+                log_forward_failure(&channel_name, event, "registration_failed");
+                return false;
+            }
+        };
+        match outcome {
+            ChannelSendOutcome::Delivered => true,
+            ChannelSendOutcome::Full => {
+                drop(state);
+                log_forward_failure(&channel_name, event, "channel_full");
+                false
+            }
+            ChannelSendOutcome::Closed => {
+                state.0 = None;
+                let Some(fresh) = (state.1)() else {
+                    drop(state);
+                    log_forward_failure(&channel_name, event, "channel_closed");
+                    return false;
+                };
+                let retry = deliver(&fresh, cloned);
+                state.0 = Some(fresh);
+                drop(state);
+                match retry {
+                    ChannelSendOutcome::Delivered => true,
+                    ChannelSendOutcome::Full => {
+                        log_forward_failure(&channel_name, event, "channel_full");
+                        false
+                    }
+                    ChannelSendOutcome::Closed => {
+                        log_forward_failure(&channel_name, event, "channel_closed");
+                        false
+                    }
+                }
+            }
         }
-        delivered
     })
 }
 
@@ -292,9 +379,11 @@ where
         delivery.mode.is_lazy(),
         move || actor_ref.add_channel(name.clone(), capacity),
         |sender, event| {
-            sender
-                .try_send(SagaParticipantChannel::<C>::Saga(event).into())
-                .is_ok()
+            match sender.try_send_classified(SagaParticipantChannel::<C>::Saga(event).into()) {
+                Ok(()) => ChannelSendOutcome::Delivered,
+                Err(local_sync::ChannelTrySendError::Full(_)) => ChannelSendOutcome::Full,
+                Err(local_sync::ChannelTrySendError::Closed(_)) => ChannelSendOutcome::Closed,
+            }
         },
     )
 }
@@ -318,10 +407,10 @@ where
         delivery.channel_name,
         delivery.mode.is_lazy(),
         move || actor_ref.add_channel(name.clone(), capacity),
-        |sender, event| {
-            sender
-                .try_send(SagaParticipantChannel::<C>::Saga(event).into())
-                .is_ok()
+        |sender, event| match sender.try_send(SagaParticipantChannel::<C>::Saga(event).into()) {
+            Ok(()) => ChannelSendOutcome::Delivered,
+            Err(local_async::TryTellError::Full(_)) => ChannelSendOutcome::Full,
+            Err(local_async::TryTellError::Closed(_)) => ChannelSendOutcome::Closed,
         },
     )
 }
@@ -339,7 +428,7 @@ where
     move |event: &SagaChoreographyEvent| {
         let delivered = actor_ref.try_tell(map_event(event.clone())).is_ok();
         if !delivered {
-            log_forward_failure("tell", event);
+            log_forward_failure("tell", event, "tell_rejected");
         }
         delivered
     }
@@ -358,7 +447,7 @@ where
     move |event: &SagaChoreographyEvent| {
         let delivered = actor_ref.try_tell(map_event(event.clone())).is_ok();
         if !delivered {
-            log_forward_failure("tell", event);
+            log_forward_failure("tell", event, "tell_rejected");
         }
         delivered
     }
@@ -575,7 +664,7 @@ where
     F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
 {
     validate_routes(bus, &routes)?;
-    actor.saga_support_mut().attach_bus(bus.clone());
+    actor.saga_support_mut().try_attach_bus(bus.clone())?;
     let (actor_ref, handle) = local_sync::spawn_with_opts(actor, opts);
     let result = make_forwarder(&actor_ref).and_then(|fwd| subscribe_routes(bus, routes, fwd));
     match result {
@@ -599,7 +688,7 @@ where
     F: Fn(&SagaChoreographyEvent) -> bool + Send + Sync + 'static,
 {
     validate_routes(bus, &routes)?;
-    actor.saga_support_mut().attach_bus(bus.clone());
+    actor.saga_support_mut().try_attach_bus(bus.clone())?;
     let (actor_ref, handle) = local_async::spawn_with_opts(actor, opts).await;
     let result = make_forwarder(&actor_ref).and_then(|fwd| subscribe_routes(bus, routes, fwd));
     match result {
@@ -641,7 +730,6 @@ where
 
 impl<'a, A, Opts, D> SpawnBuilder<'a, A, Opts, D> {
     /// Sets spawn options for the actor.
-    #[must_use]
     pub fn spawn_opts(mut self, opts: Opts) -> Self {
         self.opts = opts;
         self
@@ -650,14 +738,12 @@ impl<'a, A, Opts, D> SpawnBuilder<'a, A, Opts, D> {
 
 impl<'a, A, Opts, C> SpawnBuilder<'a, A, Opts, ChannelDelivery<'a, C>> {
     /// Sets whether the channel is registered eagerly or lazily.
-    #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.delivery.mode = mode;
         self
     }
 
     /// Defers channel registration until the first delivered event.
-    #[must_use]
     pub fn lazy(mut self) -> Self {
         self.delivery.mode = ChannelMode::Lazy;
         self
@@ -666,14 +752,12 @@ impl<'a, A, Opts, C> SpawnBuilder<'a, A, Opts, ChannelDelivery<'a, C>> {
 
 impl<'a, R, C> BindBuilder<'a, R, ChannelDelivery<'a, C>> {
     /// Sets whether the channel is registered eagerly or lazily.
-    #[must_use]
     pub fn mode(mut self, mode: ChannelMode) -> Self {
         self.delivery.mode = mode;
         self
     }
 
     /// Defers channel registration until the first delivered event.
-    #[must_use]
     pub fn lazy(mut self) -> Self {
         self.delivery.mode = ChannelMode::Lazy;
         self
@@ -696,7 +780,6 @@ where
     }
 
     /// Configures channel-based event delivery with the given name and capacity.
-    #[must_use]
     pub fn channel<C>(
         self,
         channel_name: &'a str,
@@ -721,7 +804,6 @@ where
     }
 
     /// Configures tell-based event delivery using `map_event`.
-    #[must_use]
     pub fn tell<F>(self, map_event: F) -> SyncTellSpawnBuilder<'a, A, F>
     where
         A: AllowsSagaTellIngress,
@@ -737,6 +819,101 @@ where
     }
 }
 
+macro_rules! impl_spawn_bind_methods {
+    (
+        sync,
+        $handle:ty,
+        $workflow_trait:path,
+        $participant_trait:path,
+        $workflow_routes:ident,
+        $prevalidate:expr,
+        $make_forwarder:expr $(,)?
+    ) => {
+        /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
+        pub fn bind_workflow(
+            self,
+        ) -> Result<($handle, Vec<FirehoseSubscription>), SagaBindError>
+        where
+            A: $workflow_trait,
+        {
+            ($prevalidate)(&self.delivery)?;
+            A::checked_saga_types()?;
+            let routes = $workflow_routes::<A>();
+            let delivery = self.delivery;
+            spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+                ($make_forwarder)(actor_ref, delivery)
+            })
+        }
+
+        /// Spawns the actor and subscribes the participant routes declared by `A`.
+        pub fn bind_participant(
+            self,
+        ) -> Result<($handle, Vec<FirehoseSubscription>), SagaBindError>
+        where
+            A: $participant_trait,
+        {
+            ($prevalidate)(&self.delivery)?;
+            let routes = participant_routes(
+                self.actor.saga_types(),
+                self.actor.step_name(),
+                self.actor.participant_id_owned(),
+                self.actor.depends_on(),
+            );
+            let delivery = self.delivery;
+            spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+                ($make_forwarder)(actor_ref, delivery)
+            })
+        }
+    };
+    (
+        async,
+        $handle:ty,
+        $workflow_trait:path,
+        $participant_trait:path,
+        $workflow_routes:ident,
+        $prevalidate:expr,
+        $make_forwarder:expr $(,)?
+    ) => {
+        /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
+        pub async fn bind_workflow(
+            self,
+        ) -> Result<($handle, Vec<FirehoseSubscription>), SagaBindError>
+        where
+            A: $workflow_trait,
+        {
+            ($prevalidate)(&self.delivery)?;
+            A::checked_saga_types()?;
+            let routes = $workflow_routes::<A>();
+            let delivery = self.delivery;
+            spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+                ($make_forwarder)(actor_ref, delivery)
+            })
+            .await
+        }
+
+        /// Spawns the actor and subscribes the participant routes declared by `A`.
+        pub async fn bind_participant(
+            self,
+        ) -> Result<($handle, Vec<FirehoseSubscription>), SagaBindError>
+        where
+            A: $participant_trait,
+        {
+            ($prevalidate)(&self.delivery)?;
+            let routes = participant_routes(
+                self.actor.saga_types(),
+                self.actor.step_name(),
+                self.actor.participant_id_owned(),
+                self.actor.depends_on(),
+            );
+            let delivery = self.delivery;
+            spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+                ($make_forwarder)(actor_ref, delivery)
+            })
+            .await
+        }
+    };
+}
+
 impl<'a, A, C> SpawnBuilder<'a, A, local_sync::SpawnOpts, ChannelDelivery<'a, C>>
 where
     A: SyncActor + HasSagaParticipantSupport + Send + 'static,
@@ -744,41 +921,17 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
-    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-    pub fn bind_workflow(
-        self,
-    ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: HasSagaWorkflowParticipants,
-    {
-        validate_channel_capacity(self.delivery.capacity)?;
-        A::checked_saga_types()?;
-        let routes = sync_workflow_routes::<A>();
-        let delivery = self.delivery;
-        spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+    impl_spawn_bind_methods!(
+        sync,
+        SyncActorHandle<A>,
+        HasSagaWorkflowParticipants,
+        SagaParticipant,
+        sync_workflow_routes,
+        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity).map(|_| ()),
+        |actor_ref, delivery: ChannelDelivery<'a, C>| {
             sync_channel_forwarder::<A, C>(actor_ref, &delivery)
-        })
-    }
-
-    /// Spawns the actor and subscribes the participant routes declared by `A`.
-    pub fn bind_participant(
-        self,
-    ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: SagaParticipant,
-    {
-        validate_channel_capacity(self.delivery.capacity)?;
-        let routes = participant_routes(
-            self.actor.saga_types(),
-            self.actor.step_name(),
-            self.actor.participant_id_owned(),
-            self.actor.depends_on(),
-        );
-        let delivery = self.delivery;
-        spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            sync_channel_forwarder::<A, C>(actor_ref, &delivery)
-        })
-    }
+        }
+    );
 }
 
 impl<'a, A, F> SpawnBuilder<'a, A, local_sync::SpawnOpts, TellDelivery<F>>
@@ -787,39 +940,15 @@ where
     A::Contract: local_sync::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
-    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-    pub fn bind_workflow(
-        self,
-    ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: HasSagaWorkflowParticipants,
-    {
-        A::checked_saga_types()?;
-        let routes = sync_workflow_routes::<A>();
-        let map_event = self.delivery.map_event;
-        spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            Ok(sync_tell_forwarder(actor_ref, map_event))
-        })
-    }
-
-    /// Spawns the actor and subscribes the participant routes declared by `A`.
-    pub fn bind_participant(
-        self,
-    ) -> Result<(SyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: SagaParticipant,
-    {
-        let routes = participant_routes(
-            self.actor.saga_types(),
-            self.actor.step_name(),
-            self.actor.participant_id_owned(),
-            self.actor.depends_on(),
-        );
-        let map_event = self.delivery.map_event;
-        spawn_sync_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            Ok(sync_tell_forwarder(actor_ref, map_event))
-        })
-    }
+    impl_spawn_bind_methods!(
+        sync,
+        SyncActorHandle<A>,
+        HasSagaWorkflowParticipants,
+        SagaParticipant,
+        sync_workflow_routes,
+        |_delivery: &TellDelivery<F>| Ok::<(), SagaBindError>(()),
+        |actor_ref, delivery: TellDelivery<F>| Ok(sync_tell_forwarder(actor_ref, delivery.map_event))
+    );
 }
 
 // === Async Spawn Builder ===
@@ -838,7 +967,6 @@ where
     }
 
     /// Configures channel-based event delivery with the given name and capacity.
-    #[must_use]
     pub fn channel<C>(
         self,
         channel_name: &'a str,
@@ -862,7 +990,6 @@ where
     }
 
     /// Configures tell-based event delivery using `map_event`.
-    #[must_use]
     pub fn tell<F>(self, map_event: F) -> AsyncTellSpawnBuilder<'a, A, F>
     where
         A: AllowsSagaTellIngress,
@@ -884,43 +1011,17 @@ where
     A::Channel: From<SagaParticipantChannel<C>> + Send + 'static,
     C: Send + 'static,
 {
-    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-    pub async fn bind_workflow(
-        self,
-    ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: HasAsyncSagaWorkflowParticipants,
-    {
-        validate_channel_capacity(self.delivery.capacity)?;
-        A::checked_saga_types()?;
-        let routes = async_workflow_routes::<A>();
-        let delivery = self.delivery;
-        spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
+    impl_spawn_bind_methods!(
+        async,
+        AsyncActorHandle<A>,
+        HasAsyncSagaWorkflowParticipants,
+        AsyncSagaParticipant,
+        async_workflow_routes,
+        |delivery: &ChannelDelivery<'a, C>| validate_channel_capacity(delivery.capacity).map(|_| ()),
+        |actor_ref, delivery: ChannelDelivery<'a, C>| {
             async_channel_forwarder::<A, C>(actor_ref, &delivery)
-        })
-        .await
-    }
-
-    /// Spawns the actor and subscribes the participant routes declared by `A`.
-    pub async fn bind_participant(
-        self,
-    ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: AsyncSagaParticipant,
-    {
-        validate_channel_capacity(self.delivery.capacity)?;
-        let routes = participant_routes(
-            self.actor.saga_types(),
-            self.actor.step_name(),
-            self.actor.participant_id_owned(),
-            self.actor.depends_on(),
-        );
-        let delivery = self.delivery;
-        spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            async_channel_forwarder::<A, C>(actor_ref, &delivery)
-        })
-        .await
-    }
+        }
+    );
 }
 
 impl<'a, A, F> SpawnBuilder<'a, A, local_async::SpawnOpts, TellDelivery<F>>
@@ -929,41 +1030,15 @@ where
     A::Contract: local_async::contract::SupportsTell<A>,
     F: Fn(SagaChoreographyEvent) -> A::Tell + Send + Sync + 'static,
 {
-    /// Spawns the actor and subscribes all workflow participant routes declared by `A`.
-    pub async fn bind_workflow(
-        self,
-    ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: HasAsyncSagaWorkflowParticipants,
-    {
-        A::checked_saga_types()?;
-        let routes = async_workflow_routes::<A>();
-        let map_event = self.delivery.map_event;
-        spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            Ok(async_tell_forwarder(actor_ref, map_event))
-        })
-        .await
-    }
-
-    /// Spawns the actor and subscribes the participant routes declared by `A`.
-    pub async fn bind_participant(
-        self,
-    ) -> Result<(AsyncActorHandle<A>, Vec<FirehoseSubscription>), SagaBindError>
-    where
-        A: AsyncSagaParticipant,
-    {
-        let routes = participant_routes(
-            self.actor.saga_types(),
-            self.actor.step_name(),
-            self.actor.participant_id_owned(),
-            self.actor.depends_on(),
-        );
-        let map_event = self.delivery.map_event;
-        spawn_async_and_subscribe(self.bus, self.actor, self.opts, routes, |actor_ref| {
-            Ok(async_tell_forwarder(actor_ref, map_event))
-        })
-        .await
-    }
+    impl_spawn_bind_methods!(
+        async,
+        AsyncActorHandle<A>,
+        HasAsyncSagaWorkflowParticipants,
+        AsyncSagaParticipant,
+        async_workflow_routes,
+        |_delivery: &TellDelivery<F>| Ok::<(), SagaBindError>(()),
+        |actor_ref, delivery: TellDelivery<F>| Ok(async_tell_forwarder(actor_ref, delivery.map_event))
+    );
 }
 
 // === Pre-Spawned Bind Builders ===
@@ -981,7 +1056,6 @@ where
     }
 
     /// Configures channel-based event delivery with the given name and capacity.
-    #[must_use]
     pub fn channel<C>(
         self,
         channel_name: &'a str,
@@ -1005,7 +1079,6 @@ where
     }
 
     /// Configures tell-based event delivery using `map_event`.
-    #[must_use]
     pub fn tell<F>(self, map_event: F) -> SyncTellBindBuilder<'a, A, F>
     where
         A: AllowsSagaTellIngress,
@@ -1033,7 +1106,6 @@ where
     }
 
     /// Configures channel-based event delivery with the given name and capacity.
-    #[must_use]
     pub fn channel<C>(
         self,
         channel_name: &'a str,
@@ -1056,7 +1128,6 @@ where
     }
 
     /// Configures tell-based event delivery using `map_event`.
-    #[must_use]
     pub fn tell<F>(self, map_event: F) -> AsyncTellBindBuilder<'a, A, F>
     where
         A: AllowsSagaTellIngress,
@@ -1823,7 +1894,7 @@ mod tests {
             "retry",
             true,
             move || (registrations.fetch_add(1, Ordering::SeqCst) > 0).then_some(()),
-            |_, _| true,
+            |_, _| super::ChannelSendOutcome::Delivered,
         )
         .unwrap();
         let event = SagaChoreographyEvent::SagaCompleted {
@@ -2079,5 +2150,65 @@ mod tests {
         let _prelude_policy_err: Option<crate::prelude::AcceptedStepPolicyError> = None;
         let _root_pub_err: Option<crate::SagaSupportPublishError> = None;
         let _prelude_pub_err: Option<crate::prelude::SagaSupportPublishError> = None;
+    }
+
+    #[test]
+    fn pb03_channel_forwarder_reconnects_after_closed_and_not_when_full() {
+        // RwLock forwarder (async channel)
+        let reg_count = Arc::new(AtomicUsize::new(0));
+        let deliver_count = Arc::new(AtomicUsize::new(0));
+        let reg_c = Arc::clone(&reg_count);
+        let del_c = Arc::clone(&deliver_count);
+        let forward = super::channel_forwarder(
+            "async_sup",
+            false,
+            move || Some(reg_c.fetch_add(1, Ordering::SeqCst)),
+            move |generation, _| {
+                let n = del_c.fetch_add(1, Ordering::SeqCst);
+                if *generation == 0 && n == 0 {
+                    // Simulate supervised restart closing generation 0 sender.
+                    super::ChannelSendOutcome::Closed
+                } else if *generation == 1 && n == 2 {
+                    // Full ring must NOT trigger re-registration.
+                    super::ChannelSendOutcome::Full
+                } else {
+                    super::ChannelSendOutcome::Delivered
+                }
+            },
+        )
+        .expect("eager registration succeeds");
+        let event = SagaChoreographyEvent::SagaCompleted {
+            context: context("gate_step", 7501),
+        };
+        assert!(forward(&event), "Closed must re-register once and deliver");
+        assert_eq!(reg_count.load(Ordering::SeqCst), 2);
+        assert!(!forward(&event), "Full must fail without re-registering");
+        assert_eq!(reg_count.load(Ordering::SeqCst), 2);
+        assert!(forward(&event), "subsequent delivery uses reconnected gen 1");
+        assert_eq!(reg_count.load(Ordering::SeqCst), 2);
+
+        // Mutex forwarder (sync SPSC channel)
+        let reg_count = Arc::new(AtomicUsize::new(0));
+        let reg_c = Arc::clone(&reg_count);
+        let forward_mutex = super::channel_forwarder_mutex(
+            "sync_sup",
+            false,
+            move || Some(reg_c.fetch_add(1, Ordering::SeqCst)),
+            |generation, _| {
+                if *generation == 0 {
+                    super::ChannelSendOutcome::Closed
+                } else {
+                    super::ChannelSendOutcome::Delivered
+                }
+            },
+        )
+        .expect("eager sync registration succeeds");
+        assert!(
+            forward_mutex(&event),
+            "sync forwarder must re-register once on Closed and deliver"
+        );
+        assert_eq!(reg_count.load(Ordering::SeqCst), 2);
+        assert!(forward_mutex(&event));
+        assert_eq!(reg_count.load(Ordering::SeqCst), 2);
     }
 }

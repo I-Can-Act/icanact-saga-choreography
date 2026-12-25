@@ -813,15 +813,17 @@ where
     F: FnMut(SagaChoreographyEvent),
     S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
 {
+    if !adapter.matches_saga_type(actor, event.context().saga_type.as_ref()) {
+        return false;
+    }
     let who = adapter.who(actor);
     let dependencies = adapter.depends_on(actor);
-    let matches_type = adapter.matches_saga_type(actor, event.context().saga_type.as_ref());
     let prepared = prepare_event(
         actor,
         event,
         &who,
         &dependencies,
-        matches_type,
+        true,
         &mut emit,
         &mut start,
     );
@@ -929,10 +931,12 @@ fn catch_build<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::thread::Result<R> {
 }
 
 macro_rules! run_guarded_async {
-    ($actor:expr, $ctx:expr, $pid:expr, $effect:expr, |$actor_ref:ident| $call:expr) => {{
-        let mut guard = $actor
-            .saga_support_mut()
-            .arm_async_in_flight_with_context(&$ctx, Some($pid.clone()));
+    ($actor:expr, $ctx:expr, $pid:expr, $phase:expr, $effect:expr, |$actor_ref:ident| $call:expr) => {{
+        let mut guard = $actor.saga_support_mut().arm_async_in_flight_with_phase(
+            &$ctx,
+            Some($pid.clone()),
+            $phase,
+        );
         let effect: Option<Box<str>> = $effect;
         if effect.is_some() {
             $actor
@@ -968,15 +972,17 @@ where
     F: FnMut(SagaChoreographyEvent),
     S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
 {
+    if !adapter.matches_saga_type(actor, event.context().saga_type.as_ref()) {
+        return false;
+    }
     let who = adapter.who(actor);
     let dependencies = adapter.depends_on(actor);
-    let matches_type = adapter.matches_saga_type(actor, event.context().saga_type.as_ref());
     let prepared = prepare_event(
         actor,
         event,
         &who,
         &dependencies,
-        matches_type,
+        true,
         &mut emit,
         &mut start,
     );
@@ -986,10 +992,14 @@ where
             input,
             saga_input,
         } => {
-            let output =
-                run_guarded_async!(actor, exec_context, who.participant_id, None, |actor_ref| {
-                    adapter.execute_step(actor_ref, &exec_context, &input)
-                });
+            let output = run_guarded_async!(
+                actor,
+                exec_context,
+                who.participant_id,
+                crate::support::AsyncCancelPhase::Step,
+                None,
+                |actor_ref| { adapter.execute_step(actor_ref, &exec_context, &input) }
+            );
             let (dispatch, mut notification) = finish_step_outcome(
                 actor,
                 &who,
@@ -1009,6 +1019,7 @@ where
                     actor,
                     exec_context,
                     who.participant_id,
+                    crate::support::AsyncCancelPhase::Effect,
                     result.effect.clone(),
                     |actor_ref| { adapter.dispatch_effect(actor_ref, &request) }
                 );
@@ -1030,10 +1041,14 @@ where
             saga_input,
             data,
         } => {
-            let result =
-                run_guarded_async!(actor, exec_context, who.participant_id, None, |actor_ref| {
-                    adapter.compensate_step(actor_ref, &context, &data)
-                });
+            let result = run_guarded_async!(
+                actor,
+                exec_context,
+                who.participant_id,
+                crate::support::AsyncCancelPhase::Compensation,
+                None,
+                |actor_ref| { adapter.compensate_step(actor_ref, &context, &data) }
+            );
             let notification = finish_compensation_outcome(
                 actor,
                 &who,
@@ -1094,6 +1109,44 @@ where
     F: FnMut(SagaChoreographyEvent),
 {
     let context = event.context();
+    // PB-10: Never admit a newer run over an unpersisted volatile quarantine fence.
+    // Retry persisting the old fence first; whether persistence succeeds or fails,
+    // keep the fence latched and refuse/quarantine the incoming event.
+    if actor
+        .saga_support()
+        .has_unpersisted_quarantine_for_type(&context.saga_type, context.saga_id)
+    {
+        let retry_res = actor
+            .saga_support_mut()
+            .retry_unpersisted_quarantine_fence(&context.saga_type, context.saga_id);
+        let reason = match retry_res {
+            Ok(_) => "participant admission refused: prior unpersisted quarantine fence enforced",
+            Err(_) => {
+                "participant admission refused: prior quarantine fence remains unpersisted (store unavailable)"
+            }
+        };
+        tracing::warn!(
+            target: "core::saga",
+            event = "saga_participant_unpersisted_quarantine_blocked",
+            saga_id = context.saga_id.get(),
+            saga_type = %context.saga_type,
+            event_type = event.event_type(),
+            reason
+        );
+        if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
+            quarantine_run(
+                actor,
+                who,
+                context,
+                None,
+                None,
+                reason.into(),
+                actor.now_millis(),
+                emit,
+            );
+        }
+        return None;
+    }
     if let Err(error) = check_high_water_healthy(actor) {
         tracing::error!(
             target: "core::saga",
@@ -1145,7 +1198,9 @@ where
     let mut analysis = analyze_entries(&entries, Some(context));
     let admission = analysis.inspect_admission(context);
     let already_has_run_record = analysis.contains(context);
-    let seen_has_step = analysis.completed_dependencies.contains(&context.step_name);
+    let seen_has_step = analysis
+        .completed_dependencies
+        .contains(context.step_name.as_ref());
 
     match admission {
         ParticipantAdmission::Admitted => {}
@@ -1249,6 +1304,13 @@ pub(crate) fn reset_in_memory_run_if_changed<A>(actor: &mut A, context: &SagaCon
 where
     A: SagaStateExt,
 {
+    if actor
+        .saga_support()
+        .has_unpersisted_quarantine_for_type(&context.saga_type, context.saga_id)
+    {
+        // PB-10: Never silently wipe a volatile quarantine fence that failed durable persistence.
+        return;
+    }
     if actor
         .saga_support()
         .run_started_at_for_type(&context.saga_type, context.saga_id)
@@ -1403,7 +1465,7 @@ where
             let ready = {
                 let run = support.ensure_run_state(&completed.saga_type, completed.saga_id);
                 run.dependency_completions
-                    .extend(analysis.completed_dependencies.iter().cloned());
+                    .extend(analysis.completed_dependencies.iter().copied().map(Box::from));
                 run.dependency_completions.insert(completed_step.into());
                 if !steps
                     .iter()
