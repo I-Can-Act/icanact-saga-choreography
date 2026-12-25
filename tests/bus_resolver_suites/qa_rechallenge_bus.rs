@@ -30,7 +30,7 @@ macro_rules! contract {
                 }),+]
             }
             fn terminal_policy() -> TerminalPolicy {
-                TerminalPolicy::new(
+                TerminalPolicy::try_new(
                     $type.into(),
                     concat!($type, "/policy").into(),
                     FailureAuthority::AnyParticipant,
@@ -39,6 +39,7 @@ macro_rules! contract {
                     Duration::from_secs(60),
                     Self::steps(),
                 )
+                .expect("valid policy")
             }
         }
     };
@@ -100,7 +101,7 @@ contract!(
 );
 
 fn context_for(saga_type: &str, id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         saga_type,
         step,
@@ -113,6 +114,24 @@ fn context_for(saga_type: &str, id: u64, step: &str, started_at: u64) -> SagaCon
         started_at,
         started_at,
     )
+    .expect("valid test context")
+}
+
+fn resolver_step(ctx: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        ctx.saga_id(),
+        ctx.saga_type(),
+        TERMINAL_RESOLVER_STEP,
+        ctx.correlation_id(),
+        ctx.trace_id(),
+        SagaContext::next_trace_id(),
+        ctx.step_index().saturating_add(1),
+        0,
+        ctx.initiator_peer_id(),
+        ctx.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .expect("valid resolver context")
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -123,7 +142,12 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], compensable)
+    SagaChoreographyEvent::step_completed(
+        ctx.try_next_step(step).expect("valid step"),
+        vec![1],
+        vec![9],
+        compensable,
+    )
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -288,7 +312,7 @@ fn exact_confirmed_completion_after_reopen_of_successful_history_stays_successfu
         started(&ctx),
         step_completed(&ctx, "a", true),
         SagaChoreographyEvent::SagaCompleted {
-            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
+            context: resolver_step(&ctx),
         },
     ] {
         journal.append(event).unwrap();
@@ -435,7 +459,7 @@ fn run_waiter_ignores_stale_terminal_history() {
     let rx = run_waiter(&bus, &later);
     // A replay of the old terminal is stale history, not the waiter's run.
     let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
-        context: old.next_step(TERMINAL_RESOLVER_STEP),
+        context: resolver_step(&old),
     });
     assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
     // The waiter's own run does resolve it.
@@ -460,7 +484,7 @@ mod lmdb {
 
     fn saga_failed(ctx: &SagaContext) -> SagaChoreographyEvent {
         SagaChoreographyEvent::SagaFailed {
-            context: ctx.next_step(TERMINAL_RESOLVER_STEP),
+            context: resolver_step(ctx),
             reason: "ordinary".into(),
             failure: None,
         }
@@ -486,7 +510,7 @@ mod lmdb {
             journal.append(step_completed(&ctx, "a", true)).unwrap();
             journal
                 .append(SagaChoreographyEvent::SagaCompleted {
-                    context: ctx.next_step(TERMINAL_RESOLVER_STEP),
+                    context: resolver_step(&ctx),
                 })
                 .unwrap();
             assert!(journal.compact_terminal_detail(256).unwrap() > 0);

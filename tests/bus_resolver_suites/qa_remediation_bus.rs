@@ -64,7 +64,7 @@ impl SagaParticipant for Accepter {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         "qa",
         step,
@@ -77,6 +77,7 @@ fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .expect("valid test context")
 }
 
 fn context(id: u64, step: &str) -> SagaContext {
@@ -91,7 +92,12 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], true)
+    SagaChoreographyEvent::step_completed(
+        ctx.try_next_step(step).expect("valid step"),
+        vec![1],
+        vec![9],
+        true,
+    )
 }
 
 fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -245,7 +251,7 @@ fn terminal_run_replay_is_rejected_before_fanout_across_bus_restart() {
     journal.append(started(&ctx)).unwrap();
     journal
         .append(SagaChoreographyEvent::SagaCompleted {
-            context: ctx.next_step("terminal"),
+            context: ctx.try_next_step("terminal").expect("valid step"),
         })
         .unwrap();
 
@@ -278,7 +284,7 @@ fn unresolved_quarantine_blocks_reuse_of_the_saga_id() {
     journal.append(started(&ctx)).unwrap();
     journal
         .append(SagaChoreographyEvent::SagaQuarantined {
-            context: ctx.next_step("terminal"),
+            context: ctx.try_next_step("terminal").expect("valid step"),
             reason: "operator review".into(),
             step: "a".into(),
             participant_id: "a".into(),
@@ -412,7 +418,7 @@ struct Parked {
     _pool_guard: std::sync::MutexGuard<'static, ()>,
 }
 
-fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
+fn parked_bus_with_setup(saga_id: u64, complete_a_first: bool) -> (Parked, SagaContext) {
     let pool_guard = PARKED_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
     let bus = SagaChoreographyBus::new();
@@ -452,6 +458,17 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
     assert!(wait_until(Duration::from_secs(1), || handled
         .load(Ordering::SeqCst)
         == 1));
+    if complete_a_first {
+        bus.publish_strict(completed(&ctx, "a")).unwrap();
+        assert!(wait_until(Duration::from_secs(1), || journal
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(
+                entry.event,
+                SagaChoreographyEvent::StepCompleted { .. }
+            ))));
+    }
     // Fill the actor channel directly: even non-strict bus publication now
     // quarantines a failed required-role receipt, so it cannot be used to
     // prepare saturation before the event under test.
@@ -462,7 +479,7 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
             .unwrap()
             .try_send(SagaParticipantChannel::Saga(
                 SagaChoreographyEvent::StepStarted {
-                    context: ctx.next_step("a"),
+                    context: ctx.try_next_step("a").expect("valid step"),
                 },
             ))
             .is_err()
@@ -483,6 +500,10 @@ fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
         },
         ctx,
     )
+}
+
+fn parked_bus(saga_id: u64) -> (Parked, SagaContext) {
+    parked_bus_with_setup(saga_id, false)
 }
 
 fn no_plain_failure(seen: &Seen) {
@@ -537,31 +558,39 @@ fn actor_forward_failure_after_effect_quarantines_instead_of_failing() {
 
 #[test]
 fn partially_delivered_compensation_retains_reconciliation_evidence() {
-    let (p, ctx) = parked_bus(502);
-    let err = p
+    let (p, ctx) = parked_bus_with_setup(502, true);
+    // External CompensationRequested is rejected while the resolver is activated (PB-08).
+    let external_err = p
         .bus
         .publish_strict(SagaChoreographyEvent::CompensationRequested {
-            context: ctx.next_step("resolver"),
+            context: ctx.try_next_step("resolver").expect("valid step"),
             failed_step: "a".into(),
             reason: "rollback".into(),
-            failure: SagaFailureDetails {
-                step_name: "a".into(),
-                participant_id: "a".into(),
-                error_code: None,
-                error_message: "forward failed".into(),
-                at_millis: ctx.saga_started_at_millis(),
-            },
+            failure: SagaFailureDetails::new(
+                "a",
+                "a",
+                None,
+                "forward failed",
+                ctx.saga_started_at_millis(),
+            ),
             steps_to_compensate: vec!["a".into()],
         })
-        .expect_err("partial compensation delivery is not success");
+        .expect_err("external CompensationRequested must be rejected");
     assert!(
-        matches!(
-            err,
-            SagaBusPublishError::PartialDelivery { .. }
-                | SagaBusPublishError::RequiredPathDeliveryShortfall { .. }
-        ),
-        "{err:?}"
+        matches!(external_err, SagaBusPublishError::AdmissionRejected { .. }),
+        "{external_err:?}"
     );
+    // Trigger compensation legitimately via an authorized StepFailed from step "b";
+    // the resolver emits CompensationRequested targeting saturated step "a".
+    p.bus
+        .publish_strict(SagaChoreographyEvent::StepFailed {
+            context: ctx.try_next_step("b").expect("valid step"),
+            participant_id: "b".into(),
+            error_code: None,
+            error: "downstream failed".into(),
+            requires_compensation: true,
+        })
+        .expect("resolver-owned StepFailed should be accepted");
     assert!(wait_until(Duration::from_secs(1), || p
         .journal
         .read_all()
@@ -584,7 +613,7 @@ fn ingress_driven_recovery_output_is_held_until_activation_too() {
     bus.publish_strict(completed(&ctx, "b")).unwrap();
     // A later FIFO marker proves the resolver has finished handling completion.
     bus.publish_strict(SagaChoreographyEvent::StepStarted {
-        context: ctx.next_step("b"),
+        context: ctx.try_next_step("b").expect("valid step"),
     })
     .unwrap();
     assert!(wait_until(Duration::from_secs(1), || journal
@@ -660,7 +689,7 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
         let later = ctx.clone().with_event_timestamp_millis(past + 100);
         journal
             .append(SagaChoreographyEvent::StepStarted {
-                context: later.next_step("b"),
+                context: later.try_next_step("b").expect("valid step"),
             })
             .unwrap();
         journal.append(completed(&later, "a")).unwrap();

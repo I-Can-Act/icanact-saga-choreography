@@ -124,7 +124,7 @@ impl SyncActor for P {
     }
 }
 fn ctx(id: u64, step: &str) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(id),
         T,
         step,
@@ -137,6 +137,7 @@ fn ctx(id: u64, step: &str) -> SagaContext {
         SagaContext::next_run_start_millis(),
         SagaContext::now_millis(),
     )
+    .expect("valid test context")
 }
 
 fn spawn(
@@ -146,7 +147,7 @@ fn spawn(
 ) -> (local_sync::ActorHandle, Arc<AtomicUsize>) {
     let runs = Arc::new(AtomicUsize::new(0));
     let mut saga = SagaParticipantSupport::new(InMemoryParticipantStore::new());
-    saga.attach_bus(bus.clone());
+    saga.attach_bus(bus.clone()).expect("attach bus");
     let (actor, handle) = local_sync::spawn(P {
         saga,
         step,

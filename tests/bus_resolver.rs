@@ -1,5 +1,4 @@
 //! Consolidated `bus_resolver` integration test suite.
-mod support;
 
 #[path = "bus_resolver_suites/bus_drop_deadlock.rs"]
 mod bus_drop_deadlock;

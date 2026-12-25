@@ -9,7 +9,7 @@ use shared_lmdb::heed::EnvOpenOptions;
 use shared_lmdb::heed::types::{Bytes, Str};
 
 fn run_ctx(saga_id: u64) -> SagaContext {
-    SagaContext::new_root(SagaId::new(saga_id), "r29_wf", "worker")
+    SagaContext::try_new_root(SagaId::new(saga_id), "r29_wf", "worker").expect("valid root context")
 }
 
 fn event() -> ParticipantEvent {

@@ -49,7 +49,7 @@ define_saga_workflow_contract! {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         TYPE,
         step,
@@ -62,6 +62,7 @@ fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .expect("valid test context")
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -73,7 +74,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 
 fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
@@ -463,7 +464,7 @@ fn terminal_history(id: u64, t0: u64) -> (Arc<ProbeJournal>, SagaContext) {
     journal
         .inner
         .append(SagaChoreographyEvent::SagaFailed {
-            context: ctx.next_step("resolver"),
+            context: ctx.try_next_step("resolver").expect("valid step"),
             reason: "ordinary".into(),
             failure: None,
         })
@@ -478,7 +479,7 @@ fn non_start_replay_for_terminal_run_is_dropped_after_cache_loss() {
     let before = journal.inner.read_all().unwrap().len();
     // Would make a fresh resolver state emit a contradictory terminal failure.
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step("a"),
+        context: ctx.try_next_step("a").expect("valid step"),
         participant_id: "a".into(),
         error: "late".into(),
         error_code: None,
@@ -560,7 +561,7 @@ fn old_terminal_does_not_resolve_later_run_waiter_or_outcome() {
     );
     // A late replay of the old run's terminal must not resolve the new waiter.
     let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
-        context: first.next_step("resolver"),
+        context: first.try_next_step("resolver").expect("valid step"),
         reason: "stale".into(),
         failure: None,
     });
@@ -675,7 +676,7 @@ fn a_known_completed_effect_replay_does_not_quarantine_healthy_terminal_history(
     journal
         .inner
         .append(SagaChoreographyEvent::SagaCompleted {
-            context: c.next_step("resolver"),
+            context: c.try_next_step("resolver").expect("valid step"),
         })
         .unwrap();
     let (bus, seen) = durable_bus(Arc::clone(&journal));
@@ -698,7 +699,7 @@ fn old_quarantine_and_new_late_effect_fence_an_already_active_successor() {
         let (bus, seen) = durable_bus(journal);
         let event = if explicit_quarantine {
             SagaChoreographyEvent::SagaQuarantined {
-                context: old.next_step("a"),
+                context: old.try_next_step("a").expect("valid step"),
                 reason: "old uncertainty".into(),
                 step: "a".into(),
                 participant_id: "a".into(),
@@ -755,7 +756,7 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
     let owner = context_at(6_004, "a", SagaContext::now_millis());
     let rx = waiter(&bus, &owner);
     bus.publish_strict(started(&owner)).unwrap();
-    let foreign = SagaContext::from_parts(
+    let foreign = SagaContext::try_from_parts(
         owner.saga_id(),
         OTHER_TYPE,
         owner.step_name(),
@@ -767,7 +768,8 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
         owner.initiator_peer_id(),
         owner.saga_started_at_millis(),
         owner.event_timestamp_millis(),
-    );
+    )
+    .expect("valid test context");
     bus.publish_strict(started(&foreign)).unwrap();
     bus.publish_strict(step_completed(&foreign, "a", false))
         .unwrap();
@@ -800,7 +802,7 @@ fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
     let old = context_at(6_005, "a", 1_000_000);
     bus.publish_strict(started(&old)).unwrap();
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: old.next_step("a"),
+        context: old.try_next_step("a").expect("valid step"),
         participant_id: "a".into(),
         error_code: None,
         error: "old failure".into(),
@@ -961,17 +963,17 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined",
+                "qa_review_bus::ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined",
                 "--nocapture",
             ])
             .env(CHILD, "1")
             .env("SAGA_ADMISSION_CAPACITY", "4")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return;
@@ -1001,7 +1003,7 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
         Err(ref err) if err.to_string().contains("terminal saga run replay")
     )));
     bus.publish_strict(SagaChoreographyEvent::StepFailed {
-        context: failed.next_step("a"),
+        context: failed.try_next_step("a").expect("valid step"),
         participant_id: "a".into(),
         error_code: None,
         error: "ordinary".into(),
@@ -1180,16 +1182,16 @@ fn closed_memory_history_seeds_run_allocator() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "closed_memory_history_seeds_run_allocator",
+                "qa_review_bus::closed_memory_history_seeds_run_allocator",
                 "--nocapture",
             ])
             .env(CHILD, kind)
             .output()
             .unwrap();
-        if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains("1 passed") {
             failures.push(format!(
-                "{kind}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
+                "{kind}: {stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
@@ -1268,7 +1270,7 @@ fn lmdb_restart_seeds_allocator_from_closed_and_pruned_history() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "lmdb_restart_seeds_allocator_from_closed_and_pruned_history",
+                    "qa_review_bus::lmdb_restart_seeds_allocator_from_closed_and_pruned_history",
                     "--nocapture",
                 ])
                 .env(CHILD, phase)
@@ -1276,10 +1278,10 @@ fn lmdb_restart_seeds_allocator_from_closed_and_pruned_history() {
                 .env("PR57_LMDB_KIND", kind)
                 .output()
                 .unwrap();
-            if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || !stdout.contains("1 passed") {
                 failures.push(format!(
-                    "{kind}/{phase}: {}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
+                    "{kind}/{phase}: {stdout}\n{}",
                     String::from_utf8_lossy(&output.stderr)
                 ));
                 break;

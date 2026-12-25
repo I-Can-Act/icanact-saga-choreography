@@ -14,7 +14,7 @@ use shared_lmdb::heed::EnvOpenOptions;
 use shared_lmdb::heed::types::{Bytes, Str};
 
 fn ctx(saga_id: u64, saga_type: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         saga_type,
         "step",
@@ -27,6 +27,7 @@ fn ctx(saga_id: u64, saga_type: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .expect("valid test context")
 }
 
 fn started(saga_id: u64, saga_type: &str, started_at: u64, len: usize) -> SagaChoreographyEvent {
@@ -449,7 +450,7 @@ fn lmdb_failed_append_leaves_rows_and_lookup_index_consistent() {
     )
     .unwrap();
     let mut failed_at = None;
-    for id in 0..10_000u64 {
+    for id in 1..=10_000u64 {
         if journal.append(started(id % 5, "a", id, 2048)).is_err() {
             failed_at = Some(id);
             break;

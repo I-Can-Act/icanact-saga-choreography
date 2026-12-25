@@ -32,7 +32,7 @@ define_saga_workflow_contract! {
 const TYPE: &str = "qa_review5";
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         TYPE,
         step,
@@ -45,6 +45,24 @@ fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         started_at,
     )
+    .expect("valid test context")
+}
+
+fn resolver_step(ctx: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        ctx.saga_id(),
+        ctx.saga_type(),
+        TERMINAL_RESOLVER_STEP,
+        ctx.correlation_id(),
+        ctx.trace_id(),
+        SagaContext::next_trace_id(),
+        ctx.step_index().saturating_add(1),
+        0,
+        ctx.initiator_peer_id(),
+        ctx.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .expect("valid resolver context")
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -55,7 +73,7 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreographyEvent {
-    let context = ctx.next_step(step).with_trace_id(trace);
+    let context = ctx.try_next_step(step).expect("valid step").with_trace_id(trace);
     SagaChoreographyEvent::StepCompleted {
         context,
         output: vec![1],
@@ -67,7 +85,7 @@ fn step_completed(ctx: &SagaContext, step: &str, trace: u64) -> SagaChoreography
 
 fn participant_quarantine(ctx: &SagaContext, reason: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::SagaQuarantined {
-        context: ctx.next_step("a"),
+        context: ctx.try_next_step("a").expect("valid step"),
         reason: reason.into(),
         step: "a".into(),
         participant_id: "a".into(),
@@ -342,7 +360,7 @@ fn participant_quarantine_resolves_bound_run_and_id_waiters_only() {
         let ctx = context_at(5_001, "a", base);
         let foreign = context_at(5_002, "a", base);
         let successor = context_at(5_001, "a", base + 7);
-        let other_type = SagaContext::from_parts(
+        let other_type = SagaContext::try_from_parts(
             ctx.saga_id(),
             "other_review5",
             ctx.step_name(),
@@ -354,7 +372,8 @@ fn participant_quarantine_resolves_bound_run_and_id_waiters_only() {
             ctx.initiator_peer_id(),
             ctx.saga_started_at_millis(),
             ctx.event_timestamp_millis(),
-        );
+        )
+        .expect("valid test context");
 
         let run_rx = waiter(&bus, &ctx);
         let foreign_rx = waiter(&bus, &foreign);
@@ -500,7 +519,7 @@ fn restart_order_case(quarantine_first: bool) {
     let old = context_at(id, "a", base);
     let new = context_at(id, "a", base + 10);
     let old_q = SagaChoreographyEvent::SagaQuarantined {
-        context: old.next_step(TERMINAL_RESOLVER_STEP),
+        context: resolver_step(&old),
         reason: "late old uncertainty".into(),
         step: "a".into(),
         participant_id: "a".into(),

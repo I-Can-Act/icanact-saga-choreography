@@ -8,7 +8,7 @@ use icanact_saga_choreography::resolver::TerminalResolver;
 use icanact_saga_choreography::*;
 
 fn policy(criteria: SuccessCriteria) -> TerminalPolicy {
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         "qa".into(),
         "qa-policy".into(),
         FailureAuthority::AnyParticipant,
@@ -17,6 +17,7 @@ fn policy(criteria: SuccessCriteria) -> TerminalPolicy {
         Duration::from_secs(60),
         &[],
     )
+    .expect("valid policy")
 }
 
 fn all_of(steps: &[&str]) -> SuccessCriteria {
@@ -38,7 +39,7 @@ fn any_of(steps: &[&str]) -> SuccessCriteria {
 }
 
 fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         "qa",
         step,
@@ -51,6 +52,7 @@ fn context_at(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         SagaContext::now_millis(),
     )
+    .expect("valid test context")
 }
 
 fn context(id: u64, step: &str) -> SagaContext {
@@ -65,12 +67,17 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
-    SagaChoreographyEvent::step_completed(ctx.next_step(step), vec![1], vec![9], compensable)
+    SagaChoreographyEvent::step_completed(
+        ctx.try_next_step(step).expect("valid step"),
+        vec![1],
+        vec![9],
+        compensable,
+    )
 }
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
         participant_id: step.into(),
         error_code: Some("E".into()),
         error: format!("{step} failed").into(),
@@ -80,7 +87,7 @@ fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaCho
 
 fn comp_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
     }
 }
 
@@ -195,9 +202,11 @@ fn forward_overall_and_stalled_timeouts_compensate_or_quarantine() {
         for rollback_pending in [false, true] {
             let p = policy(all_of(&["b"]));
             let p = if overall {
-                p.with_overall_timeout(Duration::from_millis(100))
+                p.try_with_overall_timeout(Duration::from_millis(100))
+                    .expect("valid overall timeout")
             } else {
-                p.with_stalled_timeout(Duration::from_millis(100))
+                p.try_with_stalled_timeout(Duration::from_millis(100))
+                    .expect("valid stalled timeout")
             };
             let mut resolver = TerminalResolver::new(p);
             let ctx = context(120, "a");
@@ -235,7 +244,9 @@ fn forward_overall_and_stalled_timeouts_compensate_or_quarantine() {
 
 #[test]
 fn forward_timeout_without_effects_still_fails_plainly() {
-    let p = policy(all_of(&["b"])).with_stalled_timeout(Duration::from_millis(50));
+    let p = policy(all_of(&["b"]))
+        .try_with_stalled_timeout(Duration::from_millis(50))
+        .expect("valid stalled timeout");
     let mut resolver = TerminalResolver::new(p);
     let ctx = context(121, "a");
     resolver.ingest(&started(&ctx));

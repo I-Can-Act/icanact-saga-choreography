@@ -12,7 +12,7 @@ use icanact_saga_choreography::*;
 fn policy(stalled_ms: u64) -> TerminalPolicy {
     let mut required = HashSet::new();
     required.insert(Box::<str>::from("z"));
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         "qa".into(),
         "qa-policy".into(),
         FailureAuthority::AnyParticipant,
@@ -21,10 +21,11 @@ fn policy(stalled_ms: u64) -> TerminalPolicy {
         Duration::from_millis(stalled_ms),
         &[],
     )
+    .expect("valid policy")
 }
 
 fn context(id: u64, step: &str, started_at: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId(id),
         "qa",
         step,
@@ -37,6 +38,24 @@ fn context(id: u64, step: &str, started_at: u64) -> SagaContext {
         started_at,
         SagaContext::now_millis(),
     )
+    .expect("valid test context")
+}
+
+fn resolver_step(ctx: &SagaContext) -> SagaContext {
+    SagaContext::try_from_parts(
+        ctx.saga_id(),
+        ctx.saga_type(),
+        TERMINAL_RESOLVER_STEP,
+        ctx.correlation_id(),
+        ctx.trace_id(),
+        SagaContext::next_trace_id(),
+        ctx.step_index().saturating_add(1),
+        0,
+        ctx.initiator_peer_id(),
+        ctx.saga_started_at_millis(),
+        SagaContext::now_millis(),
+    )
+    .expect("valid resolver context")
 }
 
 fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -48,13 +67,13 @@ fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
 
 fn step_started(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepStarted {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
     }
 }
 
 fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
         output: vec![1],
         saga_input: vec![9],
         compensation_available: compensable,
@@ -64,7 +83,7 @@ fn completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreograp
 
 fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
         participant_id: step.into(),
         error_code: Some("E".into()),
         error: format!("{step} failed").into(),
@@ -74,7 +93,7 @@ fn failed(ctx: &SagaContext, step: &str, requires_compensation: bool) -> SagaCho
 
 fn comp_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step(step),
+        context: ctx.try_next_step(step).expect("valid step"),
     }
 }
 
@@ -268,7 +287,7 @@ fn held_failure_absorbs_success_and_keeps_the_first_failure() {
         "{out:?}"
     );
     let final_out = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted {
-        context: ctx.next_step("c"),
+        context: ctx.try_next_step("c").expect("valid step"),
     });
     assert!(
         matches!(
@@ -331,7 +350,7 @@ fn compacted_terminal_only_history_escalates_like_full_history() {
     let started_at = SagaContext::now_millis();
     let ctx = context(11, "a", started_at);
     let terminal = SagaChoreographyEvent::SagaFailed {
-        context: ctx.next_step(TERMINAL_RESOLVER_STEP),
+        context: resolver_step(&ctx),
         reason: "boom".into(),
         failure: None,
     };

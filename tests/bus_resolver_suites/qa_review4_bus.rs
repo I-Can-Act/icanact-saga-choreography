@@ -27,7 +27,7 @@ macro_rules! contract {
                 }),+]
             }
             fn terminal_policy() -> TerminalPolicy {
-                TerminalPolicy::new(
+                TerminalPolicy::try_new(
                     $type.into(),
                     concat!($type, "/policy").into(),
                     $authority,
@@ -36,6 +36,7 @@ macro_rules! contract {
                     Duration::from_secs(60),
                     Self::steps(),
                 )
+                .expect("valid policy")
             }
         }
     };
@@ -74,7 +75,7 @@ mod lmdb {
     use std::time::Instant;
 
     fn context_for(saga_type: &str, id: u64, step: &str, started_at: u64) -> SagaContext {
-        SagaContext::from_parts(
+        SagaContext::try_from_parts(
             SagaId(id),
             saga_type,
             step,
@@ -87,6 +88,24 @@ mod lmdb {
             started_at,
             started_at,
         )
+        .expect("valid test context")
+    }
+
+    fn resolver_step(ctx: &SagaContext) -> SagaContext {
+        SagaContext::try_from_parts(
+            ctx.saga_id(),
+            ctx.saga_type(),
+            TERMINAL_RESOLVER_STEP,
+            ctx.correlation_id(),
+            ctx.trace_id(),
+            SagaContext::next_trace_id(),
+            ctx.step_index().saturating_add(1),
+            0,
+            ctx.initiator_peer_id(),
+            ctx.saga_started_at_millis(),
+            SagaContext::now_millis(),
+        )
+        .expect("valid resolver context")
     }
 
     fn started(ctx: &SagaContext) -> SagaChoreographyEvent {
@@ -98,7 +117,7 @@ mod lmdb {
 
     fn step_completed(ctx: &SagaContext, step: &str, compensable: bool) -> SagaChoreographyEvent {
         SagaChoreographyEvent::StepCompleted {
-            context: ctx.next_step(step),
+            context: ctx.try_next_step(step).expect("valid step"),
             output: vec![1],
             saga_input: vec![9],
             compensation_available: compensable,
@@ -108,7 +127,7 @@ mod lmdb {
 
     fn undo_done(ctx: &SagaContext, step: &str) -> SagaChoreographyEvent {
         SagaChoreographyEvent::CompensationCompleted {
-            context: ctx.next_step(step),
+            context: ctx.try_next_step(step).expect("valid step"),
         }
     }
 
@@ -180,7 +199,7 @@ mod lmdb {
         bus.publish_strict(started(ctx)).unwrap();
         bus.publish_strict(step_completed(ctx, "a", true)).unwrap();
         bus.publish_strict(SagaChoreographyEvent::StepFailed {
-            context: ctx.next_step("b"),
+            context: ctx.try_next_step("b").expect("valid step"),
             participant_id: "b".into(),
             error_code: None,
             error: "boom".into(),
@@ -324,7 +343,7 @@ mod lmdb {
             journal.append(started(&successor)).unwrap();
             journal
                 .append(SagaChoreographyEvent::SagaQuarantined {
-                    context: old.next_step(TERMINAL_RESOLVER_STEP),
+                    context: resolver_step(&old),
                     reason: "late old-run uncertainty before propagation".into(),
                     step: "fresh".into(),
                     participant_id: "fresh".into(),
