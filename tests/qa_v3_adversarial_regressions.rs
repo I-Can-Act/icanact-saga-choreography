@@ -366,7 +366,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
     // Poison directory with legacy "resolver:r:next_sequence" metadata.
     {
         let env = unsafe {
-            heed::EnvOpenOptions::new()
+            shared_lmdb::heed::EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .map_size(16 * 1024 * 1024)
                 .max_dbs(16)
                 .open(dir)
@@ -374,7 +375,10 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
         };
         let mut wtxn = env.write_txn().unwrap();
         let meta = env
-            .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Str>(
+                &wtxn,
+                Some("meta"),
+            )
             .unwrap()
             .unwrap();
         meta.put(&mut wtxn, "resolver:r:next_sequence", "7")
@@ -390,7 +394,8 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
     // Remove the poisoned legacy key and confirm existing rt: state was NOT corrupted.
     {
         let env = unsafe {
-            heed::EnvOpenOptions::new()
+            shared_lmdb::heed::EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .map_size(16 * 1024 * 1024)
                 .max_dbs(16)
                 .open(dir)
@@ -398,7 +403,10 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
         };
         let mut wtxn = env.write_txn().unwrap();
         let meta = env
-            .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Str>(
+                &wtxn,
+                Some("meta"),
+            )
             .unwrap()
             .unwrap();
         meta.delete(&mut wtxn, "resolver:r:next_sequence").unwrap();
@@ -1708,22 +1716,26 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
 
     // --- Part B: LMDB background maintenance isolates poison run while foreground fails closed ---
     let tmp = tempdir().unwrap();
-    let store = LmdbParticipantStore::open_with_options(
-        tmp.path(),
-        "poison-worker",
-        LmdbOpenOptions::new(16 * 1024 * 1024)
-            .with_maintenance(LmdbMaintenanceConfig::new(Duration::from_millis(20), 16)),
-    )
-    .unwrap();
     let bad_ctx = ctx_at("qa_v3_pb11", 1, "s", 100, 100);
     let good_ctx = ctx_at("qa_v3_pb11", 2, "s", 100, 100);
-    for c in [&bad_ctx, &good_ctx] {
-        store.admit_and_record_intent(c, "d1", "trigger").unwrap();
+    {
+        let seed_store = LmdbParticipantStore::open_with_options(
+            tmp.path(),
+            "poison-worker",
+            LmdbOpenOptions::new(16 * 1024 * 1024),
+        )
+        .unwrap();
+        for c in [&bad_ctx, &good_ctx] {
+            seed_store
+                .admit_and_record_intent(c, "d1", "trigger")
+                .unwrap();
+        }
     }
 
     let bad_key = {
         let env = unsafe {
-            heed::EnvOpenOptions::new()
+            shared_lmdb::heed::EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .map_size(16 * 1024 * 1024)
                 .max_dbs(16)
                 .open(tmp.path())
@@ -1731,7 +1743,7 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
         };
         let mut wtxn = env.write_txn().unwrap();
         let rows = env
-            .open_database::<heed::types::Str, heed::types::Bytes>(
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
                 &wtxn,
                 Some("participant_events"),
             )
@@ -1745,8 +1757,17 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
             .expect("low SagaId row must exist");
         rows.put(&mut wtxn, &key, b"corrupt-poison-pill").unwrap();
         wtxn.commit().unwrap();
+        env.prepare_for_closing().wait();
         key
     };
+
+    let store = LmdbParticipantStore::open_with_options(
+        tmp.path(),
+        "poison-worker",
+        LmdbOpenOptions::new(16 * 1024 * 1024)
+            .with_maintenance(LmdbMaintenanceConfig::new(Duration::from_millis(20), 16)),
+    )
+    .unwrap();
 
     for c in [&bad_ctx, &good_ctx] {
         store
@@ -1778,9 +1799,11 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
         store.compact_terminal_detail(16).is_err(),
         "foreground compact_terminal_detail must fail closed on corrupted row"
     );
+    drop(store);
 
     let env = unsafe {
-        heed::EnvOpenOptions::new()
+        shared_lmdb::heed::EnvOpenOptions::new()
+            .read_txn_without_tls()
             .map_size(16 * 1024 * 1024)
             .max_dbs(16)
             .open(tmp.path())
@@ -1788,7 +1811,10 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
     };
     let rtxn = env.read_txn().unwrap();
     let rows = env
-        .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("participant_events"))
+        .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+            &rtxn,
+            Some("participant_events"),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(

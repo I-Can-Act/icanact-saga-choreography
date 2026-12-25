@@ -879,7 +879,8 @@ mod tests {
     fn resolver_journal_failed_open_releases_env_ownership() {
         let dir = tempfile::tempdir().expect("tempdir should open");
         let env = unsafe {
-            heed::EnvOpenOptions::new()
+            shared_lmdb::heed::EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(4)
                 .map_size(256 * 1024 * 1024)
                 .open(dir.path())
@@ -887,7 +888,10 @@ mod tests {
         .unwrap();
         let mut wtxn = env.write_txn().unwrap();
         let meta = env
-            .create_database::<heed::types::Str, heed::types::Str>(&mut wtxn, Some("resolver_meta"))
+            .create_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Str>(
+                &mut wtxn,
+                Some("resolver_meta"),
+            )
             .unwrap();
         meta.put(&mut wtxn, "schema_version", "unsupported")
             .unwrap();
@@ -901,7 +905,9 @@ mod tests {
                 err.to_string()
                     .contains("incompatible terminal resolver journal schema")
             );
-            assert!(heed::env_closing_event(dir.path().canonicalize().unwrap()).is_none());
+            assert!(
+                shared_lmdb::heed::env_closing_event(dir.path().canonicalize().unwrap()).is_none()
+            );
         }
     }
 
@@ -1155,7 +1161,10 @@ mod wave1c_tests {
         let mut txn = owner.env().write_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(&txn, Some("resolver_events"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                &txn,
+                Some("resolver_events"),
+            )
             .unwrap()
             .unwrap();
         let key = rows
@@ -1329,7 +1338,10 @@ mod wave1c_tests {
             let mut txn = owner.env().write_txn().unwrap();
             let meta = owner
                 .env()
-                .open_database::<heed::types::Str, heed::types::Str>(&txn, Some("meta"))
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Str>(
+                    &txn,
+                    Some("meta"),
+                )
                 .unwrap()
                 .unwrap();
             meta.put(&mut txn, "resolver:r:next_sequence", "2").unwrap();
@@ -1409,7 +1421,7 @@ mod wave1c_tests {
             let mut txn = owner.env().write_txn().unwrap();
             let rows = owner
                 .env()
-                .open_database::<heed::types::Str, heed::types::Bytes>(
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
                     &txn,
                     Some("resolver_events"),
                 )
@@ -1434,7 +1446,10 @@ mod wave1c_tests {
         let rtxn = owner.env().read_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("resolver_events"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                &rtxn,
+                Some("resolver_events"),
+            )
             .unwrap()
             .unwrap();
         let stored = rows
@@ -1448,7 +1463,10 @@ mod wave1c_tests {
         let rtxn = owner.env().read_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("resolver_events"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                &rtxn,
+                Some("resolver_events"),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1474,7 +1492,7 @@ mod wave1c_tests {
             let mut txn = owner.env().write_txn().unwrap();
             let rows = owner
                 .env()
-                .open_database::<heed::types::Str, heed::types::Bytes>(
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
                     &txn,
                     Some("resolver_events"),
                 )
@@ -1502,7 +1520,10 @@ mod wave1c_tests {
         let rtxn = owner.env().read_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(&rtxn, Some("resolver_events"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
+                &rtxn,
+                Some("resolver_events"),
+            )
             .unwrap()
             .unwrap();
         assert!(rows.get(&rtxn, &target_key).unwrap().is_some());

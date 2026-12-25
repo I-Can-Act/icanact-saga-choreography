@@ -905,7 +905,7 @@ mod wave1c_tests {
             let mut txn = owner.env().write_txn().unwrap();
             let rows = owner
                 .env()
-                .open_database::<heed::types::Str, heed::types::Bytes>(
+                .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
                     &txn,
                     Some("participant_events"),
                 )
@@ -938,7 +938,7 @@ mod wave1c_tests {
         let rtxn = owner.env().read_txn().unwrap();
         let rows = owner
             .env()
-            .open_database::<heed::types::Str, heed::types::Bytes>(
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Bytes>(
                 &rtxn,
                 Some("participant_events"),
             )
@@ -2118,7 +2118,8 @@ pub mod lmdb {
         with_archived_rkyv,
     };
     pub use crate::lmdb_owner::{LmdbMaintenanceConfig, LmdbOpenOptions};
-    use heed::{
+    use shared_lmdb::heed;
+    use shared_lmdb::heed::{
         Database,
         types::{Bytes, Str},
     };

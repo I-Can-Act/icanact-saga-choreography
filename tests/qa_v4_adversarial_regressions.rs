@@ -2589,6 +2589,17 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
     .detached()
     .apply();
 
+    assert_eq!(fp.saga.accepted_workflow_steps().count(), 1);
+    assert_eq!(fp.saga.accepted_workflow_compensations().count(), 0);
+    assert_eq!(
+        fp.saga
+            .accepted_workflow_steps()
+            .next()
+            .unwrap()
+            .execution_id,
+        StepExecutionId::new("exec-dur-err")
+    );
+
     fail_writes.store(true, Ordering::SeqCst);
     let err = fp
         .accepted_step(
@@ -2614,4 +2625,53 @@ fn api01_to_03_prespawned_bind_participant_step_coverage_nonpanicking_context_an
         }
         other => panic!("expected AcceptedStepError::Durability, got {other:?}"),
     }
+
+    // Durable run history query via SagaChoreographyBus::read_durable_run_events:
+    let bus_hist = SagaChoreographyBus::new();
+    let mem_journal =
+        Arc::new(icanact_saga_choreography::InMemoryTerminalResolverJournal::default());
+    bus_hist
+        .register_workflow_contract_provider::<ApiContract>()
+        .unwrap();
+    bus_hist
+        .attach_durable_terminal_resolver_for_contract::<ApiContract, _>(
+            "qa4-hist",
+            Arc::clone(&mem_journal),
+        )
+        .unwrap();
+    let hist_ctx = SagaContext::new_root(SagaId::new(10003), ApiContract::saga_type(), "api_step");
+    mem_journal
+        .append(SagaChoreographyEvent::SagaStarted {
+            context: hist_ctx.clone(),
+            payload: vec![1],
+        })
+        .unwrap();
+    mem_journal
+        .append(SagaChoreographyEvent::SagaCompleted {
+            context: hist_ctx.clone(),
+        })
+        .unwrap();
+    let recorded = bus_hist
+        .read_durable_run_events(
+            ApiContract::saga_type(),
+            hist_ctx.saga_id(),
+            hist_ctx.saga_started_at_millis(),
+        )
+        .unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        bus_hist
+            .read_durable_run_events(
+                ApiContract::saga_type(),
+                hist_ctx.saga_id(),
+                hist_ctx.saga_started_at_millis() + 1,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        bus_hist
+            .read_durable_run_events("unattached_wf", hist_ctx.saga_id(), 1)
+            .is_err()
+    );
 }

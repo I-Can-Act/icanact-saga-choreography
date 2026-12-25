@@ -2588,6 +2588,41 @@ impl SagaChoreographyBus {
         self.write_state().take_outcome(&RunKey::of(context))
     }
 
+    /// Reads retained choreography events for an exact `(saga_type, saga_id, saga_started_at_millis)`
+    /// run from the attached durable terminal resolver journal, bounded by the resolver's configured
+    /// per-saga lookup row budget.
+    pub fn read_durable_run_events(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        saga_started_at_millis: u64,
+    ) -> Result<Vec<SagaChoreographyEvent>, crate::TerminalResolverJournalError> {
+        let Some(gate) = self.gate(saga_type) else {
+            return Err(crate::TerminalResolverJournalError::Storage(
+                format!("no terminal resolver is attached for saga_type={saga_type}").into(),
+            ));
+        };
+        let Some(journal) = gate.journal.as_ref() else {
+            return Err(crate::TerminalResolverJournalError::Storage(
+                format!(
+                    "no durable terminal resolver journal is attached for saga_type={saga_type}"
+                )
+                .into(),
+            ));
+        };
+        let row_budget = gate.index().limits().max_saga_lookup_rows();
+        let entries = journal.read_saga_for_type_bounded(saga_type, saga_id, row_budget)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| entry.event)
+            .filter(|event| {
+                let ctx = event.context();
+                ctx.saga_type.as_ref() == saga_type
+                    && ctx.saga_started_at_millis == saga_started_at_millis
+            })
+            .collect())
+    }
+
     fn complete_terminal_reply_from_event(
         &self,
         event: &SagaChoreographyEvent,

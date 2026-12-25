@@ -290,8 +290,8 @@ fn slmdb02_multi_workflow_same_saga_id_interleaved_implicit_events_stay_isolated
 
 #[test]
 fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
-    use heed::EnvOpenOptions;
-    use heed::types::{Bytes, Str};
+    use shared_lmdb::heed::EnvOpenOptions;
+    use shared_lmdb::heed::types::{Bytes, Str};
 
     let dir = tempfile::tempdir().unwrap();
     let id = SagaId::new(99);
@@ -311,6 +311,7 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())
@@ -518,11 +519,12 @@ fn slmdb04_distinct_unscoped_lmdb_handles_and_symlinks_refused_while_scoped_allo
     // A directory containing legacy unscoped `"r:"` metadata must be refused by `open`.
     let legacy_dir = dir.path().join("legacy_r");
     {
-        use heed::EnvOpenOptions;
-        use heed::types::Str;
-        let _seed = LmdbParticipantStore::open(&legacy_dir, "seed").unwrap();
+        use shared_lmdb::heed::EnvOpenOptions;
+        use shared_lmdb::heed::types::Str;
+        drop(LmdbParticipantStore::open(&legacy_dir, "seed").unwrap());
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(1024 * 1024 * 1024)
                 .open(&legacy_dir)
@@ -927,8 +929,8 @@ fn slmdb07_multibatch_detail_compaction_preserves_run_identity_until_final_batch
 
 #[test]
 fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
-    use heed::EnvOpenOptions;
-    use heed::types::{Bytes, Str};
+    use shared_lmdb::heed::EnvOpenOptions;
+    use shared_lmdb::heed::types::{Bytes, Str};
 
     let dir = tempfile::tempdir().unwrap();
     let id = SagaId::new(812);
@@ -963,6 +965,7 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())
@@ -991,6 +994,7 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())
@@ -1018,6 +1022,7 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())
@@ -1034,8 +1039,8 @@ fn slmdb08_prune_prefix_sweeps_orphaned_unresolved_entries() {
 
 #[test]
 fn slmdb09_decode_indexed_entry_rejects_multibyte_utf8_split_without_panic() {
-    use heed::EnvOpenOptions;
-    use heed::types::{Bytes, Str};
+    use shared_lmdb::heed::EnvOpenOptions;
+    use shared_lmdb::heed::types::{Bytes, Str};
 
     let dir = tempfile::tempdir().unwrap();
     let id = SagaId::new(909);
@@ -1060,6 +1065,7 @@ fn slmdb09_decode_indexed_entry_rejects_multibyte_utf8_split_without_panic() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())
@@ -1133,8 +1139,8 @@ fn slmdb10_pre_open_validation_rejects_tiny_map_size_before_creating_dir() {
 
 #[test]
 fn slmdb11_visit_unresolved_runs_rejects_corrupt_empty_resolver_unresolved_key() {
-    use heed::EnvOpenOptions;
-    use heed::types::{Bytes, Str};
+    use shared_lmdb::heed::EnvOpenOptions;
+    use shared_lmdb::heed::types::{Bytes, Str};
 
     let dir = tempfile::tempdir().unwrap();
     let ns = format!("rt:{}:", hex_encode("orders_lmdb"));
@@ -1150,6 +1156,7 @@ fn slmdb11_visit_unresolved_runs_rejects_corrupt_empty_resolver_unresolved_key()
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(32 * 1024 * 1024)
                 .open(dir.path())

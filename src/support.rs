@@ -1418,26 +1418,38 @@ where
             .is_some()
     }
 
+    /// Iterates over all active, non-cancelled accepted forward workflow steps.
+    pub fn accepted_workflow_steps(&self) -> impl Iterator<Item = &AcceptedWorkflowStep> {
+        self.runs.iter().filter_map(|(key, run)| {
+            if self.is_cancelled_in_flight(key.saga_type(), key.saga_id()) {
+                None
+            } else {
+                run.accepted_step.as_ref()
+            }
+        })
+    }
+
+    /// Iterates over all active, non-cancelled accepted workflow compensations.
+    pub fn accepted_workflow_compensations(
+        &self,
+    ) -> impl Iterator<Item = &AcceptedWorkflowCompensation> {
+        self.runs.iter().filter_map(|(key, run)| {
+            if self.is_cancelled_in_flight(key.saga_type(), key.saga_id()) {
+                None
+            } else {
+                run.accepted_compensation.as_ref()
+            }
+        })
+    }
+
     /// Returns the count of active, non-cancelled accepted forward steps.
     pub fn accepted_workflow_step_count(&self) -> usize {
-        self.runs
-            .iter()
-            .filter(|(key, run)| {
-                run.accepted_step.is_some()
-                    && !self.is_cancelled_in_flight(key.saga_type(), key.saga_id())
-            })
-            .count()
+        self.accepted_workflow_steps().count()
     }
 
     /// Returns the count of active, non-cancelled accepted compensations.
     pub fn accepted_workflow_compensation_count(&self) -> usize {
-        self.runs
-            .iter()
-            .filter(|(key, run)| {
-                run.accepted_compensation.is_some()
-                    && !self.is_cancelled_in_flight(key.saga_type(), key.saga_id())
-            })
-            .count()
+        self.accepted_workflow_compensations().count()
     }
 
     /// Returns `true` if `execution_id` has been marked resolved for `(saga_type, saga_id)`.
