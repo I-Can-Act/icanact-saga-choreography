@@ -1917,7 +1917,8 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
     // Seed legacy "resolver:r:next_sequence" metadata into the shared LMDB directory.
     {
         let env = unsafe {
-            heed::EnvOpenOptions::new()
+            shared_lmdb::heed::EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .map_size(16 * 1024 * 1024)
                 .max_dbs(16)
                 .open(&mix_dir)
@@ -1925,7 +1926,10 @@ fn pb08_lmdb_options_page_alignment_uuid_dedupe_split_brain_and_compaction_holdb
         };
         let mut wtxn = env.write_txn().unwrap();
         let meta = env
-            .open_database::<heed::types::Str, heed::types::Str>(&wtxn, Some("meta"))
+            .open_database::<shared_lmdb::heed::types::Str, shared_lmdb::heed::types::Str>(
+                &wtxn,
+                Some("meta"),
+            )
             .unwrap()
             .unwrap();
         meta.put(&mut wtxn, "resolver:r:next_sequence", "1")

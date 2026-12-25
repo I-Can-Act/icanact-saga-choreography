@@ -2,10 +2,11 @@
 
 use std::path::Path;
 
-use heed::EnvOpenOptions;
-use heed::types::{Bytes, Str};
 use icanact_saga_choreography::storage::ParticipantEvent;
 use icanact_saga_choreography::{LmdbParticipantStore, ParticipantStore, SagaContext, SagaId};
+use shared_lmdb::heed;
+use shared_lmdb::heed::EnvOpenOptions;
+use shared_lmdb::heed::types::{Bytes, Str};
 
 fn run_ctx(saga_id: u64) -> SagaContext {
     SagaContext::new_root(SagaId::new(saga_id), "r29_wf", "worker")
@@ -25,6 +26,7 @@ fn tamper_meta(
 ) -> Vec<(String, Vec<u8>)> {
     let env = unsafe {
         EnvOpenOptions::new()
+            .read_txn_without_tls()
             .max_dbs(16)
             .map_size(1024 * 1024 * 1024)
             .open(path)
@@ -39,7 +41,7 @@ fn tamper_meta(
     snapshot_rows(&env)
 }
 
-fn snapshot_rows(env: &heed::Env) -> Vec<(String, Vec<u8>)> {
+fn snapshot_rows(env: &heed::Env<heed::WithoutTls>) -> Vec<(String, Vec<u8>)> {
     let mut wtxn = env.write_txn().expect("write txn");
     let rows = env
         .create_database::<Str, Bytes>(&mut wtxn, Some("participant_events"))

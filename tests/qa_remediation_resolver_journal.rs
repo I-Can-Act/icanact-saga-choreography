@@ -2,8 +2,6 @@
 
 use std::path::Path;
 
-use heed::EnvOpenOptions;
-use heed::types::{Bytes, Str};
 use icanact_saga_choreography::resolver::{
     TerminalResolverJournalEntry, TerminalResolverJournalError,
 };
@@ -11,6 +9,9 @@ use icanact_saga_choreography::{
     InMemoryTerminalResolverJournal, LmdbOpenOptions, LmdbTerminalResolverJournal,
     SagaChoreographyEvent, SagaContext, SagaId, TerminalResolverJournal,
 };
+use shared_lmdb::heed;
+use shared_lmdb::heed::EnvOpenOptions;
+use shared_lmdb::heed::types::{Bytes, Str};
 
 fn ctx(saga_id: u64, saga_type: &str, started_at: u64) -> SagaContext {
     SagaContext::from_parts(
@@ -63,6 +64,7 @@ fn tamper_rows(
 ) {
     let env = unsafe {
         EnvOpenOptions::new()
+            .read_txn_without_tls()
             .max_dbs(16)
             .map_size(map_size)
             .open(path)
@@ -318,6 +320,7 @@ fn lmdb_old_or_unversioned_schema_is_rejected_without_relabeling_rows() {
         }
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(1024 * 1024 * 1024)
                 .open(dir.path())

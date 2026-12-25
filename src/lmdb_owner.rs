@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 use crate::journal::{
     MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary, plan_run_maintenance,
 };
-use heed::types::{Bytes, Str};
-use heed::{Database, Env, EnvOpenOptions};
+use shared_lmdb::heed;
+use shared_lmdb::heed::types::{Bytes, Str};
+use shared_lmdb::heed::{Database, EnvOpenOptions, WithoutTls};
+
+type Env = heed::Env<WithoutTls>;
 
 /// Configuration for background LMDB terminal compaction.
 #[non_exhaustive]
@@ -643,12 +646,15 @@ impl LmdbEnvOwner {
             .or(env_map_size)
             .expect("map_size validated above");
         let max_readers = validated_explicit_max_readers.or_else(|| env_max_readers.flatten());
-        let mut opts = EnvOpenOptions::new();
-        opts.max_dbs(16).map_size(map_size);
-        if let Some(readers) = max_readers {
-            opts.max_readers(readers);
+        let env = unsafe {
+            let mut opts = EnvOpenOptions::new().read_txn_without_tls();
+            opts.max_dbs(16).map_size(map_size);
+            if let Some(readers) = max_readers {
+                opts.max_readers(readers);
+            }
+            opts.open(&key)
         }
-        let env = unsafe { opts.open(&key) }.map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?;
         let _ = env.clear_stale_readers();
         let tables = if init_schema {
             match initialize_schema_tables(&env) {

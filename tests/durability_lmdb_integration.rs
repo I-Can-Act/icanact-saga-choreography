@@ -1,7 +1,5 @@
 use std::path::PathBuf;
 
-use heed::EnvOpenOptions;
-use heed::types::{Bytes, Str};
 use icanact_saga_choreography::durability::{ActiveSagaExecutionPhase, panic_quarantine_reason};
 use icanact_saga_choreography::resolver::TERMINAL_RESOLVER_STEP;
 use icanact_saga_choreography::state::SagaStateEntry;
@@ -12,6 +10,9 @@ use icanact_saga_choreography::{
     HasSagaParticipantSupport, LmdbParticipantStore, ParticipantStore, SagaChoreographyEvent,
     SagaContext, SagaId, SagaIngress, SagaParticipantSupport, SagaStateExt,
 };
+use shared_lmdb::heed;
+use shared_lmdb::heed::EnvOpenOptions;
+use shared_lmdb::heed::types::{Bytes, Str};
 
 fn test_ctx(saga_id: SagaId, saga_type: &str, started_at: u64) -> SagaContext {
     SagaContext::from_parts(
@@ -216,6 +217,7 @@ fn lmdb_failed_opens_release_env_ownership() {
         std::fs::create_dir_all(&path).unwrap();
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(max_dbs)
                 .map_size(1024 * 1024 * 1024)
                 .open(&path)
@@ -227,11 +229,12 @@ fn lmdb_failed_opens_release_env_ownership() {
                 .unwrap();
         }
         wtxn.commit().unwrap();
+        env.prepare_for_closing().wait();
 
-        // Keep the seeded env live so all database slots remain occupied.
+        // Seeded env has all 16 database slots occupied on disk, so schema creation must fail
+        // and release env ownership cleanly.
         LmdbParticipantStore::open(&path, "test_participant")
             .expect_err("database creation must fail");
-        drop(env);
         assert!(
             heed::env_closing_event(path.canonicalize().unwrap()).is_none(),
             "failed {name} open must release and close its env"
@@ -583,6 +586,7 @@ fn lmdb_journal_rejects_unversioned_persisted_rows() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(1024 * 1024 * 1024)
                 .open(&journal_path)
@@ -1077,29 +1081,39 @@ mod workflow_reopen {
         );
     }
 
+    fn raw_last_txn_id(path: &std::path::Path) -> usize {
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .read_txn_without_tls()
+                .max_dbs(16)
+                .map_size(1024 * 1024 * 1024)
+                .open(path)
+        }
+        .unwrap();
+        let id = env.info().last_txn_id;
+        env.prepare_for_closing().wait();
+        id
+    }
+
     #[test]
     fn declared_effect_uses_three_commits_and_preserves_predispatch_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let run = ctx(100);
         {
+            let _init = Actor::open(temp.path());
+        }
+        let before = raw_last_txn_id(temp.path());
+        {
             let mut actor = Actor::open(temp.path());
             actor.declared_effect = true;
-            let env = unsafe {
-                EnvOpenOptions::new()
-                    .max_dbs(16)
-                    .map_size(1024 * 1024 * 1024)
-                    .open(temp.path())
-            }
-            .unwrap();
-            let before = env.info().last_txn_id;
             let emitted = deliver(&mut actor, start(&run));
             assert!(
                 emitted
                     .iter()
                     .any(|event| matches!(event, SagaChoreographyEvent::StepCompleted { .. }))
             );
-            assert_eq!(env.info().last_txn_id - before, 3);
         }
+        assert_eq!(raw_last_txn_id(temp.path()) - before, 3);
         let reopened = Actor::open(temp.path());
         let rows = reopened
             .saga
@@ -1121,22 +1135,18 @@ mod workflow_reopen {
         let temp = tempfile::tempdir().expect("tempdir");
         let run = ctx(100);
         {
-            let mut actor = Actor::open(temp.path());
-            let env = unsafe {
-                EnvOpenOptions::new()
-                    .max_dbs(16)
-                    .map_size(1024 * 1024 * 1024)
-                    .open(temp.path())
-            }
-            .unwrap();
-            let before = env.info().last_txn_id;
-            deliver(&mut actor, start(&run));
-            assert_eq!(
-                env.info().last_txn_id - before,
-                2,
-                "atomic admission plus proof, not an extra raw completion commit"
-            );
+            let _init = Actor::open(temp.path());
         }
+        let before = raw_last_txn_id(temp.path());
+        {
+            let mut actor = Actor::open(temp.path());
+            deliver(&mut actor, start(&run));
+        }
+        assert_eq!(
+            raw_last_txn_id(temp.path()) - before,
+            2,
+            "atomic admission plus proof, not an extra raw completion commit"
+        );
         let reopened = Actor::open(temp.path());
         let rows = reopened
             .saga
@@ -1372,6 +1382,7 @@ fn lmdb_journal_rejects_malformed_archive_rows_instead_of_decoding_them() {
     {
         let env = unsafe {
             EnvOpenOptions::new()
+                .read_txn_without_tls()
                 .max_dbs(16)
                 .map_size(1024 * 1024 * 1024)
                 .open(&path)
