@@ -9,7 +9,7 @@ authors = ["Greg"]
 [features]
 default = []
 test-harness = ["icanact-core/test-support", "dep:tracing-subscriber", "dep:tokio"]
-lmdb = ["dep:shared-lmdb"]
+lmdb = ["dep:shared-lmdb", "dep:blake3"]
 
 [[test]]
 name = "async_workflow_lifecycle_e2e"
@@ -49,19 +49,20 @@ required-features = ["lmdb", "test-harness"]
 [dependencies]
 # Core dependencies
 # Pin the reviewed actor-core contract so dependents use one actor type identity.
-icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724", features = ["async-actors"] }
+icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e", features = ["async-actors"] }
 rkyv = { version = "0.8", features = ["std", "bytecheck"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync"], optional = true }
+tokio = { version = "1", features = ["time", "sync"], optional = true }
 tracing = "0.1"
 shared-lmdb = { git = "ssh://git@github.com/moofone/shared-lmdb.git", rev = "cb355fa83601279215c5a817197e8a5a4405bce3", optional = true }
+blake3 = { version = "1", optional = true }
 
 # Optional observability
 tracing-subscriber = { version = "0.3", optional = true }
 
 [dev-dependencies]
 # Keep normal and test builds on one actor-core source identity.
-icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724", features = ["async-actors", "test-support"] }
+icanact-core = { git = "ssh://git@github.com/moofone/actor-framework-core.git", rev = "c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e", features = ["async-actors", "test-support"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "test-util"] }
 tracing = "0.1"

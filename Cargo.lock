@@ -414,7 +414,7 @@ dependencies = [
 [[package]]
 name = "icanact-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moofone/actor-framework-core.git?rev=22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724#22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724"
+source = "git+ssh://git@github.com/moofone/actor-framework-core.git?rev=c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e#c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e"
 dependencies = [
  "arc-swap",
  "crossbeam-epoch",
@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "icanact-core-derive"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moofone/actor-framework-core.git?rev=22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724#22e3f7a4ddd9a4d7ef4e90e7c5240fdfac7b2724"
+source = "git+ssh://git@github.com/moofone/actor-framework-core.git?rev=c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e#c5e482f4c48d31c6c0fdb0a606e9880bd8d1b57e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -440,6 +440,7 @@ dependencies = [
 name = "icanact-saga-choreography"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "icanact-core",
  "proptest",
  "rkyv",
