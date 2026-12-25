@@ -6597,4 +6597,73 @@ mod wave3_tests {
             Err(super::super::SagaBusQueryError::ResolverDetached { .. })
         ));
     }
+
+    #[test]
+    fn eviction_signal_unblocks_with_none_when_ack_dropped_before_completion() {
+        use super::super::resolver_actor::{EvictionAck, EvictionSignal};
+
+        let signal = EvictionSignal::new();
+        let ack = EvictionAck::new(Arc::clone(&signal));
+        let waiter = std::thread::spawn(move || signal.wait());
+        std::thread::sleep(Duration::from_millis(10));
+        drop(ack);
+
+        let result = waiter
+            .join()
+            .expect("eviction waiter thread should not panic");
+        assert_eq!(
+            result, None,
+            "dropping EvictionAck before finish must unblock wait() with None"
+        );
+    }
+
+    #[test]
+    fn participant_recovery_allows_pre_activation_resolver_authored_compensation_requested_only() {
+        let bus = SagaChoreographyBus::new();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let start = ctx(9501, "a", 1_000);
+        journal.append(started(&start)).unwrap();
+        journal.append(completed(&start, "a", 1, true)).unwrap();
+
+        let setup = bus
+            .workflow::<W3Chain>()
+            .unwrap()
+            .attach_durable_resolver("w3", Arc::clone(&journal))
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+            .unwrap();
+        let _sb = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+
+        let resolver_comp_req = SagaChoreographyEvent::CompensationRequested {
+            context: start.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            failed_step: "b".into(),
+            reason: "rollback".into(),
+            failure: crate::SagaFailureDetails::new("b", "b", None, "rollback", 1_001),
+            steps_to_compensate: vec!["a".into()],
+        };
+
+        // External publish_strict must ALWAYS reject resolver-authored CompensationRequested,
+        // even before activation.
+        assert!(matches!(
+            bus.publish_strict(resolver_comp_req.clone()),
+            Err(SagaBusPublishError::AdmissionRejected { .. })
+        ));
+
+        // Authenticated participant recovery path accepts pre-activation resolver-authored
+        // CompensationRequested so startup recovery completes cleanly.
+        let stats = bus
+            .publish_participant_recovery(resolver_comp_req.clone())
+            .expect("pre-activation participant recovery must accept resolver-authored CompensationRequested");
+        assert_eq!(stats.delivered, 1);
+
+        // Once activated, even the recovery path rejects CompensationRequested.
+        setup.activate().unwrap();
+        assert!(matches!(
+            bus.publish_participant_recovery(resolver_comp_req),
+            Err(SagaBusPublishError::AdmissionRejected { .. })
+        ));
+    }
 }

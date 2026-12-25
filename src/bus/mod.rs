@@ -116,13 +116,21 @@ impl Drop for ReleaseGuard {
 
 /// Authenticated origin of a bus publication.
 ///
-/// Public publish entrypoints always pass [`Self::External`]; only the
+/// Public publish entrypoints always pass [`Self::External`]; crate-owned
+/// participant startup recovery passes [`Self::ParticipantRecovery`]; only the
 /// attached terminal resolver actor and internal bus diagnostics pass
 /// [`Self::Resolver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublishOrigin {
     External,
+    ParticipantRecovery,
     Resolver,
+}
+
+impl PublishOrigin {
+    fn is_external_like(self) -> bool {
+        matches!(self, Self::External | Self::ParticipantRecovery)
+    }
 }
 
 /// Typed per-bus configuration replacing process-global `OnceLock` env reads.
@@ -1520,8 +1528,8 @@ impl SagaChoreographyBus {
         event: SagaChoreographyEvent,
         origin: PublishOrigin,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
-        if origin == PublishOrigin::External
-            && let Err(reason) = validate_external_event_context(&event)
+        if origin.is_external_like()
+            && let Err(reason) = validate_external_event_context(&event, origin)
         {
             let context = event.context();
             return (
@@ -1616,6 +1624,21 @@ impl SagaChoreographyBus {
         }
     }
 
+    /// Authenticated crate-internal publication path for participant startup
+    /// recovery events, allowing pre-activation replay of persisted
+    /// resolver-authored `CompensationRequested` events without relaxing
+    /// external `publish_strict` authority checks.
+    pub(crate) fn publish_participant_recovery(
+        &self,
+        event: SagaChoreographyEvent,
+    ) -> Result<PublishStats, SagaBusPublishError> {
+        let (stats, error) = self.publish_with_admission(event, PublishOrigin::ParticipantRecovery);
+        match error {
+            Some(error) => Err(error),
+            None => Ok(stats),
+        }
+    }
+
     fn gate(&self, saga_type: &str) -> Option<Arc<ResolverGate>> {
         self.read_state()
             .runtimes
@@ -1650,8 +1673,8 @@ impl SagaChoreographyBus {
         origin: PublishOrigin,
         start_snapshot: Option<StartConfiguration>,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
-        if origin == PublishOrigin::External
-            && let Err(reason) = validate_external_event_context(&event)
+        if origin.is_external_like()
+            && let Err(reason) = validate_external_event_context(&event, origin)
         {
             let context = event.context();
             return (
@@ -1697,11 +1720,15 @@ impl SagaChoreographyBus {
             }
         };
         if resolver_owned
-            && origin == PublishOrigin::External
+            && origin.is_external_like()
             && matches!(&event, SagaChoreographyEvent::CompensationRequested { .. })
         {
             match gate.as_ref() {
-                Some(gate) if !gate.activated.load(Ordering::Acquire) && include_resolver => {
+                Some(gate)
+                    if origin == PublishOrigin::ParticipantRecovery
+                        && !gate.activated.load(Ordering::Acquire)
+                        && include_resolver =>
+                {
                     // During pre-activation participant startup recovery, ingest
                     // directly into the unactivated resolver without fanning out
                     // spurious live rollback requests.
@@ -1768,7 +1795,7 @@ impl SagaChoreographyBus {
         if let Some(outcome) = event.terminal_outcome() {
             let is_quarantine = matches!(outcome, SagaTerminalOutcome::Quarantined { .. });
             if !is_quarantine {
-                if resolver_owned && origin == PublishOrigin::External {
+                if resolver_owned && origin.is_external_like() {
                     return (
                         PublishStats::default(),
                         Some(SagaBusPublishError::AdmissionRejected {
@@ -1786,10 +1813,7 @@ impl SagaChoreographyBus {
                     return (PublishStats::default(), None);
                 }
             }
-            let store_outcome = if is_quarantine
-                && resolver_owned
-                && origin == PublishOrigin::External
-            {
+            let store_outcome = if is_quarantine && resolver_owned && origin.is_external_like() {
                 let Some(gate) = gate.as_ref() else {
                     return (
                         PublishStats::default(),
@@ -3385,7 +3409,10 @@ impl SagaChoreographyBus {
     }
 }
 
-fn validate_external_event_context(event: &SagaChoreographyEvent) -> Result<(), Box<str>> {
+fn validate_external_event_context(
+    event: &SagaChoreographyEvent,
+    origin: PublishOrigin,
+) -> Result<(), Box<str>> {
     let context = event.context();
     if context.saga_started_at_millis == 0 {
         return Err("saga_started_at_millis must be greater than zero".into());
@@ -3396,7 +3423,9 @@ fn validate_external_event_context(event: &SagaChoreographyEvent) -> Result<(), 
     if context.step_name.is_empty() {
         return Err("step_name cannot be empty".into());
     }
-    if context.step_name.as_ref() == TERMINAL_RESOLVER_STEP {
+    let allow_recovered_comp_request = origin == PublishOrigin::ParticipantRecovery
+        && matches!(event, SagaChoreographyEvent::CompensationRequested { .. });
+    if context.step_name.as_ref() == TERMINAL_RESOLVER_STEP && !allow_recovered_comp_request {
         return Err(format!(
             "step_name `{TERMINAL_RESOLVER_STEP}` is reserved for terminal resolver authority"
         )
