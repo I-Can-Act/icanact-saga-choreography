@@ -28,50 +28,63 @@ src/
 ├── context.rs             # SagaId, SagaContext (try_new_root, try_from_parts,
 │                          # try_next_run_start_millis, try_with_step_name, try_next_step,
 │                          # MAX_OBSERVABLE_RUN_START_MILLIS ceiling), SagaContextError, PeerId
-├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), SagaReplyError,
-│                          # SagaReplyToResult, EventRunScope, ParticipantEvent (archived)
-├── errors.rs              # StepOutput, StepError, AcceptedStepPolicy::try_new,
-│                          # AcceptedStepPolicyError, AcceptedStepError::{Durability, PublishFailed},
-│                          # Compensation*, effect dispatch
+├── events.rs              # SagaChoreographyEvent (#[non_exhaustive]), SagaTerminalReply
+│                          # (SagaReplyTo alias), SagaFailureDetails::new, SagaReplyError,
+│                          # SagaTerminalReplyResult, EventRunScope, ParticipantEvent (archived)
+├── errors.rs              # StepOutput, CompensationOutput, AcceptedStepTimeoutOutcome,
+│                          # EffectDispatchOutcome (#[non_exhaustive]), StepError,
+│                          # AcceptedStepPolicy::try_new, AcceptedStepPolicyError,
+│                          # AcceptedStepError::{Durability, PublishFailed}, Compensation*
 ├── state.rs               # typestate participant states and transitions
-├── support.rs             # SagaParticipantSupport<S>, HasSagaParticipantSupport
+├── support.rs             # SagaParticipantSupport<S> (accepted_workflow_steps,
+│                          # accepted_workflow_compensations, evict_reconciled_quarantine),
+│                          # HasSagaParticipantSupport, namespace lease registry
 ├── state_ext.rs           # SagaStateExt blanket protocol (single-pass analyzer,
 │                          # scoped accept_step/accepted_step/accepted_compensation handles,
-│                          # poll_accepted_*_timeouts, prune_saga_for_type_strict)
+│                          # poll_accepted_*_timeouts, evict_reconciled_quarantine,
+│                          # prune_saga_for_type_strict)
 ├── traits.rs              # SagaParticipant, AsyncSagaParticipant,
 │                          # SagaWorkflowParticipant, AsyncSagaWorkflowParticipant,
-│                          # HasSagaWorkflowParticipants::checked_saga_types,
-│                          # HasAsyncSagaWorkflowParticipants::checked_saga_types,
-│                          # DependencySpec
+│                          # AllowsSagaTellIngress, DependencySpec,
+│                          # Has[Async]SagaWorkflowParticipants::checked_saga_types
 ├── helpers.rs             # sync/async step execution & compensation protocol
 ├── durability/
 │   ├── mod.rs             # durability re-exports and RecoveryCollectionError
-│   ├── ingress.rs         # fluent SagaIngress builder and unified run_phase_quarantined /
-│   │                      # run_async_phase_quarantined panic quarantine
+│   ├── ingress.rs         # fluent SagaIngress builder (IntoSagaIngressEvent) and unified
+│   │                      # run_phase_quarantined / run_async_phase_quarantined
 │   ├── accepted.rs        # AcceptedStepHandle / AcceptedCompensationHandle lifecycle
 │   └── recovery.rs        # atomic single-pass startup recovery & hydration
-├── journal.rs             # scoped-only ParticipantStore: InMemoryParticipantStore and
-│                          # LmdbParticipantStore (feature `lmdb`, LmdbOpenOptions,
-│                          # LmdbMaintenanceConfig)
-├── lmdb_owner.rs          # path-keyed LMDB env ownership, shared schema 4, page-size
-│                          # validation, clear_stale_readers, dedupe hashing,
-│                          # PoisonRunTracker background maintenance coordinator
+├── journal/               # scoped-only ParticipantStore (required
+│   ├── mod.rs             # append_batch_for_run_if_unchanged, is_processed_for_run):
+│   └── lmdb.rs            # InMemoryParticipantStore and LmdbParticipantStore
+│                          # (feature `lmdb`, shared-lmdb, LmdbOpenOptions,
+│                          # LmdbMaintenanceConfig, DurabilityMode)
+├── lmdb_owner/            # path-keyed shared-lmdb (heed 0.22 WithoutTls,
+│   └── mod.rs             # LmdbMultiDbStore) env ownership, schema 4, dynamic
+│                          # MDB_MAP_FULL auto-growth, LmdbConfigError, clear_stale_readers,
+│                          # BLAKE3 long dedupe hashing, zero-write-txn idle probe,
+│                          # PoisonRunTracker index isolation
 ├── bus/
-│   ├── mod.rs             # SagaChoreographyBus, SagaBusConfig (private fields,
-│   │                      # resolver_mailbox_capacity, waiter_capacity),
-│   │                      # PublishOrigin::Resolver auth, DetachGuard, terminal replies,
-│   │                      # release waiter
+│   ├── mod.rs             # SagaChoreographyBus, WorkflowSetup typestate coordinator,
+│   │                      # SagaBusConfig (private fields, resolver_mailbox_capacity,
+│   │                      # waiter_capacity), SagaBusQueryError, read_durable_run_events,
+│   │                      # evict_reconciled_quarantine, PublishOrigin::Resolver auth,
+│   │                      # DetachGuard, terminal replies, release waiter
 │   ├── admission.rs       # AdmissionIndex, ResolverGate, lock-free quarantine mirror
 │   ├── ingress.rs         # ticketed per-run ingress ordering
 │   └── resolver_actor.rs  # hosted resolver actor, activation, watchdog ticks
-├── binding.rs             # ChannelMode, fluent Sync/Async Spawn & Bind builders
+├── binding/               # ChannelMode, #[must_use] SagaBoundParticipant,
+│   └── mod.rs             # capability-authenticated SagaTellEnvelope, supervised channel
+│                          # auto-reconnect, fluent Sync/Async Spawn & Bind builders
 ├── workflow_contract.rs   # SagaWorkflowContract, workflow_satisfiable,
 │                          # define_saga_workflow_contract! (on_start, any, success_criteria)
 ├── resolver/
 │   └── mod.rs             # TerminalResolver state machine, BTreeSet deadline index,
-│                          # evict_reconciled_quarantine, TerminalPolicy::try_new
+│                          # evict_reconciled_quarantine, TerminalPolicy::try_new / try_with_*
 ├── resolver_journal.rs    # TerminalResolverJournal (append_batch,
-│                          # read_saga_for_type_bounded, compact_terminal_detail(batch_limit));
+│                          # read_saga_for_type_bounded, read_run_for_type_bounded,
+│                          # visit_unresolved_runs_for_saga_type,
+│                          # compact_terminal_detail, prune_resolved_before);
 │                          # in-memory and LMDB ("rt:{hex(saga_type)}:" exclusively)
 └── testkit.rs             # SagaTestWorld and deterministic helpers
                            # (feature `test-harness`, or crate tests)
@@ -224,11 +237,15 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   `participant_key` to `LmdbParticipantStore::open(path, participant_key)` (or
   `open_with_options`), namespaced by `"{hex(participant_key)}:{saga_id:020}:{hex(saga_type)}:{start:020}:"`
   (attaching two live `SagaParticipantSupport` instances with the same durable namespace
-  emits a `duplicate_participant_store_namespace_attached` warning).
+  fails closed with `Err(SagaBindError::DuplicateParticipantNamespace { .. })`).
   Built in: `InMemoryParticipantStore` and `LmdbParticipantStore` (feature `lmdb`,
-  supporting background compaction via `LmdbMaintenanceConfig` with per-job `next_due`
-  scheduling, cursor-based `PoisonRunTracker` isolation, and terminal fence `bytecheck`
-  validation). Applications may implement the trait for other durable stores.
+  backed by `shared-lmdb` / `heed 0.22 WithoutTls` and `LmdbMultiDbStore` co-location,
+  supporting dynamic `MDB_MAP_FULL` auto-growth up to 16 GiB by default, pinned sizing via
+  `LmdbOpenOptions::new(cap)`, `.with_durability(DurabilityMode)`, typed `LmdbConfigError`
+  from `LmdbOpenOptions::from_env()`, and background compaction via `LmdbMaintenanceConfig`
+  with per-job `next_due` scheduling, zero-write-txn idle maintenance probe, cursor-based
+  `PoisonRunTracker` index isolation, and terminal fence `bytecheck` validation).
+  Applications may implement the trait for other durable stores.
 - `ParticipantEvent` is an rkyv archive; variants are only appended, never
   renumbered (current appended range includes run identity, terminal tombstones,
   reconciliation evidence, forward-outcome proof, and dependency observations).
@@ -238,19 +255,23 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   `ParticipantStore` namespaces (`{namespace}{saga_id:020}:{hex(saga_type)}:{start:020}:`
   in LMDB v4, `(saga_id, saga_type, saga_started_at_millis)` in memory) and retained as
   replay fences. In LMDB v4, short markers stay hex-encoded within LMDB's 511-byte key
-  limit, while longer markers use a disjoint `"h:"` + SHA-256 base64url suffix.
+  limit, while longer markers use a disjoint `"h:"` + BLAKE3 base64url suffix.
   `prune_saga_for_type_strict` is a destructive administrative primitive, never routine cleanup.
 - The resolver journal (`TerminalResolverJournal`: `append_batch`,
-  `read_saga_for_type_bounded`, `compact_terminal_detail(batch_limit)`) retains
-  saga-wide history; participant and resolver LMDB stores share schema 4 (with OS
-  page-size map validation, `max_readers >= 8`, `clear_stale_readers()` on open, and
-  scoped-only `LmdbTerminalResolverJournal::open(path, saga_type)` under
-  `"rt:{hex(saga_type)}:"`, refusing legacy unscoped `"r:"` history). Older schemas are
-  refused on open, and safe compaction (`compact_terminal_detail(batch_limit)`) preserves
-  unresolved runs and every fence. Ordinary terminals are authenticated by internal
-  `PublishOrigin::Resolver`; external `SagaQuarantined` for unknown or detached runs is
-  rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout, resolver
-  ingress, or durable journaling.
+  `read_saga_for_type_bounded`, `read_run_for_type_bounded`,
+  `visit_unresolved_runs_for_saga_type`, `compact_terminal_detail(batch_limit)`,
+  `prune_resolved_before`) retains saga-wide history; participant and resolver `shared-lmdb`
+  stores share schema 4 (with OS page-size map validation, `max_readers >= 8`,
+  `clear_stale_readers()` on open, and scoped-only
+  `LmdbTerminalResolverJournal::open(path, saga_type)` under `"rt:{hex(saga_type)}:"`,
+  refusing legacy unscoped `"r:"` history). Older schemas are refused on open, and safe
+  compaction (`compact_terminal_detail(batch_limit)`) preserves unresolved runs and every
+  fence. Run-scoped queries use `bus.read_durable_run_events(&ctx)`
+  (`Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`), and operator-reconciled
+  quarantines are evicted via `bus.evict_reconciled_quarantine(&ctx)`. Ordinary terminals
+  are authenticated by internal `PublishOrigin::Resolver`; external `SagaQuarantined` for
+  unknown or detached runs is rejected with `Err(SagaBusPublishError::AdmissionRejected)`
+  before fanout, resolver ingress, or durable journaling.
 
 ## Failure Philosophy
 
@@ -264,12 +285,17 @@ application-owned keys.
 
 ## Testing
 
+Integration tests are consolidated into 5 domain binaries: `lifecycle_e2e`,
+`bus_resolver`, `durability_memory`, `durability_lmdb`, and `adversarial_regressions`
+(see [`docs/safety-regressions.md`](../docs/safety-regressions.md) for the full module
+mapping).
+
 `SagaTestWorld` (feature `test-harness`) runs real actors against a real
 `SagaChoreographyBus` with transcript capture and terminal waits
 (`DeterministicContextBuilder`, `spawn_*_participant`, accepted-step helpers).
 Deterministic `drive_scenario`/`drive_workflow_scenario` helpers support narrower
-unit tests. `tests/saga_testkit_smoke.rs` is the compiling reference for the testkit
-surface.
+unit tests. `tests/lifecycle_e2e_suites/saga_testkit_smoke.rs` (in the `lifecycle_e2e`
+binary) is the compiling reference for the testkit surface.
 
 ## Non-Goals
 
