@@ -1,8 +1,7 @@
 //! Re-challenge shared evidence contract: authoritative accepted failure versus
 //! actual effects, and the durable dependency-observation protocol.
 #[allow(unused_imports)]
-mod support;
-
+use crate::support;
 use icanact_saga_choreography::storage::{
     ParticipantEvent, ParticipantForwardOutcome, ParticipantTerminalKind,
 };

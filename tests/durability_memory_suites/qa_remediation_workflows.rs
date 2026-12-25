@@ -3,8 +3,7 @@
 
 // Each test crate uses only a subset of the shared fixture re-exports.
 #[allow(unused_imports)]
-mod support;
-
+use crate::support;
 use std::cell::RefCell;
 
 use icanact_saga_choreography::durability::recover_participant_startup_for_saga_type;

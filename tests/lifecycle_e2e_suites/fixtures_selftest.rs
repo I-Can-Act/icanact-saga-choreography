@@ -1,6 +1,5 @@
 //! Self-tests for the deterministic fault fixtures in `tests/support`.
-mod support;
-
+use crate::support;
 use icanact_saga_choreography::SagaId;
 use icanact_saga_choreography::storage::{
     InMemoryParticipantStore, JournalError, ParticipantEvent, ParticipantStore,

@@ -311,6 +311,10 @@ impl<S: ParticipantStore> ParticipantStore for FaultStore<S> {
         self.check(JournalOp::RemoveProcessed, &[])?;
         self.inner.remove_processed_for_run(context, key)
     }
+
+    fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
+        self.inner.storage_namespace_id()
+    }
 }
 
 /// Manually advanced millisecond clock for `ingest_at`-style APIs.

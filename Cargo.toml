@@ -12,39 +12,9 @@ test-harness = ["icanact-core/test-support", "dep:tracing-subscriber", "dep:toki
 lmdb = ["dep:shared-lmdb", "dep:blake3"]
 
 [[test]]
-name = "async_workflow_lifecycle_e2e"
-path = "tests/async_workflow_lifecycle_e2e.rs"
-required-features = ["test-harness"]
-
-[[test]]
-name = "durability_lmdb_integration"
-path = "tests/durability_lmdb_integration.rs"
+name = "durability_lmdb"
+path = "tests/durability_lmdb.rs"
 required-features = ["lmdb"]
-
-[[test]]
-name = "qa_shared_lmdb_adversarial"
-path = "tests/qa_shared_lmdb_adversarial.rs"
-required-features = ["lmdb"]
-
-[[test]]
-name = "saga_testkit_smoke"
-path = "tests/saga_testkit_smoke.rs"
-required-features = ["test-harness"]
-
-[[test]]
-name = "qa_v2_adversarial_regressions"
-path = "tests/qa_v2_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
-
-[[test]]
-name = "qa_v3_adversarial_regressions"
-path = "tests/qa_v3_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
-
-[[test]]
-name = "qa_v4_adversarial_regressions"
-path = "tests/qa_v4_adversarial_regressions.rs"
-required-features = ["lmdb", "test-harness"]
 
 [dependencies]
 # Core dependencies

@@ -4,7 +4,7 @@ use icanact_saga_choreography::storage::{
 };
 use icanact_saga_choreography::*;
 #[allow(unused_imports)]
-mod support;
+use crate::support;
 use support::{FaultStore, FaultTrigger, JournalOp};
 
 struct Actor(SagaParticipantSupport<InMemoryParticipantStore>);

@@ -4,8 +4,7 @@
 
 // Each test crate uses only a subset of the shared fixture re-exports.
 #[allow(unused_imports)]
-mod support;
-
+use crate::support;
 use std::cell::RefCell;
 use std::time::Duration;
 
