@@ -89,7 +89,7 @@ impl<S: ParticipantStore + Send + 'static> SyncActor for P<S> {
     }
 }
 fn ctx(id: u64, step: &str) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(id),
         T,
         step,
@@ -102,6 +102,7 @@ fn ctx(id: u64, step: &str) -> SagaContext {
         SagaContext::next_run_start_millis(),
         SagaContext::now_millis(),
     )
+    .unwrap()
 }
 fn spawn<S: ParticipantStore + Send + 'static>(
     bus: &SagaChoreographyBus,
@@ -118,7 +119,7 @@ fn spawn<S: ParticipantStore + Send + 'static>(
 ) {
     let comp = Arc::new(AtomicUsize::new(0));
     let mut saga = SagaParticipantSupport::new(store);
-    saga.attach_bus(bus.clone());
+    saga.attach_bus(bus.clone()).unwrap();
     let p = P {
         saga,
         step,

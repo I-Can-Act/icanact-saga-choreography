@@ -299,7 +299,7 @@ impl AsyncActor for AsyncParticipant {
 fn test_terminal_policy() -> TerminalPolicy {
     let mut required = HashSet::new();
     required.insert("step_b".into());
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         "order_lifecycle".into(),
         "order_lifecycle/test".into(),
         FailureAuthority::AnyParticipant,
@@ -308,12 +308,13 @@ fn test_terminal_policy() -> TerminalPolicy {
         Duration::from_secs(60),
         &[],
     )
+    .unwrap()
 }
 
 fn workflow_terminal_policy() -> TerminalPolicy {
     let mut required = HashSet::new();
     required.insert("beta_step".into());
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         "workflow_beta".into(),
         "workflow_beta/test".into(),
         FailureAuthority::AnyParticipant,
@@ -322,6 +323,7 @@ fn workflow_terminal_policy() -> TerminalPolicy {
         Duration::from_secs(60),
         WorkflowBetaTestContract::steps(),
     )
+    .unwrap()
 }
 
 define_saga_workflow_contract! {

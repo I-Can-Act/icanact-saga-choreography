@@ -186,7 +186,7 @@ impl ConfigurableParticipant {
     }
 
     fn attach_bus(&mut self, bus: SagaChoreographyBus) {
-        self.saga.attach_bus(bus.clone());
+        self.saga.attach_bus(bus.clone()).unwrap();
         self.bus = Some(bus);
     }
 }
@@ -322,7 +322,7 @@ impl SagaParticipant for ConfigurableParticipant {
 
 fn context_for(saga_id: u64) -> SagaContext {
     let now = SagaContext::now_millis();
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         SAGA_TYPE,
         STEP_START,
@@ -335,6 +335,7 @@ fn context_for(saga_id: u64) -> SagaContext {
         SagaContext::next_run_start_millis(),
         now,
     )
+    .unwrap()
 }
 
 fn terminal_error(reason: &str) -> StepError {
@@ -354,7 +355,7 @@ fn test_policy() -> TerminalPolicy {
     required.insert(STEP_POSITION.into());
     required.insert(STEP_BALANCE.into());
     required.insert(STEP_ORDER.into());
-    TerminalPolicy::new(
+    TerminalPolicy::try_new(
         SAGA_TYPE.into(),
         "order_lifecycle/e2e_test".into(),
         FailureAuthority::AnyParticipant,
@@ -363,6 +364,7 @@ fn test_policy() -> TerminalPolicy {
         Duration::from_secs(60),
         OrderLifecycleE2eContract::steps(),
     )
+    .unwrap()
 }
 
 struct OrderLifecycleE2eContract;
@@ -924,7 +926,7 @@ fn position_compensation_fails_terminal_causes_quarantine() {
     wait_until(TIMEOUT, || query_state(&p_ref).executed_count >= 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::StepFailed {
-        context: ctx.next_step(STEP_BALANCE),
+        context: ctx.try_next_step(STEP_BALANCE).unwrap(),
         participant_id: STEP_BALANCE.into(),
         error_code: None,
         error: "balance check fatal".into(),
@@ -1232,7 +1234,7 @@ fn order_panics_after_both_succeed() {
     assert_eq!(query_state(&p_ref).executed_count, 1);
     assert_eq!(query_state(&b_ref).executed_count, 1);
 
-    let order_ctx = ctx.next_step(STEP_ORDER);
+    let order_ctx = ctx.try_next_step(STEP_ORDER).unwrap();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_phase_quarantined(
             &mut order,
@@ -1341,7 +1343,7 @@ fn order_does_not_fire_on_partial_dependency() {
 
     // Only one StepCompleted
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
+        ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
         vec![42],
         false,
@@ -1356,7 +1358,7 @@ fn order_does_not_fire_on_partial_dependency() {
 
     // Second StepCompleted
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         false,
@@ -1416,7 +1418,7 @@ fn terminal_latch_prevents_duplicate_events() {
 
     // Publish extra StepCompleted for same saga
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step("extra_step"),
+        ctx.try_next_step("extra_step").unwrap(),
         vec![],
         vec![],
         false,
@@ -1478,7 +1480,7 @@ fn duplicate_dependency_completion_after_order_executes_is_deduped() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1504,51 +1506,61 @@ fn duplicate_dependency_completion_after_order_executes_is_deduped() {
 #[test]
 fn duplicate_compensation_request_is_deduped() {
     let _serial = serial_test_guard();
-    let world = TestWorld::new();
-    let bus = new_e2e_bus();
-    let _manual_step_balance = manual_step_inbox(&bus, STEP_BALANCE);
-    let _manual_step_order = manual_step_inbox(&bus, STEP_ORDER);
-    bus.attach_terminal_resolver(test_policy(), "e2e-resolver")
-        .expect("terminal resolver should attach");
-
-    let (p_ref, p_h) = spawn_and_subscribe(
-        &world,
-        &bus,
-        ConfigurableParticipant::new(STEP_POSITION, DependencySpec::OnSagaStart),
-    );
-
     let ctx = context_for(16);
-    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaStarted {
-        context: ctx.clone(),
-        payload: vec![42],
-    });
 
-    wait_until(TIMEOUT, || query_state(&p_ref).executed_count >= 1);
-    assert_eq!(query_state(&p_ref).compensated_count, 0);
+    // Part 1: participant-side duplicate CompensationRequested deduplication
+    // without an activated resolver owning this saga type.
+    let mut position = ConfigurableParticipant::new(STEP_POSITION, DependencySpec::OnSagaStart);
+    SagaIngress::sync_participant(
+        &mut position,
+        SagaChoreographyEvent::SagaStarted {
+            context: ctx.clone(),
+            payload: vec![42],
+        },
+    )
+    .detached()
+    .apply();
+    assert_eq!(position.executed_count, 1);
+    assert_eq!(position.compensated_count, 0);
 
     let compensation = SagaChoreographyEvent::CompensationRequested {
-        context: ctx.next_step(STEP_ORDER),
+        context: ctx.try_next_step(STEP_ORDER).unwrap(),
         failed_step: STEP_ORDER.into(),
         reason: "order failed after partial side effects".into(),
-        failure: icanact_saga_choreography::SagaFailureDetails {
-            step_name: STEP_ORDER.into(),
-            participant_id: "order-participant".into(),
-            error_code: None,
-            error_message: "order failed after partial side effects".into(),
-            at_millis: 1,
-        },
+        failure: icanact_saga_choreography::SagaFailureDetails::new(
+            STEP_ORDER,
+            "order-participant",
+            None,
+            "order failed after partial side effects",
+            1,
+        ),
         steps_to_compensate: vec![STEP_POSITION.into()],
     };
-    let _ = bus.publish_best_effort(compensation.clone());
-    let _ = bus.publish_best_effort(compensation);
-
-    wait_until(TIMEOUT, || query_state(&p_ref).compensated_count >= 1);
+    SagaIngress::sync_participant(&mut position, compensation.clone())
+        .detached()
+        .apply();
+    SagaIngress::sync_participant(&mut position, compensation.clone())
+        .detached()
+        .apply();
     assert_eq!(
-        query_state(&p_ref).compensated_count,
-        1,
+        position.compensated_count, 1,
         "duplicate compensation requests must not re-run compensation"
     );
-    p_h.shutdown();
+
+    // Part 2: PB-08 authority check — external CompensationRequested on a bus
+    // with an activated terminal resolver must be rejected.
+    let resolver_bus = new_e2e_bus();
+    resolver_bus
+        .attach_terminal_resolver(test_policy(), "e2e-resolver")
+        .expect("terminal resolver should attach");
+    let rejected = resolver_bus.publish_strict(compensation);
+    assert!(
+        matches!(
+            rejected,
+            Err(icanact_saga_choreography::SagaBusPublishError::AdmissionRejected { .. })
+        ),
+        "external CompensationRequested on an activated resolver must be rejected: {rejected:?}"
+    );
 }
 
 // ===========================================================================
@@ -1582,13 +1594,13 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
 
     let ctx = context_for(17);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
+        ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
         vec![42],
         true,
     ));
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
+        ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1598,7 +1610,7 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 0);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1610,7 +1622,7 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
+        ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1654,13 +1666,13 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
 
     let ctx = context_for(18);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         true,
     ));
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1670,7 +1682,7 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 0);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_POSITION),
+        ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1682,7 +1694,7 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
-        ctx.next_step(STEP_BALANCE),
+        ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
         vec![42],
         true,
@@ -1741,9 +1753,19 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     assert_eq!(query_state(&o_ref).executed_count, 1);
 
     let duplicate_position =
-        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_POSITION), vec![], vec![42], true);
+        SagaChoreographyEvent::step_completed(
+            ctx.try_next_step(STEP_POSITION).unwrap(),
+            vec![],
+            vec![42],
+            true,
+        );
     let duplicate_balance =
-        SagaChoreographyEvent::step_completed(ctx.next_step(STEP_BALANCE), vec![], vec![42], true);
+        SagaChoreographyEvent::step_completed(
+            ctx.try_next_step(STEP_BALANCE).unwrap(),
+            vec![],
+            vec![42],
+            true,
+        );
     let _ = bus.publish_best_effort(duplicate_position.clone());
     let _ = bus.publish_best_effort(duplicate_balance.clone());
     let _ = bus.publish_best_effort(duplicate_position);

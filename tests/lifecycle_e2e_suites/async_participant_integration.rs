@@ -90,7 +90,7 @@ fn started_event() -> SagaChoreographyEvent {
 }
 
 fn test_context(saga_id: u64) -> SagaContext {
-    SagaContext::from_parts(
+    SagaContext::try_from_parts(
         SagaId::new(saga_id),
         "order_lifecycle",
         "risk_check",
@@ -103,6 +103,7 @@ fn test_context(saga_id: u64) -> SagaContext {
         1_700_000_000_000,
         1_700_000_000_000,
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -145,7 +146,7 @@ async fn async_ingress_waits_for_all_dependencies_before_execution() {
     SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::step_completed(
-            ctx.next_step("a"),
+            ctx.try_next_step("a").unwrap(),
             b"partial".to_vec(),
             b"origin".to_vec(),
             false,
@@ -161,7 +162,7 @@ async fn async_ingress_waits_for_all_dependencies_before_execution() {
     SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::step_completed(
-            ctx.next_step("b"),
+            ctx.try_next_step("b").unwrap(),
             b"final".to_vec(),
             b"origin".to_vec(),
             false,
@@ -202,13 +203,13 @@ async fn async_ingress_non_ambiguous_compensation_failure_keeps_local_failed_sta
             context,
             failed_step: "upstream".into(),
             reason: "undo failed".into(),
-            failure: icanact_saga_choreography::SagaFailureDetails {
-                step_name: "upstream".into(),
-                participant_id: "upstream-participant".into(),
-                error_code: None,
-                error_message: "undo failed".into(),
-                at_millis: 1,
-            },
+            failure: icanact_saga_choreography::SagaFailureDetails::new(
+                "upstream",
+                "upstream-participant",
+                None,
+                "undo failed",
+                1,
+            ),
             steps_to_compensate: vec!["async_step".into()],
         },
     )
@@ -284,7 +285,7 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
     SagaIngress::async_participant(
         &mut participant,
         SagaChoreographyEvent::StepFailed {
-            context: test_context(2).next_step("async_step"),
+            context: test_context(2).try_next_step("async_step").unwrap(),
             participant_id: "async-participant".into(),
             error_code: Some("idle".into()),
             error: "accepted step idle timeout execution_id=async-timeout-2".into(),

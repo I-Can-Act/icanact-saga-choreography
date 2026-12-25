@@ -10,7 +10,7 @@ use support::{
 };
 
 fn context() -> icanact_saga_choreography::SagaContext {
-    icanact_saga_choreography::SagaContext::from_parts(
+    icanact_saga_choreography::SagaContext::try_from_parts(
         SagaId(1),
         "t",
         "s",
@@ -23,6 +23,7 @@ fn context() -> icanact_saga_choreography::SagaContext {
         1,
         1,
     )
+    .unwrap()
 }
 
 fn event() -> ParticipantEvent {
