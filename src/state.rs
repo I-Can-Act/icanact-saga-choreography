@@ -476,14 +476,7 @@ impl SagaStateEntry {
         now_millis: u64,
     ) -> SagaParticipantState<Quarantined> {
         match self {
-            Self::Quarantined(mut s) => {
-                s.last_updated_at_millis = now_millis;
-                s.state = Quarantined {
-                    quarantined_at_millis: now_millis,
-                    reason,
-                };
-                s
-            }
+            Self::Quarantined(s) => s,
             Self::Idle(s) => s.quarantine(reason, now_millis),
             Self::Triggered(s) => s.quarantine(reason, now_millis),
             Self::Executing(s) => s.quarantine(reason, now_millis),
@@ -510,3 +503,28 @@ pub use crate::state_ext::{ParticipantAdmission, ParticipantRunEvidence, SagaSta
 pub use crate::support::{
     AcceptedWorkflowCompensation, AcceptedWorkflowStep, SagaScopeKey, SagaSupportPublishError,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_quarantined_preserves_original_quarantine_reason_and_timestamp() {
+        let initial = SagaParticipantState::new(
+            crate::SagaId::new(1),
+            "wf".into(),
+            "step".into(),
+            1,
+            1,
+            [0u8; 32],
+            100,
+        )
+        .quarantine("root cause".into(), 150);
+
+        let entry = SagaStateEntry::Quarantined(initial);
+        let result = entry.into_quarantined("secondary overwrite".into(), 999);
+        assert_eq!(result.state().reason(), "root cause");
+        assert_eq!(result.state().quarantined_at_millis(), 150);
+        assert_eq!(result.last_updated_at_millis(), 150);
+    }
+}

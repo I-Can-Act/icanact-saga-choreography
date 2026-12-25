@@ -306,6 +306,7 @@ pub(super) struct RunSnapshot<'a> {
     pub(super) accepted_comp: AcceptedCompensationScan<'a>,
     pub(super) accepted_step: Option<AcceptedWorkflowStep>,
     pub(super) accepted_step_failure_req_comp: Option<(&'a str, u64)>,
+    pub(super) plain_step_failure: Option<(&'a str, bool, u64)>,
     pub(super) rejected_accepted_step: Option<(AcceptedWorkflowStep, &'a str, u64)>,
     latest_comp_request_ref: Option<CompRequestRef<'a>>,
     unstarted_comp_request_ref: Option<CompRequestRef<'a>>,
@@ -363,6 +364,7 @@ impl<'a> RunSnapshot<'a> {
             accepted_comp: AcceptedCompensationScan::None,
             accepted_step: None,
             accepted_step_failure_req_comp: None,
+            plain_step_failure: None,
             rejected_accepted_step: None,
             latest_comp_request_ref: None,
             unstarted_comp_request_ref: None,
@@ -432,6 +434,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = true;
                     snap.result_unconfirmed = false;
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     completed_effect = None;
                     snap.rejected_without_effect = false;
                     rej_step_final = None;
@@ -468,6 +471,7 @@ impl<'a> RunSnapshot<'a> {
                     };
                     snap.intent_open = false;
                     snap.accepted_step_failure_req_comp = None;
+                    snap.plain_step_failure = None;
                     step_pending = Some(accepted);
                     rej_step_pending = Some(accepted);
                     rej_step_final = None;
@@ -493,6 +497,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.confirmed = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
+                    snap.plain_step_failure = None;
                     completed_effect = Some((
                         output.as_slice(),
                         compensation_data.as_slice(),
@@ -514,6 +519,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.confirmed = Some(outcome);
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
+                    snap.plain_step_failure = None;
                     completed_effect = Some((
                         outcome.output.as_slice(),
                         outcome.compensation_data.as_slice(),
@@ -534,6 +540,11 @@ impl<'a> RunSnapshot<'a> {
                     failed_at_millis,
                 } => {
                     snap.intent_open = false;
+                    let is_plain_failure = step_pending.is_none() && rej_step_pending.is_none();
+                    if is_plain_failure {
+                        snap.plain_step_failure =
+                            Some((error.as_ref(), *requires_compensation, *failed_at_millis));
+                    }
                     if *requires_compensation {
                         snap.accepted_step_failure_req_comp =
                             Some((error.as_ref(), *failed_at_millis));
@@ -564,6 +575,7 @@ impl<'a> RunSnapshot<'a> {
                 } => {
                     snap.record_context(context, None);
                     snap.undo_requested = true;
+                    snap.plain_step_failure = None;
                     comp_pending = None;
                     comp_scan_final = None;
                     let req = CompRequestRef {
@@ -589,6 +601,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
@@ -618,6 +631,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     rej_poisoned = true;
@@ -649,6 +663,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.intent_open = false;
                     snap.result_unconfirmed = false;
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
@@ -676,6 +691,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.undo_requested = true;
                     snap.undo_open = true;
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
@@ -705,6 +721,7 @@ impl<'a> RunSnapshot<'a> {
                         snap.panic_quarantine_reason = Some(reason.as_ref());
                     }
                     snap.confirmed = None;
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
@@ -735,6 +752,7 @@ impl<'a> RunSnapshot<'a> {
                     snap.record_context(context, None);
                     snap.has_reconciliation = true;
                     snap.latest_reconciliation = Some((context, reason.as_ref()));
+                    snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
@@ -927,6 +945,12 @@ fn hydrate_run_fence<S: ParticipantStore>(
             saga_id,
             outcome == ParticipantTerminalKind::Quarantined,
         );
+        if outcome == ParticipantTerminalKind::Completed
+            && let Some(run) = support.run_state_mut(saga_type, saga_id)
+            && !run.quarantined
+        {
+            run.terminal_completed = true;
+        }
     }
 }
 
@@ -1060,9 +1084,14 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         let expired = accepted.deadline_at_millis < now_millis
             || accepted.hard_deadline_at_millis < now_millis;
         let failed_requiring_compensation = snap.accepted_step_failure_req_comp.is_some();
+        let unstarted_comp_for_step = snap.unstarted_comp_request_ctx().is_some_and(|req_ctx| {
+            req_ctx.saga_type.as_ref() == saga_type
+                && snap.unstarted_comp_request_targets_step(step_name)
+        });
         let retain_expired_for_compensation = expired
             && !accepted.compensation_data.is_empty()
             && (failed_requiring_compensation
+                || unstarted_comp_for_step
                 || matches!(
                     &accepted.policy.timeout_outcome,
                     AcceptedStepTimeoutOutcome::FailStep {
@@ -1077,8 +1106,9 @@ fn hydrate_recovered_run<S: ParticipantStore>(
             return Ok(());
         }
         let execution_id = accepted.execution_id.clone();
-        let forward_execution_resolved =
-            retain_expired_for_compensation || failed_requiring_compensation;
+        let forward_execution_resolved = retain_expired_for_compensation
+            || failed_requiring_compensation
+            || unstarted_comp_for_step;
         let state = executing_state_from_context(
             &accepted.context,
             "step_accepted",
@@ -1744,7 +1774,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 &mut out,
                 req_ctx,
                 "unstarted compensation recovery missing durable compensation state",
-                &req_ctx.step_name,
+                step_name,
                 pid,
                 now,
                 snap.has_quarantined,
@@ -1869,6 +1899,25 @@ fn collect_recovered_run<S: ParticipantStore>(
         && outcome.context.step_name.as_ref() == step_name
     {
         out.push(outcome.completion_event());
+        return Ok((out, None));
+    }
+    if let Some((error, requires_compensation, failed_at_millis)) = snap.plain_step_failure
+        && !snap.undo_requested
+        && snap.uncertainty().is_none()
+    {
+        let Some((_, started_at)) = run.identity else {
+            return Err(unidentified_run_error(saga_id, "step failure"));
+        };
+        let (mut ctx, participant_id) =
+            recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
+        ctx.event_timestamp_millis = failed_at_millis;
+        out.push(SagaChoreographyEvent::StepFailed {
+            context: ctx,
+            participant_id,
+            error_code: None,
+            error: error.into(),
+            requires_compensation,
+        });
         return Ok((out, None));
     }
     if let Some(reason) = snap.panic_quarantine_reason {

@@ -377,7 +377,7 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .map_err(SagaStateStoreError::Journal)?;
         let analysis = analyze_entries(&entries, Some(context));
         let admission = analysis.inspect_admission(context);
-        if admission.is_admitted() && !analysis.contains(context) {
+        if admission.is_admitted() && !analysis.target_has_run_record {
             self.record_event_for_run_strict(
                 context,
                 ParticipantEvent::ParticipantRunRecorded {
@@ -710,7 +710,7 @@ where
         &context.saga_type,
         context.saga_id,
         context.saga_started_at_millis,
-        final_outcome == ParticipantTerminalKind::Quarantined,
+        final_outcome,
         reason,
         now_millis,
     );
@@ -1123,6 +1123,7 @@ pub(crate) fn analyze_entries<'a>(
     let mut active: Option<(&'a str, u64)> = None;
     let mut active_idx: Option<usize> = None;
     let mut active_closed = false;
+    let mut suspended_open: Vec<(&'a str, u64, usize)> = Vec::new();
     let mut saw_run_record = false;
     let mut saw_terminal_record = false;
     let mut segment_has_implicit = false;
@@ -1155,6 +1156,24 @@ pub(crate) fn analyze_entries<'a>(
     let record_target_seq = |target_last_seq: &mut Option<u64>, seq: u64| {
         *target_last_seq = Some(target_last_seq.map_or(seq, |prev| prev.max(seq)));
     };
+    let upsert_run =
+        |runs: &mut Vec<RunRecord<'a>>, saga_type: &'a str, started_at: u64| -> usize {
+            if let Some(idx) = runs
+                .iter()
+                .position(|r| r.saga_type == saga_type && r.started_at == started_at)
+            {
+                idx
+            } else {
+                runs.push(RunRecord {
+                    saga_type,
+                    started_at,
+                    has_run_record: false,
+                    terminal_tombstone: None,
+                    quarantined_event: None,
+                });
+                runs.len() - 1
+            }
+        };
 
     for (index, entry) in entries.iter().enumerate() {
         let event = &entry.event;
@@ -1177,6 +1196,13 @@ pub(crate) fn analyze_entries<'a>(
                     has_legacy = true;
                 }
                 saw_run_record = true;
+                if !active_closed
+                    && let Some((prev_type, prev_started)) = active
+                    && let Some(prev_idx) = active_idx
+                    && *saga_started_at_millis < prev_started
+                {
+                    suspended_open.push((prev_type, prev_started, prev_idx));
+                }
                 active = Some((saga_type.as_ref(), *saga_started_at_millis));
                 active_closed = false;
                 segment_has_implicit = false;
@@ -1185,21 +1211,9 @@ pub(crate) fn analyze_entries<'a>(
                 segment_owner = None;
                 segment_mixed_owners = false;
 
-                if let Some(idx) = runs.iter().position(|r| {
-                    r.saga_type == saga_type.as_ref() && r.started_at == *saga_started_at_millis
-                }) {
-                    runs[idx].has_run_record = true;
-                    active_idx = Some(idx);
-                } else {
-                    runs.push(RunRecord {
-                        saga_type,
-                        started_at: *saga_started_at_millis,
-                        has_run_record: true,
-                        terminal_tombstone: None,
-                        quarantined_event: None,
-                    });
-                    active_idx = Some(runs.len() - 1);
-                }
+                let idx = upsert_run(&mut runs, saga_type.as_ref(), *saga_started_at_millis);
+                runs[idx].has_run_record = true;
+                active_idx = Some(idx);
 
                 if matches_target_run((saga_type.as_ref(), *saga_started_at_millis)) {
                     if !target_has_run_record {
@@ -1248,7 +1262,17 @@ pub(crate) fn analyze_entries<'a>(
                     }
                 }
                 if active == Some((saga_type.as_ref(), *saga_started_at_millis)) {
-                    active_closed = true;
+                    if let Some((restored_type, restored_started, restored_idx)) =
+                        suspended_open.pop()
+                    {
+                        active = Some((restored_type, restored_started));
+                        active_idx = Some(restored_idx);
+                        active_closed = false;
+                        target_run_slice_active =
+                            matches_target_run((restored_type, restored_started));
+                    } else {
+                        active_closed = true;
+                    }
                 }
                 segment_has_implicit = false;
                 segment_has_start_orphan = false;
@@ -1276,6 +1300,39 @@ pub(crate) fn analyze_entries<'a>(
                         Some(prev) if prev != owner => segment_mixed_owners = true,
                         Some(_) => {}
                     }
+                }
+                match e {
+                    ParticipantEvent::ParticipantReconciliationEvidence {
+                        context, reason, ..
+                    }
+                    | ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                        context,
+                        reason,
+                        ..
+                    } if !context.saga_type.is_empty() => {
+                        let idx = upsert_run(
+                            &mut runs,
+                            context.saga_type.as_ref(),
+                            context.saga_started_at_millis,
+                        );
+                        runs[idx].quarantined_event.get_or_insert(reason.as_ref());
+                    }
+                    ParticipantEvent::AcceptedStepRecorded { context, .. }
+                    | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
+                    | ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                        outcome: ParticipantForwardOutcome { context, .. },
+                    }
+                    | ParticipantEvent::CompensationRequestRecorded { context, .. }
+                    | ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
+                        if !context.saga_type.is_empty() =>
+                    {
+                        let _ = upsert_run(
+                            &mut runs,
+                            context.saga_type.as_ref(),
+                            context.saga_started_at_millis,
+                        );
+                    }
+                    _ => {}
                 }
             }
             ParticipantEvent::CompensationCompleted { .. } => {
@@ -1968,5 +2025,192 @@ mod tests {
             1
         );
         assert_eq!(participant.active_saga_count(), 0);
+    }
+
+    #[test]
+    fn round1_reconciliation_evidence_without_run_record_blocks_newer_run() {
+        let actor = DummyParticipant::new();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(301)
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(301)
+            .with_started_at_millis(200)
+            .build();
+        actor
+            .retain_reconciliation_evidence_strict(&r1, &[1], &[2], "unreconciled")
+            .unwrap();
+        assert!(matches!(
+            actor.inspect_participant_event_strict(&r2).unwrap(),
+            ParticipantAdmission::QuarantinedReuse {
+                quarantined_started_at_millis: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            actor.inspect_participant_event_strict(&r1).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Quarantined
+            }
+        ));
+
+        let r3 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(302)
+            .with_started_at_millis(100)
+            .build();
+        let r4 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(302)
+            .with_started_at_millis(200)
+            .build();
+        actor
+            .retain_effect_reconciliation_evidence_strict(
+                &r3,
+                &[1],
+                &[2],
+                Some("eff"),
+                Some("rcpt"),
+                "effect unreconciled",
+            )
+            .unwrap();
+        assert!(matches!(
+            actor.inspect_participant_event_strict(&r4).unwrap(),
+            ParticipantAdmission::QuarantinedReuse {
+                quarantined_started_at_millis: 100,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn round1_explicit_only_execution_event_blocks_reuse_and_admits_with_run_header() {
+        let actor = DummyParticipant::new();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(303)
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(303)
+            .with_started_at_millis(200)
+            .build();
+        actor
+            .record_forward_outcome_strict(&crate::ParticipantForwardOutcome {
+                context: r1.clone(),
+                output: vec![1],
+                saga_input: vec![2],
+                compensation_data: vec![3],
+                effect: None,
+                receipt: None,
+                recorded_at_millis: 101,
+            })
+            .unwrap();
+        assert!(matches!(
+            actor.inspect_participant_event_strict(&r2).unwrap(),
+            ParticipantAdmission::ActiveRunReuse {
+                active_started_at_millis: 100
+            }
+        ));
+        // Admitting r1 itself must still append a ParticipantRunRecorded header.
+        assert!(
+            actor
+                .admit_participant_event_strict(&r1)
+                .unwrap()
+                .is_admitted()
+        );
+        let entries = actor
+            .saga_store()
+            .read_for_saga_type("wf", r1.saga_id)
+            .unwrap();
+        assert!(entries.iter().any(|e| matches!(
+            &e.event,
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_started_at_millis: 100,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn round1_interleaved_older_run_quarantine_preserves_newer_active_run_slice() {
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(304)
+            .with_started_at_millis(200)
+            .build();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(304)
+            .with_started_at_millis(100)
+            .build();
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 200,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 200,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 201,
+                event: ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 201,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 202,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 202,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 4,
+                recorded_at_millis: 203,
+                event: ParticipantEvent::Quarantined {
+                    reason: "old run boom".into(),
+                    quarantined_at_millis: 203,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 5,
+                recorded_at_millis: 204,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Quarantined,
+                    reason: "old run boom".into(),
+                    recorded_at_millis: 204,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 6,
+                recorded_at_millis: 205,
+                event: ParticipantEvent::StepExecutionCompleted {
+                    output: vec![9],
+                    compensation_data: vec![8],
+                    completed_at_millis: 205,
+                },
+            },
+        ];
+        let analysis = analyze_entries(&entries, Some(&r2));
+        assert!(!analysis.has_legacy, "must not falsely flag LegacyHistory");
+        assert!(
+            analysis.evidence.forward_result_recorded,
+            "StepExecutionCompleted after closed older run must belong to active Run 200"
+        );
+        assert_eq!(analysis.evidence.output, &[9]);
+        assert!(!analysis.evidence.quarantined);
     }
 }

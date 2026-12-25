@@ -4162,6 +4162,14 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
     let run = support.ensure_run_state(&ctx.saga_type, ctx.saga_id);
     run.run_started_at_millis = Some(ctx.saga_started_at_millis);
     run.state = Some(crate::SagaStateEntry::Completed(completed));
+    support.finalize_volatile_terminal(
+        &ctx.saga_type,
+        ctx.saga_id,
+        ctx.saga_started_at_millis,
+        crate::ParticipantTerminalKind::Completed,
+        "completed",
+        3_002,
+    );
 
     super::publish_active_saga_panic_quarantine(
         &mut support,
@@ -4172,7 +4180,9 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
         "worker".into(),
     );
     assert!(
-        !support.is_terminal_latched_for_type(&ctx.saga_type, ctx.saga_id),
+        !support
+            .run_state(&ctx.saga_type, ctx.saga_id)
+            .is_some_and(|r| r.quarantined),
         "must NOT falsely latch volatile quarantine over an already-completed run on transient read error"
     );
     assert!(
@@ -4186,4 +4196,662 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
             .is_empty(),
         "must NOT append Quarantined event"
     );
+}
+
+#[test]
+fn round1_retain_late_accepted_completion_is_single_atomic_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingStore {
+        inner: InMemoryParticipantStore,
+        appends: AtomicUsize,
+        batches: AtomicUsize,
+    }
+    impl ParticipantStore for CountingStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: crate::ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            self.appends.fetch_add(1, Ordering::SeqCst);
+            self.inner.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<crate::ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            self.inner.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected_last_seq: Option<u64>,
+            e: Vec<crate::ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.inner
+                .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            self.inner.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.is_processed_for_run(c, k)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.inner.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.inner.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.inner.prune_resolved_before(cutoff, limit)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.inner.max_run_start_millis()
+        }
+    }
+
+    struct LocalActor {
+        saga: SagaParticipantSupport<CountingStore>,
+    }
+    impl HasSagaParticipantSupport for LocalActor {
+        type Store = CountingStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+
+    let mut actor = LocalActor {
+        saga: SagaParticipantSupport::new(CountingStore {
+            inner: InMemoryParticipantStore::new(),
+            appends: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+        }),
+    };
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9910)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec_id = crate::StepExecutionId::new("late-atomic-1");
+    let policy = crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap();
+    actor
+        .accept_step(
+            ctx.clone(),
+            "alpha_step".into(),
+            exec_id.clone(),
+            policy,
+            vec![1],
+            vec![2],
+            1_000,
+        )
+        .unwrap();
+    // Simulate restart (no volatile accepted step).
+    actor.saga.clear_volatile_state();
+    actor.saga.store.appends.store(0, Ordering::SeqCst);
+    actor.saga.store.batches.store(0, Ordering::SeqCst);
+
+    let ev = actor
+        .accepted_step(&ctx.saga_type, ctx.saga_id, exec_id)
+        .complete(crate::AcceptedStepCompletion {
+            completed_at_millis: 1_500,
+            output: vec![9],
+            compensation_data: vec![8],
+        })
+        .unwrap();
+    assert!(matches!(
+        ev,
+        crate::SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+    assert_eq!(actor.saga.store.appends.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        actor.saga.store.batches.load(Ordering::SeqCst),
+        1,
+        "retain_late_accepted_completion must commit evidence + quarantine in one atomic batch"
+    );
+}
+
+#[test]
+fn round1_plain_step_execution_failed_recovers_step_failed_event() {
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9911)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    actor
+        .record_batch_for_run_strict(
+            &ctx,
+            vec![
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: 1_000,
+                },
+                crate::ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 1_001,
+                },
+                crate::ParticipantEvent::StepExecutionFailed {
+                    error: "plain failure".into(),
+                    requires_compensation: true,
+                    failed_at_millis: 1_002,
+                },
+            ],
+        )
+        .unwrap();
+    let recovered = super::recover_participant_startup_for_saga_type(
+        &mut actor.saga,
+        "alpha_step",
+        "alpha_workflow",
+    )
+    .unwrap();
+    assert!(
+        recovered.iter().any(|e| matches!(
+            e,
+            crate::SagaChoreographyEvent::StepFailed {
+                error,
+                requires_compensation: true,
+                ..
+            } if error.as_ref() == "plain failure"
+        )),
+        "expected StepFailed recovery for plain StepExecutionFailed, got {recovered:?}"
+    );
+}
+
+#[test]
+fn round1_unstarted_comp_recovery_quarantine_uses_participant_step_not_resolver() {
+    let mut actor = WorkflowTestActor::default();
+    let mut req_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9912)
+        .with_saga_type("alpha_workflow")
+        .with_step_name(crate::TERMINAL_RESOLVER_STEP)
+        .with_started_at_millis(1_000)
+        .build();
+    req_ctx.event_timestamp_millis = 1_010;
+    actor
+        .record_batch_for_run_strict(
+            &req_ctx,
+            vec![
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: req_ctx.saga_type.clone(),
+                    saga_started_at_millis: req_ctx.saga_started_at_millis,
+                    recorded_at_millis: 1_000,
+                },
+                crate::ParticipantEvent::CompensationRequestRecorded {
+                    context: req_ctx.clone(),
+                    failed_step: "beta_step".into(),
+                    reason: "boom".into(),
+                    failure: crate::SagaFailureDetails::new(
+                        "beta_step",
+                        "beta_step",
+                        None,
+                        "boom",
+                        1_010,
+                    ),
+                    steps_to_compensate: vec!["alpha_step".into()],
+                    requested_at_millis: 1_010,
+                },
+            ],
+        )
+        .unwrap();
+    let recovered = super::recover_participant_startup_for_saga_type(
+        &mut actor.saga,
+        "alpha_step",
+        "alpha_workflow",
+    )
+    .unwrap();
+    assert!(
+        recovered.iter().any(|e| matches!(
+            e,
+            crate::SagaChoreographyEvent::SagaQuarantined { context, step, .. }
+                if context.step_name.as_ref() == "alpha_step" && step.as_ref() == "alpha_step"
+        )),
+        "expected participant step name instead of TERMINAL_RESOLVER_STEP, got {recovered:?}"
+    );
+}
+
+#[test]
+fn round1_accepted_step_with_comp_request_retained_post_deadline_and_blocks_forward_ops() {
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9913)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec_id = crate::StepExecutionId::new("exec-comp-req-9913");
+    let now = crate::SagaContext::now_millis();
+    let policy = crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(100),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap();
+    // Accept pre-deadline first (tests guard against late forward ops pre-deadline).
+    actor
+        .accept_step(
+            ctx.clone(),
+            "alpha_step".into(),
+            exec_id.clone(),
+            policy.clone(),
+            vec![1],
+            vec![42],
+            now,
+        )
+        .unwrap();
+    let mut req_ctx = ctx.clone();
+    req_ctx.step_name = crate::TERMINAL_RESOLVER_STEP.into();
+    actor
+        .record_event_for_run_strict(
+            &ctx,
+            crate::ParticipantEvent::CompensationRequestRecorded {
+                context: req_ctx,
+                failed_step: "downstream".into(),
+                reason: "rollback".into(),
+                failure: crate::SagaFailureDetails::new(
+                    "downstream",
+                    "downstream",
+                    None,
+                    "rollback",
+                    now + 1,
+                ),
+                steps_to_compensate: vec!["alpha_step".into()],
+                requested_at_millis: now + 1,
+            },
+        )
+        .unwrap();
+    // Pre-deadline fail / progress / timeout must fail with AlreadyResolved.
+    assert!(matches!(
+        actor
+            .accepted_step(&ctx.saga_type, ctx.saga_id, exec_id.clone())
+            .fail(crate::AcceptedStepFailure {
+                failed_at_millis: now + 2,
+                reason: "late fail".into(),
+                requires_compensation: false,
+            }),
+        Err(crate::AcceptedStepError::AlreadyResolved { .. })
+    ));
+    assert!(matches!(
+        actor
+            .accepted_step(&ctx.saga_type, ctx.saga_id, exec_id.clone())
+            .progress(now + 2),
+        Err(crate::AcceptedStepError::AlreadyResolved { .. })
+    ));
+    assert!(matches!(
+        resolve_accepted_timeout_for_type(
+            &mut actor,
+            &ctx.saga_type,
+            ctx.saga_id,
+            exec_id.clone(),
+            false,
+            now + 20,
+        ),
+        Err(crate::AcceptedStepError::AlreadyResolved { .. })
+    ));
+
+    // Post-deadline restart: accepted step with compensation_data MUST be retained and marked resolved.
+    let mut restarted = WorkflowTestActor::default();
+    let past = now.saturating_sub(10_000);
+    let ctx2 = DeterministicContextBuilder::default()
+        .with_saga_id(9914)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(past)
+        .build();
+    let exec_id2 = crate::StepExecutionId::new("exec-comp-req-9914");
+    restarted
+        .accept_step(
+            ctx2.clone(),
+            "alpha_step".into(),
+            exec_id2.clone(),
+            policy,
+            vec![1],
+            vec![77],
+            past,
+        )
+        .unwrap();
+    let mut req_ctx2 = ctx2.clone();
+    req_ctx2.step_name = crate::TERMINAL_RESOLVER_STEP.into();
+    restarted
+        .record_event_for_run_strict(
+            &ctx2,
+            crate::ParticipantEvent::CompensationRequestRecorded {
+                context: req_ctx2,
+                failed_step: "downstream".into(),
+                reason: "rollback".into(),
+                failure: crate::SagaFailureDetails::new(
+                    "downstream",
+                    "downstream",
+                    None,
+                    "rollback",
+                    past + 1,
+                ),
+                steps_to_compensate: vec!["alpha_step".into()],
+                requested_at_millis: past + 1,
+            },
+        )
+        .unwrap();
+    restarted.saga.clear_volatile_state();
+    let _ = super::recover_participant_startup_for_saga_type(
+        &mut restarted.saga,
+        "alpha_step",
+        "alpha_workflow",
+    )
+    .unwrap();
+    assert!(
+        restarted
+            .saga
+            .accepted_step_for_type("alpha_workflow", ctx2.saga_id)
+            .is_some_and(|s| s.compensation_data == vec![77]),
+        "post-deadline restart must retain accepted step compensation_data when CompensationRequestRecorded exists"
+    );
+    assert!(
+        restarted.saga.has_resolved_workflow_step_for_type(
+            "alpha_workflow",
+            ctx2.saga_id,
+            &exec_id2
+        ),
+        "forward execution must be marked resolved"
+    );
+}
+
+#[test]
+fn round1_handle_workflow_resolution_failure_avoids_terminal_resolver_step() {
+    let mut actor = WorkflowTestActor::default();
+    let req_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9915)
+        .with_saga_type("alpha_workflow")
+        .with_step_name(crate::TERMINAL_RESOLVER_STEP)
+        .with_started_at_millis(1_000)
+        .build();
+    let ev = crate::SagaChoreographyEvent::CompensationRequested {
+        context: req_ctx,
+        failed_step: "beta_step".into(),
+        reason: "boom".into(),
+        failure: crate::SagaFailureDetails::new("beta_step", "beta_step", None, "boom", 1_010),
+        steps_to_compensate: vec!["alpha_step".into()],
+    };
+    let mut invalid = Vec::new();
+    super::ingress::handle_workflow_resolution_failure(
+        &mut actor,
+        &ev,
+        "ambiguous".into(),
+        &mut |e| invalid.push(e.clone()),
+        false,
+    );
+    assert_eq!(invalid.len(), 1);
+    assert!(matches!(
+        &invalid[0],
+        crate::SagaChoreographyEvent::SagaQuarantined {
+            context,
+            step,
+            participant_id,
+            ..
+        } if context.step_name.as_ref() == "alpha_step"
+            && step.as_ref() == "alpha_step"
+            && participant_id.as_ref() == "alpha_step"
+    ));
+}
+
+#[test]
+fn round1_forward_step_completed_without_terminal_still_quarantines_on_read_error() {
+    struct ReadFailStore(std::sync::Arc<InMemoryParticipantStore>);
+    impl ParticipantStore for ReadFailStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: crate::ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            self.0.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<crate::ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            self.0.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected_last_seq: Option<u64>,
+            e: Vec<crate::ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.0
+                .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            _: &str,
+            _: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            Err(crate::JournalError::Storage("read outage".into()))
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.0.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.is_processed_for_run(c, k)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.0.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.0.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.0.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.0.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.0.prune_resolved_before(cutoff, limit)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.0.max_run_start_millis()
+        }
+    }
+
+    let inner = std::sync::Arc::new(InMemoryParticipantStore::new());
+    let mut support =
+        crate::SagaParticipantSupport::new(ReadFailStore(std::sync::Arc::clone(&inner)));
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9916)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(3_000)
+        .build();
+    let completed =
+        super::executing_state_from_context(&ctx, "test", 3_000).complete(vec![], vec![], 3_001);
+    let run = support.ensure_run_state(&ctx.saga_type, ctx.saga_id);
+    run.run_started_at_millis = Some(ctx.saga_started_at_millis);
+    run.state = Some(crate::SagaStateEntry::Completed(completed));
+    support.finalize_volatile_terminal(
+        &ctx.saga_type,
+        ctx.saga_id,
+        ctx.saga_started_at_millis,
+        crate::ParticipantTerminalKind::Completed,
+        "completed",
+        3_002,
+    );
+    // Notice: terminal_latched is FALSE (only forward step completed, not saga terminal!).
+    super::publish_active_saga_panic_quarantine(
+        &mut support,
+        &ctx,
+        super::ActiveSagaExecutionPhase::CompensationExecution,
+        &"comp panic",
+        "alpha_step",
+        "worker".into(),
+    );
+    assert!(
+        support.is_terminal_latched_for_type(&ctx.saga_type, ctx.saga_id),
+        "forward-step Completed without saga-terminal Completed must still quarantine on read error"
+    );
+}
+
+#[test]
+fn round1_accept_rejects_invalid_execution_id_without_mutating_state() {
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9917)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let policy = crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap();
+    for bad in ["", "bad id", "bad\tid", "bad\nid"] {
+        let exec = crate::StepExecutionId::new(bad);
+        assert!(matches!(
+            actor.accept_step(
+                ctx.clone(),
+                "alpha_step".into(),
+                exec.clone(),
+                policy.clone(),
+                vec![1],
+                vec![2],
+                1_000,
+            ),
+            Err(crate::AcceptedStepError::InvalidExecutionId { .. })
+        ));
+        assert!(matches!(
+            super::accept_started_workflow_step(
+                &mut actor,
+                ctx.clone(),
+                "alpha_step".into(),
+                exec.clone(),
+                policy.clone(),
+                vec![1],
+                vec![2],
+            ),
+            Err(crate::AcceptedStepError::InvalidExecutionId { .. })
+        ));
+        assert!(matches!(
+            super::accept_started_workflow_compensation(
+                &mut actor,
+                ctx.clone(),
+                "alpha_step".into(),
+                exec,
+                policy.clone(),
+                vec![1],
+                vec![2],
+            ),
+            Err(crate::AcceptedStepError::InvalidExecutionId { .. })
+        ));
+    }
+    assert!(
+        actor
+            .saga_store()
+            .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+            .unwrap()
+            .is_empty(),
+        "invalid StepExecutionId must not mutate journal"
+    );
+    assert_eq!(actor.saga.volatile_run_count(), 0);
 }
