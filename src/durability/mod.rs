@@ -90,21 +90,29 @@ pub(super) fn parse_accepted_step_timeout_reason(
     } else if let Some(rest) = after_kind.strip_prefix(" after restart: ") {
         rest
     } else {
-        after_kind.strip_prefix(": ")?
+        after_kind
+            .strip_prefix(": ")
+            .or_else(|| after_kind.strip_prefix(' '))?
     };
 
     let mut step = None;
     let mut execution_id = None;
     for token in kv_str.split_whitespace() {
         if let Some(v) = token.strip_prefix("step=") {
-            if !v.is_empty() {
-                step = Some(v);
+            if step.is_some() || v.is_empty() {
+                return None;
             }
+            step = Some(v);
         } else if let Some(v) = token.strip_prefix("execution_id=") {
             if execution_id.is_some() || v.is_empty() {
                 return None;
             }
             execution_id = Some(v);
+        } else {
+            let v = token
+                .strip_prefix("deadline_at_millis=")
+                .or_else(|| token.strip_prefix("hard_deadline_at_millis="))?;
+            v.parse::<u64>().ok()?;
         }
     }
     execution_id.map(|exec| ParsedAcceptedStepTimeout {

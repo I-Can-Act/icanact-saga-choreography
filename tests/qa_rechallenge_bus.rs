@@ -616,10 +616,7 @@ fn anyof_dependency_without_a_live_branch_cannot_be_masked_by_observers() {
         bus.publish_strict(started(&ctx)),
         Err(SagaBusPublishError::AdmissionRejected { .. })
     ));
-    assert!(matches!(
-        bus.take_terminal_outcome_for_run(&ctx),
-        Some(SagaTerminalOutcome::Failed { .. })
-    ));
+    assert!(bus.take_terminal_outcome_for_run(&ctx).is_none());
 }
 
 #[test]

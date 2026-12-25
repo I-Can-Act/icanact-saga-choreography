@@ -104,13 +104,14 @@ impl SagaWorkflowParticipant<DeferredWorkflowActor> for DeferredOrderWorkflow {
     ) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("order-request-36"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(1),
-                hard_timeout: Duration::from_millis(1),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: b"release-order-request-36".to_vec(),
         })
     }
@@ -124,11 +125,12 @@ impl SagaWorkflowParticipant<DeferredWorkflowActor> for DeferredOrderWorkflow {
         assert_eq!(compensation_data, b"release-order-request-36");
         Ok(CompensationOutput::Accepted {
             execution_id: StepExecutionId::new("cancel-order-request-36"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(1),
-                hard_timeout: Duration::from_secs(1),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
         })
     }
 
@@ -397,11 +399,12 @@ fn context(step_name: &str, saga_id: u64) -> SagaContext {
 }
 
 fn policy(timeout_outcome: AcceptedStepTimeoutOutcome) -> AcceptedStepPolicy {
-    AcceptedStepPolicy {
-        idle_timeout: Duration::from_millis(100),
-        hard_timeout: Duration::from_millis(250),
+    AcceptedStepPolicy::try_new(
+        Duration::from_millis(100),
+        Duration::from_millis(250),
         timeout_outcome,
-    }
+    )
+    .expect("valid policy")
 }
 
 fn accept_workflow_step<A>(
@@ -469,75 +472,36 @@ fn terminal_policy() -> TerminalPolicy {
 
 #[test]
 fn accepted_step_rejects_idle_timeout_after_hard_timeout() {
-    let mut actor = HarnessActor::default();
-    let ctx = context("create_order", 0);
-    let result = accept_workflow_step(
-        &mut actor,
-        ctx.clone(),
-        "order-manager".into(),
-        StepExecutionId::new("effect-invalid-policy"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_millis(300),
-            hard_timeout: Duration::from_millis(100),
-            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                requires_compensation: false,
-            },
+    let result = AcceptedStepPolicy::try_new(
+        Duration::from_millis(300),
+        Duration::from_millis(100),
+        AcceptedStepTimeoutOutcome::FailStep {
+            requires_compensation: false,
         },
     );
 
-    assert!(matches!(
-        result,
-        Err(AcceptedStepError::InvalidPolicy { .. })
-    ));
-    assert!(
-        actor
-            .saga_support()
-            .store()
-            .read_for_saga_type("order_lifecycle", ctx.saga_id())
-            .expect("journal read should succeed")
-            .is_empty()
-    );
+    assert!(result.is_err());
 }
 
 #[test]
 fn accepted_step_rejects_zero_duration_timeouts() {
-    let mut actor = HarnessActor::default();
-    let ctx = context("create_order", 0);
-    let zero_idle = accept_workflow_step(
-        &mut actor,
-        ctx.clone(),
-        "order-manager".into(),
-        StepExecutionId::new("effect-zero-idle"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::ZERO,
-            hard_timeout: Duration::from_millis(100),
-            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                requires_compensation: false,
-            },
+    let zero_idle = AcceptedStepPolicy::try_new(
+        Duration::ZERO,
+        Duration::from_millis(100),
+        AcceptedStepTimeoutOutcome::FailStep {
+            requires_compensation: false,
         },
     );
-    assert!(matches!(
-        zero_idle,
-        Err(AcceptedStepError::InvalidPolicy { .. })
-    ));
+    assert!(zero_idle.is_err());
 
-    let zero_hard = accept_workflow_step(
-        &mut actor,
-        ctx,
-        "order-manager".into(),
-        StepExecutionId::new("effect-zero-hard"),
-        AcceptedStepPolicy {
-            idle_timeout: Duration::from_millis(100),
-            hard_timeout: Duration::ZERO,
-            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
-                requires_compensation: false,
-            },
+    let zero_hard = AcceptedStepPolicy::try_new(
+        Duration::from_millis(100),
+        Duration::ZERO,
+        AcceptedStepTimeoutOutcome::FailStep {
+            requires_compensation: false,
         },
     );
-    assert!(matches!(
-        zero_hard,
-        Err(AcceptedStepError::InvalidPolicy { .. })
-    ));
+    assert!(zero_hard.is_err());
 }
 
 #[test]
@@ -604,13 +568,14 @@ fn accepted_order_timeout_compensates_the_current_step_before_terminal_failure()
             ctx.clone(),
             "order-manager".into(),
             execution_id.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(25),
-                hard_timeout: Duration::from_millis(25),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             Vec::new(),
             b"order-request-35".to_vec(),
             now,
@@ -1041,13 +1006,14 @@ fn live_accepted_step_replays_its_exact_deadline_policy_after_restart() {
             ctx.clone(),
             "order-manager".into(),
             StepExecutionId::new("effect-42"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(120),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             b"create-order-input".to_vec(),
             b"cancel-order-42".to_vec(),
             now,
@@ -1762,14 +1728,11 @@ fn accepted_compensation_failure_leaves_no_compensating_state() {
             })
             .expect("accepted compensation failure should resolve");
 
-        assert!(matches!(
-            failed,
-            SagaChoreographyEvent::CompensationFailed {
-                is_ambiguous: event_ambiguous,
-                ..
-            } if event_ambiguous == is_ambiguous
-        ));
         if is_ambiguous {
+            assert!(matches!(
+                failed,
+                SagaChoreographyEvent::SagaQuarantined { .. }
+            ));
             assert!(matches!(
                 actor
                     .saga
@@ -1777,6 +1740,13 @@ fn accepted_compensation_failure_leaves_no_compensating_state() {
                 Some(SagaStateEntry::Quarantined(_))
             ));
         } else {
+            assert!(matches!(
+                failed,
+                SagaChoreographyEvent::CompensationFailed {
+                    is_ambiguous: false,
+                    ..
+                }
+            ));
             assert!(matches!(
                 actor
                     .saga

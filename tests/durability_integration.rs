@@ -146,13 +146,14 @@ fn lmdb_open_recovers_accepted_step_metadata_for_restart_completion() {
     let temp = tempfile::tempdir().expect("tempdir should open");
     let ctx = context(90, ORDER_LIFECYCLE, TEST_STEP);
     let execution_id = StepExecutionId::new("external-90");
-    let policy = AcceptedStepPolicy {
-        idle_timeout: std::time::Duration::from_secs(60),
-        hard_timeout: std::time::Duration::from_secs(60),
-        timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+    let policy = AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(60),
+        AcceptedStepTimeoutOutcome::FailStep {
             requires_compensation: false,
         },
-    };
+    )
+    .expect("valid policy");
 
     let support =
         open_lmdb_participant_support_for_saga_type(temp.path(), TEST_STEP, ORDER_LIFECYCLE)
@@ -206,13 +207,14 @@ fn lmdb_open_recovers_accepted_steps_for_each_declared_saga_type() {
     let temp = tempfile::tempdir().expect("tempdir should open");
     let open_context = context(190, OPEN_POSITION, TEST_STEP);
     let close_context = context(191, CLOSE_POSITION, TEST_STEP);
-    let policy = AcceptedStepPolicy {
-        idle_timeout: std::time::Duration::from_secs(60),
-        hard_timeout: std::time::Duration::from_secs(60),
-        timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+    let policy = AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(60),
+        AcceptedStepTimeoutOutcome::FailStep {
             requires_compensation: true,
         },
-    };
+    )
+    .expect("valid policy");
     let support = open_lmdb_participant_support_for_saga_types(
         temp.path(),
         TEST_STEP,

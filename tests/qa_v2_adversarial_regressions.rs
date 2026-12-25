@@ -1616,13 +1616,14 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             acc_ctx.clone(),
             "worker_step".into(),
             exec_id.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(1),
-                hard_timeout: Duration::from_millis(1),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             vec![1],
             vec![],
             SagaContext::now_millis(),
@@ -1727,11 +1728,12 @@ fn pb08_participant_pre_admission_quarantine_isolation_anyof_open_work_escalatio
             Box::pin(async {
                 Ok(CompensationOutput::Accepted {
                     execution_id: StepExecutionId::new("wf_comp_exec_1"),
-                    policy: AcceptedStepPolicy {
-                        idle_timeout: Duration::from_secs(1),
-                        hard_timeout: Duration::from_secs(10),
-                        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                    },
+                    policy: AcceptedStepPolicy::try_new(
+                        Duration::from_secs(1),
+                        Duration::from_secs(10),
+                        AcceptedStepTimeoutOutcome::QuarantineSaga,
+                    )
+                    .expect("valid policy"),
                 })
             })
         }

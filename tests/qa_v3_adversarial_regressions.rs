@@ -870,11 +870,12 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
             acc_r1.clone(),
             "p-a".into(),
             exec1.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(30),
-                hard_timeout: Duration::from_secs(60),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![1],
             b"undo-r1".to_vec(),
             100,
@@ -1144,13 +1145,14 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             dag_ctx.next_step("risk_check"),
             "p-risk".into(),
             StepExecutionId::new("risk-exec-1"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(10),
-                hard_timeout: Duration::from_millis(20),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             now,
@@ -1257,11 +1259,12 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             hard_ctx.next_step("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-1"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_millis(10),
-                hard_timeout: Duration::from_millis(25),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_millis(10),
+                Duration::from_millis(25),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             base_now,
@@ -1279,11 +1282,12 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             hard_ctx.next_step("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-1"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(60),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             base_now,
@@ -1329,11 +1333,12 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             c_ctx.next_step("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-A"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(5),
-                hard_timeout: Duration::from_secs(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             base_now,
@@ -1344,11 +1349,12 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
             c_ctx.next_step("create_order"),
             "p-order".into(),
             StepExecutionId::new("exec-B"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(5),
-                hard_timeout: Duration::from_secs(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             base_now,
@@ -1668,11 +1674,12 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
             ctx.clone(),
             "p-a".into(),
             exec_id.clone(),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(30),
-                hard_timeout: Duration::from_secs(60),
-                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-            },
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                AcceptedStepTimeoutOutcome::QuarantineSaga,
+            )
+            .expect("valid policy"),
             vec![],
             vec![],
             SagaContext::now_millis(),

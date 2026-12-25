@@ -155,13 +155,14 @@ fn recovered_deadline_is_held_until_activation_then_delivered_once() {
             ctx.clone(),
             "a".into(),
             StepExecutionId::new("recovered-external-effect"),
-            AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(1),
-                hard_timeout: Duration::from_secs(1),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            AcceptedStepPolicy::try_new(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: true,
                 },
-            },
+            )
+            .expect("valid policy"),
             vec![9],
             vec![42],
             SagaContext::now_millis(),
@@ -632,11 +633,12 @@ fn durable_restore_replays_historical_completion_before_evaluating_timeouts_once
                 ctx.clone(),
                 "a".into(),
                 StepExecutionId::new(format!("historical-{id}")),
-                AcceptedStepPolicy {
-                    idle_timeout: Duration::from_millis(10),
-                    hard_timeout: Duration::from_millis(20),
+                AcceptedStepPolicy::try_new(
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
                     timeout_outcome,
-                },
+                )
+                .expect("valid policy"),
                 vec![9],
                 vec![42],
                 SagaContext::now_millis(),

@@ -431,13 +431,14 @@ fn durable_rejection_overrides_still_executing_accepted_cache_without_undo() {
                 c.clone(),
                 "a".into(),
                 StepExecutionId::new("cached-exec"),
-                AcceptedStepPolicy {
-                    idle_timeout: Duration::from_secs(60),
-                    hard_timeout: Duration::from_secs(3600),
-                    timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                AcceptedStepPolicy::try_new(
+                    Duration::from_secs(60),
+                    Duration::from_secs(3600),
+                    AcceptedStepTimeoutOutcome::FailStep {
                         requires_compensation: false,
                     },
-                },
+                )
+                .expect("valid policy"),
                 vec![1],
                 vec![42],
                 c.event_timestamp_millis(),
@@ -521,13 +522,14 @@ impl SagaWorkflowParticipant<WfActor> for AcceptFail {
     ) -> Result<StepOutput, StepError> {
         Ok(StepOutput::Accepted {
             execution_id: StepExecutionId::new("ext-1"),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(60),
-                hard_timeout: Duration::from_secs(3600),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: b"release".to_vec(),
         })
     }

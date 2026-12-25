@@ -1800,11 +1800,12 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
                 step.clone(),
                 "worker".into(),
                 forward_id.clone(),
-                AcceptedStepPolicy {
-                    idle_timeout: std::time::Duration::from_secs(60),
-                    hard_timeout: std::time::Duration::from_secs(180),
-                    timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
-                },
+                AcceptedStepPolicy::try_new(
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_secs(180),
+                    AcceptedStepTimeoutOutcome::QuarantineSaga,
+                )
+                .expect("valid policy"),
                 payload.clone(),
                 compensation.clone(),
                 now,

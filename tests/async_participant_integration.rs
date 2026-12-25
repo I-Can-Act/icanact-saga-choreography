@@ -256,13 +256,14 @@ async fn async_ingress_tombstones_an_accepted_step_after_terminal_timeout() {
     let mut participant = AsyncTestParticipant {
         execute_output: Ok(StepOutput::Accepted {
             execution_id: execution_id.clone(),
-            policy: AcceptedStepPolicy {
-                idle_timeout: Duration::from_secs(5),
-                hard_timeout: Duration::from_secs(10),
-                timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+            policy: AcceptedStepPolicy::try_new(
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                AcceptedStepTimeoutOutcome::FailStep {
                     requires_compensation: false,
                 },
-            },
+            )
+            .expect("valid policy"),
             compensation_data: Vec::new(),
         }),
         ..AsyncTestParticipant::default()
