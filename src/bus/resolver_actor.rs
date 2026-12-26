@@ -529,19 +529,6 @@ impl TerminalResolverActor {
         }
 
         if activate_before_broadcast {
-            {
-                let mut index = self.gate.index();
-                let index = &mut *index;
-                let pending_keys = &index.pending_fence_keys;
-                index.pending_durable_quarantine.retain(|context| {
-                    pending_keys.contains(&(context.saga_id, context.saga_started_at_millis))
-                });
-                let unqueued_set = &index.unqueued_pending_fence_set;
-                index
-                    .unqueued_pending_fences
-                    .retain(|key| unqueued_set.contains(key));
-                index.sync_has_unqueued_pending_fence();
-            }
             self.gate.activated.store(true, Ordering::Release);
             let woke = {
                 let index = self.gate.index();
@@ -755,49 +742,25 @@ impl TerminalResolverActor {
 
     /// Bounded retry of pending quarantine fences from the watchdog tick, so a
     /// recovered journal receives them without any later evidence event.
-    /// Refills any resident unpersisted quarantines that previously could not
-    /// fit in `pending_durable_quarantine`, and rotates past failing entries up
-    /// to `PENDING_FENCE_RETRIES_PER_TICK` so one poison entry cannot block
-    /// healthy entries behind it.
+    /// Rotates past failing entries up to `PENDING_FENCE_RETRIES_PER_TICK` so
+    /// one poison entry cannot block healthy entries behind it.
     pub(super) fn retry_pending_fences(&mut self) {
         if !self.activated {
             return;
         }
-        let max_pops = {
-            let mut index = self.gate.index();
-            if index.has_unqueued_pending_fence() {
-                index.refill_pending_fences(self.saga_type.as_ref());
-            }
-            index.pending_durable_quarantine.len()
-        };
-        let mut drained_or_persisted = false;
-        let mut retried = 0usize;
-        let mut popped = 0usize;
-        while retried < PENDING_FENCE_RETRIES_PER_TICK && popped < max_pops {
-            let context = self.gate.index().pending_durable_quarantine.pop_front();
-            let Some(context) = context else {
+        let max_attempts = self
+            .gate
+            .ledger()
+            .pending_len()
+            .min(PENDING_FENCE_RETRIES_PER_TICK);
+        for _ in 0..max_attempts {
+            let Some(context) = self.gate.ledger().next_pending() else {
                 break;
             };
-            popped += 1;
-            if !self.gate.is_fence_pending(&context) {
-                drained_or_persisted = true;
-                continue;
-            }
-            retried += 1;
-            if self.append_fence(&context) {
-                drained_or_persisted = true;
-            } else {
-                self.gate
-                    .index()
-                    .pending_durable_quarantine
-                    .push_back(context);
-            }
+            let _ = self.append_fence(&context);
         }
         let woke = {
-            let mut index = self.gate.index();
-            if drained_or_persisted && index.has_unqueued_pending_fence() {
-                index.refill_pending_fences(self.saga_type.as_ref());
-            }
+            let index = self.gate.index();
             self.gate.sync_watchdog_work(&index)
         };
         self.gate.notify_watchdog_if_needed(woke);

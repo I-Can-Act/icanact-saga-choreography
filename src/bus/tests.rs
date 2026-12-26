@@ -3016,7 +3016,7 @@ mod admission_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
@@ -3044,14 +3044,9 @@ mod admission_tests {
             actor.track_pending_fence(&context);
         }
         assert_eq!(
-            gate.index().pending_fence_keys.len(),
+            gate.index().ledger().pending_len(),
             20,
             "one key per resident run"
-        );
-        assert_eq!(
-            gate.index().pending_durable_quarantine.len(),
-            20,
-            "duplicate tracking is bounded"
         );
         let quarantine_count = || {
             journal
@@ -3072,13 +3067,12 @@ mod admission_tests {
             8,
             "failed tick rotates up to bounded budget of 8 entries"
         );
-        assert_eq!(gate.index().pending_durable_quarantine.len(), 20);
+        assert_eq!(gate.index().ledger().pending_len(), 20);
         journal.fail_append.store(false, Ordering::SeqCst);
         for (durable, pending) in [(8, 12), (16, 4), (20, 0)] {
             actor.retry_pending_fences();
             assert_eq!(quarantine_count(), durable, "at most eight fences per tick");
-            assert_eq!(gate.index().pending_durable_quarantine.len(), pending);
-            assert_eq!(gate.index().pending_fence_keys.len(), pending);
+            assert_eq!(gate.index().ledger().pending_len(), pending);
         }
         actor.retry_pending_fences();
         for id in 0..20 {
@@ -3086,7 +3080,7 @@ mod admission_tests {
             actor.track_pending_fence(&context);
             assert!(!gate.quarantine_pending(&context));
         }
-        assert_eq!(gate.index().pending_durable_quarantine.len(), 0);
+        assert_eq!(gate.index().ledger().pending_len(), 0);
         assert_eq!(quarantine_count(), 20, "durable rows are never retried");
         assert!(!gate.index().exceeds_capacity());
     }
@@ -3282,7 +3276,7 @@ mod admission_tests {
         let unrepresented = ctx("adm_chain", 744, "a", base);
         bus.publish_strict(started(&owner)).unwrap();
         journal.fail_append.store(true, Ordering::SeqCst);
-        // First unseen failure fills `pending_durable_quarantine` (capacity 1);
+        // First unseen failure fills `ledger pending set` (capacity 1);
         // the second cannot fit in `ids`, the pending queue, or the journal and
         // is genuinely unrepresented.
         bus.publish_strict(completed(&unknown, "a", 1, true))
@@ -3715,7 +3709,7 @@ mod admission_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
@@ -3847,7 +3841,7 @@ mod admission_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
@@ -3995,7 +3989,7 @@ mod admission_tests {
                 has_watchdog_work: AtomicBool::new(false),
                 poll_pending: AtomicBool::new(false),
                 watchdog: Arc::clone(&bus.inner.watchdog),
-                quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+                quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
                 admission: Mutex::new(adm),
                 ingress: IngressOrder::default(),
             });
@@ -5202,7 +5196,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
@@ -5211,8 +5205,8 @@ mod wave3_tests {
         assert!(gate.observe(&started(&c1)));
         assert!(bus.inner.watchdog.0.lock().unwrap().work_epoch > epoch0);
 
-        // PB-09.2: resident unpersisted quarantine beyond pending queue sets has_unqueued_pending_fence
-        // and refills when slots free.
+        // PB-09.2: resident unpersisted quarantine beyond max_ids stays pending
+        // and is retried by retry_pending_fences.
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
             recovery_events: Vec::new(),
@@ -5229,8 +5223,7 @@ mod wave3_tests {
         };
         let mut idx = gate.index();
         // Reset resident active run so max_ids = 2 fits both q1 and q2, then fill
-        // pending_durable_quarantine (cap = 2) with q1 and c1 so q2 is unqueued
-        // while still resident.
+        // pending (cap = 2) with q1 and c1 while q2 is resident.
         idx.ids.remove(&c1.saga_id);
         idx.runs = 0;
         let q1 = ctx(402, "a", 1_000);
@@ -5238,11 +5231,12 @@ mod wave3_tests {
         assert!(idx.raise(q1.saga_id, q1.saga_started_at_millis, RunPhase::Quarantined));
         assert!(idx.raise(q2.saga_id, q2.saga_started_at_millis, RunPhase::Quarantined));
         idx.queue_pending_fence_or_overflow(&q1);
-        idx.pending_fence_keys
-            .insert((c1.saga_id, c1.saga_started_at_millis));
-        idx.pending_durable_quarantine.push_back(c1.clone());
+        idx.ledger().track_pending(&c1);
         idx.queue_pending_fence_or_overflow(&q2);
-        assert!(idx.has_unqueued_pending_fence());
+        assert!(
+            idx.ledger()
+                .is_pending(q2.saga_id, q2.saga_started_at_millis)
+        );
         assert!(idx.has_watchdog_work());
         drop(idx);
         actor.retry_pending_fences();
@@ -5360,7 +5354,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
@@ -5522,7 +5516,7 @@ mod wave3_tests {
     }
 
     #[test]
-    fn perf04_quarantine_mirror_never_blocks_on_admission_lock() {
+    fn perf04_quarantine_ledger_never_blocks_on_admission_lock() {
         let (bus, _seen) = setup_bus::<InMemoryTerminalResolverJournal>(None);
         let c = ctx(601, "a", SagaContext::now_millis());
         let gate = bus.read_state().runtimes[W3Chain::saga_type()].gate.clone();
@@ -5965,36 +5959,6 @@ mod wave3_tests {
     }
 
     #[test]
-    fn perf03_unqueued_pending_fences_refill_without_scanning_ids() {
-        let mut qidx = AdmissionIndex::durable(AdmissionLimits::with_capacity(2));
-        let q1 = ctx(770, "a", 1_000);
-        let q2 = ctx(770, "a", 2_000);
-        let q3 = ctx(771, "a", 1_000);
-        assert!(qidx.raise(q1.saga_id, q1.saga_started_at_millis, RunPhase::Quarantined));
-        assert!(qidx.raise(q2.saga_id, q2.saga_started_at_millis, RunPhase::Quarantined));
-        qidx.queue_pending_fence_or_overflow(&q1);
-        qidx.queue_pending_fence_or_overflow(&q2);
-        // Simulate full pending queue with an unpersisted resident entry q1
-        let popped = qidx.pending_durable_quarantine.pop_front().unwrap();
-        qidx.pending_fence_keys
-            .remove(&(popped.saga_id, popped.saga_started_at_millis));
-        qidx.pending_durable_quarantine.push_back(q3.clone());
-        qidx.queue_pending_fence_or_overflow(&q1);
-        assert!(qidx.has_unqueued_pending_fence());
-        assert!(
-            qidx.unqueued_pending_fence_set
-                .contains(&(q1.saga_id, q1.saga_started_at_millis))
-        );
-        let _ = qidx.pending_durable_quarantine.pop_front();
-        qidx.refill_pending_fences("w3");
-        assert!(
-            qidx.pending_fence_keys
-                .contains(&(q1.saga_id, q1.saga_started_at_millis))
-        );
-        assert!(!qidx.has_unqueued_pending_fence());
-    }
-
-    #[test]
     fn wave2_pb05_detached_gate_rejects_admit_start_and_read_durable() {
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let (bus, _) = setup_bus(Some(Arc::clone(&journal)));
@@ -6287,15 +6251,16 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror: Arc::clone(&adm.quarantine_mirror),
+            quarantine_ledger: Arc::clone(&adm.quarantine_ledger),
             admission: Mutex::new(adm),
             ingress: IngressOrder::default(),
         });
-        // Push 16 stale entries ahead of 1 real pending fence entry.
+        // Track 16 entries and mark them durable ahead of 1 real pending fence entry.
         for id in 1..=16 {
-            gate.index()
-                .pending_durable_quarantine
-                .push_back(ctx(850 + id, "a", 1_000));
+            let stale = ctx(850 + id, "a", 1_000);
+            let mut ledger = gate.ledger();
+            ledger.track_pending(&stale);
+            ledger.mark_durable(stale.saga_id, stale.saga_started_at_millis);
         }
         let real = ctx(899, "a", 1_000);
         assert!(gate.raise(&real, RunPhase::Quarantined));
@@ -7236,7 +7201,7 @@ mod wave3_tests {
             })
             .unwrap();
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: W3Chain::saga_type().into(),
             journal: Some(journal.clone()),
@@ -7251,7 +7216,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -7513,31 +7478,20 @@ mod wave3_tests {
     }
 
     #[test]
-    fn round2_evict_reconciled_quarantine_clears_orphan_quarantine_mirror_entry() {
+    fn round2_evict_reconciled_quarantine_clears_orphan_quarantine_ledger_entry() {
         let mut index = AdmissionIndex::durable(AdmissionLimits::with_capacity(4));
         let id = SagaId::new(9708);
         let started_at = 4_000;
-        index
-            .quarantine_mirror
-            .lock()
-            .unwrap()
-            .entry(id)
-            .or_default()
-            .insert(started_at, false);
+        index.ledger().record(id, started_at);
 
         let removed = index.evict_reconciled_quarantine(id, started_at);
         assert!(
             removed,
-            "evict_reconciled_quarantine must report removal when clearing an orphan mirror entry"
+            "evict_reconciled_quarantine must report removal when clearing an orphan ledger entry"
         );
         assert!(
-            !index
-                .quarantine_mirror
-                .lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|starts| starts.contains_key(&started_at)),
-            "quarantine_mirror must not retain evicted non-resident quarantine entry"
+            !index.ledger().contains(id, started_at),
+            "quarantine_ledger must not retain evicted non-resident quarantine entry"
         );
     }
 
@@ -9549,7 +9503,7 @@ mod wave3_tests {
             );
         }
 
-        // Case C: retain_evidence with persisted == true while pending_durable_quarantine is full.
+        // Case C: retain_evidence with persisted == true while ledger pending set is full.
         {
             let journal = Arc::new(R5FailableJournal::new());
             let bus = SagaChoreographyBus::with_config(
@@ -9585,7 +9539,7 @@ mod wave3_tests {
                 RunPhase::Quarantined,
             );
             gate.mark_quarantine_durable(&resident);
-            // Fill pending_durable_quarantine to max_ids == 1.
+            // Fill ledger pending set to max_ids == 1.
             gate.index().queue_pending_fence_or_overflow(&queued);
             assert!(gate.is_fence_pending(&queued));
             let incoming_event = SagaChoreographyEvent::SagaQuarantined {
@@ -10410,7 +10364,7 @@ mod wave3_tests {
             .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal.clone()),
@@ -10425,7 +10379,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -10559,7 +10513,7 @@ mod wave3_tests {
             .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R8Rollback::saga_type().into(),
             journal: Some(journal.clone()),
@@ -10574,7 +10528,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -10852,7 +10806,7 @@ mod wave3_tests {
             .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal.clone()),
@@ -10867,7 +10821,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -10950,7 +10904,7 @@ mod wave3_tests {
             .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal.clone()),
@@ -10965,7 +10919,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -11026,7 +10980,7 @@ mod wave3_tests {
         let bus = SagaChoreographyBus::with_config(SagaBusConfig::default());
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal),
@@ -11041,7 +10995,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -11157,7 +11111,7 @@ mod wave3_tests {
             gate: Mutex::new(None),
         });
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(racing_journal.clone()),
@@ -11172,7 +11126,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -11251,7 +11205,7 @@ mod wave3_tests {
             .unwrap();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal),
@@ -11266,7 +11220,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -11615,7 +11569,7 @@ mod wave3_tests {
             gate: Mutex::new(None),
         });
         let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: Some(journal.clone()),
@@ -11630,7 +11584,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -11765,7 +11719,7 @@ mod wave3_tests {
         responder: &str,
     ) -> (Arc<ResolverGate>, TerminalResolverActor) {
         let admission = AdmissionIndex::durable(limits);
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: saga_type.into(),
             journal: Some(journal),
@@ -11780,7 +11734,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -12383,7 +12337,7 @@ mod wave3_tests {
 
         assert!(
             gate.index().is_overflowed(),
-            "genuine journal append_batch failure while pending_durable_quarantine is full must still latch overflowed=true"
+            "genuine journal append_batch failure while ledger pending set is full must still latch overflowed=true"
         );
     }
 
@@ -12503,7 +12457,7 @@ mod wave3_tests {
 
         let limits = AdmissionLimits::with_capacity(1);
         let admission = AdmissionIndex::ephemeral(limits);
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: None,
@@ -12518,7 +12472,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -12634,7 +12588,7 @@ mod wave3_tests {
         let _ = gate.raise(&r3, RunPhase::Quarantined);
         assert!(
             gate.index().is_overflowed(),
-            "raising r3 while pending_durable_quarantine is saturated must latch overflowed=true"
+            "raising r3 while ledger pending set is saturated must latch overflowed=true"
         );
         assert!(
             gate.is_quarantined(&r3),
@@ -12783,7 +12737,7 @@ mod wave3_tests {
         assert!(gate.raise_quarantined_if_unquarantined(&r1));
         assert!(gate.raise_quarantined_if_unquarantined(&r2));
         // Simulate an already-persisted durable quarantine for r3 that could not
-        // fit in resident ids or pending_durable_quarantine (mirror-only).
+        // fit in resident ids or ledger pending set (mirror-only).
         gate.raise_durable_quarantine(&r3);
         assert!(
             !gate.index().is_overflowed(),
@@ -12795,7 +12749,7 @@ mod wave3_tests {
         );
         assert!(
             gate.is_quarantined(&r3),
-            "precondition: r3 must be in quarantine_mirror"
+            "precondition: r3 must be in quarantine_ledger"
         );
 
         let w3 = register_run_waiter(&bus, &r3);
@@ -12891,7 +12845,7 @@ mod wave3_tests {
 
         let limits = AdmissionLimits::with_capacity(1);
         let admission = AdmissionIndex::ephemeral(limits);
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: None,
@@ -12906,7 +12860,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -12963,7 +12917,7 @@ mod wave3_tests {
 
         let limits = AdmissionLimits::with_capacity(2);
         let admission = AdmissionIndex::ephemeral(limits);
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: None,
@@ -12978,7 +12932,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -13004,7 +12958,7 @@ mod wave3_tests {
         );
 
         // Quarantining (S, 100) cannot evict (S, 200) (sole completed run of protected id S)
-        // or (A, 100) (Active), so (S, 100) lands in quarantine_mirror only.
+        // or (A, 100) (Active), so (S, 100) lands in quarantine_ledger only.
         assert!(gate.raise_quarantined_if_unquarantined(&s100));
         assert_eq!(
             gate.phase(&s100),
@@ -13066,18 +13020,18 @@ mod wave3_tests {
         actor.ingest_event(&q99, &HashSet::new());
         assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
         assert!(gate.quarantine_durable(&r99));
-        assert_eq!(gate.index().pending_durable_quarantine.len(), 0);
+        assert_eq!(gate.index().ledger().pending_len(), 0);
 
         // 2. Enable write failures.
         journal.fail_appends.store(true, Ordering::SeqCst);
 
-        // 3. Quarantine (88, 100) to fill pending_durable_quarantine (len == max_ids == 1).
+        // 3. Quarantine (88, 100) to fill pending (len == max_ids == 1).
         assert!(gate.raise_quarantined_if_unquarantined(&r88));
-        assert_eq!(gate.index().pending_durable_quarantine.len(), 1);
+        assert_eq!(gate.index().ledger().pending_len(), 1);
         assert!(!gate.index().is_overflowed());
 
         // 4. Quarantine (1, 100) via capacity quarantine on StepStarted(1, 100) ->
-        //    overflows into quarantine_mirror only (overflowed == true, no journal row for 1).
+        //    overflows into quarantine_ledger only (overflowed == true, no journal row for 1).
         actor.ingest_event(
             &SagaChoreographyEvent::StepStarted {
                 context: r1.clone(),
@@ -13152,11 +13106,11 @@ mod wave3_tests {
             .unwrap();
 
         // (a) Ephemeral resolver max_ids = 1: (S, 100) Quarantined in ids,
-        //     (S, 200) quarantined into quarantine_mirror only -> Fence::RetainOnly (not Escalate).
+        //     (S, 200) quarantined into quarantine_ledger only -> Fence::RetainOnly (not Escalate).
         {
             let limits = AdmissionLimits::with_capacity(1);
             let admission = AdmissionIndex::ephemeral(limits);
-            let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+            let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
             let gate = Arc::new(ResolverGate {
                 saga_type: R5SingleStep::saga_type().into(),
                 journal: None,
@@ -13171,7 +13125,7 @@ mod wave3_tests {
                 has_watchdog_work: AtomicBool::new(false),
                 poll_pending: AtomicBool::new(false),
                 watchdog: Arc::clone(&bus.inner.watchdog),
-                quarantine_mirror,
+                quarantine_ledger,
                 admission: Mutex::new(admission),
                 ingress: IngressOrder::default(),
             });
@@ -13275,7 +13229,7 @@ mod wave3_tests {
         assert!(!gate.is_fence_pending(&r1));
         assert!(gate.is_run_quarantined(&r1));
 
-        // r2: unresident pending_fence_keys quarantine.
+        // r2: unresident ledger pending set quarantine.
         assert!(gate.raise_quarantined_if_unquarantined(&r2));
         assert_eq!(gate.phase(&r2), None);
         assert!(gate.is_fence_pending(&r2));
@@ -13344,7 +13298,7 @@ mod wave3_tests {
         assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
         assert!(gate.quarantine_durable(&r99));
 
-        // Durably quarantine unresident (1, 100) into quarantine_mirror only.
+        // Durably quarantine unresident (1, 100) into quarantine_ledger only.
         let q1 = SagaChoreographyEvent::SagaQuarantined {
             context: r1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: "durable mirror-only quarantine".into(),
@@ -13412,8 +13366,9 @@ mod wave3_tests {
         );
         assert!(!gate.quarantine_pending(&r1));
         assert!(!gate.is_fence_pending(&r1));
-        assert!(
-            gate.index().pending_durable_quarantine.is_empty(),
+        assert_eq!(
+            gate.index().ledger().pending_len(),
+            0,
             "gate.raise must not re-queue already-durable mirror-only quarantine"
         );
         assert!(
@@ -13458,10 +13413,10 @@ mod wave3_tests {
         assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
         assert!(gate.quarantine_durable(&r99));
 
-        // 2. Enable write failures and fill pending_durable_quarantine with (88, 100).
+        // 2. Enable write failures and fill pending with (88, 100).
         journal.fail_appends.store(true, Ordering::SeqCst);
         assert!(gate.raise_quarantined_if_unquarantined(&r88));
-        assert_eq!(gate.index().pending_durable_quarantine.len(), 1);
+        assert_eq!(gate.index().ledger().pending_len(), 1);
         assert!(!gate.index().is_overflowed());
 
         // 3. Mirror-only unpersisted quarantine for (1, 100).
@@ -13480,7 +13435,7 @@ mod wave3_tests {
         actor.ingest_event(&completed(&r1, "a", 1, false), &HashSet::new());
         assert!(
             gate.is_fence_pending(&r1),
-            "track_pending_fence must enqueue mirror-only unpersisted quarantine into pending_fence_keys"
+            "track_pending_fence must enqueue mirror-only unpersisted quarantine into ledger pending set"
         );
         assert!(
             gate.has_watchdog_work.load(Ordering::Acquire),
@@ -13544,7 +13499,7 @@ mod wave3_tests {
         gate.raise_durable_quarantine(&r99);
         assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
 
-        // r1: unresident pending_fence_keys quarantine.
+        // r1: unresident ledger pending set quarantine.
         assert!(gate.raise_quarantined_if_unquarantined(&r1));
         assert_eq!(gate.phase(&r1), None);
         assert!(gate.is_fence_pending(&r1));
@@ -13558,7 +13513,7 @@ mod wave3_tests {
         assert_eq!(
             gate.known_run(&r1),
             crate::bus::KnownRun::Known,
-            "known_run must return Known for unresident pending_fence_keys quarantine"
+            "known_run must return Known for unresident ledger pending set quarantine"
         );
         assert_eq!(
             gate.known_run(&r2),
@@ -13722,7 +13677,7 @@ mod wave3_tests {
             // Fill both resident slots with r99 (quarantined) and s100 (active).
             gate.raise_durable_quarantine(&r99);
             assert!(gate.observe(&started(&s100)));
-            // s200 lands in quarantine_mirror only (unresident, no pending_fence_keys entry).
+            // s200 lands in quarantine_ledger only (unresident, no ledger pending set entry).
             gate.raise_quarantine_for_pending_persist(&s200);
             assert_eq!(gate.phase(&s200), None);
             assert!(!gate.is_fence_pending(&s200));
@@ -13790,7 +13745,7 @@ mod wave3_tests {
         assert!(gate.observe(&started(&r3)));
         assert_eq!(gate.phase(&r1), None);
 
-        // During a write outage, quarantine (1, 100) unresidently (pending_fence_keys + quarantine_mirror).
+        // During a write outage, quarantine (1, 100) unresidently (ledger pending set + quarantine_ledger).
         journal.fail_appends.store(true, Ordering::SeqCst);
         assert!(gate.raise_quarantined_if_unquarantined(&r1));
         assert_eq!(gate.phase(&r1), None);
@@ -13957,7 +13912,7 @@ mod wave3_tests {
 
         // Fill max_ids = 1 with active (2, 50).
         assert!(gate.observe(&started(&r2_50)));
-        // Quarantine (1, 200) unresidently (pending_fence_keys + quarantine_mirror, no journal rows for 1).
+        // Quarantine (1, 200) unresidently (ledger pending set + quarantine_ledger, no journal rows for 1).
         assert!(gate.raise_quarantined_if_unquarantined(&r1_200));
         assert_eq!(gate.phase(&r1_200), None);
         assert!(gate.is_fence_pending(&r1_200));
@@ -14012,7 +13967,7 @@ mod wave3_tests {
 
         let limits = AdmissionLimits::with_capacity(2);
         let admission = AdmissionIndex::ephemeral(limits);
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: R5SingleStep::saga_type().into(),
             journal: None,
@@ -14027,7 +13982,7 @@ mod wave3_tests {
             has_watchdog_work: AtomicBool::new(false),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&bus.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -14238,182 +14193,5 @@ mod wave3_tests {
             gate.index().ids.get(&r1_100.saga_id).unwrap().incomplete,
             "unresident mirrored quarantine (1, 200) must keep incomplete = true"
         );
-    }
-
-    #[test]
-    fn round18_p2_1_refill_pending_fences_compacts_dirty_queue_before_capacity_check() {
-        let bus = SagaChoreographyBus::with_config(
-            SagaBusConfig::default()
-                .with_watchdog_tick_interval(Duration::from_millis(25))
-                .with_resolver_mailbox_capacity(1024)
-                .with_waiter_capacity(64),
-        );
-        bus.register_workflow_contract_provider::<R5SingleStep>()
-            .unwrap();
-        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-        let (gate, _actor) = round11_actor_with_journal(
-            &bus,
-            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
-            AdmissionLimits::with_capacity(4),
-            "r18-p2-1-refill-compact",
-        );
-        let q0 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 100); // unresident pending
-        let q1 = r5_ctx(R5SingleStep::saga_type(), 11, "a", 100);
-        let q2 = r5_ctx(R5SingleStep::saga_type(), 12, "a", 100);
-        let q3 = r5_ctx(R5SingleStep::saga_type(), 13, "a", 100);
-        let r_unq = r5_ctx(R5SingleStep::saga_type(), 14, "a", 100);
-
-        {
-            let mut idx = gate.index();
-            for r in [&q1, &q2, &q3, &r_unq] {
-                assert!(idx.raise(r.saga_id, r.saga_started_at_millis, RunPhase::Quarantined));
-            }
-            // Fill pending_durable_quarantine to max_ids = 4 with q3 at the back.
-            for q in [&q0, &q1, &q2, &q3] {
-                idx.queue_pending_fence_or_overflow(q);
-            }
-            // Queue resident r_unq while pending queue is full -> goes to unqueued_pending_fences.
-            idx.queue_pending_fence_or_overflow(&r_unq);
-            assert_eq!(idx.pending_durable_quarantine.len(), 4);
-            assert!(idx.has_unqueued_pending_fence());
-            assert!(
-                idx.unqueued_pending_fence_set
-                    .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis))
-            );
-            assert!(
-                !idx.pending_fence_keys
-                    .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis))
-            );
-        }
-
-        // Mark the back entry (q3) durable: sets pending_queue_dirty = true while len() == max_ids.
-        gate.mark_quarantine_durable(&q3);
-        let mut idx = gate.index();
-        assert_eq!(idx.pending_durable_quarantine.len(), 4);
-        assert!(
-            !idx.pending_fence_keys
-                .contains(&(q3.saga_id, q3.saga_started_at_millis))
-        );
-
-        idx.refill_pending_fences(R5SingleStep::saga_type());
-        assert!(
-            idx.pending_fence_keys
-                .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis)),
-            "r_unq must be moved into pending_durable_quarantine immediately after dirty compaction"
-        );
-        assert!(
-            !idx.pending_durable_quarantine.iter().any(|c| {
-                c.saga_id == q3.saga_id && c.saga_started_at_millis == q3.saga_started_at_millis
-            }),
-            "durable back entry q3 must be compacted out of pending_durable_quarantine"
-        );
-        assert!(!idx.has_unqueued_pending_fence());
-        assert_eq!(idx.pending_durable_quarantine.len(), 4);
-    }
-
-    #[test]
-    fn round18_p2_2_unqueued_pending_fences_clears_when_set_empties_and_stays_bounded() {
-        let bus = SagaChoreographyBus::with_config(
-            SagaBusConfig::default()
-                .with_watchdog_tick_interval(Duration::from_millis(25))
-                .with_resolver_mailbox_capacity(1024)
-                .with_waiter_capacity(64),
-        );
-        bus.register_workflow_contract_provider::<R5SingleStep>()
-            .unwrap();
-        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-        let max_ids = 2usize;
-        let (gate, _actor) = round11_actor_with_journal(
-            &bus,
-            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
-            AdmissionLimits::with_capacity(max_ids),
-            "r18-p2-2-unqueued-bounded",
-        );
-
-        let q0 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
-        let q1 = r5_ctx(R5SingleStep::saga_type(), 2, "a", 100);
-        let r_a = r5_ctx(R5SingleStep::saga_type(), 3, "a", 100);
-        // Hold pending_durable_quarantine at max_ids = 2 with unresident pending fences q0, q1.
-        {
-            let mut index = gate.index();
-            for q in [&q0, &q1] {
-                index
-                    .pending_fence_keys
-                    .insert((q.saga_id, q.saga_started_at_millis));
-                index.pending_durable_quarantine.push_back(q.clone());
-            }
-            assert_eq!(index.pending_durable_quarantine.len(), max_ids);
-            assert!(index.raise(
-                r_a.saga_id,
-                r_a.saga_started_at_millis,
-                RunPhase::Quarantined
-            ));
-            index.queue_pending_fence_or_overflow(&r_a);
-            assert_eq!(index.unqueued_pending_fence_set.len(), 1);
-            assert_eq!(index.unqueued_pending_fences.len(), 1);
-        }
-
-        // Persist via mark_quarantine_durable (emptying unqueued_pending_fence_set) and evict.
-        gate.mark_quarantine_durable(&r_a);
-        {
-            let index = gate.index();
-            assert!(index.unqueued_pending_fence_set.is_empty());
-            assert!(
-                index.unqueued_pending_fences.is_empty(),
-                "unqueued_pending_fences deque must clear when unqueued_pending_fence_set empties"
-            );
-            assert!(!index.has_unqueued_pending_fence());
-        }
-        assert!(gate.evict_reconciled_quarantine(r_a.saga_id, r_a.saga_started_at_millis));
-
-        // Now keep 1 live entry in unqueued_pending_fence_set across many cycles.
-        let r_live = r5_ctx(R5SingleStep::saga_type(), 4, "a", 100);
-        {
-            let mut index = gate.index();
-            assert!(index.raise(
-                r_live.saga_id,
-                r_live.saga_started_at_millis,
-                RunPhase::Quarantined
-            ));
-            index.queue_pending_fence_or_overflow(&r_live);
-            assert_eq!(index.unqueued_pending_fence_set.len(), 1);
-        }
-        for i in 0..50u64 {
-            let r_tmp = r5_ctx(R5SingleStep::saga_type(), 100 + i, "a", 100);
-            {
-                let mut index = gate.index();
-                assert!(index.raise(
-                    r_tmp.saga_id,
-                    r_tmp.saga_started_at_millis,
-                    RunPhase::Quarantined
-                ));
-                index.queue_pending_fence_or_overflow(&r_tmp);
-            }
-            if i % 2 == 0 {
-                gate.mark_quarantine_durable(&r_tmp);
-            } else {
-                gate.raise_durable_quarantine(&r_tmp);
-            }
-            assert!(gate.evict_reconciled_quarantine(r_tmp.saga_id, r_tmp.saga_started_at_millis));
-        }
-        let index = gate.index();
-        let bound = index
-            .unqueued_pending_fence_set
-            .len()
-            .saturating_mul(4)
-            .saturating_add(max_ids);
-        assert_eq!(index.unqueued_pending_fence_set.len(), 1);
-        assert!(
-            index.unqueued_pending_fences.len() <= bound,
-            "unqueued_pending_fences.len()={} must stay bounded (<= {bound})",
-            index.unqueued_pending_fences.len()
-        );
-        assert!(
-            index
-                .unqueued_pending_fences
-                .contains(&(r_live.saga_id, r_live.saga_started_at_millis)),
-            "live unqueued entry must be retained during compaction"
-        );
-        assert!(index.has_unqueued_pending_fence());
     }
 }

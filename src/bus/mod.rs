@@ -1,5 +1,6 @@
 mod admission;
 mod ingress;
+mod quarantine;
 mod resolver_actor;
 #[cfg(test)]
 mod tests;
@@ -2814,7 +2815,7 @@ impl SagaChoreographyBus {
         };
         let durable = journal.is_some();
         let has_watchdog_work = !durable && admission.has_watchdog_work();
-        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let quarantine_ledger = Arc::clone(&admission.quarantine_ledger);
         let gate = Arc::new(ResolverGate {
             saga_type: saga_type_topic.clone(),
             journal,
@@ -2829,7 +2830,7 @@ impl SagaChoreographyBus {
             has_watchdog_work: AtomicBool::new(has_watchdog_work),
             poll_pending: AtomicBool::new(false),
             watchdog: Arc::clone(&self.inner.watchdog),
-            quarantine_mirror,
+            quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
         });
@@ -3027,7 +3028,7 @@ impl SagaChoreographyBus {
     }
 
     /// Explicitly evicts a reconciled quarantine for the exact run identified by `context`
-    /// from the attached `TerminalResolver`, `AdmissionIndex`, `quarantine_mirror`, and
+    /// from the attached `TerminalResolver`, `AdmissionIndex`, `QuarantineLedger`, and
     /// `BusState.terminals` so operator-reconciled runs do not permanently consume `max_ids`.
     pub fn evict_reconciled_quarantine(
         &self,
