@@ -232,6 +232,8 @@ pub(super) struct RunEntry {
     completed_irreversible: HashSet<Box<str>>,
     /// Steps whose compensation obligation is settled (`CompensationCompleted`).
     compensated_steps: HashSet<Box<str>>,
+    /// Steps `TerminalResolver` can own in `RollbackPlan` while the run is active.
+    rollback_owned_steps: HashSet<Box<str>>,
     /// Steps with pre-failure `StepFailed { requires_compensation: true }`.
     pending_compensating_failures: HashSet<Box<str>>,
     /// Primary failure step whose `requires_compensation: true` was already
@@ -252,6 +254,7 @@ impl RunEntry {
             completed_compensable: HashSet::new(),
             completed_irreversible: HashSet::new(),
             compensated_steps: HashSet::new(),
+            rollback_owned_steps: HashSet::new(),
             pending_compensating_failures: HashSet::new(),
             settled_primary_failure: None,
             accepted: HashMap::new(),
@@ -778,6 +781,7 @@ impl AdmissionIndex {
         run.phase = run.phase.merge(phase);
         if was_active && run.phase != RunPhase::Active {
             self.active_runs = self.active_runs.saturating_sub(1);
+            run.rollback_owned_steps.clear();
         }
         if !was_quarantined && run.phase == RunPhase::Quarantined {
             entered_quarantine = true;
@@ -918,13 +922,36 @@ impl AdmissionIndex {
         // Record rollback/compensation progress before terminal early return so
         // `had_rollback` and `compensated_steps` stay aligned with TerminalResolver.
         match event {
-            SagaChoreographyEvent::CompensationRequested { .. } => {
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: true,
+                ..
+            }
+            | SagaChoreographyEvent::StepAccepted {
+                compensation_available: true,
+                ..
+            } if run.phase == RunPhase::Active => {
+                run.rollback_owned_steps.insert(context.step_name.clone());
+            }
+            SagaChoreographyEvent::CompensationRequested {
+                steps_to_compensate,
+                ..
+            } => {
                 if run.phase == RunPhase::Active {
                     run.had_rollback = true;
+                    for step in steps_to_compensate {
+                        if !step.is_empty() && step.as_ref() != TERMINAL_RESOLVER_STEP {
+                            run.rollback_owned_steps.insert(step.clone());
+                        }
+                    }
                 }
             }
             SagaChoreographyEvent::CompensationCompleted { context } => {
-                if run.had_rollback || journal_row {
+                if run.phase == RunPhase::Active
+                    && run.had_rollback
+                    && run
+                        .rollback_owned_steps
+                        .contains(context.step_name.as_ref())
+                {
                     run.compensated_steps.insert(context.step_name.clone());
                 }
             }
@@ -933,6 +960,7 @@ impl AdmissionIndex {
                 requires_compensation: true,
                 ..
             } if run.phase == RunPhase::Active => {
+                run.rollback_owned_steps.insert(context.step_name.clone());
                 run.pending_compensating_failures
                     .insert(context.step_name.clone());
             }
@@ -1367,6 +1395,7 @@ impl ResolverGate {
                     staged_run.phase = staged_run.phase.merge(existing_run.phase);
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
+                        staged_run.rollback_owned_steps.clear();
                     }
                     if staged_run.phase == RunPhase::Quarantined
                         || (staged_run.phase == RunPhase::Completed && !staged_run.had_rollback)
@@ -1391,6 +1420,11 @@ impl ResolverGate {
                         }
                         for step in &existing_run.compensated_steps {
                             staged_run.compensated_steps.insert(step.clone());
+                        }
+                        if staged_run.phase == RunPhase::Active {
+                            for step in &existing_run.rollback_owned_steps {
+                                staged_run.rollback_owned_steps.insert(step.clone());
+                            }
                         }
                         for step in &existing_run.pending_compensating_failures {
                             staged_run

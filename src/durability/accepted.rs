@@ -12,6 +12,7 @@ use super::{
 use crate::state_ext::{SagaStateStoreError, analyze_entries};
 use crate::support::{
     AcceptedWorkflowCompensation, AcceptedWorkflowStep, QuarantinePersistOptions,
+    UnpersistedQuarantineFence,
 };
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
@@ -595,6 +596,7 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
         &reason,
         now,
         true,
+        false,
     ));
     if !batch.is_empty()
         && let Err(error) = actor
@@ -623,7 +625,12 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
             .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
     {
         run.unpersisted_quarantine_fence
-            .get_or_insert_with(|| (accepted.context.clone(), reason.into(), now));
+            .get_or_insert_with(|| UnpersistedQuarantineFence {
+                context: accepted.context.clone(),
+                reason: reason.into(),
+                at_millis: now,
+                escalate_completed: false,
+            });
     }
 }
 
@@ -645,6 +652,7 @@ fn persist_quarantine_batch<A: SagaStateExt>(
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
+            override_completed: false,
             log_event_prefix: "accepted_quarantine",
         },
     );
@@ -1055,6 +1063,12 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
     if outcome == Some(ParticipantTerminalKind::Completed) {
         return Err(original_error);
     }
+    if outcome == Some(ParticipantTerminalKind::Failed)
+        && analysis.evidence.forward_outcome.is_some()
+        && !analysis.evidence.failure_requires_quarantine()
+    {
+        return Err(original_error);
+    }
     if outcome.is_none()
         && analysis.evidence.forward_outcome.is_some()
         && !analysis.evidence.needs_reconciliation
@@ -1080,6 +1094,7 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         reason,
         now,
         true,
+        false,
     ));
     if let Err(source) = actor.record_batch_for_run_strict(&context, batch) {
         actor.saga_support_mut().apply_volatile_quarantine(
@@ -1095,7 +1110,12 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
             .run_state_mut(&context.saga_type, context.saga_id)
         {
             run.unpersisted_quarantine_fence
-                .get_or_insert_with(|| (context.clone(), reason.into(), now));
+                .get_or_insert_with(|| UnpersistedQuarantineFence {
+                    context: context.clone(),
+                    reason: reason.into(),
+                    at_millis: now,
+                    escalate_completed: false,
+                });
         }
         return Err(durability(source));
     }
@@ -1113,8 +1133,8 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         && run
             .unpersisted_quarantine_fence
             .as_ref()
-            .is_some_and(|(fence_ctx, _, _)| {
-                fence_ctx.saga_started_at_millis == context.saga_started_at_millis
+            .is_some_and(|fence| {
+                fence.context.saga_started_at_millis == context.saga_started_at_millis
             })
     {
         run.unpersisted_quarantine_fence = None;
@@ -1546,6 +1566,7 @@ where
                     include_terminal_tombstone: true,
                     resolved_execution_id: Some(&execution_id),
                     strict_persistence: true,
+                    override_completed: false,
                     log_event_prefix: "accepted_compensation_quarantine",
                 },
             )
@@ -2028,7 +2049,11 @@ where
     let entries =
         read_and_check_accepted_run(actor, &accepted.context, &execution_id, |analysis| {
             ensure_run_open_for_accepted(&accepted.context, &execution_id, analysis)?;
-            if analysis.evidence.undo_required {
+            if !analysis.evidence.accepted_forward_pending
+                || analysis.evidence.undo_required
+                || analysis.evidence.forward_result_recorded
+                || analysis.evidence.forward_outcome.is_some()
+            {
                 return Err(AcceptedStepError::AlreadyResolved {
                     saga_id,
                     execution_id: execution_id.clone(),
@@ -2073,6 +2098,7 @@ where
                         include_terminal_tombstone: false,
                         resolved_execution_id: Some(&execution_id),
                         strict_persistence: true,
+                        override_completed: false,
                         log_event_prefix: "accepted_step_timeout_quarantine",
                     },
                 )

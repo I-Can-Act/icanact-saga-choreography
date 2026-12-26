@@ -25,7 +25,9 @@ use crate::state_ext::{
     BorrowedRunEvidence, JournalAnalysis, analyze_entries, check_high_water_healthy,
     retain_terminal_event_from_analysis_strict,
 };
-use crate::support::QuarantinePersistOptions;
+use crate::support::{
+    QuarantinePersistOptions, RetryQuarantineFenceOutcome, UnpersistedQuarantineFence,
+};
 use crate::{
     ActiveSagaExecutionPhase, AsyncSagaParticipant, AsyncSagaWorkflowParticipant,
     CompensationError, CompensationOutput, DependencySpec, EffectDispatchError,
@@ -1167,60 +1169,67 @@ where
         .and_then(|run| {
             run.unpersisted_quarantine_fence
                 .as_ref()
-                .map(|(ctx, _, _)| ctx.saga_started_at_millis)
+                .map(|fence| fence.context.saga_started_at_millis)
         })
     {
         let retry_res = actor
             .saga_support_mut()
             .retry_unpersisted_quarantine_fence(&context.saga_type, context.saga_id);
-        if context.saga_started_at_millis < fence_started_at {
+        if !matches!(
+            retry_res,
+            Ok(RetryQuarantineFenceOutcome::ClearedAlreadyCompleted)
+        ) {
+            if context.saga_started_at_millis < fence_started_at {
+                return AdmitOutcome::Ignored;
+            }
+            let reason = match retry_res {
+                Ok(_) => {
+                    "participant admission refused: prior unpersisted quarantine fence enforced"
+                }
+                Err(_) => {
+                    "participant admission refused: prior quarantine fence remains unpersisted (store unavailable)"
+                }
+            };
+            tracing::warn!(
+                target: "core::saga",
+                event = "saga_participant_unpersisted_quarantine_blocked",
+                saga_id = context.saga_id.get(),
+                saga_type = %context.saga_type,
+                event_type = event.event_type(),
+                reason
+            );
+            if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
+                let reason_box: Box<str> = reason.into();
+                if retry_res.is_err() {
+                    let mut q_ctx = context.clone();
+                    if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+                        q_ctx.step_name = who.step.clone();
+                    }
+                    emit(SagaChoreographyEvent::SagaQuarantined {
+                        context: q_ctx,
+                        reason: reason_box.clone(),
+                        step: who.step.clone(),
+                        participant_id: who.participant_id.clone(),
+                    });
+                } else {
+                    quarantine_run(
+                        actor,
+                        who,
+                        context,
+                        None,
+                        None,
+                        reason_box.clone(),
+                        actor.now_millis(),
+                        emit,
+                    );
+                }
+                return AdmitOutcome::Quarantined {
+                    context: context.clone(),
+                    reason: reason_box,
+                };
+            }
             return AdmitOutcome::Ignored;
         }
-        let reason = match retry_res {
-            Ok(_) => "participant admission refused: prior unpersisted quarantine fence enforced",
-            Err(_) => {
-                "participant admission refused: prior quarantine fence remains unpersisted (store unavailable)"
-            }
-        };
-        tracing::warn!(
-            target: "core::saga",
-            event = "saga_participant_unpersisted_quarantine_blocked",
-            saga_id = context.saga_id.get(),
-            saga_type = %context.saga_type,
-            event_type = event.event_type(),
-            reason
-        );
-        if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
-            let reason_box: Box<str> = reason.into();
-            if retry_res.is_err() {
-                let mut q_ctx = context.clone();
-                if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-                    q_ctx.step_name = who.step.clone();
-                }
-                emit(SagaChoreographyEvent::SagaQuarantined {
-                    context: q_ctx,
-                    reason: reason_box.clone(),
-                    step: who.step.clone(),
-                    participant_id: who.participant_id.clone(),
-                });
-            } else {
-                quarantine_run(
-                    actor,
-                    who,
-                    context,
-                    None,
-                    None,
-                    reason_box.clone(),
-                    actor.now_millis(),
-                    emit,
-                );
-            }
-            return AdmitOutcome::Quarantined {
-                context: context.clone(),
-                reason: reason_box,
-            };
-        }
-        return AdmitOutcome::Ignored;
     }
     if let Err(error) = check_high_water_healthy(actor) {
         tracing::error!(
@@ -1960,6 +1969,7 @@ pub(crate) fn build_quarantine_batch_from_analysis(
     reason: &str,
     at_millis: u64,
     include_terminal_tombstone: bool,
+    override_completed: bool,
 ) -> Vec<ParticipantEvent> {
     let (has_run_record, already_quarantined, tombstone_is_quarantined, tombstone_is_completed) =
         match analysis {
@@ -1979,7 +1989,7 @@ pub(crate) fn build_quarantine_batch_from_analysis(
             None => (false, false, false, false),
         };
 
-    if tombstone_is_completed {
+    if tombstone_is_completed && !already_quarantined && !override_completed {
         return Vec::new();
     }
 
@@ -2031,8 +2041,18 @@ fn latch_local_unpersisted_quarantine<A>(
         .saga_support_mut()
         .run_state_mut(&context.saga_type, context.saga_id)
     {
-        run.unpersisted_quarantine_fence
-            .get_or_insert_with(|| (context.clone(), reason.into(), now));
+        if let Some(existing) = run.unpersisted_quarantine_fence.as_mut() {
+            if existing.context.saga_started_at_millis == context.saga_started_at_millis {
+                existing.escalate_completed = true;
+            }
+        } else {
+            run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+                context: context.clone(),
+                reason: reason.into(),
+                at_millis: now,
+                escalate_completed: true,
+            });
+        }
     }
 }
 
@@ -2062,6 +2082,7 @@ pub(crate) fn quarantine_run<A, F>(
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
+            override_completed: false,
             log_event_prefix: "saga_quarantine",
         },
     );
@@ -2934,6 +2955,7 @@ where
                 include_terminal_tombstone: true,
                 resolved_execution_id: None,
                 strict_persistence: false,
+                override_completed: false,
                 log_event_prefix: "ambiguous_compensation_quarantine",
             },
         );

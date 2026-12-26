@@ -212,6 +212,78 @@ const PENDING_FENCE_RETRIES_PER_TICK: usize = 8;
 const FENCE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 impl TerminalResolverActor {
+    fn drop_same_run_quarantine_echo(
+        outputs: Vec<SagaChoreographyEvent>,
+        source: &SagaContext,
+    ) -> Vec<SagaChoreographyEvent> {
+        outputs
+            .into_iter()
+            .filter(|output| {
+                !(matches!(output, SagaChoreographyEvent::SagaQuarantined { .. })
+                    && output.context().saga_id == source.saga_id
+                    && output.context().saga_started_at_millis == source.saga_started_at_millis)
+            })
+            .collect()
+    }
+
+    fn prune_pre_activation_compensation_requests(
+        &mut self,
+        event: &SagaChoreographyEvent,
+        outputs: &[SagaChoreographyEvent],
+    ) {
+        if self.activated {
+            return;
+        }
+        if let SagaChoreographyEvent::CompensationCompleted { context } = event {
+            let is_stale_request = |candidate: &SagaChoreographyEvent| {
+                let c = candidate.context();
+                c.saga_id == context.saga_id
+                    && c.saga_started_at_millis == context.saga_started_at_millis
+                    && matches!(
+                        candidate,
+                        SagaChoreographyEvent::CompensationRequested {
+                            steps_to_compensate,
+                            ..
+                        } if steps_to_compensate.len() == 1
+                            && steps_to_compensate[0].as_ref() == context.step_name.as_ref()
+                    )
+            };
+            self.recovery_events.retain(|e| !is_stale_request(e));
+            self.held_events.retain(|e| !is_stale_request(e));
+        }
+        let is_ordinary_terminal = |e: &SagaChoreographyEvent| {
+            matches!(
+                e,
+                SagaChoreographyEvent::SagaCompleted { .. }
+                    | SagaChoreographyEvent::SagaFailed { .. }
+            ) && e.context().step_name.as_ref() == TERMINAL_RESOLVER_STEP
+        };
+        let mut resolved_runs: Vec<(SagaId, u64)> = Vec::new();
+        if is_ordinary_terminal(event) {
+            let c = event.context();
+            resolved_runs.push((c.saga_id, c.saga_started_at_millis));
+        }
+        for output in outputs {
+            if is_ordinary_terminal(output) {
+                let c = output.context();
+                resolved_runs.push((c.saga_id, c.saga_started_at_millis));
+            }
+        }
+        if !resolved_runs.is_empty() {
+            let is_resolved_comp_req = |candidate: &SagaChoreographyEvent| {
+                matches!(
+                    candidate,
+                    SagaChoreographyEvent::CompensationRequested { .. }
+                ) && {
+                    let c = candidate.context();
+                    resolved_runs.contains(&(c.saga_id, c.saga_started_at_millis))
+                }
+            };
+            self.recovery_events.retain(|e| !is_resolved_comp_req(e));
+            self.held_events.retain(|e| !is_resolved_comp_req(e));
+        }
+    }
+
     fn is_authoritative_resolver_output(event: &SagaChoreographyEvent) -> bool {
         matches!(
             event,
@@ -735,7 +807,10 @@ impl TerminalResolverActor {
             step: context.step_name.clone(),
             participant_id: "unknown".into(),
         };
-        let cross_run = self.resolver.ingest(&quarantine);
+        let cross_run = Self::drop_same_run_quarantine_echo(
+            self.resolver.ingest(&quarantine),
+            quarantine.context(),
+        );
         let cross_run = self.fence_outputs(cross_run);
         let mut outputs = Vec::with_capacity(1 + cross_run.len());
         outputs.push(quarantine);
@@ -810,7 +885,12 @@ impl TerminalResolverActor {
         // replying. Cross-run outputs (an active older run fenced by this
         // unrepresentable newer run) are raised, retained and published too,
         // so a later watchdog cannot emit an ordinary outcome.
-        let cross_run = self.resolver.ingest(&quarantine);
+        let extra_quarantines =
+            Self::drop_same_run_quarantine_echo(extra_quarantines, quarantine.context());
+        let cross_run = Self::drop_same_run_quarantine_echo(
+            self.resolver.ingest(&quarantine),
+            quarantine.context(),
+        );
         let mut outputs = vec![quarantine.clone()];
         outputs.extend(self.fence_outputs(extra_quarantines));
         outputs.extend(self.fence_outputs(cross_run));
@@ -1004,21 +1084,21 @@ impl TerminalResolverActor {
             self.handle_capacity_quarantine(event.context());
             return;
         }
-        let outputs = self.resolver.ingest_delivered(event, &delivered);
+        let outputs =
+            self.resolver
+                .ingest_delivered_with_timeouts(event, &delivered, self.activated);
         let persist_outputs = self.activated && !already_journaled && self.gate.journal.is_some();
         let incoming_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
         let event_ctx = event.context();
+        let outputs = if incoming_quarantine {
+            Self::drop_same_run_quarantine_echo(outputs, event_ctx)
+        } else {
+            outputs
+        };
         let mut filtered_outputs = Vec::with_capacity(outputs.len());
         let mut batch_outputs = Vec::new();
         for output in outputs {
             let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
-            if incoming_quarantine
-                && is_quarantine
-                && output.context().saga_id == event_ctx.saga_id
-                && output.context().saga_started_at_millis == event_ctx.saga_started_at_millis
-            {
-                continue;
-            }
             if persist_outputs && !is_quarantine && self.gate.is_quarantined(output.context()) {
                 let ctx = output.context();
                 self.resolver
@@ -1074,14 +1154,20 @@ impl TerminalResolverActor {
                     "terminal_resolver_journal_append_failed",
                     "terminal resolver durability failed",
                 );
-                let output_quarantines: Vec<_> = filtered_outputs
-                    .into_iter()
-                    .filter(|o| matches!(o, SagaChoreographyEvent::SagaQuarantined { .. }))
-                    .collect();
+                let output_quarantines: Vec<_> = Self::drop_same_run_quarantine_echo(
+                    filtered_outputs
+                        .into_iter()
+                        .filter(|o| matches!(o, SagaChoreographyEvent::SagaQuarantined { .. }))
+                        .collect(),
+                    quarantine.context(),
+                );
                 // Publication/loopback is not the live authority, especially
                 // when its own append also fails. Fence both admission and
                 // resolver state before any later queued completion/watchdog.
-                let raw_outputs = self.resolver.ingest(&quarantine);
+                let raw_outputs = Self::drop_same_run_quarantine_echo(
+                    self.resolver.ingest(&quarantine),
+                    quarantine.context(),
+                );
                 let mut out = Vec::with_capacity(
                     raw_outputs.len()
                         + output_quarantines.len()
@@ -1122,6 +1208,7 @@ impl TerminalResolverActor {
                     self.gate.mark_quarantine_durable(output.context());
                 }
             }
+            self.prune_pre_activation_compensation_requests(event, &filtered_outputs);
             self.publish_terminal_events_inner(filtered_outputs, persist_outputs, false);
             return;
         }
@@ -1129,6 +1216,7 @@ impl TerminalResolverActor {
             self.handle_capacity_quarantine(event_ctx);
             return;
         }
+        self.prune_pre_activation_compensation_requests(event, &filtered_outputs);
         self.publish_terminal_events(filtered_outputs);
     }
 }

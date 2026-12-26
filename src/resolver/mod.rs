@@ -1039,12 +1039,23 @@ impl TerminalResolver {
     /// Ingests `event` knowing which workflow steps received it. A delivered
     /// trigger makes a ready step expected work, so a sibling's failure waits
     /// for it even when it has not reported `StepStarted` yet.
-    pub(crate) fn ingest_delivered(
+    ///
+    /// When `evaluate_timeouts` is `false` (pre-activation recovery), ready
+    /// steps are still recorded as live-expected and deadlines remain armed in
+    /// `deadline_index` for `ActivateRecovery`'s `poll_timeouts()`.
+    pub(crate) fn ingest_delivered_with_timeouts(
         &mut self,
         event: &SagaChoreographyEvent,
         delivered_steps: &HashSet<Box<str>>,
+        evaluate_timeouts: bool,
     ) -> Vec<SagaChoreographyEvent> {
-        self.ingest_event_internal(event, SagaContext::now_millis(), true, delivered_steps)
+        self.ingest_event_internal(
+            event,
+            SagaContext::now_millis(),
+            true,
+            evaluate_timeouts,
+            delivered_steps,
+        )
     }
 
     /// Evaluates elapsed deadlines at the current wall-clock time and returns any emitted events.
@@ -1122,12 +1133,51 @@ impl TerminalResolver {
             }
             // Replay facts first: elapsed deadlines cannot override a later
             // recorded completion or terminal outcome in this same history.
-            for emitted in self.ingest_event_internal(
+            let emitted_events = self.ingest_event_internal(
                 event,
                 ctx.event_timestamp_millis,
                 false,
+                false,
                 &delivered_steps,
-            ) {
+            );
+            if let SagaChoreographyEvent::CompensationCompleted { context } = event {
+                let comp_key = (
+                    context.saga_id,
+                    context.saga_started_at_millis,
+                    "compensation_requested",
+                );
+                if let Some(bucket) = unpublished_by_key.get_mut(&comp_key) {
+                    let state_ref = self
+                        .states
+                        .get(&context.saga_id)
+                        .filter(|s| s.run_started_at_millis == context.saga_started_at_millis);
+                    bucket.retain(|&idx| {
+                        let drop_entry = unpublished[idx].as_ref().is_some_and(|candidate| {
+                            matches!(
+                                candidate,
+                                SagaChoreographyEvent::CompensationRequested {
+                                    steps_to_compensate,
+                                    ..
+                                } if !steps_to_compensate.is_empty()
+                                    && steps_to_compensate.iter().all(|step| {
+                                        step.as_ref() == context.step_name.as_ref()
+                                            || state_ref.is_some_and(|s| {
+                                                s.has_flag(step.as_ref(), StepFlags::COMP_COMPLETED)
+                                            })
+                                    })
+                            )
+                        });
+                        if drop_entry {
+                            unpublished[idx] = None;
+                        }
+                        !drop_entry
+                    });
+                    if bucket.is_empty() {
+                        unpublished_by_key.remove(&comp_key);
+                    }
+                }
+            }
+            for emitted in emitted_events {
                 if resolver_output_matches(&emitted, event) {
                     continue;
                 }
@@ -1232,13 +1282,14 @@ impl TerminalResolver {
         event: &SagaChoreographyEvent,
         now_millis: u64,
     ) -> Vec<SagaChoreographyEvent> {
-        self.ingest_event_internal(event, now_millis, true, &HashSet::new())
+        self.ingest_event_internal(event, now_millis, true, true, &HashSet::new())
     }
 
     fn ingest_event_internal(
         &mut self,
         event: &SagaChoreographyEvent,
         now_millis: u64,
+        record_live_expected: bool,
         evaluate_timeouts: bool,
         delivered_steps: &HashSet<Box<str>>,
     ) -> Vec<SagaChoreographyEvent> {
@@ -1490,6 +1541,7 @@ impl TerminalResolver {
             saga_id,
             event,
             now_millis,
+            record_live_expected,
             evaluate_timeouts,
             delivered_steps,
         );
@@ -1502,6 +1554,7 @@ impl TerminalResolver {
         saga_id: SagaId,
         event: &SagaChoreographyEvent,
         now_millis: u64,
+        record_live_expected: bool,
         evaluate_timeouts: bool,
         delivered_steps: &HashSet<Box<str>>,
     ) -> Vec<SagaChoreographyEvent> {
@@ -1727,7 +1780,7 @@ impl TerminalResolver {
                 state,
                 event,
                 delivered_steps,
-                evaluate_timeouts,
+                record_live_expected,
             );
             release_settled_failure(state, now_millis, &mut out);
 

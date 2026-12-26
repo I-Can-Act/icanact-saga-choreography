@@ -5213,3 +5213,213 @@ fn round2_accepted_step_timeout_updates_last_context_and_progress() {
     assert_eq!(state.last_progress_at_millis, 1_250);
     assert_eq!(state.last_context.step_name.as_ref(), "risk_check");
 }
+
+#[test]
+fn round3_ingest_delivered_without_timeouts_defers_overall_and_accepted_deadlines() {
+    static TWO_STEPS: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "step_a",
+            participant_id: "pa",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "step_b",
+            participant_id: "pb",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+    ];
+    let policy = TerminalPolicy::try_new(
+        "order_lifecycle".into(),
+        "order/round3-pre-activation".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(HashSet::from(["step_a".into(), "step_b".into()])),
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+        TWO_STEPS,
+    )
+    .unwrap();
+    let delivered: HashSet<Box<str>> = ["step_a", "step_b"].into_iter().map(Box::from).collect();
+
+    for comp_avail in [false, true] {
+        // Case 1: Both participants recover pre-activation after overall_timeout and accepted deadlines elapsed.
+        let mut resolver = TerminalResolver::new(policy.clone());
+        let base = ctx_at("step_a", 9901 + u64::from(comp_avail), 1_000, 1_000);
+        let _ = resolver.restore_for_recovery(&[
+            SagaChoreographyEvent::SagaStarted {
+                context: base.clone(),
+                payload: Vec::new(),
+            },
+            SagaChoreographyEvent::StepAccepted {
+                context: base.next_step_unchecked("step_a"),
+                participant_id: "pa".into(),
+                execution_id: StepExecutionId::new("exec-a"),
+                deadline_at_millis: 1_010,
+                hard_deadline_at_millis: 1_020,
+                timeouts_enabled: true,
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                compensation_available: comp_avail,
+            },
+            SagaChoreographyEvent::StepAccepted {
+                context: base.next_step_unchecked("step_b"),
+                participant_id: "pb".into(),
+                execution_id: StepExecutionId::new("exec-b"),
+                deadline_at_millis: 1_010,
+                hard_deadline_at_millis: 1_020,
+                timeouts_enabled: true,
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                compensation_available: comp_avail,
+            },
+        ]);
+
+        let out_a = resolver.ingest_delivered_with_timeouts(
+            &SagaChoreographyEvent::StepCompleted {
+                context: base.next_step_unchecked("step_a"),
+                compensation_available: comp_avail,
+                has_declared_effect: comp_avail,
+                output: Vec::new(),
+                saga_input: Vec::new(),
+            },
+            &delivered,
+            false,
+        );
+        assert!(
+            out_a.is_empty(),
+            "comp_avail={comp_avail}: pre-activation step_a recovery must not prematurely time out, got {out_a:?}"
+        );
+
+        let out_b = resolver.ingest_delivered_with_timeouts(
+            &SagaChoreographyEvent::StepCompleted {
+                context: base.next_step_unchecked("step_b"),
+                compensation_available: comp_avail,
+                has_declared_effect: comp_avail,
+                output: Vec::new(),
+                saga_input: Vec::new(),
+            },
+            &delivered,
+            false,
+        );
+        assert!(
+            matches!(
+                out_b.as_slice(),
+                [SagaChoreographyEvent::SagaCompleted { .. }]
+            ),
+            "comp_avail={comp_avail}: pre-activation step_b recovery must complete saga, got {out_b:?}"
+        );
+        assert!(resolver.poll_timeouts().is_empty());
+
+        // Case 2: Only step_a recovers pre-activation -> deadline remains armed and fires on poll_timeouts().
+        let mut resolver2 = TerminalResolver::new(policy.clone());
+        let base2 = ctx_at("step_a", 9911 + u64::from(comp_avail), 1_000, 1_000);
+        let _ = resolver2.restore_for_recovery(&[
+            SagaChoreographyEvent::SagaStarted {
+                context: base2.clone(),
+                payload: Vec::new(),
+            },
+            SagaChoreographyEvent::StepAccepted {
+                context: base2.next_step_unchecked("step_a"),
+                participant_id: "pa".into(),
+                execution_id: StepExecutionId::new("exec-a"),
+                deadline_at_millis: 1_010,
+                hard_deadline_at_millis: 1_020,
+                timeouts_enabled: true,
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                compensation_available: comp_avail,
+            },
+            SagaChoreographyEvent::StepAccepted {
+                context: base2.next_step_unchecked("step_b"),
+                participant_id: "pb".into(),
+                execution_id: StepExecutionId::new("exec-b"),
+                deadline_at_millis: 1_010,
+                hard_deadline_at_millis: 1_020,
+                timeouts_enabled: true,
+                timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                compensation_available: comp_avail,
+            },
+        ]);
+        let out_only_a = resolver2.ingest_delivered_with_timeouts(
+            &SagaChoreographyEvent::StepCompleted {
+                context: base2.next_step_unchecked("step_a"),
+                compensation_available: comp_avail,
+                has_declared_effect: comp_avail,
+                output: Vec::new(),
+                saga_input: Vec::new(),
+            },
+            &delivered,
+            false,
+        );
+        assert!(out_only_a.is_empty());
+        let timed_out = resolver2.poll_timeouts();
+        assert!(
+            matches!(
+                timed_out.as_slice(),
+                [SagaChoreographyEvent::SagaQuarantined { .. }]
+            ),
+            "comp_avail={comp_avail}: poll_timeouts must still fire when only step_a recovered, got {timed_out:?}"
+        );
+    }
+}
+
+#[test]
+fn round3_restore_for_recovery_drains_stale_comp_requests_on_completion() {
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let base = ctx_at("risk_check", 9920, 1_000, 1_000);
+    // Multi-step rollback: risk_check then positions_check completed, create_order failed.
+    // Resolver emits CompensationRequested(["positions_check"]).
+    // Then CompensationCompleted("positions_check") arrives -> emits CompensationRequested(["risk_check"]).
+    // Stale CompensationRequested(["positions_check"]) must be drained!
+    let unpublished = resolver.restore_for_recovery(&[
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: Vec::new(),
+        },
+        completed_effect(&base, "risk_check"),
+        completed_effect(&base, "positions_check"),
+        safe_rejection(&base, "universe_filter_hold"),
+        safe_rejection(&base, "create_order"),
+        SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("positions_check"),
+        },
+    ]);
+    assert!(
+        !unpublished.iter().any(|e| matches!(
+            e,
+            SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
+                if steps_to_compensate.iter().any(|s| s.as_ref() == "positions_check")
+        )),
+        "stale CompensationRequested([positions_check]) must be drained after CompensationCompleted, got {unpublished:?}"
+    );
+    assert!(
+        unpublished.iter().any(|e| matches!(
+            e,
+            SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
+                if steps_to_compensate.as_slice() == [Box::<str>::from("risk_check")]
+        )),
+        "remaining CompensationRequested([risk_check]) must survive, got {unpublished:?}"
+    );
+
+    // Completing both steps must leave only SagaFailed (no stale CompensationRequested).
+    let mut resolver2 = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let unpublished2 = resolver2.restore_for_recovery(&[
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: Vec::new(),
+        },
+        completed_effect(&base, "risk_check"),
+        completed_effect(&base, "positions_check"),
+        safe_rejection(&base, "universe_filter_hold"),
+        safe_rejection(&base, "create_order"),
+        SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("positions_check"),
+        },
+        SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("risk_check"),
+        },
+    ]);
+    assert!(
+        matches!(
+            unpublished2.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { .. }]
+        ),
+        "expected only SagaFailed after both compensations completed, got {unpublished2:?}"
+    );
+}

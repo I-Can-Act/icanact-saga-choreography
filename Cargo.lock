@@ -1079,7 +1079,7 @@ dependencies = [
 [[package]]
 name = "shared-lmdb"
 version = "0.2.0"
-source = "git+ssh://git@github.com/moofone/shared-lmdb.git?rev=cb355fa83601279215c5a817197e8a5a4405bce3#cb355fa83601279215c5a817197e8a5a4405bce3"
+source = "git+ssh://git@github.com/moofone/shared-lmdb.git?rev=50d61c9e0fd0fbbc87b4e97bb550881f66ab986d#50d61c9e0fd0fbbc87b4e97bb550881f66ab986d"
 dependencies = [
  "blake3",
  "heed",

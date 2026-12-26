@@ -592,6 +592,9 @@ fn validate_event_for_batch(
     expected_run: Option<&RunKey>,
     event: &ParticipantEvent,
 ) -> Result<Option<RunKey>, JournalError> {
+    if let crate::events::EventRunScope::Explicit { context } = event.run_scope() {
+        crate::context::validate_saga_context(context).map_err(storage)?;
+    }
     let ev_key = event_key(saga_id, event);
     if let Some(ref key) = ev_key {
         if key.0 != saga_id.get() {
@@ -928,7 +931,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         context: &SagaContext,
         events: Vec<ParticipantEvent>,
     ) -> Result<Vec<u64>, JournalError> {
-        validate_saga_type(&context.saga_type)?;
+        crate::context::validate_saga_context(context).map_err(storage)?;
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -945,7 +948,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         expected_last_seq: Option<u64>,
         events: Vec<ParticipantEvent>,
     ) -> Result<Option<Vec<u64>>, JournalError> {
-        validate_saga_type(&context.saga_type)?;
+        crate::context::validate_saga_context(context).map_err(storage)?;
         let key = context_key(context);
         let mut state = self.state()?;
         let actual_last_seq = state
@@ -966,7 +969,7 @@ impl ParticipantStore for InMemoryParticipantStore {
         dedupe_key: &str,
         triggering_event: &str,
     ) -> Result<StoreAdmission, JournalError> {
-        validate_saga_type(&c.saga_type)?;
+        crate::context::validate_saga_context(c).map_err(storage)?;
         validate_dedupe_key_len(dedupe_key)?;
         let mut state = self.state()?;
         if state
@@ -1532,7 +1535,7 @@ pub mod lmdb {
             context: &SagaContext,
             events: Vec<ParticipantEvent>,
         ) -> Result<Vec<u64>, JournalError> {
-            validate_saga_type(&context.saga_type)?;
+            crate::context::validate_saga_context(context).map_err(storage)?;
             if events.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1554,7 +1557,7 @@ pub mod lmdb {
             expected_last_seq: Option<u64>,
             events: Vec<ParticipantEvent>,
         ) -> Result<Option<Vec<u64>>, JournalError> {
-            validate_saga_type(&context.saga_type)?;
+            crate::context::validate_saga_context(context).map_err(storage)?;
             let expected = context_key(context);
             let ev_keys = validate_batch_events(context.saga_id, Some(&expected), &events)?;
             let encoded_run = run_key(&self.db.namespace, &expected).map_err(storage)?;
@@ -1598,7 +1601,7 @@ pub mod lmdb {
             marker_key: &str,
             triggering_event: &str,
         ) -> Result<StoreAdmission, JournalError> {
-            validate_saga_type(&c.saga_type)?;
+            crate::context::validate_saga_context(c).map_err(storage)?;
             let run_id = context_key(c);
             let key = run_key(&self.db.namespace, &run_id).map_err(storage)?;
             let marker = dedupe_key(&key, marker_key).map_err(storage)?;

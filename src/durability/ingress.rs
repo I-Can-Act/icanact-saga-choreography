@@ -1054,6 +1054,7 @@ where
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
+            override_completed: false,
             log_event_prefix: "panic_quarantine_journal",
         },
     );
@@ -1068,11 +1069,21 @@ where
     if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
         q_ctx.step_name = normalized_step.clone();
     }
+    let normalized_participant_id =
+        if participant_id.is_empty() || participant_id.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+            if !q_ctx.step_name.is_empty() {
+                q_ctx.step_name.clone()
+            } else {
+                normalized_step.clone()
+            }
+        } else {
+            participant_id
+        };
     let emitted = SagaChoreographyEvent::SagaQuarantined {
         context: q_ctx,
         reason,
         step: normalized_step,
-        participant_id,
+        participant_id: normalized_participant_id,
     };
 
     if let Some(bus) = &saga.bus {

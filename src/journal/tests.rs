@@ -1126,3 +1126,105 @@ fn lmdb_multibatch_prune_holds_run_header_until_final_batch() {
         &lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap(),
     );
 }
+
+fn exercise_participant_store_rejects_invalid_saga_context_writes(store: &impl ParticipantStore) {
+    let overflow = crate::context::MAX_OBSERVABLE_RUN_START_MILLIS + 1;
+    let mut empty_step = typed_context("wf_ctx_val", 982, 100);
+    empty_step.step_name = "".into();
+
+    let invalid_outer_contexts = [
+        typed_context("wf_ctx_val", 980, 0),
+        typed_context("wf_ctx_val", 981, overflow),
+        empty_step,
+        typed_context("bad topic", 983, 100),
+    ];
+
+    for bad in &invalid_outer_contexts {
+        assert!(
+            store.admit_and_record_intent(bad, "d", "t").is_err(),
+            "admit_and_record_intent must reject invalid context (id={}, type={:?}, start={}, step={:?})",
+            bad.saga_id,
+            bad.saga_type,
+            bad.saga_started_at_millis,
+            bad.step_name
+        );
+        assert!(
+            store
+                .append_for_run(bad, terminal(bad, ParticipantTerminalKind::Completed))
+                .is_err(),
+            "append_for_run must reject invalid context (id={}, type={:?}, start={}, step={:?})",
+            bad.saga_id,
+            bad.saga_type,
+            bad.saga_started_at_millis,
+            bad.step_name
+        );
+        assert!(
+            store.append_batch_for_run(bad, Vec::new()).is_err(),
+            "append_batch_for_run must reject invalid context (id={}, type={:?}, start={}, step={:?})",
+            bad.saga_id,
+            bad.saga_type,
+            bad.saga_started_at_millis,
+            bad.step_name
+        );
+        assert!(
+            store
+                .append_batch_for_run_if_unchanged(bad, None, Vec::new())
+                .is_err(),
+            "append_batch_for_run_if_unchanged must reject invalid context (id={}, type={:?}, start={}, step={:?})",
+            bad.saga_id,
+            bad.saga_type,
+            bad.saga_started_at_millis,
+            bad.step_name
+        );
+    }
+
+    // Valid outer context with an embedded explicit event whose step_name is empty.
+    let valid_outer = typed_context("wf_ctx_val", 984, 100);
+    let mut bad_embedded_ctx = valid_outer.clone();
+    bad_embedded_ctx.step_name = "".into();
+    let bad_embedded_event = ParticipantEvent::ParticipantDependencyCompletedRecorded {
+        context: bad_embedded_ctx,
+        recorded_at_millis: 101,
+    };
+    assert!(
+        store
+            .append_for_run(&valid_outer, bad_embedded_event.clone())
+            .is_err(),
+        "append_for_run must reject embedded explicit context with empty step_name"
+    );
+    assert!(
+        store
+            .append_batch_for_run(&valid_outer, vec![bad_embedded_event.clone()])
+            .is_err(),
+        "append_batch_for_run must reject embedded explicit context with empty step_name"
+    );
+    assert!(
+        store
+            .append_batch_for_run_if_unchanged(&valid_outer, None, vec![bad_embedded_event])
+            .is_err(),
+        "append_batch_for_run_if_unchanged must reject embedded explicit context with empty step_name"
+    );
+
+    assert_eq!(store.max_run_start_millis().unwrap(), 0);
+    assert!(store.list_sagas().unwrap().is_empty());
+}
+
+#[test]
+fn memory_participant_store_rejects_invalid_saga_context_writes() {
+    exercise_participant_store_rejects_invalid_saga_context_writes(&InMemoryParticipantStore::new());
+}
+
+#[cfg(feature = "lmdb")]
+#[test]
+fn lmdb_participant_store_rejects_invalid_saga_context_writes_and_keeps_env_clean() {
+    use crate::{LmdbTerminalResolverJournal, SagaParticipantSupport};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = lmdb::LmdbParticipantStore::open(dir.path(), "worker").unwrap();
+    exercise_participant_store_rejects_invalid_saga_context_writes(&store);
+
+    let sibling = LmdbTerminalResolverJournal::open(dir.path(), "wf_sibling").unwrap();
+    drop(sibling);
+    let support = SagaParticipantSupport::try_new(store).unwrap();
+    assert!(support.store().list_sagas().unwrap().is_empty());
+}

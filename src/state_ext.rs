@@ -376,7 +376,14 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
         let analysis = analyze_entries(&entries, Some(context));
-        let admission = analysis.inspect_admission(context);
+        let mut admission = analysis.inspect_admission(context);
+        if admission.is_admitted()
+            && let Some(fenced) = self
+                .saga_support()
+                .unpersisted_fence_admission(context, &analysis)
+        {
+            admission = fenced;
+        }
         if admission.is_admitted() && !analysis.target_has_run_record {
             self.record_event_for_run_strict(
                 context,
@@ -400,7 +407,16 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .saga_store()
             .read_for_saga_type(&context.saga_type, context.saga_id)
             .map_err(SagaStateStoreError::Journal)?;
-        Ok(analyze_entries(&entries, Some(context)).inspect_admission(context))
+        let analysis = analyze_entries(&entries, Some(context));
+        let mut admission = analysis.inspect_admission(context);
+        if admission.is_admitted()
+            && let Some(fenced) = self
+                .saga_support()
+                .unpersisted_fence_admission(context, &analysis)
+        {
+            admission = fenced;
+        }
+        Ok(admission)
     }
 
     /// Checks the current run's durable forward intent/evidence. A changed
@@ -662,8 +678,18 @@ where
 {
     let previous_tombstone = analysis.tombstone_of(context).map(|(kind, _)| kind);
     let evidence = &analysis.evidence;
-    let already_quarantined =
-        evidence.quarantined || previous_tombstone == Some(ParticipantTerminalKind::Quarantined);
+    let fenced_quarantine = actor
+        .saga_support()
+        .run_state(&context.saga_type, context.saga_id)
+        .and_then(|run| run.unpersisted_quarantine_fence.as_ref())
+        .is_some_and(|fence| {
+            fence.context.saga_started_at_millis == context.saga_started_at_millis
+                && (fence.escalate_completed
+                    || previous_tombstone != Some(ParticipantTerminalKind::Completed))
+        });
+    let already_quarantined = evidence.quarantined
+        || previous_tombstone == Some(ParticipantTerminalKind::Quarantined)
+        || fenced_quarantine;
     let (unsafe_failure, unsafe_completion) = if outcome != ParticipantTerminalKind::Quarantined {
         let effective_ordinary = previous_tombstone.unwrap_or(outcome);
         (
@@ -712,6 +738,19 @@ where
     } else {
         previous_tombstone.unwrap_or(effective_outcome)
     };
+    if final_outcome == ParticipantTerminalKind::Quarantined
+        && let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&context.saga_type, context.saga_id)
+        && run
+            .unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(|fence| {
+                fence.context.saga_started_at_millis == context.saga_started_at_millis
+            })
+    {
+        run.unpersisted_quarantine_fence = None;
+    }
     let now_millis = actor.now_millis();
     actor.saga_support_mut().finalize_volatile_terminal(
         &context.saga_type,
@@ -2602,6 +2641,213 @@ mod tests {
         assert!(
             analyze_entries(&mismatch_entries, Some(&r2)).has_legacy,
             "mismatched segment_owner at ParticipantTerminalRecorded must flag LegacyHistory"
+        );
+    }
+
+    #[test]
+    fn round3_state_ext_admission_and_retain_terminal_respect_unpersisted_fence() {
+        use crate::{JournalEntry, SagaContext};
+        struct ToggleStore {
+            inner: InMemoryParticipantStore,
+            fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ParticipantStore for ToggleStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: ParticipantEvent,
+            ) -> Result<u64, crate::JournalError> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::JournalError::Storage("down".into()));
+                }
+                self.inner.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<ParticipantEvent>,
+            ) -> Result<Vec<u64>, crate::JournalError> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::JournalError::Storage("down".into()));
+                }
+                self.inner.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected_last_seq: Option<u64>,
+                e: Vec<ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::JournalError::Storage("down".into()));
+                }
+                self.inner
+                    .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::JournalError::Storage("down".into()));
+                }
+                self.inner.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+                self.inner.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+                self.inner.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, crate::JournalError> {
+                self.inner.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+                self.inner.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, crate::JournalError> {
+                self.inner.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(
+                &self,
+                c: u64,
+                l: usize,
+            ) -> Result<usize, crate::JournalError> {
+                self.inner.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+                self.inner.max_run_start_millis()
+            }
+        }
+        struct ToggleActor {
+            saga: SagaParticipantSupport<ToggleStore>,
+            fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl HasSagaParticipantSupport for ToggleActor {
+            type Store = ToggleStore;
+            fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+                &self.saga
+            }
+            fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+                &mut self.saga
+            }
+        }
+
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut actor = ToggleActor {
+            saga: SagaParticipantSupport::new(ToggleStore {
+                inner: InMemoryParticipantStore::new(),
+                fail: std::sync::Arc::clone(&fail),
+            }),
+            fail,
+        };
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(771)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(771)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(200)
+            .build();
+
+        // Trigger unpersisted quarantine fence on Run 1 via store failure.
+        actor.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = actor.saga.quarantine_support_run(
+            &r1,
+            "outage_fence",
+            105,
+            crate::support::QuarantinePersistOptions {
+                loaded_entries: None,
+                loaded_analysis: None,
+                include_terminal_tombstone: true,
+                resolved_execution_id: None,
+                strict_persistence: false,
+                override_completed: false,
+                log_event_prefix: "round3_test",
+            },
+        );
+        assert!(
+            actor
+                .saga
+                .has_unpersisted_quarantine_for_type("wf", r1.saga_id)
+        );
+
+        // Clear fault; public admission must honor the unpersisted fence without writing r2.
+        actor.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            actor.inspect_participant_event_strict(&r2).unwrap(),
+            ParticipantAdmission::QuarantinedReuse { .. }
+        ));
+        assert!(matches!(
+            actor.admit_participant_event_strict(&r2).unwrap(),
+            ParticipantAdmission::QuarantinedReuse { .. }
+        ));
+        let entries = actor
+            .saga_store()
+            .read_for_saga_type("wf", r2.saga_id)
+            .unwrap();
+        assert!(
+            !analyze_entries(&entries, Some(&r2)).target_has_run_record,
+            "admit_participant_event_strict must NOT write ParticipantRunRecorded(r2) behind unpersisted fence"
+        );
+
+        // retain_terminal_saga_strict(&r1, Completed, "done") must escalate to Quarantined and clear the fence.
+        actor
+            .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "done")
+            .unwrap();
+        assert!(
+            !actor
+                .saga
+                .has_unpersisted_quarantine_for_type("wf", r1.saga_id),
+            "fence must clear once ParticipantTerminalRecorded(Quarantined) commits"
+        );
+        let entries = actor
+            .saga_store()
+            .read_for_saga_type("wf", r1.saga_id)
+            .unwrap();
+        assert_eq!(
+            analyze_entries(&entries, Some(&r1))
+                .tombstone_of(&r1)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Quarantined)
         );
     }
 }

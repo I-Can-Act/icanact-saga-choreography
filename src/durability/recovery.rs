@@ -142,8 +142,14 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
                     }
                 }
                 _ => {
+                    let is_recon = matches!(
+                        &entry.event,
+                        ParticipantEvent::ParticipantReconciliationEvidence { .. }
+                            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
+                    );
                     if is_segment_anchor_event(&entry.event)
                         && let Some(seg) = explicit
+                        && !(is_recon && win_open && seg != (win_type, win_started))
                     {
                         active_segment = Some(seg);
                         if seg == (win_type, win_started) {
@@ -1572,6 +1578,7 @@ fn persist_recovery_quarantine<S: ParticipantStore>(
         reason,
         at_millis,
         false,
+        false,
     );
     if batch.is_empty() {
         return Ok(Vec::new());
@@ -1630,7 +1637,10 @@ fn collect_recovered_run<S: ParticipantStore>(
                 .panic_quarantine_reason
                 .or(snap.latest_quarantine_reason)
                 .or(snap.latest_reconciliation.map(|(_, r)| r))
-                .or(run.terminal_reason)
+                .or_else(|| {
+                    run.terminal_reason
+                        .filter(|_| run.terminal == Some(ParticipantTerminalKind::Quarantined))
+                })
                 .or(older_quarantined.map(|(_, r)| r))
                 .unwrap_or("participant run is quarantined");
             out.push(SagaChoreographyEvent::SagaQuarantined {
