@@ -937,6 +937,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
     actor: &mut A,
     context: &SagaContext,
@@ -944,6 +945,7 @@ pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
     panic_payload: &(dyn std::any::Any + Send),
     step_name: &str,
     participant_id: Box<str>,
+    override_completed: bool,
     emit: &mut F,
 ) where
     A: HasSagaParticipantSupport,
@@ -956,6 +958,7 @@ pub(crate) fn record_and_emit_active_panic_quarantine<A, F>(
         panic_payload,
         step_name,
         participant_id,
+        override_completed,
     ) {
         emit(emitted);
     }
@@ -979,9 +982,11 @@ pub fn publish_active_saga_panic_quarantine<S>(
         panic_payload,
         step_name,
         participant_id,
+        false,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_and_publish_active_panic_quarantine<S>(
     saga: &mut SagaParticipantSupport<S>,
     context: &SagaContext,
@@ -989,6 +994,7 @@ fn persist_and_publish_active_panic_quarantine<S>(
     panic_payload: &(dyn std::any::Any + Send),
     step_name: &str,
     participant_id: Box<str>,
+    override_completed: bool,
 ) -> Option<SagaChoreographyEvent>
 where
     S: ParticipantStore,
@@ -1011,7 +1017,7 @@ where
         .read_for_saga_type(&context.saga_type, context.saga_id);
     let entries = match read_result {
         Ok(entries) => Some(entries),
-        Err(ref err) if volatile_completed_exact_run => {
+        Err(ref err) if !override_completed && volatile_completed_exact_run => {
             // PB-10: Volatile state proves this exact run already committed Completed
             // (e.g. panic inside post-commit `on_saga_completed` observer hook) and the
             // journal read failed transiently; do NOT falsely quarantine a completed run.
@@ -1041,7 +1047,7 @@ where
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
-            override_completed: false,
+            override_completed,
             log_event_prefix: "panic_quarantine_journal",
         },
     );

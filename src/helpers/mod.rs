@@ -727,6 +727,7 @@ fn handle_sync_panic<A, F>(
     context: &SagaContext,
     phase: ActiveSagaExecutionPhase,
     panic_payload: Box<dyn std::any::Any + Send>,
+    override_completed: bool,
     emit: &mut F,
 ) -> !
 where
@@ -740,6 +741,7 @@ where
         panic_payload.as_ref(),
         &who.step,
         who.participant_id.clone(),
+        override_completed,
         emit,
     );
     resume_unwind(panic_payload);
@@ -762,6 +764,7 @@ fn finish_step_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
             exec_context,
             ActiveSagaExecutionPhase::StepExecution,
             payload,
+            false,
             emit,
         ),
     };
@@ -789,6 +792,7 @@ fn finish_dispatch_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                 exec_context,
                 ActiveSagaExecutionPhase::StepExecution,
                 payload,
+                true,
                 emit,
             );
         }
@@ -823,6 +827,7 @@ fn finish_compensation_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>
             exec_context,
             ActiveSagaExecutionPhase::CompensationExecution,
             payload,
+            false,
             emit,
         ),
     };

@@ -1084,7 +1084,7 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
             .saga_support_mut()
             .run_state_mut(&context.saga_type, context.saga_id)
         {
-            run.record_unpersisted_fence(context.clone(), reason.into(), now, false);
+            run.record_unpersisted_fence(context.clone(), reason.into(), now, true);
         }
         return Err(durability(source));
     }
