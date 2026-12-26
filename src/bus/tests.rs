@@ -10296,4 +10296,366 @@ mod wave3_tests {
             }));
         }
     }
+
+    #[test]
+    fn round8_stray_compensation_failed_does_not_wedge_next_run() {
+        for after_completed in [false, true] {
+            let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+            let bus = SagaChoreographyBus::with_config(
+                SagaBusConfig::default()
+                    .with_watchdog_tick_interval(Duration::from_millis(25))
+                    .with_resolver_mailbox_capacity(1024)
+                    .with_waiter_capacity(64),
+            );
+            bus.register_workflow_contract_provider::<R5SingleStep>()
+                .unwrap();
+            let _sa = bus
+                .subscribe_workflow_step_fn(R5SingleStep::saga_type(), "a", |_| true)
+                .unwrap();
+            bus.attach_durable_terminal_resolver_for_contract::<R5SingleStep, _>(
+                "r8-stray-comp-failed",
+                Arc::clone(&journal),
+            )
+            .unwrap();
+            bus.activate_terminal_resolver_recovery_for_contract::<R5SingleStep>()
+                .unwrap();
+
+            if after_completed {
+                let r100 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 100);
+                let w100 = register_run_waiter(&bus, &r100);
+                bus.publish_strict(started(&r100)).unwrap();
+                bus.publish_strict(completed(&r100, "a", 1, true)).unwrap();
+                let res100 = w100
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("waiter 100 reply")
+                    .expect("waiter 100 ask");
+                assert!(matches!(
+                    res100,
+                    Ok(crate::SagaTerminalReply {
+                        outcome: SagaTerminalOutcome::Completed { .. },
+                        ..
+                    })
+                ));
+            }
+
+            let r200 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 200);
+            bus.publish_strict(SagaChoreographyEvent::CompensationFailed {
+                context: r200.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                error: "stray comp failure".into(),
+                is_ambiguous: false,
+            })
+            .unwrap();
+
+            let r300 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 300);
+            let w300 = register_run_waiter(&bus, &r300);
+            bus.publish_strict(started(&r300)).unwrap();
+            bus.publish_strict(completed(&r300, "a", 2, true)).unwrap();
+            let res300 = w300
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "after_completed={after_completed}: (42, 300) wedged after stray CompensationFailed (42, 200)"
+                    )
+                })
+                .expect("waiter 300 ask");
+            assert!(
+                matches!(
+                    res300,
+                    Ok(crate::SagaTerminalReply {
+                        outcome: SagaTerminalOutcome::Completed { .. },
+                        ..
+                    })
+                ),
+                "after_completed={after_completed}: expected (42, 300) Completed, got {res300:?}"
+            );
+
+            let rows_200 = journal
+                .read_run_for_type_bounded(R5SingleStep::saga_type(), SagaId::new(42), 200, 16)
+                .unwrap();
+            assert!(
+                rows_200.is_empty(),
+                "after_completed={after_completed}: expected zero journal rows for (42, 200), got {rows_200:?}"
+            );
+            if after_completed {
+                let rows_100 = journal
+                    .read_run_for_type_bounded(R5SingleStep::saga_type(), SagaId::new(42), 100, 16)
+                    .unwrap();
+                assert!(
+                    rows_100
+                        .iter()
+                        .any(|e| matches!(e.event, SagaChoreographyEvent::SagaCompleted { .. }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round8_concurrent_delivery_quarantine_during_step_completed_persists_fence_before_event() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let sink = Arc::clone(&seen);
+        let _sink_sub = bus
+            .subscribe_checked_fn(R5SingleStep::saga_type(), move |e| {
+                sink.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
+        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let gate = Arc::new(ResolverGate {
+            saga_type: R5SingleStep::saga_type().into(),
+            journal: Some(journal.clone()),
+            mailbox_capacity: 64,
+            limits: AdmissionLimits::with_capacity(16),
+            _release: bus.inner.release.guard(),
+            activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
+            detached: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            backlog: AtomicUsize::new(0),
+            has_watchdog_work: AtomicBool::new(false),
+            poll_pending: AtomicBool::new(false),
+            watchdog: Arc::clone(&bus.inner.watchdog),
+            quarantine_mirror,
+            admission: Mutex::new(admission),
+            ingress: IngressOrder::default(),
+        });
+        let mut actor = TerminalResolverActor {
+            resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
+            recovery_events: Vec::new(),
+            held_events: Vec::new(),
+            held_quarantine_replies: Default::default(),
+            activated: true,
+            gate: Arc::clone(&gate),
+            bus: Arc::downgrade(&bus.inner),
+            responder: Arc::from("r8-race"),
+            saga_type: R5SingleStep::saga_type().into(),
+            last_fence_error_log: None,
+            suppressed_fence_errors: 0,
+            _release: bus.inner.release.guard(),
+        };
+
+        let r1 = r5_ctx(R5SingleStep::saga_type(), 8801, "a", 1_000);
+        let empty = HashSet::new();
+        actor.ingest_event(&started(&r1), &empty);
+
+        let gate_for_hook = Arc::clone(&gate);
+        let r1_for_hook = r1.clone();
+        super::super::resolver_actor::with_post_resolver_ingest_hook(
+            move || {
+                // Simulate concurrent fence_delivery quarantining the run in memory
+                // (quarantine_durable == false) between gate.fence and filtered_outputs.
+                let _ = gate_for_hook.raise(&r1_for_hook, RunPhase::Quarantined);
+            },
+            || {
+                actor.ingest_event(&completed(&r1, "a", 1, false), &empty);
+            },
+        );
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. })),
+            "must not publish SagaCompleted after concurrent delivery quarantine"
+        );
+
+        let rows = journal
+            .read_run_for_type_bounded(R5SingleStep::saga_type(), r1.saga_id, 1_000, 16)
+            .unwrap();
+        let q_pos = rows
+            .iter()
+            .position(|r| matches!(r.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+            .expect("journal must persist SagaQuarantined fence before StepCompleted");
+        let step_pos = rows
+            .iter()
+            .position(|r| matches!(r.event, SagaChoreographyEvent::StepCompleted { .. }))
+            .expect("journal must retain StepCompleted after quarantine fence");
+        assert!(
+            q_pos < step_pos,
+            "SagaQuarantined ({q_pos}) must precede StepCompleted ({step_pos}) in journal"
+        );
+
+        // Replay the journal into a fresh resolver and confirm Quarantined (not Completed).
+        let mut replay = crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy());
+        let mut saw_completed = false;
+        let mut saw_quarantined = false;
+        for row in &rows {
+            for out in replay.ingest(&row.event) {
+                saw_completed |= matches!(out, SagaChoreographyEvent::SagaCompleted { .. });
+                saw_quarantined |= matches!(out, SagaChoreographyEvent::SagaQuarantined { .. });
+            }
+            saw_quarantined |= matches!(row.event, SagaChoreographyEvent::SagaQuarantined { .. });
+        }
+        assert!(
+            !saw_completed && saw_quarantined,
+            "recovery replay must reconstruct Quarantined (not Completed): rows={rows:?}"
+        );
+    }
+
+    #[test]
+    fn round8_concurrent_delivery_quarantine_during_compensation_completed_retains_evidence() {
+        struct R8Rollback;
+        const R8_STEPS: &[SagaWorkflowStepContract] = &[
+            SagaWorkflowStepContract {
+                step_name: "a",
+                participant_id: "pa",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+            SagaWorkflowStepContract {
+                step_name: "b",
+                participant_id: "pb",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+        ];
+        impl SagaWorkflowContract for R8Rollback {
+            fn saga_type() -> &'static str {
+                "round8_comp_race"
+            }
+            fn first_step() -> &'static str {
+                "a"
+            }
+            fn steps() -> &'static [SagaWorkflowStepContract] {
+                R8_STEPS
+            }
+            fn terminal_policy() -> TerminalPolicy {
+                TerminalPolicy::new_unchecked(
+                    Self::saga_type().into(),
+                    "r8-comp-race-policy".into(),
+                    FailureAuthority::AnyParticipant,
+                    SuccessCriteria::AllOf(HashSet::from(["a".into(), "b".into()])),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+            }
+        }
+
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R8Rollback>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let sink = Arc::clone(&seen);
+        let _sink_sub = bus
+            .subscribe_checked_fn(R8Rollback::saga_type(), move |e| {
+                sink.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let admission = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
+        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let gate = Arc::new(ResolverGate {
+            saga_type: R8Rollback::saga_type().into(),
+            journal: Some(journal.clone()),
+            mailbox_capacity: 64,
+            limits: AdmissionLimits::with_capacity(16),
+            _release: bus.inner.release.guard(),
+            activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
+            detached: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            backlog: AtomicUsize::new(0),
+            has_watchdog_work: AtomicBool::new(false),
+            poll_pending: AtomicBool::new(false),
+            watchdog: Arc::clone(&bus.inner.watchdog),
+            quarantine_mirror,
+            admission: Mutex::new(admission),
+            ingress: IngressOrder::default(),
+        });
+        let mut actor = TerminalResolverActor {
+            resolver: crate::TerminalResolver::new(R8Rollback::effective_terminal_policy()),
+            recovery_events: Vec::new(),
+            held_events: Vec::new(),
+            held_quarantine_replies: Default::default(),
+            activated: true,
+            gate: Arc::clone(&gate),
+            bus: Arc::downgrade(&bus.inner),
+            responder: Arc::from("r8-comp-race"),
+            saga_type: R8Rollback::saga_type().into(),
+            last_fence_error_log: None,
+            suppressed_fence_errors: 0,
+            _release: bus.inner.release.guard(),
+        };
+
+        let r1 = r5_ctx(R8Rollback::saga_type(), 8802, "a", 1_000);
+        let empty = HashSet::new();
+        actor.ingest_event(&started(&r1), &empty);
+        actor.ingest_event(&completed(&r1, "a", 1, true), &empty);
+        actor.ingest_event(
+            &SagaChoreographyEvent::StepFailed {
+                context: r1.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "b failed".into(),
+                requires_compensation: false,
+            },
+            &empty,
+        );
+
+        let gate_for_hook = Arc::clone(&gate);
+        let r1_for_hook = r1.clone();
+        super::super::resolver_actor::with_post_resolver_ingest_hook(
+            move || {
+                // Simulate concurrent fence_delivery quarantining the run right before
+                // filtered_outputs strips SagaFailed and calls latch_quarantined_for_run.
+                let _ = gate_for_hook.raise(&r1_for_hook, RunPhase::Quarantined);
+            },
+            || {
+                actor.ingest_event(
+                    &SagaChoreographyEvent::CompensationCompleted {
+                        context: r1.next_step_unchecked("a"),
+                    },
+                    &empty,
+                );
+            },
+        );
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaFailed { .. })),
+            "must not publish SagaFailed after concurrent delivery quarantine"
+        );
+
+        let rows = journal
+            .read_run_for_type_bounded(R8Rollback::saga_type(), r1.saga_id, 1_000, 32)
+            .unwrap();
+        let q_pos = rows
+            .iter()
+            .position(|r| matches!(r.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+            .expect("journal must persist SagaQuarantined fence before CompensationCompleted");
+        let comp_pos = rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.event,
+                    SagaChoreographyEvent::CompensationCompleted { .. }
+                )
+            })
+            .expect(
+                "legitimate CompensationCompleted must be retained as evidence instead of dropped as unowned",
+            );
+        assert!(
+            q_pos < comp_pos,
+            "SagaQuarantined ({q_pos}) must precede CompensationCompleted ({comp_pos}) in journal"
+        );
+    }
 }

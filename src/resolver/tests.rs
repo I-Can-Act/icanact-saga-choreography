@@ -5669,3 +5669,143 @@ fn round7_stray_compensation_started_and_accepted_do_not_allocate_or_evict() {
         assert_eq!(state.terminal_kind(), Some(ParticipantTerminalKind::Failed));
     }
 }
+
+#[test]
+fn round8_stray_compensation_failed_does_not_allocate_or_evict() {
+    let policy = TerminalPolicy::new_unchecked(
+        "order_lifecycle".into(),
+        "r8-stray-comp-failed".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(HashSet::from(["a".into()])),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        &[],
+    );
+
+    let comp_failed = |started_at: u64, error: &str| SagaChoreographyEvent::CompensationFailed {
+        context: ctx_at("a", 42, started_at, started_at),
+        participant_id: "pa".into(),
+        error: error.into(),
+        is_ambiguous: false,
+    };
+
+    // 1. Unseen saga_id: must not allocate state or emit SagaQuarantined.
+    let mut resolver = TerminalResolver::new(policy.clone());
+    let out = resolver.ingest(&comp_failed(200, "stray boom"));
+    assert!(
+        out.is_empty(),
+        "stray CompensationFailed for unseen saga_id must be ignored, got {out:?}"
+    );
+    assert!(
+        !resolver.states.contains_key(&SagaId::new(42)),
+        "stray CompensationFailed for unseen saga_id must not allocate state"
+    );
+
+    // 2. After completed (42, 100): stray (42, 200) must not evict (42, 100) or quarantine.
+    let mut resolver_completed = TerminalResolver::new(policy.clone());
+    let r100 = ctx_at("a", 42, 100, 100);
+    let _ = resolver_completed.ingest(&SagaChoreographyEvent::SagaStarted {
+        context: r100.clone(),
+        payload: Vec::new(),
+    });
+    let completed = resolver_completed.ingest(&completed_effect(&r100, "a"));
+    assert!(matches!(
+        completed.as_slice(),
+        [SagaChoreographyEvent::SagaCompleted { .. }]
+    ));
+    let out = resolver_completed.ingest(&comp_failed(200, "stray boom"));
+    assert!(
+        out.is_empty(),
+        "stray CompensationFailed for unadmitted run after Completed must be ignored, got {out:?}"
+    );
+    let state = resolver_completed
+        .states
+        .get(&SagaId::new(42))
+        .expect("completed (42, 100) must not be evicted");
+    assert_eq!(state.run_started_at_millis, 100);
+    assert_eq!(
+        state.terminal_kind(),
+        Some(ParticipantTerminalKind::Completed)
+    );
+
+    // 3. After failed (42, 100): stray (42, 200) must not evict (42, 100) or quarantine.
+    let mut resolver_failed = TerminalResolver::new(policy.clone());
+    let r100 = ctx_at("a", 42, 100, 100);
+    let _ = resolver_failed.ingest(&SagaChoreographyEvent::SagaStarted {
+        context: r100.clone(),
+        payload: Vec::new(),
+    });
+    let failed = resolver_failed.ingest(&safe_rejection(&r100, "a"));
+    assert!(matches!(
+        failed.as_slice(),
+        [SagaChoreographyEvent::SagaFailed { .. }]
+    ));
+    let out = resolver_failed.ingest(&comp_failed(200, "stray boom"));
+    assert!(
+        out.is_empty(),
+        "stray CompensationFailed for unadmitted run after Failed must be ignored, got {out:?}"
+    );
+    let state = resolver_failed
+        .states
+        .get(&SagaId::new(42))
+        .expect("failed (42, 100) must not be evicted");
+    assert_eq!(state.run_started_at_millis, 100);
+    assert_eq!(state.terminal_kind(), Some(ParticipantTerminalKind::Failed));
+
+    // 4. Legitimate CompensationFailed on a known active run still quarantines.
+    let mut resolver_active = TerminalResolver::new(policy.clone());
+    let r100 = ctx_at("a", 42, 100, 100);
+    let _ = resolver_active.ingest(&SagaChoreographyEvent::SagaStarted {
+        context: r100.clone(),
+        payload: Vec::new(),
+    });
+    let out = resolver_active.ingest(&comp_failed(100, "real active comp boom"));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
+        "legitimate CompensationFailed on active run must quarantine, got {out:?}"
+    );
+    assert_eq!(
+        resolver_active
+            .states
+            .get(&SagaId::new(42))
+            .and_then(|s| s.terminal_kind()),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+
+    // 5. Legitimate CompensationFailed on a known completed run still escalates to Quarantined.
+    let out = resolver_completed.ingest(&comp_failed(100, "real late comp boom"));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
+        "legitimate CompensationFailed on completed run must quarantine, got {out:?}"
+    );
+    assert_eq!(
+        resolver_completed
+            .states
+            .get(&SagaId::new(42))
+            .and_then(|s| s.terminal_kind()),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+
+    // 6. Legitimate CompensationFailed on a known failed run still escalates to Quarantined.
+    let out = resolver_failed.ingest(&comp_failed(100, "real post-fail comp boom"));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
+        "legitimate CompensationFailed on failed run must quarantine, got {out:?}"
+    );
+    assert_eq!(
+        resolver_failed
+            .states
+            .get(&SagaId::new(42))
+            .and_then(|s| s.terminal_kind()),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+}
