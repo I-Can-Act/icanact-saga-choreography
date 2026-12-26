@@ -478,6 +478,19 @@ impl AdmissionIndex {
             })
     }
 
+    fn has_unresident_pending_fence(&self, saga_id: SagaId, runs: &[RunEntry]) -> bool {
+        self.pending_fence_keys
+            .by_id
+            .get(&saga_id)
+            .is_some_and(|starts| {
+                starts.iter().any(|&started| {
+                    !runs.iter().any(|run| {
+                        run.started_at_millis == started && run.phase == RunPhase::Quarantined
+                    })
+                })
+            })
+    }
+
     fn mirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) {
         self.quarantine_mirror
             .lock()
@@ -569,7 +582,23 @@ impl AdmissionIndex {
     }
 
     pub(super) fn sync_has_unqueued_pending_fence(&mut self) {
-        self.has_unqueued_pending_fence = !self.unqueued_pending_fence_set.is_empty();
+        if self.unqueued_pending_fence_set.is_empty() {
+            self.unqueued_pending_fences.clear();
+            self.has_unqueued_pending_fence = false;
+        } else {
+            if self.unqueued_pending_fences.len()
+                > self
+                    .unqueued_pending_fence_set
+                    .len()
+                    .saturating_mul(4)
+                    .saturating_add(self.limits.max_ids)
+            {
+                let live = &self.unqueued_pending_fence_set;
+                self.unqueued_pending_fences
+                    .retain(|key| live.contains(key));
+            }
+            self.has_unqueued_pending_fence = true;
+        }
     }
 
     /// Removes a reconciled quarantine for `(saga_id, started_at_millis)` from
@@ -610,6 +639,7 @@ impl AdmissionIndex {
         removed
     }
 
+    #[cfg(test)]
     pub(super) fn limits(&self) -> AdmissionLimits {
         self.limits
     }
@@ -1211,9 +1241,7 @@ impl AdmissionIndex {
             self.has_unqueued_pending_fence = false;
             return;
         }
-        if !self.has_unqueued_pending_fence
-            || self.pending_durable_quarantine.len() >= self.limits.max_ids
-        {
+        if !self.has_unqueued_pending_fence {
             return;
         }
         if self.pending_queue_dirty {
@@ -1221,6 +1249,9 @@ impl AdmissionIndex {
             self.pending_durable_quarantine
                 .retain(|c| keys.contains(&(c.saga_id, c.saga_started_at_millis)));
             self.pending_queue_dirty = false;
+        }
+        if self.pending_durable_quarantine.len() >= self.limits.max_ids {
+            return;
         }
         let mut remaining = self
             .limits
@@ -1413,7 +1444,16 @@ impl AdmissionIndex {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn fence(&self, event: &SagaChoreographyEvent) -> Fence {
+        self.fence_with_journal_synced(event, false)
+    }
+
+    pub(super) fn fence_with_journal_synced(
+        &self,
+        event: &SagaChoreographyEvent,
+        journal_synced: bool,
+    ) -> Fence {
         let context = event.context();
         if self
             .pending_fence_keys
@@ -1431,7 +1471,7 @@ impl AdmissionIndex {
                     Fence::Escalate
                 };
             }
-            if self.overflowed || self.is_incomplete(context.saga_id) {
+            if self.overflowed || (!journal_synced && self.is_incomplete(context.saga_id)) {
                 return Fence::RetainOnly;
             }
             if !matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
@@ -1444,6 +1484,9 @@ impl AdmissionIndex {
                     }))
             {
                 return Fence::Drop;
+            }
+            if self.is_incomplete(context.saga_id) {
+                return Fence::RetainOnly;
             }
             return Fence::Pass;
         };
@@ -1680,7 +1723,7 @@ impl ResolverGate {
             )
             .into());
         }
-        new_entry.incomplete = index.has_pending_fence_for_id(saga_id)
+        new_entry.incomplete = index.has_unresident_pending_fence(saga_id, &new_entry.runs)
             || index.has_unresident_mirrored_quarantine(saga_id, &new_entry.runs);
         new_entry.queued_for_eviction = existing_queued;
         if !index.ephemeral && !new_entry.queued_for_eviction && new_entry.evictable() {
@@ -1776,7 +1819,7 @@ impl ResolverGate {
                 tracing::error!(target: "core::saga", event = "terminal_resolver_fence_lookup_failed", reason = %reason);
                 Fence::RetainOnly
             } else {
-                index.fence(event)
+                index.fence_with_journal_synced(event, true)
             }
         };
         self.notify_watchdog_if_needed(woke);

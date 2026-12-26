@@ -14099,4 +14099,321 @@ mod wave3_tests {
             "waiter for (1, 100) must resolve with Quarantined, got {reply:?}"
         );
     }
+
+    #[test]
+    fn round18_p1_1_resident_pending_fence_clears_incomplete_and_journal_synced_fence_drops_stale_older_run()
+     {
+        for max_ids in [1usize, 2] {
+            let bus = SagaChoreographyBus::with_config(
+                SagaBusConfig::default()
+                    .with_watchdog_tick_interval(Duration::from_millis(25))
+                    .with_resolver_mailbox_capacity(1024)
+                    .with_waiter_capacity(64),
+            );
+            bus.register_workflow_contract_provider::<R5SingleStep>()
+                .unwrap();
+            let journal = Arc::new(Round12ToggleFailJournal {
+                inner: InMemoryTerminalResolverJournal::default(),
+                fail_appends: AtomicBool::new(false),
+            });
+            let (gate, mut actor) = round11_actor_with_journal(
+                &bus,
+                Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+                AdmissionLimits::with_capacity(max_ids),
+                "r18-p1-1a-resident-pending",
+            );
+
+            let r1_100 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+            let r1_50 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 50);
+            let r1_start = started(&r1_100);
+            let r1_done = SagaChoreographyEvent::SagaCompleted {
+                context: r1_100.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            };
+            journal.append(r1_start.clone()).unwrap();
+            journal.append(r1_done.clone()).unwrap();
+            assert!(gate.observe(&r1_start));
+            assert!(gate.observe(&r1_done));
+
+            // Evict (1, 100) by filling all capacity slots with active runs.
+            let fillers: Vec<_> = (0..max_ids)
+                .map(|i| r5_ctx(R5SingleStep::saga_type(), 2 + i as u64, "a", 200))
+                .collect();
+            for filler in &fillers {
+                assert!(gate.observe(&started(filler)));
+            }
+            assert_eq!(gate.phase(&r1_100), None);
+
+            // Quarantine (1, 100) unresidently during a journal write outage.
+            journal.fail_appends.store(true, Ordering::SeqCst);
+            assert!(gate.raise_quarantined_if_unquarantined(&r1_100));
+            assert!(gate.is_fence_pending(&r1_100));
+            assert_eq!(gate.phase(&r1_100), None);
+
+            // Complete one filler so reloading saga 1 fits, then reload saga 1.
+            assert!(gate.observe(&SagaChoreographyEvent::SagaCompleted {
+                context: fillers[0].next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            }));
+            {
+                let mut woke = false;
+                let mut index = gate.index();
+                gate.ensure_resident(&mut index, r1_100.saga_id, &mut woke)
+                    .expect("ensure_resident(1) must succeed");
+                assert_eq!(
+                    index.phase(&r1_100),
+                    Some(RunPhase::Quarantined),
+                    "max_ids={max_ids}: reloaded (1, 100) must be promoted to Quarantined"
+                );
+                assert!(
+                    !index.ids.get(&r1_100.saga_id).unwrap().incomplete,
+                    "max_ids={max_ids}: resident pending fence must not leave incomplete = true"
+                );
+            }
+
+            // Stale older event (1, 50) must Drop, never RetainOnly/overflow/insert phantom Active run.
+            let stale_step = completed(&r1_50, "a", 1, false);
+            assert_eq!(
+                gate.fence(&stale_step),
+                Fence::Drop,
+                "max_ids={max_ids}: stale StepCompleted(1, 50) must return Fence::Drop"
+            );
+            let empty = HashSet::new();
+            actor.ingest_event(&stale_step, &empty);
+            assert!(
+                !gate.index().is_overflowed(),
+                "max_ids={max_ids}: stale StepCompleted(1, 50) must not latch overflowed"
+            );
+            assert_eq!(
+                gate.phase(&r1_50),
+                None,
+                "max_ids={max_ids}: stale StepCompleted(1, 50) must not insert phantom Active run"
+            );
+        }
+
+        // Part (b): resident Active (1, 100) + unresident durable mirrored quarantine (1, 200)
+        // keeps incomplete = true, yet after ensure_resident(1) succeeds, gate.fence(1, 50)
+        // must still return Fence::Drop (not Fence::RetainOnly).
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let (gate, _actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(1),
+            "r18-p1-1b-journal-synced-fence",
+        );
+        let r1_50 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 50);
+        let r1_100 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+        let r1_200 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 200);
+        let start_100 = started(&r1_100);
+        journal.append(start_100.clone()).unwrap();
+        assert!(gate.observe(&start_100));
+        gate.raise_durable_quarantine(&r1_200);
+        {
+            let mut index = gate.index();
+            index.ids.get_mut(&r1_100.saga_id).unwrap().incomplete = true;
+            assert!(!index.is_overflowed());
+        }
+        assert_eq!(gate.phase(&r1_100), Some(RunPhase::Active));
+        assert_eq!(gate.phase(&r1_200), None);
+        assert!(gate.quarantine_durable(&r1_200));
+
+        let stale_step = completed(&r1_50, "a", 1, false);
+        assert_eq!(
+            gate.index().fence(&stale_step),
+            Fence::RetainOnly,
+            "unsynced AdmissionIndex::fence must remain fail-closed when incomplete = true"
+        );
+        assert_eq!(
+            gate.fence(&stale_step),
+            Fence::Drop,
+            "ResolverGate::fence must drop stale older run after ensure_resident succeeds even while incomplete = true"
+        );
+        assert!(
+            gate.index().ids.get(&r1_100.saga_id).unwrap().incomplete,
+            "unresident mirrored quarantine (1, 200) must keep incomplete = true"
+        );
+    }
+
+    #[test]
+    fn round18_p2_1_refill_pending_fences_compacts_dirty_queue_before_capacity_check() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let (gate, _actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(4),
+            "r18-p2-1-refill-compact",
+        );
+        let q0 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 100); // unresident pending
+        let q1 = r5_ctx(R5SingleStep::saga_type(), 11, "a", 100);
+        let q2 = r5_ctx(R5SingleStep::saga_type(), 12, "a", 100);
+        let q3 = r5_ctx(R5SingleStep::saga_type(), 13, "a", 100);
+        let r_unq = r5_ctx(R5SingleStep::saga_type(), 14, "a", 100);
+
+        {
+            let mut idx = gate.index();
+            for r in [&q1, &q2, &q3, &r_unq] {
+                assert!(idx.raise(r.saga_id, r.saga_started_at_millis, RunPhase::Quarantined));
+            }
+            // Fill pending_durable_quarantine to max_ids = 4 with q3 at the back.
+            for q in [&q0, &q1, &q2, &q3] {
+                idx.queue_pending_fence_or_overflow(q);
+            }
+            // Queue resident r_unq while pending queue is full -> goes to unqueued_pending_fences.
+            idx.queue_pending_fence_or_overflow(&r_unq);
+            assert_eq!(idx.pending_durable_quarantine.len(), 4);
+            assert!(idx.has_unqueued_pending_fence());
+            assert!(
+                idx.unqueued_pending_fence_set
+                    .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis))
+            );
+            assert!(
+                !idx.pending_fence_keys
+                    .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis))
+            );
+        }
+
+        // Mark the back entry (q3) durable: sets pending_queue_dirty = true while len() == max_ids.
+        gate.mark_quarantine_durable(&q3);
+        let mut idx = gate.index();
+        assert_eq!(idx.pending_durable_quarantine.len(), 4);
+        assert!(
+            !idx.pending_fence_keys
+                .contains(&(q3.saga_id, q3.saga_started_at_millis))
+        );
+
+        idx.refill_pending_fences(R5SingleStep::saga_type());
+        assert!(
+            idx.pending_fence_keys
+                .contains(&(r_unq.saga_id, r_unq.saga_started_at_millis)),
+            "r_unq must be moved into pending_durable_quarantine immediately after dirty compaction"
+        );
+        assert!(
+            !idx.pending_durable_quarantine.iter().any(|c| {
+                c.saga_id == q3.saga_id && c.saga_started_at_millis == q3.saga_started_at_millis
+            }),
+            "durable back entry q3 must be compacted out of pending_durable_quarantine"
+        );
+        assert!(!idx.has_unqueued_pending_fence());
+        assert_eq!(idx.pending_durable_quarantine.len(), 4);
+    }
+
+    #[test]
+    fn round18_p2_2_unqueued_pending_fences_clears_when_set_empties_and_stays_bounded() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let max_ids = 2usize;
+        let (gate, _actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(max_ids),
+            "r18-p2-2-unqueued-bounded",
+        );
+
+        let q0 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+        let q1 = r5_ctx(R5SingleStep::saga_type(), 2, "a", 100);
+        let r_a = r5_ctx(R5SingleStep::saga_type(), 3, "a", 100);
+        // Hold pending_durable_quarantine at max_ids = 2 with unresident pending fences q0, q1.
+        {
+            let mut index = gate.index();
+            for q in [&q0, &q1] {
+                index
+                    .pending_fence_keys
+                    .insert((q.saga_id, q.saga_started_at_millis));
+                index.pending_durable_quarantine.push_back(q.clone());
+            }
+            assert_eq!(index.pending_durable_quarantine.len(), max_ids);
+            assert!(index.raise(
+                r_a.saga_id,
+                r_a.saga_started_at_millis,
+                RunPhase::Quarantined
+            ));
+            index.queue_pending_fence_or_overflow(&r_a);
+            assert_eq!(index.unqueued_pending_fence_set.len(), 1);
+            assert_eq!(index.unqueued_pending_fences.len(), 1);
+        }
+
+        // Persist via mark_quarantine_durable (emptying unqueued_pending_fence_set) and evict.
+        gate.mark_quarantine_durable(&r_a);
+        {
+            let index = gate.index();
+            assert!(index.unqueued_pending_fence_set.is_empty());
+            assert!(
+                index.unqueued_pending_fences.is_empty(),
+                "unqueued_pending_fences deque must clear when unqueued_pending_fence_set empties"
+            );
+            assert!(!index.has_unqueued_pending_fence());
+        }
+        assert!(gate.evict_reconciled_quarantine(r_a.saga_id, r_a.saga_started_at_millis));
+
+        // Now keep 1 live entry in unqueued_pending_fence_set across many cycles.
+        let r_live = r5_ctx(R5SingleStep::saga_type(), 4, "a", 100);
+        {
+            let mut index = gate.index();
+            assert!(index.raise(
+                r_live.saga_id,
+                r_live.saga_started_at_millis,
+                RunPhase::Quarantined
+            ));
+            index.queue_pending_fence_or_overflow(&r_live);
+            assert_eq!(index.unqueued_pending_fence_set.len(), 1);
+        }
+        for i in 0..50u64 {
+            let r_tmp = r5_ctx(R5SingleStep::saga_type(), 100 + i, "a", 100);
+            {
+                let mut index = gate.index();
+                assert!(index.raise(
+                    r_tmp.saga_id,
+                    r_tmp.saga_started_at_millis,
+                    RunPhase::Quarantined
+                ));
+                index.queue_pending_fence_or_overflow(&r_tmp);
+            }
+            if i % 2 == 0 {
+                gate.mark_quarantine_durable(&r_tmp);
+            } else {
+                gate.raise_durable_quarantine(&r_tmp);
+            }
+            assert!(gate.evict_reconciled_quarantine(r_tmp.saga_id, r_tmp.saga_started_at_millis));
+        }
+        let index = gate.index();
+        let bound = index
+            .unqueued_pending_fence_set
+            .len()
+            .saturating_mul(4)
+            .saturating_add(max_ids);
+        assert_eq!(index.unqueued_pending_fence_set.len(), 1);
+        assert!(
+            index.unqueued_pending_fences.len() <= bound,
+            "unqueued_pending_fences.len()={} must stay bounded (<= {bound})",
+            index.unqueued_pending_fences.len()
+        );
+        assert!(
+            index
+                .unqueued_pending_fences
+                .contains(&(r_live.saga_id, r_live.saga_started_at_millis)),
+            "live unqueued entry must be retained during compaction"
+        );
+        assert!(index.has_unqueued_pending_fence());
+    }
 }
