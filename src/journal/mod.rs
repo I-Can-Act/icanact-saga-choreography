@@ -789,7 +789,9 @@ impl InMemoryParticipantStore {
             .values()
             .filter(|summary| !summary.ordinary())
             .count();
-        if state.unresolved.len().saturating_add(added_unresolved) > state.protected_capacity {
+        if added_unresolved > 0
+            && state.unresolved.len().saturating_add(added_unresolved) > state.protected_capacity
+        {
             return Err(storage("protected run capacity exceeded"));
         }
         let mut sequences = Vec::new();
@@ -1045,6 +1047,109 @@ impl ParticipantStore for InMemoryParticipantStore {
         Ok(self
             .state()?
             .maintain(Some(cutoff_millis), batch_limit, keep_participant_proof))
+    }
+}
+
+#[cfg(test)]
+mod capacity_guard_tests {
+    use super::*;
+    use crate::{DeterministicContextBuilder, ParticipantTerminalKind, SagaContext};
+
+    fn ctx(id: u64) -> SagaContext {
+        DeterministicContextBuilder::default()
+            .with_saga_id(id)
+            .build()
+    }
+
+    fn terminal_event(c: &SagaContext, outcome: ParticipantTerminalKind) -> ParticipantEvent {
+        ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            outcome,
+            reason: "test".into(),
+            recorded_at_millis: 10,
+        }
+    }
+
+    #[test]
+    fn memory_active_run_progress_and_completion_allowed_above_protected_capacity() {
+        let store = InMemoryParticipantStore::with_capacity(4, 1);
+        let run1 = ctx(1);
+        let run2 = ctx(2);
+        let run3 = ctx(3);
+
+        // Admit and cleanly complete Run 1 so it leaves the unresolved set.
+        assert_eq!(
+            store
+                .admit_and_record_intent(&run1, "trigger", "SagaStarted")
+                .unwrap(),
+            StoreAdmission::Admitted
+        );
+        store
+            .append_for_run(
+                &run1,
+                terminal_event(&run1, ParticipantTerminalKind::Completed),
+            )
+            .unwrap();
+        assert!(store.unresolved_saga_ids().unwrap().is_empty());
+
+        // Admit Run 2 so unresolved count reaches protected_capacity (1).
+        assert_eq!(
+            store
+                .admit_and_record_intent(&run2, "trigger", "SagaStarted")
+                .unwrap(),
+            StoreAdmission::Admitted
+        );
+        assert_eq!(store.unresolved_saga_ids().unwrap(), vec![run2.saga_id]);
+
+        // Escalate Run 1 to Quarantined; Run 1 already exists so unresolved grows to 2 > 1.
+        store
+            .append_for_run(
+                &run1,
+                ParticipantEvent::Quarantined {
+                    reason: "late quarantine".into(),
+                    quarantined_at_millis: 20,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.unresolved_saga_ids().unwrap(),
+            vec![run1.saga_id, run2.saga_id]
+        );
+
+        // Brand-new unresolved Run 3 must still be rejected while above protected_capacity.
+        let err = store
+            .admit_and_record_intent(&run3, "trigger", "SagaStarted")
+            .unwrap_err();
+        assert!(
+            matches!(err, JournalError::Storage(msg) if msg.contains("protected run capacity exceeded"))
+        );
+
+        // Already-active Run 2 must still be able to record progress and complete, freeing its slot.
+        store
+            .append_for_run(
+                &run2,
+                ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 25,
+                },
+            )
+            .unwrap();
+        store
+            .append_for_run(
+                &run2,
+                terminal_event(&run2, ParticipantTerminalKind::Completed),
+            )
+            .unwrap();
+        assert_eq!(store.unresolved_saga_ids().unwrap(), vec![run1.saga_id]);
+
+        // Brand-new unresolved Run 3 must still be rejected while at protected_capacity (1).
+        let err = store
+            .admit_and_record_intent(&run3, "trigger", "SagaStarted")
+            .unwrap_err();
+        assert!(
+            matches!(err, JournalError::Storage(msg) if msg.contains("protected run capacity exceeded"))
+        );
     }
 }
 

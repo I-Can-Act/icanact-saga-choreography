@@ -211,6 +211,32 @@ const PENDING_FENCE_RETRIES_PER_TICK: usize = 8;
 /// Minimum interval between repeated fence-retry error logs.
 const FENCE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+std::thread_local! {
+    static POST_RESOLVER_INGEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_post_resolver_ingest_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            POST_RESOLVER_INGEST_HOOK.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+        }
+    }
+    POST_RESOLVER_INGEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _clear = ClearHook;
+    f()
+}
+
 impl TerminalResolverActor {
     fn drop_same_run_quarantine_echo(
         outputs: Vec<SagaChoreographyEvent>,
@@ -1104,6 +1130,10 @@ impl TerminalResolverActor {
         let outputs =
             self.resolver
                 .ingest_delivered_with_timeouts(event, &delivered, self.activated);
+        #[cfg(test)]
+        if let Some(hook) = POST_RESOLVER_INGEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         let persist_outputs = self.activated && !already_journaled && self.gate.journal.is_some();
         let incoming_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
         let event_ctx = event.context();
@@ -1112,6 +1142,7 @@ impl TerminalResolverActor {
         } else {
             outputs
         };
+        let resolver_had_outputs = !outputs.is_empty();
         let mut filtered_outputs = Vec::with_capacity(outputs.len());
         let mut batch_outputs = Vec::new();
         for output in outputs {
@@ -1132,7 +1163,7 @@ impl TerminalResolverActor {
             }
             filtered_outputs.push(output);
         }
-        let ignored_comp_event = if filtered_outputs.is_empty() {
+        let ignored_comp_event = if !resolver_had_outputs && filtered_outputs.is_empty() {
             match event {
                 SagaChoreographyEvent::CompensationStarted { .. }
                     if !self.resolver.is_comp_started_for_run(
@@ -1162,6 +1193,13 @@ impl TerminalResolverActor {
                 {
                     Some("terminal_resolver_ignored_unowned_compensation_completed")
                 }
+                SagaChoreographyEvent::CompensationFailed { .. }
+                    if !self
+                        .resolver
+                        .has_run(event_ctx.saga_id, event_ctx.saga_started_at_millis) =>
+                {
+                    Some("terminal_resolver_ignored_unowned_compensation_failed")
+                }
                 _ => None,
             }
         } else {
@@ -1175,6 +1213,31 @@ impl TerminalResolverActor {
                 saga_id = %event_ctx.saga_id,
                 step = event_ctx.step_name.as_ref()
             );
+            return;
+        }
+        if !incoming_quarantine && self.gate.is_quarantined(event_ctx) {
+            self.resolver
+                .latch_quarantined_for_run(event_ctx.saga_id, event_ctx.saga_started_at_millis);
+            if already_journaled {
+                if self.gate.journal.is_some() && self.gate.quarantine_pending(event_ctx) {
+                    let _ = self.append_fence(event_ctx);
+                }
+            } else {
+                self.retain_evidence(event);
+            }
+            self.fence_successors(event);
+            let extra_quarantines = Self::drop_same_run_quarantine_echo(
+                filtered_outputs
+                    .into_iter()
+                    .filter(|output| {
+                        matches!(output, SagaChoreographyEvent::SagaQuarantined { .. })
+                    })
+                    .collect(),
+                event_ctx,
+            );
+            if !extra_quarantines.is_empty() {
+                self.publish_terminal_events(extra_quarantines);
+            }
             return;
         }
         let releasing_idx = if capacity == ObserveCapacity::FingerprintFull {

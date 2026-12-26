@@ -953,6 +953,14 @@ impl TerminalResolver {
         self.states.remove(&saga_id).is_some()
     }
 
+    /// Returns `true` when the exact run matching `(saga_id, started_at)` is
+    /// currently tracked in resolver state.
+    pub(crate) fn has_run(&self, saga_id: SagaId, started_at: u64) -> bool {
+        self.states
+            .get(&saga_id)
+            .is_some_and(|state| state.run_started_at_millis == started_at)
+    }
+
     /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
     /// recorded `COMP_COMPLETED` for `step`.
     pub(crate) fn is_comp_completed_for_run(
@@ -1368,6 +1376,12 @@ impl TerminalResolver {
         ) && !self.states.get(&saga_id).is_some_and(|state| {
             state.run_started_at_millis == run_started_at && state.is_rolling_back()
         }) {
+            return Vec::new();
+        }
+
+        if matches!(event, SagaChoreographyEvent::CompensationFailed { .. })
+            && !self.has_run(saga_id, run_started_at)
+        {
             return Vec::new();
         }
 
