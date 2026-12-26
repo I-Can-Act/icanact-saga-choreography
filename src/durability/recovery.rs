@@ -1416,9 +1416,26 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
 ) -> Result<usize, RecoveryCollectionError> {
     let mut published = 0usize;
     let mut first_error: Option<RecoveryCollectionError> = None;
-    for event in events {
+    let mut events_iter = events.into_iter().peekable();
+    while let Some(event) = events_iter.next() {
         let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
         let ctx = event.context().clone();
+        let fanout_participants =
+            if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
+                let paired_with_followup = events_iter.peek().is_some_and(|next| {
+                    matches!(
+                        next,
+                        SagaChoreographyEvent::CompensationAccepted { .. }
+                            | SagaChoreographyEvent::CompensationCompleted { .. }
+                            | SagaChoreographyEvent::CompensationFailed { .. }
+                    ) && next.context().saga_type == ctx.saga_type
+                        && next.context().saga_id == ctx.saga_id
+                        && next.context().saga_started_at_millis == ctx.saga_started_at_millis
+                });
+                !paired_with_followup
+            } else {
+                false
+            };
         if is_quarantine {
             match support
                 .store
@@ -1437,7 +1454,7 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
                 }
             }
         }
-        match bus.publish_participant_recovery(event) {
+        match bus.publish_participant_recovery_with_fanout(event, fanout_participants) {
             Ok(stats) => {
                 if is_quarantine {
                     if stats.delivered > 0 {

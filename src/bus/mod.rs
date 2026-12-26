@@ -1652,6 +1652,7 @@ impl SagaChoreographyBus {
     /// recovery events, allowing pre-activation replay of persisted
     /// resolver-authored `CompensationRequested` events without relaxing
     /// external `publish_strict` authority checks.
+    #[cfg(test)]
     pub(crate) fn publish_participant_recovery(
         &self,
         event: SagaChoreographyEvent,

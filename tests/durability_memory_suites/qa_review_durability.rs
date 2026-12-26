@@ -1341,7 +1341,8 @@ fn workflow_local_quarantine_notification_still_reaches_the_callback() {
     let journal = stores();
     let c = ctx("wf_pay", "pay", 100);
     let mut actor = Actor::new(&journal);
-    // Local quarantine writes its tombstone before its own publication returns.
+    // Local quarantine writes its tombstone and fires on_quarantined once; an echoed
+    // duplicate SagaQuarantined must not re-fire on_quarantined or on_terminal.
     journal.fail_once(
         JournalOp::Append,
         FaultTrigger::EventKind("ParticipantForwardOutcomeRecorded"),
@@ -1356,9 +1357,23 @@ fn workflow_local_quarantine_notification_still_reaches_the_callback() {
     };
     assert_eq!(
         deliver(&mut actor, echoed).terminal_callbacks,
-        1,
-        "valid local quarantine notifications are preserved"
+        0,
+        "duplicate SagaQuarantined replay after a durable Quarantined tombstone must be ignored"
     );
+
+    // A remote SagaQuarantined upgrading a non-Quarantined run still fires the terminal callback once.
+    let journal2 = stores();
+    let c2 = ctx("wf_pay", "pay", 200);
+    let mut actor2 = Actor::new(&journal2);
+    actor2.admit_participant_event_strict(&c2).unwrap();
+    let remote = SagaChoreographyEvent::SagaQuarantined {
+        context: c2.try_next_step("pay").unwrap(),
+        reason: "remote peer failed".into(),
+        step: "pay".into(),
+        participant_id: "pay".into(),
+    };
+    assert_eq!(deliver(&mut actor2, remote.clone()).terminal_callbacks, 1);
+    assert_eq!(deliver(&mut actor2, remote).terminal_callbacks, 0);
 }
 
 struct SyncP {
