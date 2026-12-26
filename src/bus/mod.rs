@@ -3274,8 +3274,7 @@ impl SagaChoreographyBus {
     fn fence_delivery(&self, context: &SagaContext, reason: String) -> SagaChoreographyEvent {
         let gate = self.gate(context.saga_type.as_ref());
         let successor_starts = if let Some(gate) = &gate {
-            let _ = gate.raise(context, RunPhase::Quarantined);
-            gate.successor_starts(context)
+            gate.raise_with_successors_quarantined(context)
         } else {
             Vec::new()
         };
@@ -3286,35 +3285,28 @@ impl SagaChoreographyBus {
             participant_id: TERMINAL_RESOLVER_STEP.into(),
         };
         self.complete_quarantine_reply_from_event(&quarantine, TERMINAL_RESOLVER_STEP);
-        if let Some(gate) = &gate {
-            for start in successor_starts {
-                let mut successor_ctx = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
-                successor_ctx.saga_started_at_millis = start;
-                let _ = gate.raise(&successor_ctx, RunPhase::Quarantined);
-                let successor_quarantine = SagaChoreographyEvent::SagaQuarantined {
-                    context: successor_ctx,
-                    reason: format!(
-                        "unresolved quarantine in run {}: {reason}",
-                        context.saga_started_at_millis
-                    )
-                    .into(),
-                    step: context.step_name.clone(),
-                    participant_id: TERMINAL_RESOLVER_STEP.into(),
-                };
-                self.complete_quarantine_reply_from_event(
-                    &successor_quarantine,
-                    TERMINAL_RESOLVER_STEP,
-                );
-                let diagnostic = Publication {
-                    event: successor_quarantine,
-                    delivered_steps: Mutex::default(),
-                };
-                publish_checked_unwind_safe(
-                    &self.inner.bus,
-                    context.saga_type.as_ref(),
-                    &diagnostic,
-                );
-            }
+        for start in successor_starts {
+            let mut successor_ctx = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
+            successor_ctx.saga_started_at_millis = start;
+            let successor_quarantine = SagaChoreographyEvent::SagaQuarantined {
+                context: successor_ctx,
+                reason: format!(
+                    "unresolved quarantine in run {}: {reason}",
+                    context.saga_started_at_millis
+                )
+                .into(),
+                step: context.step_name.clone(),
+                participant_id: TERMINAL_RESOLVER_STEP.into(),
+            };
+            self.complete_quarantine_reply_from_event(
+                &successor_quarantine,
+                TERMINAL_RESOLVER_STEP,
+            );
+            let diagnostic = Publication {
+                event: successor_quarantine,
+                delivered_steps: Mutex::default(),
+            };
+            publish_checked_unwind_safe(&self.inner.bus, context.saga_type.as_ref(), &diagnostic);
         }
         quarantine
     }
