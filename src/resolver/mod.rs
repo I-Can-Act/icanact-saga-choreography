@@ -194,6 +194,30 @@ impl TerminalPolicy {
         )
     }
 
+    /// Creates an unvalidated [`TerminalPolicy`] for macro expansion; callers
+    /// must validate via `SagaWorkflowContract::validate` or bus registration.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn __new_unvalidated(
+        saga_type: Box<str>,
+        policy_id: Box<str>,
+        failure_authority: FailureAuthority,
+        success_criteria: SuccessCriteria,
+        overall_timeout: Duration,
+        stalled_timeout: Duration,
+        workflow_steps: &'static [SagaWorkflowStepContract],
+    ) -> Self {
+        Self::new_raw(
+            saga_type,
+            policy_id,
+            failure_authority,
+            success_criteria,
+            overall_timeout,
+            stalled_timeout,
+            workflow_steps,
+        )
+    }
+
     /// Creates and validates a terminal policy, returning `TerminalPolicyError` if invalid.
     pub fn try_new(
         saga_type: Box<str>,

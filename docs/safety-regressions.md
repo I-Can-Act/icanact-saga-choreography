@@ -743,6 +743,16 @@ test binaries into 5 domain suites:
   `ParticipantStore::{append_batch_for_run_if_unchanged, is_processed_for_run}`,
   `SagaTerminalReply` (`SagaReplyTo` alias), and `#[non_exhaustive]` outcome/output types.
 
+### Adversarial QA round 19
+
+- **Settled runs leave active tracking:** `retain_terminal_saga_strict` /
+  `retain_terminal_event_strict` drop the active state of ordinary runs but keep
+  resolved steps for dedup; quarantined runs keep their state
+  (`src/state_ext.rs::retain_terminal_saga_strict_clears_ordinary_run_tracking_and_keeps_quarantined`).
+- **Invalid macro contracts return `Err`:** `define_saga_workflow_contract!` no longer panics on a
+  cyclic graph, zero timeout or bad quorum
+  (`src/workflow_contract.rs::invalid_macro_contracts_return_err_instead_of_panicking`).
+
 ### Consolidated 5-suite integration test mapping
 
 All 39 legacy integration test binaries are consolidated into 5 domain binaries (earlier

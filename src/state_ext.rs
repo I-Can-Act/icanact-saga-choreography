@@ -3431,4 +3431,95 @@ mod tests {
             Some(ParticipantTerminalKind::Completed)
         );
     }
+
+    #[test]
+    fn retain_terminal_saga_strict_clears_ordinary_run_tracking_and_keeps_quarantined() {
+        let policy = crate::AcceptedStepPolicy {
+            idle_timeout: std::time::Duration::from_secs(1),
+            hard_timeout: std::time::Duration::from_secs(10),
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+        };
+        let run_accepted_and_completed = |actor: &mut DummyParticipant, saga_id: u64| {
+            let ctx = DeterministicContextBuilder::default()
+                .with_saga_type("wf")
+                .with_saga_id(saga_id)
+                .with_started_at_millis(100)
+                .build();
+            let exec_id = crate::StepExecutionId::new(format!("exec-{saga_id}"));
+            let now = actor.now_millis();
+            actor
+                .accept_step(
+                    ctx.clone(),
+                    "worker".into(),
+                    exec_id.clone(),
+                    policy.clone(),
+                    vec![1],
+                    vec![2],
+                    now,
+                )
+                .unwrap();
+            let _ = actor
+                .accepted_step(&ctx.saga_type, ctx.saga_id, exec_id)
+                .complete(crate::AcceptedStepCompletion {
+                    completed_at_millis: now,
+                    output: vec![3],
+                    compensation_data: vec![4],
+                })
+                .unwrap();
+            ctx
+        };
+
+        // Completed: latched, not active, count 0, ids empty.
+        let mut completed_actor = DummyParticipant::new();
+        let completed_ctx = run_accepted_and_completed(&mut completed_actor, 901);
+        assert!(completed_actor.is_saga_active_for_type("wf", completed_ctx.saga_id));
+        completed_actor
+            .retain_terminal_saga_strict(&completed_ctx, ParticipantTerminalKind::Completed, "done")
+            .unwrap();
+        assert!(
+            completed_actor
+                .saga_support()
+                .is_terminal_latched_for_type("wf", completed_ctx.saga_id)
+        );
+        assert!(!completed_actor.is_saga_active_for_type("wf", completed_ctx.saga_id));
+        assert_eq!(completed_actor.active_saga_count(), 0);
+        assert!(completed_actor.active_saga_ids().is_empty());
+
+        // Failed: latched, not active, count 0, ids empty.
+        let mut failed_actor = DummyParticipant::new();
+        let failed_ctx = run_accepted_and_completed(&mut failed_actor, 902);
+        failed_actor
+            .retain_terminal_saga_strict(&failed_ctx, ParticipantTerminalKind::Failed, "boom")
+            .unwrap();
+        assert!(
+            failed_actor
+                .saga_support()
+                .is_terminal_latched_for_type("wf", failed_ctx.saga_id)
+        );
+        assert!(!failed_actor.is_saga_active_for_type("wf", failed_ctx.saga_id));
+        assert_eq!(failed_actor.active_saga_count(), 0);
+        assert!(failed_actor.active_saga_ids().is_empty());
+
+        // Quarantined: latched and retains its in-memory state.
+        let mut quarantined_actor = DummyParticipant::new();
+        let q_ctx = run_accepted_and_completed(&mut quarantined_actor, 903);
+        quarantined_actor
+            .retain_terminal_saga_strict(
+                &q_ctx,
+                ParticipantTerminalKind::Quarantined,
+                "manual quarantine",
+            )
+            .unwrap();
+        assert!(
+            quarantined_actor
+                .saga_support()
+                .is_terminal_latched_for_type("wf", q_ctx.saga_id)
+        );
+        assert!(matches!(
+            quarantined_actor
+                .saga_support()
+                .saga_state_for_type("wf", q_ctx.saga_id),
+            Some(crate::SagaStateEntry::Quarantined(_))
+        ));
+    }
 }

@@ -6,8 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static LAST_RUN_START: AtomicU64 = AtomicU64::new(0);
 
-/// Upper bound for caller- or journal-supplied run-start tokens so at least
-/// `2^32` fresh tokens remain allocatable before `u64::MAX` exhaustion.
+/// Inclusive upper bound for run-start tokens. Both validation and allocation
+/// fail closed above this ceiling, leaving a `2^32` headroom guard band below `u64::MAX`.
 pub(crate) const MAX_OBSERVABLE_RUN_START_MILLIS: u64 = u64::MAX - (1u64 << 32);
 
 fn observe_high_water(counter: &AtomicU64, retained: u64) -> Result<(), &'static str> {
