@@ -881,7 +881,6 @@ pub struct TerminalResolver {
     policy: TerminalPolicy,
     step_indices: HashMap<Box<str>, usize>,
     states: HashMap<SagaId, SagaResolutionState>,
-    active_ids: HashSet<SagaId>,
     deadline_index: BTreeSet<(u64, SagaId)>,
     terminal_latched_order: VecDeque<(SagaId, u64)>,
     terminal_latched_set: HashSet<SagaId>,
@@ -916,7 +915,6 @@ impl TerminalResolver {
             policy,
             step_indices,
             states: HashMap::new(),
-            active_ids: HashSet::new(),
             deadline_index: BTreeSet::new(),
             terminal_latched_order: VecDeque::new(),
             terminal_latched_set: HashSet::new(),
@@ -936,7 +934,6 @@ impl TerminalResolver {
             return false;
         }
         self.remove_deadline_entry(saga_id);
-        self.active_ids.remove(&saga_id);
         self.unlatch_terminal(saga_id);
         self.states.remove(&saga_id).is_some()
     }
@@ -956,7 +953,6 @@ impl TerminalResolver {
             return false;
         }
         self.remove_deadline_entry(saga_id);
-        self.active_ids.remove(&saga_id);
         self.unlatch_terminal(saga_id);
         self.states.remove(&saga_id).is_some()
     }
@@ -972,7 +968,6 @@ impl TerminalResolver {
             return false;
         }
         self.remove_deadline_entry(saga_id);
-        self.active_ids.remove(&saga_id);
         self.unlatch_terminal(saga_id);
         self.states.remove(&saga_id).is_some()
     }
@@ -1062,7 +1057,7 @@ impl TerminalResolver {
     /// runs down to `now_millis` so NTP backward jumps or ahead-of-wall-clock
     /// peer timestamps cannot disable timeouts indefinitely.
     pub(crate) fn clamp_anchors_to_now(&mut self, now_millis: u64) {
-        let ids: Vec<SagaId> = self.active_ids.iter().copied().collect();
+        let ids: Vec<SagaId> = self.deadline_index.iter().map(|&(_, id)| id).collect();
         for saga_id in ids {
             let mut changed = false;
             if let Some(state) = self.states.get_mut(&saga_id) {
@@ -1290,7 +1285,7 @@ impl TerminalResolver {
                     .push_back(idx);
             }
         }
-        for &saga_id in &self.active_ids {
+        for &(_, saga_id) in &self.deadline_index {
             if let Some(state) = self.states.get_mut(&saga_id) {
                 state
                     .restored_live_expected
@@ -1317,9 +1312,9 @@ impl TerminalResolver {
     /// held failure that is now settled.
     pub(crate) fn settle_restored_unstarted_steps(&mut self) -> Vec<SagaChoreographyEvent> {
         let mut saga_ids: Vec<SagaId> = self
-            .active_ids
+            .deadline_index
             .iter()
-            .copied()
+            .map(|&(_, saga_id)| saga_id)
             .filter(|saga_id| {
                 self.states
                     .get(saga_id)
@@ -1334,11 +1329,9 @@ impl TerminalResolver {
             if let Some(state) = self.states.get_mut(&saga_id)
                 && let Some(live_expected) = state.restored_live_expected.take()
             {
-                let accepted_steps = &state.accepted_steps;
                 state.step_flags.retain(|step, flags| {
                     if flags.contains(StepFlags::EXPECTED)
                         && !flags.contains(StepFlags::STARTED)
-                        && !accepted_steps.contains_key(step)
                         && !live_expected.contains(step)
                     {
                         flags.remove(StepFlags::EXPECTED);
@@ -1434,7 +1427,6 @@ impl TerminalResolver {
                     // Existing older run already resolved cleanly; record the
                     // quarantine against the new run without corrupting the old run id.
                     self.remove_deadline_entry(saga_id);
-                    self.active_ids.remove(&saga_id);
                     self.unlatch_terminal(saga_id);
                     let mut state = SagaResolutionState::new(event.context(), now_millis);
                     state.enter_terminal(ParticipantTerminalKind::Quarantined);
@@ -1504,19 +1496,14 @@ impl TerminalResolver {
                 }
                 self.remove_deadline_entry(saga_id);
                 self.states.remove(&saga_id);
-                self.active_ids.remove(&saga_id);
                 self.unlatch_terminal(saga_id);
             }
         }
 
-        let is_new_state = !self.states.contains_key(&saga_id);
         let state = self
             .states
             .entry(saga_id)
             .or_insert_with(|| SagaResolutionState::new(event.context(), now_millis));
-        if is_new_state {
-            self.active_ids.insert(saga_id);
-        }
 
         if let ResolutionPhase::Terminal {
             kind,
@@ -1670,7 +1657,7 @@ impl TerminalResolver {
                         f.contains(StepFlags::STARTED)
                             || f.contains(StepFlags::COMPLETED)
                             || f.contains(StepFlags::FAILED)
-                    }) && state.accepted_steps.is_empty();
+                    });
                     state.saga_started_seen = true;
                     ActiveEventFlow::Continue {
                         made_progress: progress,
@@ -1919,7 +1906,6 @@ impl TerminalResolver {
         for (indexed_at, saga_id) in due {
             self.deadline_index.remove(&(indexed_at, saga_id));
             let Some(state) = self.states.get_mut(&saga_id) else {
-                self.active_ids.remove(&saga_id);
                 continue;
             };
             state.indexed_deadline = None;
@@ -1960,7 +1946,6 @@ impl TerminalResolver {
 
     fn sync_deadline_index(&mut self, saga_id: SagaId) {
         let Some(state) = self.states.get_mut(&saga_id) else {
-            self.active_ids.remove(&saga_id);
             return;
         };
         if state.is_terminal() {
@@ -1988,7 +1973,6 @@ impl TerminalResolver {
     /// Quarantined runs are never placed in the eviction queue so they remain
     /// live fences until reconciled.
     fn latch_terminal(&mut self, saga_id: SagaId) {
-        self.active_ids.remove(&saga_id);
         self.remove_deadline_entry(saga_id);
         if self.states.get(&saga_id).is_some_and(|state| {
             state.terminal_kind() == Some(ParticipantTerminalKind::Quarantined)
@@ -2019,7 +2003,6 @@ impl TerminalResolver {
                 continue;
             }
             self.terminal_latched_set.remove(&evicted);
-            self.active_ids.remove(&evicted);
             self.remove_deadline_entry(evicted);
             self.states.remove(&evicted);
         }
@@ -3394,14 +3377,6 @@ fn has_unsettled_work(state: &SagaResolutionState) -> bool {
             && step.as_ref() != TERMINAL_RESOLVER_STEP
             && !(state.accepted_steps.contains_key(step) && f.contains(StepFlags::COMPENSABLE));
         expected_unstarted || started_unsettled
-    }) || state.accepted_steps.keys().any(|step| {
-        let f = state.flags(step.as_ref());
-        !f.contains(StepFlags::COMPLETED)
-            && !f.contains(StepFlags::FAILED)
-            && !f.contains(StepFlags::COMP_COMPLETED)
-            && Some(step.as_ref()) != resolved_failure
-            && step.as_ref() != TERMINAL_RESOLVER_STEP
-            && !f.contains(StepFlags::COMPENSABLE)
     })
 }
 
@@ -3510,23 +3485,8 @@ fn uncertain_steps(state: &SagaResolutionState) -> Vec<Box<str>> {
                 && step.as_ref() != TERMINAL_RESOLVER_STEP
         })
         .map(|(step, _)| step.clone())
-        .chain(
-            state
-                .accepted_steps
-                .keys()
-                .filter(|step| {
-                    let f = state.flags(step.as_ref());
-                    !f.contains(StepFlags::COMPLETED)
-                        && !f.contains(StepFlags::FAILED)
-                        && !f.contains(StepFlags::COMP_COMPLETED)
-                        && Some(step.as_ref()) != resolved_failure
-                        && step.as_ref() != TERMINAL_RESOLVER_STEP
-                })
-                .cloned(),
-        )
         .collect();
     steps.sort_unstable();
-    steps.dedup();
     steps
 }
 
