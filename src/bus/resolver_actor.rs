@@ -402,7 +402,7 @@ impl TerminalResolverActor {
         self.publish_terminal_events_inner(terminal_events, false, false);
     }
 
-    fn publish_terminal_events_inner(
+    pub(super) fn publish_terminal_events_inner(
         &mut self,
         terminal_events: Vec<SagaChoreographyEvent>,
         already_persisted: bool,
@@ -426,6 +426,7 @@ impl TerminalResolverActor {
         let mut to_persist_indices: Vec<usize> = Vec::new();
         let mut suppressed_for_fence: Vec<SagaContext> = Vec::new();
         let mut suppressed_fence_keys: HashSet<(SagaId, u64)> = HashSet::new();
+        let mut persisted_quarantine_keys: HashSet<(SagaId, u64)> = HashSet::new();
         for event in terminal_events {
             let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
             if !is_quarantine && self.gate.is_quarantined(event.context()) {
@@ -442,17 +443,22 @@ impl TerminalResolverActor {
                 if authoritative {
                     let skip_duplicate_quarantine =
                         is_quarantine && self.gate.quarantine_durable(event.context());
-                    if !skip_duplicate_quarantine {
+                    if skip_duplicate_quarantine {
+                        let ctx = event.context();
+                        persisted_quarantine_keys.insert((ctx.saga_id, ctx.saga_started_at_millis));
+                    } else {
                         to_persist_indices.push(filtered.len());
                     }
                 }
+            } else if is_quarantine {
+                let ctx = event.context();
+                persisted_quarantine_keys.insert((ctx.saga_id, ctx.saga_started_at_millis));
             }
             filtered.push(event);
         }
 
         let mut append_failure_quarantines: Vec<SagaChoreographyEvent> = Vec::new();
         let mut failed_runs: HashSet<(SagaId, u64)> = HashSet::new();
-        let mut persisted_quarantine_keys: HashSet<(SagaId, u64)> = HashSet::new();
         if !already_persisted && !to_persist_indices.is_empty() {
             if let Some(journal) = self.gate.journal.as_ref().cloned() {
                 let batch: Vec<SagaChoreographyEvent> = to_persist_indices

@@ -417,6 +417,14 @@ impl AdmissionIndex {
         index
     }
 
+    fn is_mirrored_exact(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&saga_id)
+            .is_some_and(|starts| starts.contains(&started_at_millis))
+    }
+
     fn mirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) {
         self.quarantine_mirror
             .lock()
@@ -1196,11 +1204,25 @@ impl AdmissionIndex {
     }
 
     /// Returns `true` if any older run (`started_at_millis < context.saga_started_at_millis`)
-    /// of the same `saga_id` is quarantined (either resident or pending durable fence).
+    /// of the same `saga_id` is quarantined (resident, pending durable fence, or mirrored).
     pub(super) fn has_older_quarantine(&self, context: &SagaContext) -> bool {
         if self
             .pending_fence_keys
             .has_older_than(context.saga_id, context.saga_started_at_millis)
+        {
+            return true;
+        }
+        if self
+            .quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&context.saga_id)
+            .is_some_and(|starts| {
+                starts
+                    .range(..context.saga_started_at_millis)
+                    .next()
+                    .is_some()
+            })
         {
             return true;
         }
@@ -1757,6 +1779,7 @@ impl ResolverGate {
             let key = (context.saga_id, context.saga_started_at_millis);
             if index.pending_fence_keys.contains(&key)
                 || index.phase(context) == Some(RunPhase::Quarantined)
+                || index.is_mirrored_exact(key.0, key.1)
             {
                 return false;
             }
@@ -1803,12 +1826,14 @@ impl ResolverGate {
     }
 
     /// Returns `true` when this exact run (not merely an older run of the same
-    /// `saga_id`) is quarantined in memory or has a pending durable fence.
+    /// `saga_id`) is quarantined in memory, has a pending durable fence, or is
+    /// mirrored as quarantined.
     pub(super) fn is_run_quarantined(&self, context: &SagaContext) -> bool {
         let index = self.index();
         let key = (context.saga_id, context.saga_started_at_millis);
         index.pending_fence_keys.contains(&key)
             || index.phase(context) == Some(RunPhase::Quarantined)
+            || index.is_mirrored_exact(key.0, key.1)
     }
 
     pub(super) fn is_fence_pending(&self, context: &SagaContext) -> bool {
