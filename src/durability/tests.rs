@@ -6138,3 +6138,255 @@ fn round3_timeout_poll_skips_accepted_step_with_durable_forward_outcome() {
         "must not append Quarantined or StepExecutionFailed when forward outcome is already durable"
     );
 }
+
+#[test]
+fn round4_mark_matching_accepted_step_failed_skips_when_undo_or_reconciliation_durable() {
+    use crate::{
+        AcceptedStepPolicy, AcceptedStepTimeoutOutcome, JournalEntry, ParticipantEvent,
+        SagaChoreographyEvent, SagaContext, SagaId, StepExecutionId,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct SharedStore(Arc<InMemoryParticipantStore>);
+    impl ParticipantStore for SharedStore {
+        fn append_for_run(
+            &self,
+            c: &SagaContext,
+            e: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            self.0.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &SagaContext,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            self.0.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &SagaContext,
+            expected: Option<u64>,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.0.append_batch_for_run_if_unchanged(c, expected, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: SagaId,
+        ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+            self.0.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+            self.0.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.0.is_processed_for_run(c, k)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.0.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.0.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.0.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.0.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, l: usize) -> Result<usize, crate::JournalError> {
+            self.0.compact_terminal_detail(l)
+        }
+        fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, crate::JournalError> {
+            self.0.prune_resolved_before(c, l)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.0.max_run_start_millis()
+        }
+    }
+    struct Actor(SagaParticipantSupport<SharedStore>);
+    impl HasSagaParticipantSupport for Actor {
+        type Store = SharedStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.0
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.0
+        }
+    }
+
+    for (idx, extra_event) in [
+        ParticipantEvent::CompensationStarted {
+            attempt: 1,
+            started_at_millis: 1_100,
+        },
+        ParticipantEvent::CompensationFailed {
+            error: "boom".into(),
+            is_ambiguous: true,
+            failed_at_millis: 1_100,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shared = Arc::new(InMemoryParticipantStore::new());
+        let mut actor = Actor(SagaParticipantSupport::new(SharedStore(Arc::clone(
+            &shared,
+        ))));
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(9940 + idx as u64)
+            .with_saga_type("alpha_workflow")
+            .with_step_name("alpha_step")
+            .with_started_at_millis(1_000)
+            .build();
+        let exec = StepExecutionId::new("exec_r4");
+        let policy = AcceptedStepPolicy {
+            idle_timeout: Duration::from_millis(500),
+            hard_timeout: Duration::from_millis(1_000),
+            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: false,
+            },
+        };
+        super::accept_workflow_step_at(
+            &mut actor,
+            ctx.clone(),
+            "alpha_step".into(),
+            exec.clone(),
+            policy,
+            vec![],
+            vec![],
+            1_000,
+        )
+        .unwrap();
+        shared.append_for_run(&ctx, extra_event).unwrap();
+
+        let reason: Box<str> = format!(
+            "accepted step idle timeout saga_id={} step={} execution_id={}",
+            ctx.saga_id.get(),
+            ctx.step_name,
+            exec
+        )
+        .into_boxed_str();
+        let mut fail_ctx = ctx.clone();
+        fail_ctx.event_timestamp_millis = 1_600;
+        let event = SagaChoreographyEvent::StepFailed {
+            context: fail_ctx,
+            error_code: Some("idle".into()),
+            error: reason,
+            participant_id: "alpha_step".into(),
+            requires_compensation: false,
+        };
+        super::accepted::mark_matching_accepted_step_failed(&mut actor, &event);
+
+        let entries = shared
+            .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+            .unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::StepExecutionFailed { .. })),
+            "mark_matching_accepted_step_failed must skip write when undo/reconciliation is durable (case {idx})"
+        );
+    }
+}
+
+#[test]
+fn round4_classify_recovery_does_not_let_terminal_no_action_mask_uncertainty() {
+    use crate::{JournalEntry, ParticipantEvent};
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9945)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let entries = vec![
+        JournalEntry {
+            sequence: 1,
+            recorded_at_millis: 1_000,
+            event: ParticipantEvent::ParticipantRunRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: 1_000,
+                recorded_at_millis: 1_000,
+            },
+        },
+        JournalEntry {
+            sequence: 2,
+            recorded_at_millis: 1_001,
+            event: ParticipantEvent::CompensationStarted {
+                attempt: 1,
+                started_at_millis: 1_001,
+            },
+        },
+        JournalEntry {
+            sequence: 3,
+            recorded_at_millis: 1_002,
+            event: ParticipantEvent::StepExecutionFailed {
+                error: "late".into(),
+                requires_compensation: false,
+                failed_at_millis: 1_002,
+            },
+        },
+    ];
+    assert_eq!(
+        super::classify_recovery(&entries, 2_000),
+        super::RecoveryDecision::QuarantineStale
+    );
+}
+
+#[test]
+fn round4_check_bus_attached_contains_on_invalid_panic() {
+    use crate::ParticipantEvent;
+    let mut actor = WorkflowTestActor::default();
+    let context = DeterministicContextBuilder::default()
+        .with_saga_id(9946)
+        .with_saga_type("alpha_workflow")
+        .build();
+    let event = crate::SagaChoreographyEvent::SagaStarted {
+        context: context.clone(),
+        payload: vec![1],
+    };
+    super::SagaIngress::sync_participant(&mut actor, event)
+        .on_invalid(|_| panic!("boom"))
+        .apply();
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type(&context.saga_type, context.saga_id)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "run must be durably quarantined even when on_invalid panics"
+    );
+}

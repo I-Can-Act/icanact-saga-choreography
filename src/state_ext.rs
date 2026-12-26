@@ -343,10 +343,11 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
         saga_type: &str,
         saga_id: SagaId,
     ) -> Result<(), SagaStateStoreError> {
-        let _ = self.saga_support_mut().remove_run_state(saga_type, saga_id);
         self.saga_store()
             .prune_for_saga_type(saga_type, saga_id)
-            .map_err(SagaStateStoreError::Journal)
+            .map_err(SagaStateStoreError::Journal)?;
+        let _ = self.saga_support_mut().remove_run_state(saga_type, saga_id);
+        Ok(())
     }
 
     /// Returns the durable terminal outcome (tombstone or quarantine event) for exactly this run.
@@ -377,12 +378,11 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .map_err(SagaStateStoreError::Journal)?;
         let analysis = analyze_entries(&entries, Some(context));
         let mut admission = analysis.inspect_admission(context);
-        if admission.is_admitted()
-            && let Some(fenced) = self
-                .saga_support()
-                .unpersisted_fence_admission(context, &analysis)
+        if let Some(fenced) = self
+            .saga_support()
+            .unpersisted_fence_admission(context, &analysis)
         {
-            admission = fenced;
+            admission = merge_unpersisted_fence_admission(admission, fenced);
         }
         if admission.is_admitted() && !analysis.target_has_run_record {
             self.record_event_for_run_strict(
@@ -409,12 +409,11 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
             .map_err(SagaStateStoreError::Journal)?;
         let analysis = analyze_entries(&entries, Some(context));
         let mut admission = analysis.inspect_admission(context);
-        if admission.is_admitted()
-            && let Some(fenced) = self
-                .saga_support()
-                .unpersisted_fence_admission(context, &analysis)
+        if let Some(fenced) = self
+            .saga_support()
+            .unpersisted_fence_admission(context, &analysis)
         {
-            admission = fenced;
+            admission = merge_unpersisted_fence_admission(admission, fenced);
         }
         Ok(admission)
     }
@@ -666,6 +665,26 @@ pub trait SagaStateExt: HasSagaParticipantSupport + private::Sealed {
     }
 }
 
+fn merge_unpersisted_fence_admission(
+    admission: ParticipantAdmission,
+    fenced: ParticipantAdmission,
+) -> ParticipantAdmission {
+    match (&admission, &fenced) {
+        (ParticipantAdmission::Admitted, _) => fenced,
+        (
+            ParticipantAdmission::TerminalReplay { outcome },
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Quarantined,
+            },
+        ) if *outcome != ParticipantTerminalKind::Quarantined => fenced,
+        (
+            ParticipantAdmission::ActiveRunReuse { .. },
+            ParticipantAdmission::QuarantinedReuse { .. } | ParticipantAdmission::StaleRun { .. },
+        ) => fenced,
+        _ => admission,
+    }
+}
+
 pub(crate) fn retain_terminal_from_analysis_strict<A>(
     actor: &mut A,
     analysis: &JournalAnalysis<'_>,
@@ -738,18 +757,60 @@ where
     } else {
         previous_tombstone.unwrap_or(effective_outcome)
     };
-    if final_outcome == ParticipantTerminalKind::Quarantined
-        && let Some(run) = actor
+    if final_outcome == ParticipantTerminalKind::Quarantined {
+        if let Some(run) = actor
             .saga_support_mut()
             .run_state_mut(&context.saga_type, context.saga_id)
-        && run
-            .unpersisted_quarantine_fence
-            .as_ref()
-            .is_some_and(|fence| {
-                fence.context.saga_started_at_millis == context.saga_started_at_millis
-            })
+            && run
+                .unpersisted_quarantine_fence
+                .as_ref()
+                .is_some_and(|fence| {
+                    fence.context.saga_started_at_millis == context.saga_started_at_millis
+                })
+        {
+            run.unpersisted_quarantine_fence = None;
+            run.pending_newer_quarantine_fence = None;
+        }
+    } else if actor
+        .saga_support()
+        .run_state(&context.saga_type, context.saga_id)
+        .is_some_and(|run| {
+            run.pending_newer_quarantine_fence.is_none()
+                && run
+                    .unpersisted_quarantine_fence
+                    .as_ref()
+                    .is_some_and(|fence| {
+                        !fence.escalate_completed
+                            && analysis.tombstone_of(&fence.context).map(|(k, _)| k)
+                                == Some(ParticipantTerminalKind::Completed)
+                            && analysis.terminal_of(&fence.context).map(|(k, _)| k)
+                                != Some(ParticipantTerminalKind::Quarantined)
+                    })
+        })
     {
-        run.unpersisted_quarantine_fence = None;
+        if let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&context.saga_type, context.saga_id)
+        {
+            run.unpersisted_quarantine_fence = None;
+        }
+        let any_durably_quarantined = analysis.runs.iter().any(|r| {
+            r.saga_type == context.saga_type.as_ref()
+                && r.effective_terminal().map(|(k, _)| k)
+                    == Some(ParticipantTerminalKind::Quarantined)
+        });
+        if !any_durably_quarantined {
+            actor
+                .saga_support_mut()
+                .unlatch_terminal_scope(&context.saga_type, context.saga_id);
+            if let Some(run) = actor
+                .saga_support_mut()
+                .run_state_mut(&context.saga_type, context.saga_id)
+                && matches!(run.state, Some(crate::SagaStateEntry::Quarantined(_)))
+            {
+                run.state = None;
+            }
+        }
     }
     let now_millis = actor.now_millis();
     actor.saga_support_mut().finalize_volatile_terminal(
@@ -2849,5 +2910,385 @@ mod tests {
                 .map(|(k, _)| k),
             Some(ParticipantTerminalKind::Quarantined)
         );
+    }
+
+    #[test]
+    fn round4_retain_terminal_clears_speculative_fence_and_sticky_quarantine() {
+        let mut actor = DummyParticipant::new();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(781)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(781)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(200)
+            .build();
+        assert!(
+            actor
+                .admit_participant_event_strict(&r1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "r1 done")
+            .unwrap();
+
+        // Install speculative fence on durably Completed Run 1.
+        actor
+            .saga
+            .apply_volatile_quarantine("wf", r1.saga_id, "spec r1", 105, Some(100), None);
+        actor
+            .saga
+            .ensure_run_state("wf", r1.saga_id)
+            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
+            context: r1.clone(),
+            reason: "spec r1".into(),
+            at_millis: 105,
+            escalate_completed: false,
+        });
+
+        assert!(
+            actor
+                .admit_participant_event_strict(&r2)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .retain_terminal_saga_strict(&r2, ParticipantTerminalKind::Completed, "r2 done")
+            .unwrap();
+        let run = actor
+            .saga
+            .run_state("wf", r2.saga_id)
+            .expect("run state exists");
+        assert!(
+            run.unpersisted_quarantine_fence.is_none(),
+            "speculative fence on Completed R1 must clear when R2 completes"
+        );
+        assert!(!run.quarantined, "sticky run.quarantined must be cleared");
+        assert!(
+            run.terminal_completed,
+            "run.terminal_completed must be set for completed R2"
+        );
+    }
+
+    #[test]
+    fn round4_prune_saga_for_type_strict_preserves_volatile_state_on_store_failure() {
+        use crate::{JournalEntry, SagaContext};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FailPruneStore {
+            inner: InMemoryParticipantStore,
+            fail_prune: Arc<AtomicBool>,
+        }
+        impl ParticipantStore for FailPruneStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: ParticipantEvent,
+            ) -> Result<u64, crate::JournalError> {
+                self.inner.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<ParticipantEvent>,
+            ) -> Result<Vec<u64>, crate::JournalError> {
+                self.inner.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected_last_seq: Option<u64>,
+                e: Vec<ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+                self.inner
+                    .append_batch_for_run_if_unchanged(c, expected_last_seq, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+                self.inner.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+                if self.fail_prune.load(Ordering::SeqCst) {
+                    return Err(crate::JournalError::Storage("prune down".into()));
+                }
+                self.inner.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, crate::JournalError> {
+                self.inner.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), crate::JournalError> {
+                self.inner.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+                self.inner.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, crate::JournalError> {
+                self.inner.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+                self.inner.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, crate::JournalError> {
+                self.inner.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(
+                &self,
+                c: u64,
+                l: usize,
+            ) -> Result<usize, crate::JournalError> {
+                self.inner.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+                self.inner.max_run_start_millis()
+            }
+        }
+        struct PruneActor {
+            saga: SagaParticipantSupport<FailPruneStore>,
+        }
+        impl HasSagaParticipantSupport for PruneActor {
+            type Store = FailPruneStore;
+            fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+                &self.saga
+            }
+            fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+                &mut self.saga
+            }
+        }
+
+        let fail_prune = Arc::new(AtomicBool::new(true));
+        let mut actor = PruneActor {
+            saga: SagaParticipantSupport::new(FailPruneStore {
+                inner: InMemoryParticipantStore::new(),
+                fail_prune: Arc::clone(&fail_prune),
+            }),
+        };
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(782)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        actor
+            .saga
+            .ensure_run_state("wf", ctx.saga_id)
+            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
+            context: ctx.clone(),
+            reason: "fence".into(),
+            at_millis: 100,
+            escalate_completed: true,
+        });
+        actor.saga.set_accepted_step(
+            "wf",
+            ctx.saga_id,
+            crate::support::AcceptedWorkflowStep {
+                context: ctx.clone(),
+                participant_id: "p".into(),
+                execution_id: crate::StepExecutionId::new("exec_782"),
+                policy: crate::AcceptedStepPolicy {
+                    idle_timeout: std::time::Duration::from_secs(10),
+                    hard_timeout: std::time::Duration::from_secs(60),
+                    timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                },
+                saga_input: vec![],
+                compensation_data: vec![],
+                accepted_at_millis: 100,
+                deadline_at_millis: 10_100,
+                hard_deadline_at_millis: 60_100,
+            },
+        );
+
+        assert!(actor.prune_saga_for_type_strict("wf", ctx.saga_id).is_err());
+        assert!(
+            actor
+                .saga
+                .has_unpersisted_quarantine_for_type("wf", ctx.saga_id),
+            "failing prune must preserve unpersisted_quarantine_fence"
+        );
+        assert!(
+            actor
+                .saga
+                .accepted_step_for_type("wf", ctx.saga_id)
+                .is_some(),
+            "failing prune must preserve active accepted_step"
+        );
+
+        fail_prune.store(false, Ordering::SeqCst);
+        actor.prune_saga_for_type_strict("wf", ctx.saga_id).unwrap();
+        assert!(actor.saga.run_state("wf", ctx.saga_id).is_none());
+    }
+
+    #[test]
+    fn round4_admission_merges_unpersisted_fence_over_non_admitted_results() {
+        let mut actor = DummyParticipant::new();
+        let r0 = DeterministicContextBuilder::default()
+            .with_saga_id(783)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(50)
+            .build();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(783)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(783)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(200)
+            .build();
+
+        // Case A: Completed R1 with escalate_completed: true -> TerminalReplay { Quarantined }; false -> Completed.
+        assert!(
+            actor
+                .admit_participant_event_strict(&r0)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .retain_terminal_saga_strict(&r0, ParticipantTerminalKind::Completed, "r0 done")
+            .unwrap();
+        assert!(
+            actor
+                .admit_participant_event_strict(&r1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "r1 done")
+            .unwrap();
+
+        actor
+            .saga
+            .ensure_run_state("wf", r1.saga_id)
+            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
+            context: r1.clone(),
+            reason: "spec".into(),
+            at_millis: 105,
+            escalate_completed: false,
+        });
+        assert_eq!(
+            actor.inspect_participant_event_strict(&r1).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Completed
+            }
+        );
+        assert_eq!(
+            actor.admit_participant_event_strict(&r1).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Completed
+            }
+        );
+
+        actor
+            .saga
+            .ensure_run_state("wf", r1.saga_id)
+            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
+            context: r1.clone(),
+            reason: "auth".into(),
+            at_millis: 105,
+            escalate_completed: true,
+        });
+        assert_eq!(
+            actor.inspect_participant_event_strict(&r1).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Quarantined
+            }
+        );
+        assert_eq!(
+            actor.admit_participant_event_strict(&r1).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Quarantined
+            }
+        );
+
+        // Case C: Older completed R0(50) + fence on R1(100) -> R0 stays TerminalReplay { Completed }.
+        assert_eq!(
+            actor.inspect_participant_event_strict(&r0).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Completed
+            }
+        );
+        assert_eq!(
+            actor.admit_participant_event_strict(&r0).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Completed
+            }
+        );
+
+        // Case B: Open R1 + fence -> R2 gets QuarantinedReuse instead of ActiveRunReuse.
+        let mut actor_b = DummyParticipant::new();
+        let b1 = DeterministicContextBuilder::default()
+            .with_saga_id(784)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        let b2 = DeterministicContextBuilder::default()
+            .with_saga_id(784)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(200)
+            .build();
+        assert!(
+            actor_b
+                .admit_participant_event_strict(&b1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_b
+            .saga
+            .ensure_run_state("wf", b1.saga_id)
+            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
+            context: b1.clone(),
+            reason: "open fence".into(),
+            at_millis: 105,
+            escalate_completed: false,
+        });
+        assert!(matches!(
+            actor_b.inspect_participant_event_strict(&b2).unwrap(),
+            ParticipantAdmission::QuarantinedReuse { .. }
+        ));
+        assert!(matches!(
+            actor_b.admit_participant_event_strict(&b2).unwrap(),
+            ParticipantAdmission::QuarantinedReuse { .. }
+        ));
+        let _ = r2;
     }
 }

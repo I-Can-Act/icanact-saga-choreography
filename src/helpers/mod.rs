@@ -1179,8 +1179,26 @@ where
             retry_res,
             Ok(RetryQuarantineFenceOutcome::ClearedAlreadyCompleted)
         ) {
-            if context.saga_started_at_millis < fence_started_at {
+            let effective_fence_started_at = actor
+                .saga_support()
+                .run_state(&context.saga_type, context.saga_id)
+                .and_then(|run| {
+                    run.unpersisted_quarantine_fence
+                        .as_ref()
+                        .map(|f| f.context.saga_started_at_millis)
+                })
+                .unwrap_or(fence_started_at);
+            if context.saga_started_at_millis < effective_fence_started_at {
                 return AdmitOutcome::Ignored;
+            }
+            if retry_res.is_err()
+                && let SagaChoreographyEvent::SagaQuarantined { reason, .. } = &event
+            {
+                latch_local_unpersisted_quarantine(actor, context, reason, actor.now_millis());
+                return AdmitOutcome::Quarantined {
+                    context: context.clone(),
+                    reason: reason.clone(),
+                };
             }
             let reason = match retry_res {
                 Ok(_) => {
@@ -1204,6 +1222,27 @@ where
                     let mut q_ctx = context.clone();
                     if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
                         q_ctx.step_name = who.step.clone();
+                    }
+                    if context.saga_started_at_millis > effective_fence_started_at {
+                        let now_millis = actor.now_millis();
+                        if let Some(run) = actor
+                            .saga_support_mut()
+                            .run_state_mut(&context.saga_type, context.saga_id)
+                            && run
+                                .unpersisted_quarantine_fence
+                                .as_ref()
+                                .is_some_and(|f| !f.escalate_completed)
+                            && run.pending_newer_quarantine_fence.as_ref().is_none_or(|p| {
+                                context.saga_started_at_millis <= p.context.saga_started_at_millis
+                            })
+                        {
+                            run.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+                                context: q_ctx.clone(),
+                                reason: reason_box.clone(),
+                                at_millis: now_millis,
+                                escalate_completed: true,
+                            });
+                        }
                     }
                     emit(SagaChoreographyEvent::SagaQuarantined {
                         context: q_ctx,
@@ -1276,6 +1315,16 @@ where
                 saga_id = context.saga_id.get(),
                 error = %error
             );
+            let is_stale_in_volatile = actor
+                .saga_support()
+                .run_state(&context.saga_type, context.saga_id)
+                .is_some_and(|run| {
+                    run.run_started_at_millis
+                        .is_some_and(|started| started > context.saga_started_at_millis)
+                });
+            if is_stale_in_volatile {
+                return AdmitOutcome::Ignored;
+            }
             if let SagaChoreographyEvent::SagaQuarantined { reason, .. } = &event {
                 latch_local_unpersisted_quarantine(actor, context, reason, actor.now_millis());
                 return AdmitOutcome::Quarantined {
@@ -1283,18 +1332,16 @@ where
                     reason: reason.clone(),
                 };
             }
-            let skip_for_volatile_state = actor
+            let is_completed_exact_run = actor
                 .saga_support()
                 .run_state(&context.saga_type, context.saga_id)
                 .is_some_and(|run| {
-                    run.run_started_at_millis
-                        .is_some_and(|started| started > context.saga_started_at_millis)
-                        || (run.terminal_latched
-                            && run.terminal_completed
-                            && !run.quarantined
-                            && run.run_started_at_millis == Some(context.saga_started_at_millis))
+                    run.terminal_latched
+                        && run.terminal_completed
+                        && !run.quarantined
+                        && run.run_started_at_millis == Some(context.saga_started_at_millis)
                 });
-            if skip_for_volatile_state {
+            if is_completed_exact_run {
                 return AdmitOutcome::Ignored;
             }
             if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
@@ -2042,8 +2089,29 @@ fn latch_local_unpersisted_quarantine<A>(
         .run_state_mut(&context.saga_type, context.saga_id)
     {
         if let Some(existing) = run.unpersisted_quarantine_fence.as_mut() {
-            if existing.context.saga_started_at_millis == context.saga_started_at_millis {
-                existing.escalate_completed = true;
+            match context
+                .saga_started_at_millis
+                .cmp(&existing.context.saga_started_at_millis)
+            {
+                std::cmp::Ordering::Equal => {
+                    existing.escalate_completed = true;
+                    existing.reason = reason.into();
+                    existing.at_millis = now;
+                }
+                std::cmp::Ordering::Greater
+                    if !existing.escalate_completed
+                        && run.pending_newer_quarantine_fence.as_ref().is_none_or(|p| {
+                            context.saga_started_at_millis <= p.context.saga_started_at_millis
+                        }) =>
+                {
+                    run.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+                        context: context.clone(),
+                        reason: reason.into(),
+                        at_millis: now,
+                        escalate_completed: true,
+                    });
+                }
+                _ => {}
             }
         } else {
             run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {

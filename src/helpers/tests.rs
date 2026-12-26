@@ -2200,3 +2200,499 @@ fn round3_speculative_read_outage_fence_on_completed_run_clears_and_admits_run2(
         "Run 2 must NOT be quarantined"
     );
 }
+
+#[test]
+fn round4_same_run_authoritative_quarantine_upgrades_speculative_fence_during_outage() {
+    let mut participant = ToggleTestParticipant::new(None);
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(540)
+        .with_saga_type("order_lifecycle")
+        .with_started_at_millis(100)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(540)
+        .with_saga_type("order_lifecycle")
+        .with_started_at_millis(200)
+        .build();
+    participant
+        .saga
+        .store
+        .append_batch_for_run(
+            &r1,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 101,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Speculative R1 fence during outage.
+    participant
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut participant,
+        SagaChoreographyEvent::SagaStarted {
+            context: r1.clone(),
+            payload: vec![1],
+        },
+        |e| emitted.push(e),
+    );
+    assert!(
+        participant
+            .saga
+            .has_unpersisted_quarantine_for_type(&r1.saga_type, r1.saga_id)
+    );
+
+    // Same-run authoritative SagaQuarantined(R1) arrives during outage -> must upgrade speculative fence.
+    emitted.clear();
+    handle_saga_event_with_emit(
+        &mut participant,
+        SagaChoreographyEvent::SagaQuarantined {
+            context: r1.clone(),
+            reason: "authoritative R1 quarantine".into(),
+            step: "order_step".into(),
+            participant_id: "order_step".into(),
+        },
+        |e| emitted.push(e),
+    );
+
+    // Store heals; R2 arrives -> R1 must be durably Quarantined and R2 blocked.
+    participant
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    emitted.clear();
+    handle_saga_event_with_emit(
+        &mut participant,
+        SagaChoreographyEvent::SagaStarted {
+            context: r2.clone(),
+            payload: vec![2],
+        },
+        |e| emitted.push(e),
+    );
+    let entries = participant
+        .saga
+        .store
+        .read_for_saga_type(&r1.saga_type, r1.saga_id)
+        .unwrap();
+    assert_eq!(
+        analyze_entries(&entries, Some(&r1))
+            .terminal_of(&r1)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined),
+        "upgraded R1 fence must persist Quarantined over Completed R1"
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "R2 must be blocked behind upgraded R1 quarantine, got {emitted:?}"
+    );
+}
+
+#[test]
+fn round4_newer_run_quarantine_during_outage_behind_speculative_fence_persists_after_r1_clears() {
+    for send_explicit_quarantine in [true, false] {
+        let mut participant = ToggleTestParticipant::new(None);
+        let sid = if send_explicit_quarantine { 541 } else { 542 };
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(sid)
+            .with_saga_type("order_lifecycle")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(sid)
+            .with_saga_type("order_lifecycle")
+            .with_started_at_millis(200)
+            .build();
+        let r3 = DeterministicContextBuilder::default()
+            .with_saga_id(sid)
+            .with_saga_type("order_lifecycle")
+            .with_started_at_millis(300)
+            .build();
+        participant
+            .saga
+            .store
+            .append_batch_for_run(
+                &r1,
+                vec![
+                    ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Install speculative R1 fence during outage.
+        participant
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut emitted = Vec::new();
+        handle_saga_event_with_emit(
+            &mut participant,
+            SagaChoreographyEvent::SagaStarted {
+                context: r1.clone(),
+                payload: vec![1],
+            },
+            |e| emitted.push(e),
+        );
+
+        // During outage, newer run R2 triggers quarantine behind speculative R1 fence.
+        emitted.clear();
+        let r2_event = if send_explicit_quarantine {
+            SagaChoreographyEvent::SagaQuarantined {
+                context: r2.clone(),
+                reason: "authoritative R2 quarantine".into(),
+                step: "order_step".into(),
+                participant_id: "order_step".into(),
+            }
+        } else {
+            SagaChoreographyEvent::SagaStarted {
+                context: r2.clone(),
+                payload: vec![2],
+            }
+        };
+        handle_saga_event_with_emit(&mut participant, r2_event, |e| emitted.push(e));
+
+        // Store recovers; R3 arrives -> R1 stays Completed, R2 durably Quarantined, R2 & R3 blocked.
+        participant
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        emitted.clear();
+        handle_saga_event_with_emit(
+            &mut participant,
+            SagaChoreographyEvent::SagaStarted {
+                context: r3.clone(),
+                payload: vec![3],
+            },
+            |e| emitted.push(e),
+        );
+
+        let entries = participant
+            .saga
+            .store
+            .read_for_saga_type(&r1.saga_type, r1.saga_id)
+            .unwrap();
+        assert_eq!(
+            analyze_entries(&entries, Some(&r1))
+                .terminal_of(&r1)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Completed),
+            "Completed R1 must remain Completed (mode={send_explicit_quarantine})"
+        );
+        assert_eq!(
+            analyze_entries(&entries, Some(&r2))
+                .terminal_of(&r2)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Quarantined),
+            "R2 must be durably Quarantined (mode={send_explicit_quarantine})"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "R3 must be blocked behind R2 quarantine (mode={send_explicit_quarantine}), got {emitted:?}"
+        );
+        assert!(matches!(
+            participant.inspect_participant_event_strict(&r2).unwrap(),
+            ParticipantAdmission::TerminalReplay {
+                outcome: ParticipantTerminalKind::Quarantined
+            }
+        ));
+    }
+}
+
+#[test]
+fn round4_stale_saga_quarantined_during_read_outage_ignored_and_preserves_live_run2() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct ReadOutageStore {
+        inner: InMemoryParticipantStore,
+        fail_read: Arc<AtomicBool>,
+    }
+    impl ParticipantStore for ReadOutageStore {
+        fn append_for_run(
+            &self,
+            c: &SagaContext,
+            e: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            self.inner.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &SagaContext,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            self.inner.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &SagaContext,
+            expected: Option<u64>,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: SagaId,
+        ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(crate::JournalError::Storage("read outage".into()));
+            }
+            self.inner.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+            self.inner.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.is_processed_for_run(c, k)
+        }
+        fn mark_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.mark_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.inner.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.inner.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+            self.inner.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, l: usize) -> Result<usize, crate::JournalError> {
+            self.inner.compact_terminal_detail(l)
+        }
+        fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, crate::JournalError> {
+            self.inner.prune_resolved_before(c, l)
+        }
+        fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+            self.inner.max_run_start_millis()
+        }
+    }
+    struct Actor {
+        saga: SagaParticipantSupport<ReadOutageStore>,
+        q_hooks: usize,
+    }
+    impl HasSagaParticipantSupport for Actor {
+        type Store = ReadOutageStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    impl SagaParticipant for Actor {
+        fn participant_id(&self) -> &str {
+            "order_step"
+        }
+        fn saga_types(&self) -> &[&'static str] {
+            &["order_lifecycle"]
+        }
+        fn step_name(&self) -> &str {
+            "order_step"
+        }
+        fn depends_on(&self) -> DependencySpec {
+            DependencySpec::OnSagaStart
+        }
+        fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
+            Ok(StepOutput::Completed {
+                output: vec![1],
+                compensation_data: vec![],
+            })
+        }
+        fn compensate_step(
+            &mut self,
+            _: &SagaContext,
+            _: &[u8],
+        ) -> Result<CompensationOutput, CompensationError> {
+            Ok(CompensationOutput::Completed)
+        }
+        fn on_quarantined(&mut self, _: &SagaContext, _: &str) {
+            self.q_hooks += 1;
+        }
+    }
+
+    let fail_read = Arc::new(AtomicBool::new(false));
+    let mut actor = Actor {
+        saga: SagaParticipantSupport::new(ReadOutageStore {
+            inner: InMemoryParticipantStore::new(),
+            fail_read: Arc::clone(&fail_read),
+        }),
+        q_hooks: 0,
+    };
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(543)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("order_step")
+        .with_started_at_millis(100)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(543)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("order_step")
+        .with_started_at_millis(200)
+        .build();
+    // R1 completed.
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &r1,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r1 done".into(),
+                    recorded_at_millis: 101,
+                },
+            ],
+        )
+        .unwrap();
+    // R2 active forward step.
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &r2,
+            vec![ParticipantEvent::ParticipantRunRecorded {
+                saga_type: r2.saga_type.clone(),
+                saga_started_at_millis: 200,
+                recorded_at_millis: 200,
+            }],
+        )
+        .unwrap();
+    actor
+        .saga
+        .record_saga_run_start_for_type("order_lifecycle", r2.saga_id, 200);
+    actor.saga.set_accepted_step(
+        "order_lifecycle",
+        r2.saga_id,
+        crate::support::AcceptedWorkflowStep {
+            context: r2.clone(),
+            participant_id: "order_step".into(),
+            execution_id: crate::StepExecutionId::new("exec_r2"),
+            policy: crate::AcceptedStepPolicy {
+                idle_timeout: std::time::Duration::from_secs(10),
+                hard_timeout: std::time::Duration::from_secs(60),
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+            },
+            saga_input: vec![],
+            compensation_data: vec![],
+            accepted_at_millis: 200,
+            deadline_at_millis: 10_200,
+            hard_deadline_at_millis: 60_200,
+        },
+    );
+
+    // Read outage -> stale SagaQuarantined(R1, 100) arrives.
+    fail_read.store(true, Ordering::SeqCst);
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut actor,
+        SagaChoreographyEvent::SagaQuarantined {
+            context: r1.clone(),
+            reason: "stale quarantine".into(),
+            step: "order_step".into(),
+            participant_id: "order_step".into(),
+        },
+        |e| emitted.push(e),
+    );
+    assert_eq!(actor.q_hooks, 0, "stale SagaQuarantined must be ignored");
+    assert!(
+        !actor
+            .saga
+            .has_unpersisted_quarantine_for_type("order_lifecycle", r2.saga_id),
+        "stale SagaQuarantined must NOT latch unpersisted fence"
+    );
+    assert!(
+        actor
+            .saga
+            .accepted_step_for_type("order_lifecycle", r2.saga_id)
+            .is_some(),
+        "stale SagaQuarantined must NOT destroy live R2 accepted step"
+    );
+
+    // Store heals -> SagaCompleted(R2) commits Completed, R1 stays Completed.
+    fail_read.store(false, Ordering::SeqCst);
+    emitted.clear();
+    handle_saga_event_with_emit(
+        &mut actor,
+        SagaChoreographyEvent::SagaCompleted {
+            context: r2.clone(),
+        },
+        |e| emitted.push(e),
+    );
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("order_lifecycle", r2.saga_id)
+        .unwrap();
+    assert_eq!(
+        analyze_entries(&entries, Some(&r1))
+            .terminal_of(&r1)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed)
+    );
+    assert_eq!(
+        analyze_entries(&entries, Some(&r2))
+            .terminal_of(&r2)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed)
+    );
+}

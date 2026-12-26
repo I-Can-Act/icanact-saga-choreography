@@ -443,7 +443,7 @@ where
                 &identity,
                 event.context(),
                 "saga bus is not attached; ingress failed closed".into(),
-                on_invalid,
+                &mut |ev| invoke_event_hook_contained(on_invalid, ev, "on_invalid"),
             );
             return false;
         }
