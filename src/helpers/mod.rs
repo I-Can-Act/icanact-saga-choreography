@@ -1393,6 +1393,12 @@ where
         ParticipantAdmission::TerminalReplay { .. } | ParticipantAdmission::StaleRun { .. } => {
             return AdmitOutcome::Ignored;
         }
+        ParticipantAdmission::QuarantinedReuse { .. }
+            if target_present_in_runs
+                && matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) =>
+        {
+            return AdmitOutcome::Admitted(on_admitted(actor, event, &entries, &analysis, emit));
+        }
         other => {
             tracing::warn!(
                 target: "core::saga",
@@ -1718,12 +1724,24 @@ where
         && analysis.evidence.forward_outcome.is_none()
         && !analysis.evidence.needs_reconciliation
         && !analysis.evidence.quarantined;
+    let clean_undo_completed = analysis.evidence.undo_completed
+        && !analysis.evidence.undo_intent_open
+        && !analysis.evidence.forward_intent_open
+        && !analysis.evidence.accepted_forward_pending
+        && !(analysis.evidence.forward_result_recorded
+            && analysis.evidence.forward_outcome.is_none())
+        && !analysis.evidence.needs_reconciliation
+        && !analysis.evidence.quarantined;
     if forward_already_confirmed_from_evidence(&analysis.evidence)
-        || analysis.evidence.accepted_forward_pending
+        || (analysis.evidence.accepted_forward_pending
+            && !analysis.evidence.undo_intent_open
+            && !analysis.evidence.needs_reconciliation
+            && !analysis.evidence.quarantined)
         || (analysis.evidence.accepted_compensation_pending
             && !analysis.evidence.needs_reconciliation
             && !analysis.evidence.quarantined)
         || clean_rejection
+        || clean_undo_completed
     {
         return BeginStepOutcome::Ignored;
     }
