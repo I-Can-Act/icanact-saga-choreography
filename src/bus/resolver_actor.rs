@@ -215,6 +215,8 @@ const FENCE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 std::thread_local! {
     static POST_RESOLVER_INGEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static POST_RELEASE_OBSERVE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -231,6 +233,26 @@ pub(super) fn with_post_resolver_ingest_hook<R>(
         }
     }
     POST_RESOLVER_INGEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _clear = ClearHook;
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn with_post_release_observe_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            POST_RELEASE_OBSERVE_HOOK.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+        }
+    }
+    POST_RELEASE_OBSERVE_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     let _clear = ClearHook;
@@ -376,7 +398,7 @@ impl TerminalResolverActor {
         }
     }
 
-    fn publish_terminal_events(&mut self, terminal_events: Vec<SagaChoreographyEvent>) {
+    pub(super) fn publish_terminal_events(&mut self, terminal_events: Vec<SagaChoreographyEvent>) {
         self.publish_terminal_events_inner(terminal_events, false, false);
     }
 
@@ -396,7 +418,7 @@ impl TerminalResolverActor {
         if !already_persisted {
             for event in &terminal_events {
                 if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                    self.fence_live(event.context());
+                    self.fence_pre_persist(event.context());
                 }
             }
         }
@@ -430,6 +452,7 @@ impl TerminalResolverActor {
 
         let mut append_failure_quarantines: Vec<SagaChoreographyEvent> = Vec::new();
         let mut failed_runs: HashSet<(SagaId, u64)> = HashSet::new();
+        let mut persisted_quarantine_keys: HashSet<(SagaId, u64)> = HashSet::new();
         if !already_persisted && !to_persist_indices.is_empty() {
             if let Some(journal) = self.gate.journal.as_ref().cloned() {
                 let batch: Vec<SagaChoreographyEvent> = to_persist_indices
@@ -442,6 +465,11 @@ impl TerminalResolverActor {
                             let event = &filtered[idx];
                             let is_quarantine =
                                 matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+                            if is_quarantine {
+                                let ctx = event.context();
+                                persisted_quarantine_keys
+                                    .insert((ctx.saga_id, ctx.saga_started_at_millis));
+                            }
                             if !self.gate.observe(event) && is_quarantine {
                                 self.gate.raise_durable_quarantine(event.context());
                             } else if is_quarantine {
@@ -481,6 +509,7 @@ impl TerminalResolverActor {
         for ctx in suppressed_for_fence {
             let key = (ctx.saga_id, ctx.saga_started_at_millis);
             if !failed_runs.contains(&key)
+                && !persisted_quarantine_keys.contains(&key)
                 && let Some(fence) = self.flush_quarantine_fence_if_pending(&ctx)
             {
                 synthesized_fences.push(fence);
@@ -662,16 +691,47 @@ impl TerminalResolverActor {
         self.track_pending_fence(context);
     }
 
+    /// Fences a run before durable persistence is attempted: on durable
+    /// resolvers, raises/mirrors the fence without queuing a pending retry or
+    /// latching `overflowed = true`; on ephemeral resolvers, delegates to
+    /// [`Self::fence_live`].
+    fn fence_pre_persist(&mut self, context: &SagaContext) {
+        if self.gate.journal.is_some() {
+            self.gate.raise_quarantine_for_pending_persist(context);
+        } else {
+            self.fence_live(context);
+        }
+    }
+
     /// Raises and keeps resolver outputs; a quarantine for a run that is already
     /// fenced is a duplicate and is dropped.
     fn fence_outputs(&mut self, outputs: Vec<SagaChoreographyEvent>) -> Vec<SagaChoreographyEvent> {
+        self.fence_outputs_with_mode(outputs, false)
+    }
+
+    fn fence_outputs_pre_persist(
+        &mut self,
+        outputs: Vec<SagaChoreographyEvent>,
+    ) -> Vec<SagaChoreographyEvent> {
+        self.fence_outputs_with_mode(outputs, true)
+    }
+
+    fn fence_outputs_with_mode(
+        &mut self,
+        outputs: Vec<SagaChoreographyEvent>,
+        pre_persist: bool,
+    ) -> Vec<SagaChoreographyEvent> {
         let mut kept = Vec::with_capacity(outputs.len());
         for output in outputs {
             if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
                 if self.gate.phase(output.context()) == Some(RunPhase::Quarantined) {
                     continue;
                 }
-                self.fence_live(output.context());
+                if pre_persist {
+                    self.fence_pre_persist(output.context());
+                } else {
+                    self.fence_live(output.context());
+                }
             }
             kept.push(output);
         }
@@ -907,7 +967,7 @@ impl TerminalResolverActor {
             self.resolver.ingest(&quarantine),
             quarantine.context(),
         );
-        let cross_run = self.fence_outputs(cross_run);
+        let cross_run = self.fence_outputs_pre_persist(cross_run);
         let mut outputs = Vec::with_capacity(1 + cross_run.len());
         outputs.push(quarantine);
         outputs.extend(cross_run);
@@ -991,12 +1051,12 @@ impl TerminalResolverActor {
             quarantine.context(),
         );
         let mut outputs = vec![quarantine.clone()];
-        outputs.extend(self.fence_outputs(extra_quarantines));
-        outputs.extend(self.fence_outputs(cross_run));
+        outputs.extend(self.fence_outputs_pre_persist(extra_quarantines));
+        outputs.extend(self.fence_outputs_pre_persist(cross_run));
         if !self.activated {
             self.retain_evidence(&quarantine);
         } else {
-            self.fence_live(quarantine.context());
+            self.fence_pre_persist(quarantine.context());
         }
         self.publish_terminal_events(outputs);
     }
@@ -1412,45 +1472,52 @@ impl TerminalResolverActor {
                 }
                 return;
             }
-            let mut same_run_quarantine_persisted = false;
+            let mut same_run_released = false;
             if let Some(rel_idx) = releasing_idx {
                 let rel_output = &filtered_outputs[rel_idx];
                 let is_quarantine =
                     matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. });
-                same_run_quarantine_persisted = is_quarantine;
-                if !self.gate.observe(rel_output) && is_quarantine {
+                let observed = self.gate.observe(rel_output);
+                same_run_released = is_quarantine || observed;
+                if !observed && is_quarantine {
                     self.gate.raise_durable_quarantine(rel_output.context());
                 } else if is_quarantine {
                     self.gate.mark_quarantine_durable(rel_output.context());
                 }
             }
-            if self.gate.observe(event) {
-                if incoming_quarantine {
-                    self.gate.mark_quarantine_durable(event_ctx);
-                }
-            } else if incoming_quarantine {
-                self.gate.raise_durable_quarantine(event_ctx);
-            } else if !same_run_quarantine_persisted {
-                let mut persisted_quarantines = Vec::new();
-                for &idx in &batch_outputs {
-                    if Some(idx) == releasing_idx {
-                        continue;
+            #[cfg(test)]
+            if let Some(hook) = POST_RELEASE_OBSERVE_HOOK.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+            if !same_run_released || incoming_quarantine {
+                if self.gate.observe(event) {
+                    if incoming_quarantine {
+                        self.gate.mark_quarantine_durable(event_ctx);
                     }
-                    let output = &filtered_outputs[idx];
-                    if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                        if !self.gate.observe(output) {
-                            self.gate.raise_durable_quarantine(output.context());
-                        } else {
-                            self.gate.mark_quarantine_durable(output.context());
+                } else if incoming_quarantine {
+                    self.gate.raise_durable_quarantine(event_ctx);
+                } else {
+                    let mut persisted_quarantines = Vec::new();
+                    for &idx in &batch_outputs {
+                        if Some(idx) == releasing_idx {
+                            continue;
                         }
-                        persisted_quarantines.push(output.clone());
+                        let output = &filtered_outputs[idx];
+                        if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                            if !self.gate.observe(output) {
+                                self.gate.raise_durable_quarantine(output.context());
+                            } else {
+                                self.gate.mark_quarantine_durable(output.context());
+                            }
+                            persisted_quarantines.push(output.clone());
+                        }
                     }
+                    if !persisted_quarantines.is_empty() {
+                        self.publish_terminal_events_inner(persisted_quarantines, true, false);
+                    }
+                    self.handle_capacity_quarantine(event_ctx);
+                    return;
                 }
-                if !persisted_quarantines.is_empty() {
-                    self.publish_terminal_events_inner(persisted_quarantines, true, false);
-                }
-                self.handle_capacity_quarantine(event_ctx);
-                return;
             }
             for &idx in &batch_outputs {
                 if Some(idx) == releasing_idx {
