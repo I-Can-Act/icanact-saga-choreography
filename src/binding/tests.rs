@@ -1232,3 +1232,147 @@ async fn bound_participant_drop_stops_sync_and_async_actors_and_shutdown_works()
     );
     detached_handle.shutdown();
 }
+
+#[tokio::test]
+async fn spawn_async_and_subscribe_error_path_aborts_on_drop_and_releases_lease() {
+    struct BlockingAsyncActor {
+        saga: SagaParticipantSupport<InMemoryParticipantStore>,
+        entered: Arc<tokio::sync::Notify>,
+        lease_released: Arc<AtomicBool>,
+        released_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl Drop for BlockingAsyncActor {
+        fn drop(&mut self) {
+            self.lease_released.store(true, Ordering::SeqCst);
+            self.released_notify.notify_waiters();
+        }
+    }
+
+    impl HasSagaParticipantSupport for BlockingAsyncActor {
+        type Store = InMemoryParticipantStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+
+    impl AsyncActor for BlockingAsyncActor {
+        type Contract = local_async::contract::TellOnly;
+        type Tell = TestTell;
+        type Ask = ();
+        type Reply = ();
+        type Channel = ();
+        type PubSub = ();
+        type Broadcast = ();
+
+        async fn handle_tell(&mut self, _: TestTell, _: &mut AsyncContext) {
+            self.entered.notify_waiters();
+            std::future::pending::<()>().await;
+        }
+    }
+
+    let bus = bus_with_contract();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let lease_released = Arc::new(AtomicBool::new(false));
+    let released_notify = Arc::new(tokio::sync::Notify::new());
+    let actor = BlockingAsyncActor {
+        saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        entered: Arc::clone(&entered),
+        lease_released: Arc::clone(&lease_released),
+        released_notify: Arc::clone(&released_notify),
+    };
+    let captured_ref = Arc::new(std::sync::Mutex::new(None));
+    let captured_ref_c = Arc::clone(&captured_ref);
+
+    let mut fut = Box::pin(super::spawn_async_and_subscribe(
+        &bus,
+        actor,
+        local_async::SpawnOpts::default(),
+        Vec::new(),
+        move |actor_ref: &local_async::AsyncActorRef<BlockingAsyncActor>| {
+            *captured_ref_c.lock().unwrap() = Some(actor_ref.clone());
+            actor_ref.try_tell(TestTell).expect("tell should enqueue");
+            Err::<fn(&SagaChoreographyEvent) -> bool, SagaBindError>(
+                SagaBindError::ChannelRegistrationFailed {
+                    channel_name: "forced_failure".into(),
+                },
+            )
+        },
+    ));
+
+    tokio::select! {
+        res = &mut fut => panic!("spawn_async_and_subscribe unexpectedly completed: ok={}", res.is_ok()),
+        () = entered.notified() => {}
+        () = tokio::time::sleep(Duration::from_secs(2)) => panic!("actor never entered blocking handler"),
+    }
+
+    // Cancelling the future during error-path shutdown must abort the task and drop the actor.
+    drop(fut);
+    let actor_ref = captured_ref.lock().unwrap().take().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !lease_released.load(Ordering::SeqCst) {
+            released_notify.notified().await;
+        }
+    })
+    .await
+    .expect("cancelling spawn_async_and_subscribe error path must abort actor and release lease");
+    assert!(
+        actor_ref.try_tell(TestTell).is_err(),
+        "actor task must be terminated after cancellation"
+    );
+}
+
+#[test]
+fn channel_forwarder_drops_stale_closed_sender_before_reregister() {
+    struct TrackedSender {
+        slot_in_use: Arc<AtomicBool>,
+    }
+
+    impl Drop for TrackedSender {
+        fn drop(&mut self) {
+            self.slot_in_use.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let slot_in_use = Arc::new(AtomicBool::new(false));
+    let slot_reg = Arc::clone(&slot_in_use);
+    let reg_calls = Arc::new(AtomicUsize::new(0));
+    let reg_c = Arc::clone(&reg_calls);
+    let deliver_calls = Arc::new(AtomicUsize::new(0));
+    let del_c = Arc::clone(&deliver_calls);
+    let forward = super::channel_forwarder(
+        "lane_capacity",
+        false,
+        move || {
+            let call = reg_c.fetch_add(1, Ordering::SeqCst);
+            if slot_reg.swap(true, Ordering::SeqCst) {
+                return None;
+            }
+            assert!(call <= 1);
+            Some(TrackedSender {
+                slot_in_use: Arc::clone(&slot_reg),
+            })
+        },
+        move |_, _| {
+            if del_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                super::ChannelSendOutcome::Closed
+            } else {
+                super::ChannelSendOutcome::Delivered
+            }
+        },
+    )
+    .unwrap();
+
+    let event = SagaChoreographyEvent::SagaCompleted {
+        context: context("gate_step", 8301),
+    };
+    assert!(
+        forward(&event),
+        "channel_forwarder must drop stale closed sender before calling register()"
+    );
+    assert_eq!(reg_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(deliver_calls.load(Ordering::SeqCst), 2);
+}

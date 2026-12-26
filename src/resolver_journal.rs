@@ -227,15 +227,16 @@ impl InMemoryTerminalResolverJournal {
         &self,
         event: &SagaChoreographyEvent,
     ) -> Result<(), TerminalResolverJournalError> {
-        let saga_type = event.context().saga_type.as_ref();
-        crate::workflow_contract::validate_saga_topic(saga_type).map_err(storage)?;
+        let ctx = event.context();
         if let Some(expected) = self.expected_saga_type.as_deref()
-            && saga_type != expected
+            && ctx.saga_type.as_ref() != expected
         {
             return Err(storage(format!(
-                "event saga_type={saga_type} does not match journal saga_type={expected}"
+                "event saga_type={} does not match journal saga_type={expected}",
+                ctx.saga_type
             )));
         }
+        crate::context::validate_saga_context(ctx).map_err(storage)?;
         Ok(())
     }
     fn state(
@@ -2032,5 +2033,119 @@ mod wave1c_tests {
             err,
             TerminalResolverJournalError::LookupCapacityExceeded { max_entries: 7 }
         );
+    }
+
+    fn rejects_invalid_saga_context_without_poisoning_high_water(
+        journal: &impl TerminalResolverJournal,
+        saga_type: &str,
+    ) {
+        let over_max = crate::context::MAX_OBSERVABLE_RUN_START_MILLIS + 1;
+        let bad_cases = [
+            crate::SagaContext::from_parts_unchecked(
+                SagaId::new(1),
+                saga_type,
+                "start",
+                1,
+                1,
+                1,
+                0,
+                0,
+                [0; 32],
+                0,
+                10,
+            ),
+            crate::SagaContext::from_parts_unchecked(
+                SagaId::new(2),
+                saga_type,
+                "start",
+                2,
+                2,
+                2,
+                0,
+                0,
+                [0; 32],
+                over_max,
+                10,
+            ),
+            crate::SagaContext::from_parts_unchecked(
+                SagaId::new(3),
+                saga_type,
+                "",
+                3,
+                3,
+                3,
+                0,
+                0,
+                [0; 32],
+                50,
+                10,
+            ),
+            crate::SagaContext::from_parts_unchecked(
+                SagaId::new(4),
+                "bad topic",
+                "start",
+                4,
+                4,
+                4,
+                0,
+                0,
+                [0; 32],
+                60,
+                10,
+            ),
+        ];
+
+        for ctx in bad_cases {
+            let ev = crate::saga_started(ctx, vec![]);
+            assert!(
+                journal.append(ev.clone()).is_err(),
+                "append must reject invalid context"
+            );
+            assert!(
+                journal.append_batch(&[ev]).is_err(),
+                "append_batch must reject invalid context"
+            );
+        }
+
+        let valid = start_typed(saga_type, 10, 500);
+        let invalid = crate::saga_started(
+            crate::SagaContext::from_parts_unchecked(
+                SagaId::new(11),
+                saga_type,
+                "start",
+                11,
+                11,
+                11,
+                0,
+                0,
+                [0; 32],
+                over_max,
+                10,
+            ),
+            vec![],
+        );
+        assert!(journal.append_batch(&[valid, invalid]).is_err());
+        assert_eq!(journal.max_run_start_millis().unwrap(), 0);
+        assert!(journal.read_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_rejects_invalid_saga_context_without_poisoning_high_water() {
+        rejects_invalid_saga_context_without_poisoning_high_water(
+            &InMemoryTerminalResolverJournal::default(),
+            "wf_ctx",
+        );
+        rejects_invalid_saga_context_without_poisoning_high_water(
+            &InMemoryTerminalResolverJournal::for_saga_type("wf_ctx").unwrap(),
+            "wf_ctx",
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_rejects_invalid_saga_context_without_poisoning_high_water() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_ctx").unwrap();
+        rejects_invalid_saga_context_without_poisoning_high_water(&journal, "wf_ctx");
     }
 }

@@ -264,6 +264,70 @@ fn missing_counter_fails_closed_when_events_or_unresolved_exist() {
 }
 
 #[test]
+fn missing_counter_after_all_runs_pruned_fails_closed_via_counter_guard() {
+    use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
+    use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbParticipantStore::open(dir.path(), "a").unwrap();
+    let c = DeterministicContextBuilder::default()
+        .with_saga_id(1)
+        .build();
+    store.admit_and_record_intent(&c, "x", "start").unwrap();
+    store
+        .append_for_run(
+            &c,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: c.saga_type.clone(),
+                saga_started_at_millis: c.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "done".into(),
+                recorded_at_millis: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.prune_resolved_before(11, 10).unwrap(), 1);
+    drop(store);
+
+    let owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+    let counter_key = format!("participant:{}:next_sequence", hex("a"));
+    let guard_key = format!("{counter_key}:last_allocated");
+    let previous_guard = {
+        let mut txn = owner.env().write_txn().unwrap();
+        let meta = owner
+            .env()
+            .open_database::<Str, Str>(&txn, Some("meta"))
+            .unwrap()
+            .unwrap();
+        let prev = meta.get(&txn, &guard_key).unwrap().unwrap().to_owned();
+        assert!(prev.parse::<u64>().unwrap() >= 2);
+        assert!(meta.delete(&mut txn, &counter_key).unwrap());
+        txn.commit().unwrap();
+        prev
+    };
+    drop(owner);
+
+    let err = LmdbParticipantStore::open(dir.path(), "a").unwrap_err();
+    assert!(
+        err.to_string().contains("next_sequence is missing"),
+        "expected missing counter failure when counter_guard exists, got: {err}"
+    );
+
+    let owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+    let txn = owner.env().read_txn().unwrap();
+    let meta = owner
+        .env()
+        .open_database::<Str, Str>(&txn, Some("meta"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        meta.get(&txn, &guard_key).unwrap(),
+        Some(previous_guard.as_str())
+    );
+    assert_eq!(meta.get(&txn, &counter_key).unwrap(), None);
+}
+
+#[test]
 fn validate_map_size_enforces_page_alignment_and_no_stray_dir() {
     let page = os_page_size();
     assert!(page >= 4096 && page.is_power_of_two());

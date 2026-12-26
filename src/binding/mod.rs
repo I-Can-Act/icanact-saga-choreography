@@ -444,6 +444,17 @@ where
                 Some(ChannelSendOutcome::Closed) | None => {}
             }
         }
+        // Drop any stale closed sender before calling `reg()` so capacity-bounded
+        // lane registries can recycle its slot during re-registration.
+        let stale = {
+            let mut guard = write_or_recover(&slot);
+            if guard.0 == current_gen {
+                guard.1.take()
+            } else {
+                None
+            }
+        };
+        drop(stale);
         let Some(fresh) = reg() else {
             let mut guard = write_or_recover(&slot);
             if guard.0 == current_gen {
@@ -908,7 +919,7 @@ where
             |(_, handle)| handle.abort(),
         )),
         Err(err) => {
-            handle.shutdown().await;
+            handle.abort_on_drop().shutdown().await;
             Err(err)
         }
     }

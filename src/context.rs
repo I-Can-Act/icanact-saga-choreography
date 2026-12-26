@@ -75,6 +75,23 @@ fn try_allocate_run_start(counter: &AtomicU64, now_millis: u64) -> Result<u64, S
     }
 }
 
+/// Validates invariants on a `SagaContext` admitted to or decoded from storage.
+pub(crate) fn validate_saga_context(ctx: &SagaContext) -> Result<(), String> {
+    if ctx.saga_started_at_millis == 0
+        || ctx.saga_started_at_millis > MAX_OBSERVABLE_RUN_START_MILLIS
+    {
+        return Err(format!(
+            "corrupt SagaContext: invalid saga_started_at_millis={}",
+            ctx.saga_started_at_millis
+        ));
+    }
+    if ctx.step_name.is_empty() {
+        return Err("corrupt SagaContext: empty step_name".into());
+    }
+    crate::workflow_contract::validate_saga_topic(&ctx.saga_type)
+        .map_err(|reason| format!("corrupt SagaContext: invalid saga_type: {reason}"))
+}
+
 fn validate_non_reserved_step_name(step_name: Box<str>) -> Result<Box<str>, SagaContextError> {
     if step_name.is_empty() {
         return Err(SagaContextError::EmptyStepName);

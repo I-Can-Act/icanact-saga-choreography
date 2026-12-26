@@ -1152,7 +1152,7 @@ where
     pub async fn shutdown(mut self) {
         unsubscribe_all(&self.bus, &mut self.subscriptions);
         if let Some(handle) = self.handle.take() {
-            handle.shutdown().await;
+            handle.abort_on_drop().shutdown().await;
         }
     }
 }
@@ -1469,5 +1469,81 @@ mod tests {
         })
         .await
         .expect("dropping AsyncSagaParticipantHandle must abort background actor task");
+    }
+
+    #[tokio::test]
+    async fn cancelling_async_participant_shutdown_aborts_task_and_releases_lease() {
+        struct BlockingAsyncActor {
+            entered: Arc<tokio::sync::Notify>,
+            lease_released: Arc<std::sync::atomic::AtomicBool>,
+            released_notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for BlockingAsyncActor {
+            fn drop(&mut self) {
+                self.lease_released
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.released_notify.notify_waiters();
+            }
+        }
+
+        impl AsyncActor for BlockingAsyncActor {
+            type Contract = local_async::contract::TellOnly;
+            type Tell = ();
+            type Ask = ();
+            type Reply = ();
+            type Channel = ();
+            type PubSub = ();
+            type Broadcast = ();
+
+            async fn handle_tell(&mut self, _: (), _: &mut local_async::AsyncContext) {
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let world = SagaTestWorld::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let lease_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_notify = Arc::new(tokio::sync::Notify::new());
+        let (actor_ref, handle) = local_async::spawn(BlockingAsyncActor {
+            entered: Arc::clone(&entered),
+            lease_released: Arc::clone(&lease_released),
+            released_notify: Arc::clone(&released_notify),
+        })
+        .await;
+        actor_ref.try_tell(()).expect("tell should enqueue");
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("actor should enter blocking handler");
+
+        let wrapper = AsyncSagaParticipantHandle {
+            actor_ref: actor_ref.clone(),
+            handle: Some(handle),
+            bus: world.bus(),
+            subscriptions: Vec::new(),
+        };
+        let mut shutdown_fut = Box::pin(wrapper.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut shutdown_fut)
+                .await
+                .is_err(),
+            "shutdown should remain pending while actor blocks in handler"
+        );
+        drop(shutdown_fut);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !lease_released.load(std::sync::atomic::Ordering::SeqCst) {
+                released_notify.notified().await;
+            }
+        })
+        .await
+        .expect(
+            "cancelling AsyncSagaParticipantHandle::shutdown must abort task and release lease",
+        );
+        assert!(
+            actor_ref.try_tell(()).is_err(),
+            "actor task must be terminated after shutdown cancellation"
+        );
     }
 }
