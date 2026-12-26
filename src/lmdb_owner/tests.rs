@@ -1616,3 +1616,29 @@ fn maintenance_handle_drop_immediately_prunes_job() {
         "MaintenanceHandle::drop must prune dead jobs under the mutex before notifying"
     );
 }
+
+#[test]
+fn update_max_run_start_millis_rejects_overflow_and_preserves_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = IndexedStore::open(
+        LmdbEnvOwner::acquire(dir.path()).unwrap(),
+        "participant",
+        "61:".into(),
+    )
+    .unwrap();
+    let overflow = crate::context::MAX_OBSERVABLE_RUN_START_MILLIS + 1;
+    let key = run_key(&db.namespace, &(77, "qa_overflow".into(), overflow)).unwrap();
+    let mut txn = db.env().write_txn().unwrap();
+    let err = db
+        .put_summary(&mut txn, &key, &RunSummary::default())
+        .unwrap_err();
+    assert!(
+        err.contains("corrupt SagaContext: invalid saga_started_at_millis="),
+        "unexpected error: {err}"
+    );
+    txn.abort();
+    let mut txn = db.env().write_txn().unwrap();
+    db.update_max_run_start_millis_tx(&mut txn, 0).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(db.max_run_start_millis().unwrap(), 0);
+}

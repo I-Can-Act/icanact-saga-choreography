@@ -2273,6 +2273,11 @@ impl IndexedStore {
         txn: &mut heed::RwTxn<'_>,
         token: u64,
     ) -> Result<(), LmdbTxError> {
+        if token > crate::context::MAX_OBSERVABLE_RUN_START_MILLIS {
+            return Err(LmdbTxError::Other(format!(
+                "corrupt SagaContext: invalid saga_started_at_millis={token}"
+            )));
+        }
         let previous = self
             .meta
             .get(txn, "max_run_start_millis")
