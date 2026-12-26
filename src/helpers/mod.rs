@@ -1231,6 +1231,14 @@ where
                     }
                     if context.saga_started_at_millis > effective_fence_started_at {
                         let now_millis = actor.now_millis();
+                        actor.saga_support_mut().apply_volatile_quarantine(
+                            &context.saga_type,
+                            context.saga_id,
+                            &reason_box,
+                            now_millis,
+                            Some(context.saga_started_at_millis),
+                            None,
+                        );
                         if let Some(run) = actor
                             .saga_support_mut()
                             .run_state_mut(&context.saga_type, context.saga_id)
@@ -1239,7 +1247,7 @@ where
                                 q_ctx.clone(),
                                 reason_box.clone(),
                                 now_millis,
-                                true,
+                                false,
                             );
                         }
                     }
@@ -1266,7 +1274,9 @@ where
                     reason: reason_box,
                 };
             }
-            return AdmitOutcome::Ignored;
+            if retry_res.is_err() {
+                return AdmitOutcome::Ignored;
+            }
         }
     }
     if let Err(error) = check_high_water_healthy(actor) {
@@ -1710,6 +1720,9 @@ where
         && !analysis.evidence.quarantined;
     if forward_already_confirmed_from_evidence(&analysis.evidence)
         || analysis.evidence.accepted_forward_pending
+        || (analysis.evidence.accepted_compensation_pending
+            && !analysis.evidence.needs_reconciliation
+            && !analysis.evidence.quarantined)
         || clean_rejection
     {
         return BeginStepOutcome::Ignored;

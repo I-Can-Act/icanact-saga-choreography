@@ -948,6 +948,9 @@ impl AdmissionIndex {
                 && !run.had_rollback
                 && !run
                     .completed_compensable
+                    .contains(context.step_name.as_ref())
+                && !run
+                    .pending_compensating_failures
                     .contains(context.step_name.as_ref()) =>
             {
                 run.rollback_owned_steps.remove(context.step_name.as_ref());
@@ -996,6 +999,9 @@ impl AdmissionIndex {
                     .contains(context.step_name.as_ref())
                 && !run
                     .completed_compensable
+                    .contains(context.step_name.as_ref())
+                && !run
+                    .pending_compensating_failures
                     .contains(context.step_name.as_ref()) =>
             {
                 run.rollback_owned_steps.remove(context.step_name.as_ref());
