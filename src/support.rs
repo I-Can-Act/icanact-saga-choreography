@@ -200,9 +200,10 @@ pub(crate) struct RunVolatileState {
     pub(crate) quarantined: bool,
     /// Set when volatile quarantine could not be durably persisted (PB-10).
     /// Strictly ascending by `context.saga_started_at_millis`, deduplicated by
-    /// start timestamp, and truncated immediately after the earliest entry with
-    /// `escalate_completed == true`. Blocks any newer run from unlatching or
-    /// clearing these fences until persisted or reconciled by an operator.
+    /// start timestamp, dropping speculative fences newer than an authoritative
+    /// (`escalate_completed == true`) fence while preserving multiple authoritative
+    /// fences for distinct runs. Blocks any newer run from unlatching or clearing
+    /// these fences until persisted or reconciled by an operator.
     unpersisted_quarantine_fences: Vec<UnpersistedQuarantineFence>,
     pub(crate) terminal_gen: Option<u64>,
     pub(crate) orphan_gen: Option<u64>,
@@ -321,12 +322,11 @@ impl RunVolatileState {
         escalate_completed: bool,
     ) {
         let started_at = context.saga_started_at_millis;
-        if self
-            .unpersisted_quarantine_fences
-            .last()
-            .is_some_and(|last| {
-                last.escalate_completed && started_at > last.context.saga_started_at_millis
-            })
+        if !escalate_completed
+            && self
+                .unpersisted_quarantine_fences
+                .iter()
+                .any(|f| f.escalate_completed && f.context.saga_started_at_millis < started_at)
         {
             return;
         }
@@ -340,7 +340,6 @@ impl RunVolatileState {
                     entry.escalate_completed = true;
                     entry.reason = reason;
                     entry.at_millis = at_millis;
-                    self.unpersisted_quarantine_fences.truncate(idx + 1);
                 }
             }
             Err(idx) => {
@@ -353,10 +352,11 @@ impl RunVolatileState {
                         escalate_completed,
                     },
                 );
-                if escalate_completed {
-                    self.unpersisted_quarantine_fences.truncate(idx + 1);
-                }
             }
+        }
+        if escalate_completed {
+            self.unpersisted_quarantine_fences
+                .retain(|f| f.context.saga_started_at_millis <= started_at || f.escalate_completed);
         }
     }
 
@@ -392,15 +392,14 @@ impl RunVolatileState {
             .iter()
             .position(|fence| fence.context.saga_started_at_millis == started_at)
         {
-            if pos == 0 {
-                self.unpersisted_quarantine_fences.clear();
-            } else {
-                self.unpersisted_quarantine_fences.truncate(pos);
-                if let Some(analysis) = analysis {
-                    self.unpersisted_quarantine_fences
-                        .retain(|f| !is_completed_speculative(f, analysis));
+            self.unpersisted_quarantine_fences.remove(pos);
+            self.unpersisted_quarantine_fences.retain(|f| {
+                if f.context.saga_started_at_millis < started_at {
+                    analysis.is_none_or(|a| !is_completed_speculative(f, a))
+                } else {
+                    f.escalate_completed && analysis.is_none_or(|a| a.contains(&f.context))
                 }
-            }
+            });
         }
     }
 
@@ -1532,13 +1531,16 @@ where
         saga_id: SagaId,
     ) -> Result<RetryQuarantineFenceOutcome, JournalError> {
         let mut saw_pending = false;
+        let mut first_persisted: Option<u64> = None;
         loop {
             let Some(fence) = self
                 .run_state(saga_type, saga_id)
                 .and_then(RunVolatileState::earliest_unpersisted_fence)
                 .cloned()
             else {
-                return Ok(if saw_pending {
+                return Ok(if let Some(ts) = first_persisted {
+                    RetryQuarantineFenceOutcome::PersistedQuarantine(ts)
+                } else if saw_pending {
                     RetryQuarantineFenceOutcome::ClearedAlreadyCompleted
                 } else {
                     RetryQuarantineFenceOutcome::NonePending
@@ -1559,10 +1561,8 @@ where
                     log_event_prefix: "unpersisted_quarantine_retry",
                 },
             )?;
-            if !cleared_already_completed {
-                return Ok(RetryQuarantineFenceOutcome::PersistedQuarantine(
-                    fence.context.saga_started_at_millis,
-                ));
+            if !cleared_already_completed && first_persisted.is_none() {
+                first_persisted = Some(fence.context.saga_started_at_millis);
             }
         }
     }
@@ -1649,51 +1649,30 @@ where
                 .map(|(k, _)| (current_started, k));
             (q, completed, any_q, restore_terminal)
         };
+        let local_analysis = if opts.loaded_analysis.is_none() {
+            opts.loaded_entries
+                .or(fetched.as_deref())
+                .map(|entries| crate::state_ext::analyze_entries(entries, Some(context)))
+        } else {
+            None
+        };
+        let active_analysis = opts.loaded_analysis.or(local_analysis.as_ref());
         let (
-            batch,
             target_already_quarantined,
             target_is_completed,
             any_durably_quarantined,
             restore_terminal,
-        ) = if let Some(analysis) = opts.loaded_analysis {
-            let (q, completed, any_q, restore) = extract_state(analysis);
-            (
-                crate::helpers::build_quarantine_batch_from_analysis(
-                    Some(analysis),
-                    context,
-                    reason,
-                    at_millis,
-                    opts.include_terminal_tombstone,
-                    opts.override_completed,
-                ),
-                q,
-                completed,
-                any_q,
-                restore,
-            )
-        } else {
-            let entries_slice = opts.loaded_entries.or(fetched.as_deref());
-            let analysis = entries_slice
-                .map(|entries| crate::state_ext::analyze_entries(entries, Some(context)));
-            let (q, completed, any_q, restore) = analysis
-                .as_ref()
-                .map(extract_state)
-                .unwrap_or((false, false, false, None));
-            (
-                crate::helpers::build_quarantine_batch_from_analysis(
-                    analysis.as_ref(),
-                    context,
-                    reason,
-                    at_millis,
-                    opts.include_terminal_tombstone,
-                    opts.override_completed,
-                ),
-                q,
-                completed,
-                any_q,
-                restore,
-            )
-        };
+        ) = active_analysis
+            .map(extract_state)
+            .unwrap_or((false, false, false, None));
+        let batch = crate::helpers::build_quarantine_batch_from_analysis(
+            active_analysis,
+            context,
+            reason,
+            at_millis,
+            opts.include_terminal_tombstone,
+            opts.override_completed,
+        );
         if target_is_completed && !target_already_quarantined && !opts.override_completed {
             let mut needs_refinalize = false;
             if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
@@ -1762,7 +1741,10 @@ where
                 || opts.loaded_analysis.is_some())
                 && (batch_non_empty || target_already_quarantined)
             {
-                run.clear_persisted_fence(context.saga_started_at_millis, opts.loaded_analysis);
+                run.clear_persisted_fence(
+                    context.saga_started_at_millis,
+                    opts.loaded_analysis.or(local_analysis.as_ref()),
+                );
             }
         }
         Ok(false)
@@ -4423,5 +4405,188 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn round7_retry_unpersisted_fence_persists_authoritative_secondary_after_primary_persists() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(9701);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9701,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9702,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        for (ctx, ts, outcome) in [
+            (&r1, 100, crate::ParticipantTerminalKind::Failed),
+            (&r2, 200, crate::ParticipantTerminalKind::Completed),
+        ] {
+            support
+                .store
+                .append_batch_for_run(
+                    ctx,
+                    vec![
+                        crate::ParticipantEvent::ParticipantRunRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            recorded_at_millis: ts,
+                        },
+                        crate::ParticipantEvent::ParticipantTerminalRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            outcome,
+                            reason: "done".into(),
+                            recorded_at_millis: ts + 1,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        let run = support.ensure_run_state("wf", sid);
+        run.record_unpersisted_fence(r1.clone(), "spec r1".into(), 102, false);
+        run.record_unpersisted_fence(r2.clone(), "auth r2".into(), 202, true);
+
+        assert_eq!(
+            support
+                .retry_unpersisted_quarantine_fence("wf", sid)
+                .unwrap(),
+            RetryQuarantineFenceOutcome::PersistedQuarantine(100)
+        );
+        assert!(
+            !support.has_unpersisted_quarantine_for_type("wf", sid),
+            "all fences must be drained after retry persists primary and authoritative secondary"
+        );
+        let entries = support.store.read_for_saga_type("wf", sid).unwrap();
+        assert_eq!(
+            crate::state_ext::analyze_entries(&entries, Some(&r1))
+                .terminal_of(&r1)
+                .map(|(k, _)| k),
+            Some(crate::ParticipantTerminalKind::Quarantined),
+            "R1 must be durably Quarantined"
+        );
+        assert_eq!(
+            crate::state_ext::analyze_entries(&entries, Some(&r2))
+                .terminal_of(&r2)
+                .map(|(k, _)| k),
+            Some(crate::ParticipantTerminalKind::Quarantined),
+            "R2 authoritative fence must also be durably Quarantined"
+        );
+    }
+
+    #[test]
+    fn round7_record_unpersisted_fence_preserves_multiple_authoritative_fences() {
+        let mk_ctx = |sid: SagaId, trace: u64, ts: u64| {
+            SagaContext::from_parts_unchecked(
+                sid,
+                "wf",
+                "step",
+                trace,
+                ts,
+                ts,
+                0,
+                0,
+                PeerId::default(),
+                ts,
+                ts,
+            )
+        };
+        let seed_completed = |support: &SagaParticipantSupport<InMemoryParticipantStore>,
+                              ctx: &SagaContext,
+                              ts: u64| {
+            support
+                .store
+                .append_batch_for_run(
+                    ctx,
+                    vec![
+                        crate::ParticipantEvent::ParticipantRunRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            recorded_at_millis: ts,
+                        },
+                        crate::ParticipantEvent::ParticipantTerminalRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            outcome: crate::ParticipantTerminalKind::Completed,
+                            reason: "done".into(),
+                            recorded_at_millis: ts + 1,
+                        },
+                    ],
+                )
+                .unwrap();
+        };
+
+        for (case_idx, r1_first) in [(0u64, true), (1u64, false)] {
+            let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+            let sid = SagaId::new(9710 + case_idx);
+            let r1 = mk_ctx(sid, 9710 + case_idx * 10 + 1, 100);
+            let r2 = mk_ctx(sid, 9710 + case_idx * 10 + 2, 200);
+            seed_completed(&support, &r1, 100);
+            seed_completed(&support, &r2, 200);
+            {
+                let run = support.ensure_run_state("wf", sid);
+                if r1_first {
+                    run.record_unpersisted_fence(r1.clone(), "auth r1".into(), 102, true);
+                    run.record_unpersisted_fence(r2.clone(), "auth r2".into(), 202, true);
+                } else {
+                    run.record_unpersisted_fence(r2.clone(), "auth r2".into(), 202, true);
+                    run.record_unpersisted_fence(r1.clone(), "auth r1".into(), 102, true);
+                }
+            }
+            let entries_before = support.store.read_for_saga_type("wf", sid).unwrap();
+            let analysis_r2 = crate::state_ext::analyze_entries(&entries_before, Some(&r2));
+            assert_eq!(
+                support.unpersisted_fence_admission(&r2, &analysis_r2),
+                Some(crate::state_ext::ParticipantAdmission::TerminalReplay {
+                    outcome: crate::ParticipantTerminalKind::Quarantined,
+                }),
+                "order r1_first={r1_first}: R2 authoritative fence must be retained for admission"
+            );
+            assert_eq!(
+                support
+                    .retry_unpersisted_quarantine_fence("wf", sid)
+                    .unwrap(),
+                RetryQuarantineFenceOutcome::PersistedQuarantine(100),
+                "order r1_first={r1_first}: retry must report first persisted timestamp"
+            );
+            assert!(
+                !support.has_unpersisted_quarantine_for_type("wf", sid),
+                "order r1_first={r1_first}: all fences must be cleared"
+            );
+            let entries = support.store.read_for_saga_type("wf", sid).unwrap();
+            assert_eq!(
+                crate::state_ext::analyze_entries(&entries, Some(&r1))
+                    .terminal_of(&r1)
+                    .map(|(k, _)| k),
+                Some(crate::ParticipantTerminalKind::Quarantined),
+                "order r1_first={r1_first}: R1 must be durably Quarantined"
+            );
+            assert_eq!(
+                crate::state_ext::analyze_entries(&entries, Some(&r2))
+                    .terminal_of(&r2)
+                    .map(|(k, _)| k),
+                Some(crate::ParticipantTerminalKind::Quarantined),
+                "order r1_first={r1_first}: R2 must be durably Quarantined"
+            );
+        }
     }
 }

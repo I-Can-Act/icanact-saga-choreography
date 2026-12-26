@@ -967,6 +967,35 @@ impl TerminalResolver {
         })
     }
 
+    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
+    /// recorded `COMP_STARTED` for `step`.
+    pub(crate) fn is_comp_started_for_run(
+        &self,
+        saga_id: SagaId,
+        started_at: u64,
+        step: &str,
+    ) -> bool {
+        self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == started_at
+                && state.has_flag(step, StepFlags::COMP_STARTED)
+        })
+    }
+
+    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
+    /// seen `execution_id` as an accepted compensation execution for `step`.
+    pub(crate) fn has_seen_comp_execution_for_run(
+        &self,
+        saga_id: SagaId,
+        started_at: u64,
+        step: &str,
+        execution_id: &StepExecutionId,
+    ) -> bool {
+        self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == started_at
+                && state.has_seen_comp_execution(step, execution_id)
+        })
+    }
+
     /// Latches a tracked run matching `(saga_id, started_at_millis)` as
     /// quarantined so suppressed/retained delivery-side quarantines stop
     /// churning `PollTimeouts`.
@@ -1331,11 +1360,14 @@ impl TerminalResolver {
             return Vec::new();
         }
 
-        if matches!(event, SagaChoreographyEvent::CompensationCompleted { .. })
-            && !self.states.get(&saga_id).is_some_and(|state| {
-                state.run_started_at_millis == run_started_at && state.is_rolling_back()
-            })
-        {
+        if matches!(
+            event,
+            SagaChoreographyEvent::CompensationStarted { .. }
+                | SagaChoreographyEvent::CompensationAccepted { .. }
+                | SagaChoreographyEvent::CompensationCompleted { .. }
+        ) && !self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == run_started_at && state.is_rolling_back()
+        }) {
             return Vec::new();
         }
 

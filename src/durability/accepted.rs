@@ -742,6 +742,10 @@ where
         |error: String| accepted_durability_error(saga_id, execution_id.clone(), error.into());
     crate::state_ext::check_high_water_healthy(actor)
         .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
+    actor
+        .saga_support_mut()
+        .retry_unpersisted_quarantine_fence(&context.saga_type, context.saga_id)
+        .map_err(|source| accepted_journal_error(saga_id, execution_id.clone(), source))?;
     let entries = actor
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
@@ -1120,7 +1124,7 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         .saga_support_mut()
         .run_state_mut(&context.saga_type, context.saga_id)
     {
-        run.clear_persisted_fence(context.saga_started_at_millis, None);
+        run.clear_persisted_fence(context.saga_started_at_millis, Some(analysis));
     }
     Ok(SagaChoreographyEvent::SagaQuarantined {
         step: context.step_name.clone(),

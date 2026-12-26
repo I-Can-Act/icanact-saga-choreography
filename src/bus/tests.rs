@@ -10042,4 +10042,258 @@ mod wave3_tests {
             );
         }
     }
+
+    #[test]
+    fn round7_stray_compensation_started_and_accepted_do_not_wedge_next_run() {
+        for after_completed in [false, true] {
+            for is_accepted in [false, true] {
+                let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+                let bus = SagaChoreographyBus::with_config(
+                    SagaBusConfig::default()
+                        .with_watchdog_tick_interval(Duration::from_millis(25))
+                        .with_resolver_mailbox_capacity(1024)
+                        .with_waiter_capacity(64),
+                );
+                bus.register_workflow_contract_provider::<R5SingleStep>()
+                    .unwrap();
+                let _sa = bus
+                    .subscribe_workflow_step_fn(R5SingleStep::saga_type(), "a", |_| true)
+                    .unwrap();
+                bus.attach_durable_terminal_resolver_for_contract::<R5SingleStep, _>(
+                    "r7-stray-comp",
+                    Arc::clone(&journal),
+                )
+                .unwrap();
+                bus.activate_terminal_resolver_recovery_for_contract::<R5SingleStep>()
+                    .unwrap();
+
+                if after_completed {
+                    let r100 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 100);
+                    let w100 = register_run_waiter(&bus, &r100);
+                    bus.publish_strict(started(&r100)).unwrap();
+                    bus.publish_strict(completed(&r100, "a", 1, true)).unwrap();
+                    let res100 = w100
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("waiter 100 reply")
+                        .expect("waiter 100 ask");
+                    assert!(
+                        matches!(
+                            res100,
+                            Ok(crate::SagaTerminalReply {
+                                outcome: SagaTerminalOutcome::Completed { .. },
+                                ..
+                            })
+                        ),
+                        "expected (42, 100) to complete cleanly, got {res100:?}"
+                    );
+                }
+
+                let r200 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 200);
+                let stray = if is_accepted {
+                    SagaChoreographyEvent::CompensationAccepted {
+                        context: r200.next_step_unchecked("a"),
+                        participant_id: "pa".into(),
+                        execution_id: crate::StepExecutionId::new("stray-exec"),
+                        deadline_at_millis: 10_200,
+                        hard_deadline_at_millis: 20_200,
+                    }
+                } else {
+                    SagaChoreographyEvent::CompensationStarted {
+                        context: r200.next_step_unchecked("a"),
+                    }
+                };
+                bus.publish_strict(stray).unwrap();
+
+                let r300 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 300);
+                let w300 = register_run_waiter(&bus, &r300);
+                bus.publish_strict(started(&r300)).unwrap();
+                bus.publish_strict(completed(&r300, "a", 2, true)).unwrap();
+                let res300 = w300
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "after_completed={after_completed} is_accepted={is_accepted}: (42, 300) wedged after stray compensation event (42, 200)"
+                        )
+                    })
+                    .expect("waiter 300 ask");
+                assert!(
+                    matches!(
+                        res300,
+                        Ok(crate::SagaTerminalReply {
+                            outcome: SagaTerminalOutcome::Completed { .. },
+                            ..
+                        })
+                    ),
+                    "after_completed={after_completed} is_accepted={is_accepted}: expected (42, 300) Completed, got {res300:?}"
+                );
+
+                let rows_200 = journal
+                    .read_run_for_type_bounded(R5SingleStep::saga_type(), SagaId::new(42), 200, 16)
+                    .unwrap();
+                assert!(
+                    rows_200.is_empty(),
+                    "after_completed={after_completed} is_accepted={is_accepted}: expected zero journal rows for (42, 200), got {rows_200:?}"
+                );
+                if after_completed {
+                    let rows_100 = journal
+                        .read_run_for_type_bounded(
+                            R5SingleStep::saga_type(),
+                            SagaId::new(42),
+                            100,
+                            16,
+                        )
+                        .unwrap();
+                    assert!(
+                        rows_100.iter().any(|e| matches!(
+                            e.event,
+                            SagaChoreographyEvent::SagaCompleted { .. }
+                        )),
+                        "after_completed={after_completed} is_accepted={is_accepted}: expected (42, 100) SagaCompleted journal record intact"
+                    );
+                }
+            }
+        }
+
+        // Legitimate CompensationStarted / CompensationAccepted during active rollback
+        // must still be persisted, and conflicting CompensationAccepted must still quarantine.
+        {
+            struct R7Rollback;
+            const R7_STEPS: &[SagaWorkflowStepContract] = &[
+                SagaWorkflowStepContract {
+                    step_name: "a",
+                    participant_id: "pa",
+                    depends_on: DependencySpec::OnSagaStart,
+                },
+                SagaWorkflowStepContract {
+                    step_name: "b",
+                    participant_id: "pb",
+                    depends_on: DependencySpec::OnSagaStart,
+                },
+            ];
+            impl SagaWorkflowContract for R7Rollback {
+                fn saga_type() -> &'static str {
+                    "round7_legit_comp"
+                }
+                fn first_step() -> &'static str {
+                    "a"
+                }
+                fn steps() -> &'static [SagaWorkflowStepContract] {
+                    R7_STEPS
+                }
+                fn terminal_policy() -> TerminalPolicy {
+                    TerminalPolicy::new_unchecked(
+                        Self::saga_type().into(),
+                        "r7-legit-policy".into(),
+                        FailureAuthority::AnyParticipant,
+                        SuccessCriteria::AllOf(HashSet::from(["a".into(), "b".into()])),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &[],
+                    )
+                }
+            }
+
+            let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+            let bus = SagaChoreographyBus::with_config(
+                SagaBusConfig::default()
+                    .with_watchdog_tick_interval(Duration::from_millis(25))
+                    .with_resolver_mailbox_capacity(1024)
+                    .with_waiter_capacity(64),
+            );
+            bus.register_workflow_contract_provider::<R7Rollback>()
+                .unwrap();
+            let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+            let sink = Arc::clone(&seen);
+            let _sink_sub = bus
+                .subscribe_checked_fn(R7Rollback::saga_type(), move |e| {
+                    sink.lock().unwrap().push(e.clone());
+                    true
+                })
+                .unwrap();
+            let _sa = bus
+                .subscribe_workflow_step_fn(R7Rollback::saga_type(), "a", |_| true)
+                .unwrap();
+            let _sb = bus
+                .subscribe_workflow_step_fn(R7Rollback::saga_type(), "b", |_| true)
+                .unwrap();
+            bus.attach_durable_terminal_resolver_for_contract::<R7Rollback, _>(
+                "r7-legit-res",
+                Arc::clone(&journal),
+            )
+            .unwrap();
+            bus.activate_terminal_resolver_recovery_for_contract::<R7Rollback>()
+                .unwrap();
+
+            let now = SagaContext::now_millis();
+            let base = r5_ctx(R7Rollback::saga_type(), 700, "a", now);
+            bus.publish_strict(started(&base)).unwrap();
+            bus.publish_strict(completed(&base, "a", 1, true)).unwrap();
+            bus.publish_strict(SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "b failed".into(),
+                requires_compensation: false,
+            })
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == base.saga_id
+                        && matches!(
+                            e,
+                            SagaChoreographyEvent::CompensationRequested {
+                                steps_to_compensate,
+                                ..
+                            } if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
+                        )
+                })
+            }));
+
+            bus.publish_strict(SagaChoreographyEvent::CompensationStarted {
+                context: base.next_step_unchecked("a"),
+            })
+            .unwrap();
+            bus.publish_strict(SagaChoreographyEvent::CompensationAccepted {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                execution_id: crate::StepExecutionId::new("comp-exec-1"),
+                deadline_at_millis: now.saturating_add(10_000),
+                hard_deadline_at_millis: now.saturating_add(20_000),
+            })
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                let rows = journal
+                    .read_run_for_type_bounded(R7Rollback::saga_type(), base.saga_id, now, 64)
+                    .unwrap();
+                let saw_started = rows
+                    .iter()
+                    .any(|r| matches!(r.event, SagaChoreographyEvent::CompensationStarted { .. }));
+                let saw_accepted = rows.iter().any(|r| {
+                    matches!(
+                        &r.event,
+                        SagaChoreographyEvent::CompensationAccepted { execution_id, .. }
+                            if execution_id.as_ref() == "comp-exec-1"
+                    )
+                });
+                saw_started && saw_accepted
+            }));
+
+            bus.publish_strict(SagaChoreographyEvent::CompensationAccepted {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                execution_id: crate::StepExecutionId::new("comp-exec-conflict"),
+                deadline_at_millis: now.saturating_add(10_000),
+                hard_deadline_at_millis: now.saturating_add(20_000),
+            })
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == base.saga_id
+                        && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })
+                })
+            }));
+        }
+    }
 }

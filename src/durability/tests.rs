@@ -6762,3 +6762,126 @@ fn round5_classify_recovery_preserves_failed_and_rollback_pending_expired_accept
         super::RecoveryDecision::QuarantineStale
     );
 }
+
+#[test]
+fn round7_accept_step_retries_unpersisted_quarantine_fence() {
+    use crate::{
+        AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, ParticipantTerminalKind,
+        StepExecutionId,
+    };
+    use std::time::Duration;
+    let policy = AcceptedStepPolicy {
+        idle_timeout: Duration::from_secs(10),
+        hard_timeout: Duration::from_secs(60),
+        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+    };
+
+    // Subcase A: R1 Completed + speculative fence -> heal -> accept_step(R2) succeeds & clears fence.
+    let mut actor_a = WorkflowTestActor::default();
+    let r1_a = DeterministicContextBuilder::default()
+        .with_saga_id(9971)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let r2_a = DeterministicContextBuilder::default()
+        .with_saga_id(9971)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(2_000)
+        .build();
+    assert!(
+        actor_a
+            .admit_participant_event_strict(&r1_a)
+            .unwrap()
+            .is_admitted()
+    );
+    actor_a
+        .retain_terminal_saga_strict(&r1_a, ParticipantTerminalKind::Completed, "r1 done")
+        .unwrap();
+    actor_a
+        .saga
+        .ensure_run_state("alpha_workflow", r1_a.saga_id)
+        .record_unpersisted_fence(r1_a.clone(), "spec r1".into(), 1_005, false);
+    assert!(
+        actor_a
+            .accept_step(
+                r2_a,
+                "p".into(),
+                StepExecutionId::new("exec_9971"),
+                policy.clone(),
+                vec![1],
+                vec![],
+                2_000,
+            )
+            .is_ok(),
+        "speculative fence on Completed R1 must clear and allow accept_step(R2)"
+    );
+    assert!(
+        !actor_a
+            .saga
+            .has_unpersisted_quarantine_for_type("alpha_workflow", r1_a.saga_id),
+        "speculative fence must be cleared after accept_step retry"
+    );
+
+    // Subcase B: R1 Failed + unpersisted fence -> heal -> accept_step(R2) returns Durability(QuarantinedReuse)
+    // AND persists R1 as Quarantined.
+    let mut actor_b = WorkflowTestActor::default();
+    let r1_b = DeterministicContextBuilder::default()
+        .with_saga_id(9972)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let r2_b = DeterministicContextBuilder::default()
+        .with_saga_id(9972)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(2_000)
+        .build();
+    assert!(
+        actor_b
+            .admit_participant_event_strict(&r1_b)
+            .unwrap()
+            .is_admitted()
+    );
+    actor_b
+        .retain_terminal_saga_strict(&r1_b, ParticipantTerminalKind::Failed, "r1 failed")
+        .unwrap();
+    actor_b
+        .saga
+        .ensure_run_state("alpha_workflow", r1_b.saga_id)
+        .record_unpersisted_fence(r1_b.clone(), "r1 fence".into(), 1_005, false);
+    let err = actor_b
+        .accept_step(
+            r2_b,
+            "p".into(),
+            StepExecutionId::new("exec_9972"),
+            policy,
+            vec![1],
+            vec![],
+            2_000,
+        )
+        .unwrap_err();
+    match err {
+        AcceptedStepError::Durability { error, .. } => {
+            assert!(
+                error.contains("QuarantinedReuse"),
+                "expected QuarantinedReuse in durability error, got: {error}"
+            );
+        }
+        other => panic!("expected AcceptedStepError::Durability, got: {other:?}"),
+    }
+    let entries_b = actor_b
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", r1_b.saga_id)
+        .unwrap();
+    assert_eq!(
+        crate::state_ext::analyze_entries(&entries_b, Some(&r1_b))
+            .terminal_of(&r1_b)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined),
+        "accept_step retry must durably persist R1 as Quarantined"
+    );
+}

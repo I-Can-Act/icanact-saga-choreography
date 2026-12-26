@@ -3341,3 +3341,399 @@ fn round6_admit_event_saga_completed_after_persisted_fence_quarantines_existing_
         "on_quarantined hook must fire for quarantined successor R2"
     );
 }
+
+#[test]
+fn round7_begin_step_ignores_redelivered_start_after_clean_undo_of_accepted_step() {
+    struct AcceptedForwardCompParticipant {
+        saga: SagaParticipantSupport<InMemoryParticipantStore>,
+        comp_accepted: bool,
+        quarantined_hooks: usize,
+        exec_id: crate::StepExecutionId,
+        comp_exec_id: crate::StepExecutionId,
+    }
+    impl HasSagaParticipantSupport for AcceptedForwardCompParticipant {
+        type Store = InMemoryParticipantStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    impl SagaParticipant for AcceptedForwardCompParticipant {
+        fn step_name(&self) -> &str {
+            "risk_check"
+        }
+        fn saga_types(&self) -> &[&'static str] {
+            &["order_lifecycle"]
+        }
+        fn execute_step(
+            &mut self,
+            _context: &SagaContext,
+            _input: &[u8],
+        ) -> Result<StepOutput, StepError> {
+            Ok(StepOutput::Accepted {
+                execution_id: self.exec_id.clone(),
+                policy: crate::AcceptedStepPolicy::try_new(
+                    std::time::Duration::from_millis(5_000),
+                    std::time::Duration::from_millis(10_000),
+                    crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                )
+                .unwrap(),
+                compensation_data: vec![7],
+            })
+        }
+        fn compensate_step(
+            &mut self,
+            _context: &SagaContext,
+            _compensation_data: &[u8],
+        ) -> Result<CompensationOutput, CompensationError> {
+            if self.comp_accepted {
+                Ok(CompensationOutput::Accepted {
+                    execution_id: self.comp_exec_id.clone(),
+                    policy: crate::AcceptedStepPolicy::try_new(
+                        std::time::Duration::from_millis(5_000),
+                        std::time::Duration::from_millis(10_000),
+                        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                    )
+                    .unwrap(),
+                })
+            } else {
+                Ok(CompensationOutput::Completed)
+            }
+        }
+        fn on_quarantined(&mut self, _context: &SagaContext, _reason: &str) {
+            self.quarantined_hooks += 1;
+        }
+    }
+
+    for (idx, comp_accepted) in [(0u64, false), (1u64, true)] {
+        let exec_id = crate::StepExecutionId::new(format!("fwd-exec-{idx}"));
+        let comp_exec_id = crate::StepExecutionId::new(format!("comp-exec-{idx}"));
+        let mut actor = AcceptedForwardCompParticipant {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+            comp_accepted,
+            quarantined_hooks: 0,
+            exec_id: exec_id.clone(),
+            comp_exec_id: comp_exec_id.clone(),
+        };
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(9720 + idx)
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_started_at_millis(100)
+            .build();
+        let mut emitted = Vec::new();
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: r1.clone(),
+                payload: vec![1],
+            },
+            |e| emitted.push(e),
+        );
+        if comp_accepted {
+            actor
+                .accepted_step("order_lifecycle", r1.saga_id, exec_id.clone())
+                .fail(crate::AcceptedStepFailure {
+                    reason: "partial".into(),
+                    requires_compensation: true,
+                    failed_at_millis: 110,
+                })
+                .expect("accepted step fail(requires_compensation=true) must succeed");
+        }
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::CompensationRequested {
+                context: r1.clone(),
+                failed_step: "downstream".into(),
+                reason: "downstream fail".into(),
+                failure: crate::SagaFailureDetails::new(
+                    "downstream",
+                    "downstream",
+                    None,
+                    "downstream fail",
+                    120,
+                ),
+                steps_to_compensate: vec!["risk_check".into()],
+            },
+            |e| emitted.push(e),
+        );
+        if comp_accepted {
+            actor
+                .accepted_compensation("order_lifecycle", r1.saga_id, comp_exec_id.clone())
+                .complete_participant(crate::AcceptedCompensationCompletion {
+                    completed_at_millis: 130,
+                })
+                .expect("accepted compensation complete must succeed");
+        }
+
+        // Redeliver SagaStarted(R1) before SagaFailed(R1).
+        emitted.clear();
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: r1.clone(),
+                payload: vec![1],
+            },
+            |e| emitted.push(e),
+        );
+        assert_eq!(
+            actor.quarantined_hooks, 0,
+            "comp_accepted={comp_accepted}: redelivered SagaStarted after clean undo must not quarantine"
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "comp_accepted={comp_accepted}: must not emit SagaQuarantined, got {emitted:?}"
+        );
+
+        // SagaFailed must settle cleanly as ordinary Failed.
+        emitted.clear();
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaFailed {
+                context: r1.clone(),
+                reason: "downstream fail".into(),
+                failure: Some(crate::SagaFailureDetails::new(
+                    "downstream",
+                    "downstream",
+                    None,
+                    "downstream fail",
+                    140,
+                )),
+            },
+            |e| emitted.push(e),
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "comp_accepted={comp_accepted}: SagaFailed must not escalate to quarantine, got {emitted:?}"
+        );
+        let entries = actor
+            .saga
+            .store
+            .read_for_saga_type("order_lifecycle", r1.saga_id)
+            .unwrap();
+        assert_eq!(
+            analyze_entries(&entries, Some(&r1))
+                .terminal_of(&r1)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Failed),
+            "comp_accepted={comp_accepted}: SagaFailed must settle as ordinary Failed"
+        );
+    }
+}
+
+#[test]
+fn round7_begin_step_quarantines_redelivered_start_when_accepted_forward_has_open_or_failed_undo() {
+    for (idx, append_failed_undo) in [(0u64, false), (1u64, true)] {
+        let mut actor = TestParticipant::default();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(9730 + idx)
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_started_at_millis(100)
+            .build();
+        let mut seed = vec![
+            ParticipantEvent::ParticipantRunRecorded {
+                saga_type: r1.saga_type.clone(),
+                saga_started_at_millis: 100,
+                recorded_at_millis: 100,
+            },
+            ParticipantEvent::StepExecutionStarted {
+                attempt: 1,
+                started_at_millis: 101,
+            },
+            ParticipantEvent::AcceptedStepRecorded {
+                context: r1.clone(),
+                participant_id: "risk_check".into(),
+                execution_id: crate::StepExecutionId::new(format!("exec-9730-{idx}")),
+                idle_timeout_millis: 5_000,
+                hard_timeout_millis: 10_000,
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                saga_input: vec![1],
+                compensation_data: vec![7],
+                accepted_at_millis: 102,
+                deadline_at_millis: 5_102,
+                hard_deadline_at_millis: 10_102,
+            },
+            ParticipantEvent::CompensationRequestRecorded {
+                context: r1.clone(),
+                failed_step: "downstream".into(),
+                reason: "boom".into(),
+                failure: crate::SagaFailureDetails::new(
+                    "downstream",
+                    "downstream",
+                    None,
+                    "boom",
+                    103,
+                ),
+                steps_to_compensate: vec!["risk_check".into()],
+                requested_at_millis: 103,
+            },
+            ParticipantEvent::CompensationStarted {
+                attempt: 1,
+                started_at_millis: 104,
+            },
+        ];
+        if append_failed_undo {
+            seed.push(ParticipantEvent::CompensationFailed {
+                error: "undo failed".into(),
+                is_ambiguous: false,
+                failed_at_millis: 105,
+            });
+        }
+        actor.saga.store.append_batch_for_run(&r1, seed).unwrap();
+
+        let mut emitted = Vec::new();
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: r1.clone(),
+                payload: vec![1],
+            },
+            |e| emitted.push(e),
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "append_failed_undo={append_failed_undo}: must emit SagaQuarantined, got {emitted:?}"
+        );
+        assert!(
+            actor.quarantined_hooks > 0,
+            "append_failed_undo={append_failed_undo}: must fire on_quarantined hook"
+        );
+        let entries = actor
+            .saga
+            .store
+            .read_for_saga_type("order_lifecycle", r1.saga_id)
+            .unwrap();
+        assert_eq!(
+            analyze_entries(&entries, Some(&r1))
+                .terminal_of(&r1)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Quarantined),
+            "append_failed_undo={append_failed_undo}: must durably persist Quarantined"
+        );
+    }
+}
+
+#[test]
+fn round7_admit_event_preserves_saga_quarantined_reason_for_existing_successor_under_quarantined_reuse()
+ {
+    for (idx, r1_already_quarantined) in [(0u64, false), (1u64, true)] {
+        let mut actor = ToggleTestParticipant::new(None);
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(9740 + idx)
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(9740 + idx)
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_started_at_millis(200)
+            .build();
+        actor
+            .saga
+            .store
+            .append_batch_for_run(
+                &r1,
+                vec![
+                    ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: if r1_already_quarantined {
+                            ParticipantTerminalKind::Quarantined
+                        } else {
+                            ParticipantTerminalKind::Failed
+                        },
+                        reason: "r1 terminal".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        actor
+            .saga
+            .store
+            .append_batch_for_run(
+                &r2,
+                vec![
+                    ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: r2.saga_type.clone(),
+                        saga_started_at_millis: 200,
+                        recorded_at_millis: 200,
+                    },
+                    ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                        outcome: crate::ParticipantForwardOutcome {
+                            context: r2.clone(),
+                            saga_input: vec![1],
+                            output: vec![1],
+                            compensation_data: vec![],
+                            effect: None,
+                            receipt: None,
+                            recorded_at_millis: 201,
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        if !r1_already_quarantined {
+            let run = actor.saga.ensure_run_state("order_lifecycle", r1.saga_id);
+            run.run_started_at_millis = Some(200);
+            run.record_unpersisted_fence(r1.clone(), "r1 fence".into(), 102, false);
+        }
+
+        let mut emitted = Vec::new();
+        let retained = handle_saga_event_core(
+            &mut actor,
+            SagaChoreographyEvent::SagaQuarantined {
+                context: r2.clone(),
+                step: "payment".into(),
+                participant_id: "payment".into(),
+                reason: "downstream payment panic".into(),
+            },
+            |e| emitted.push(e),
+            publish_start,
+        );
+        assert!(
+            retained,
+            "r1_already_quarantined={r1_already_quarantined}: SagaQuarantined must be retained"
+        );
+        assert!(
+            emitted.is_empty(),
+            "r1_already_quarantined={r1_already_quarantined}: must not re-emit SagaQuarantined, got {emitted:?}"
+        );
+        let entries = actor
+            .saga
+            .store
+            .read_for_saga_type("order_lifecycle", r1.saga_id)
+            .unwrap();
+        assert_eq!(
+            analyze_entries(&entries, Some(&r1))
+                .terminal_of(&r1)
+                .map(|(k, _)| k),
+            Some(ParticipantTerminalKind::Quarantined),
+            "r1_already_quarantined={r1_already_quarantined}: R1 must be durably Quarantined"
+        );
+        assert_eq!(
+            analyze_entries(&entries, Some(&r2)).terminal_of(&r2),
+            Some((
+                ParticipantTerminalKind::Quarantined,
+                "downstream payment panic"
+            )),
+            "r1_already_quarantined={r1_already_quarantined}: R2 must preserve original reason"
+        );
+    }
+}
