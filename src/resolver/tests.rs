@@ -5423,3 +5423,161 @@ fn round3_restore_for_recovery_drains_stale_comp_requests_on_completion() {
         "expected only SagaFailed after both compensations completed, got {unpublished2:?}"
     );
 }
+
+#[test]
+fn round6_stray_compensation_completed_does_not_evict_or_allocate_state() {
+    let policy = TerminalPolicy::new_unchecked(
+        "order_lifecycle".into(),
+        "r6-stray-comp".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(HashSet::from(["a".into()])),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        &[],
+    );
+    // Unseen saga_id: stray CompensationCompleted must not allocate a phantom Active state.
+    let mut resolver = TerminalResolver::new(policy.clone());
+    let stray = ctx_at("a", 42, 200, 200);
+    let out = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted { context: stray });
+    assert!(out.is_empty());
+    assert!(
+        !resolver.states.contains_key(&SagaId::new(42)),
+        "stray CompensationCompleted for unseen saga_id must not allocate state"
+    );
+
+    // After completed (42, 100): stray CompensationCompleted(42, 200) must not evict (42, 100).
+    let mut resolver2 = TerminalResolver::new(policy);
+    let r100 = ctx_at("a", 42, 100, 100);
+    let _ = resolver2.ingest(&SagaChoreographyEvent::SagaStarted {
+        context: r100.clone(),
+        payload: Vec::new(),
+    });
+    let completed = resolver2.ingest(&completed_effect(&r100, "a"));
+    assert!(matches!(
+        completed.as_slice(),
+        [SagaChoreographyEvent::SagaCompleted { .. }]
+    ));
+    let out = resolver2.ingest(&SagaChoreographyEvent::CompensationCompleted {
+        context: ctx_at("a", 42, 200, 200),
+    });
+    assert!(out.is_empty());
+    let state = resolver2
+        .states
+        .get(&SagaId::new(42))
+        .expect("(42, 100) must not be evicted by stray CompensationCompleted(42, 200)");
+    assert_eq!(state.run_started_at_millis, 100);
+    assert_eq!(
+        state.terminal_kind(),
+        Some(ParticipantTerminalKind::Completed)
+    );
+}
+
+#[test]
+fn round6_duplicate_non_compensating_failure_preserves_accepted_rollback_obligation() {
+    // RollingBack variant:
+    // StepAccepted("a", comp=true) -> StepCompleted("b", comp=true) ->
+    // StepFailed("a", true) -> StepFailed("a", false) ->
+    // CompensationCompleted("b") must emit CompensationRequested(["a"]),
+    // then CompensationCompleted("a") -> SagaFailed.
+    {
+        let policy = TerminalPolicy::new_unchecked(
+            "order_lifecycle".into(),
+            "r6-dup-fail-rb".into(),
+            FailureAuthority::AnyParticipant,
+            SuccessCriteria::AllOf(HashSet::from(["a".into(), "b".into()])),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &[],
+        );
+        let mut resolver = TerminalResolver::new(policy);
+        let base = ctx_at("a", 6101, 1_000, 1_000);
+        assert!(
+            resolver
+                .ingest(&SagaChoreographyEvent::SagaStarted {
+                    context: base.clone(),
+                    payload: Vec::new(),
+                })
+                .is_empty()
+        );
+        assert!(resolver.ingest(&accepted_potential(&base, "a")).is_empty());
+        assert!(resolver.ingest(&completed_effect(&base, "b")).is_empty());
+        let fail_true = resolver.ingest(&compensating_failure(&base, "a"));
+        assert!(
+            singleton_request("b")(&fail_true),
+            "expected CompensationRequested([b]), got {fail_true:?}"
+        );
+        let fail_false = resolver.ingest(&safe_rejection(&base, "a"));
+        assert!(
+            fail_false.is_empty(),
+            "duplicate StepFailed(a, false) must not terminate or re-plan, got {fail_false:?}"
+        );
+        let after_b = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("b"),
+        });
+        assert!(
+            singleton_request("a")(&after_b),
+            "CompensationCompleted(b) must emit CompensationRequested([a]), got {after_b:?}"
+        );
+        let after_a = resolver.ingest(&SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("a"),
+        });
+        assert!(
+            matches!(
+                after_a.as_slice(),
+                [SagaChoreographyEvent::SagaFailed { .. }]
+            ),
+            "CompensationCompleted(a) must emit SagaFailed, got {after_a:?}"
+        );
+    }
+
+    // Forward variant:
+    // StepAccepted("a", comp=true) -> StepStarted("b") ->
+    // StepFailed("a", true) -> StepFailed("a", false) ->
+    // StepCompleted("b", false, false) must emit CompensationRequested(["a"]), not SagaFailed.
+    {
+        let policy = TerminalPolicy::new_unchecked(
+            "order_lifecycle".into(),
+            "r6-dup-fail-fwd".into(),
+            FailureAuthority::OnlySteps(HashSet::from(["b".into()])),
+            SuccessCriteria::AllOf(HashSet::from(["b".into()])),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &[],
+        );
+        let mut resolver = TerminalResolver::new(policy);
+        let base = ctx_at("a", 6102, 1_000, 1_000);
+        assert!(
+            resolver
+                .ingest(&SagaChoreographyEvent::SagaStarted {
+                    context: base.clone(),
+                    payload: Vec::new(),
+                })
+                .is_empty()
+        );
+        assert!(resolver.ingest(&accepted_potential(&base, "a")).is_empty());
+        assert!(
+            resolver
+                .ingest(&SagaChoreographyEvent::StepStarted {
+                    context: base.next_step_unchecked("b"),
+                })
+                .is_empty()
+        );
+        assert!(
+            resolver
+                .ingest(&compensating_failure(&base, "a"))
+                .is_empty()
+        );
+        assert!(resolver.ingest(&safe_rejection(&base, "a")).is_empty());
+        let after_b = resolver.ingest(&SagaChoreographyEvent::StepCompleted {
+            context: base.next_step_unchecked("b"),
+            output: Vec::new(),
+            saga_input: Vec::new(),
+            compensation_available: false,
+            has_declared_effect: false,
+        });
+        assert!(
+            singleton_request("a")(&after_b),
+            "StepCompleted(b, false, false) must emit CompensationRequested([a]), not {after_b:?}"
+        );
+    }
+}

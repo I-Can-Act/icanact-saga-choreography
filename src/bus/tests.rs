@@ -9646,4 +9646,400 @@ mod wave3_tests {
             );
         }
     }
+
+    #[test]
+    fn round6_stray_compensation_completed_does_not_wedge_next_run() {
+        for after_completed in [false, true] {
+            let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+            let bus = SagaChoreographyBus::with_config(
+                SagaBusConfig::default()
+                    .with_watchdog_tick_interval(Duration::from_millis(25))
+                    .with_resolver_mailbox_capacity(1024)
+                    .with_waiter_capacity(64),
+            );
+            bus.register_workflow_contract_provider::<R5SingleStep>()
+                .unwrap();
+            let _sa = bus
+                .subscribe_workflow_step_fn(R5SingleStep::saga_type(), "a", |_| true)
+                .unwrap();
+            bus.attach_durable_terminal_resolver_for_contract::<R5SingleStep, _>(
+                "r6-stray-comp",
+                Arc::clone(&journal),
+            )
+            .unwrap();
+            bus.activate_terminal_resolver_recovery_for_contract::<R5SingleStep>()
+                .unwrap();
+
+            if after_completed {
+                let r100 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 100);
+                let w100 = register_run_waiter(&bus, &r100);
+                bus.publish_strict(started(&r100)).unwrap();
+                bus.publish_strict(completed(&r100, "a", 1, true)).unwrap();
+                let res100 = w100
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("waiter 100 reply")
+                    .expect("waiter 100 ask");
+                assert!(
+                    matches!(
+                        res100,
+                        Ok(crate::SagaTerminalReply {
+                            outcome: SagaTerminalOutcome::Completed { .. },
+                            ..
+                        })
+                    ),
+                    "expected (42, 100) to complete cleanly, got {res100:?}"
+                );
+            }
+
+            let r200 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 200);
+            bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
+                context: r200.next_step_unchecked("a"),
+            })
+            .unwrap();
+
+            let r300 = r5_ctx(R5SingleStep::saga_type(), 42, "a", 300);
+            let w300 = register_run_waiter(&bus, &r300);
+            bus.publish_strict(started(&r300)).unwrap();
+            bus.publish_strict(completed(&r300, "a", 2, true)).unwrap();
+            let res300 = w300
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "after_completed={after_completed}: (42, 300) wedged after stray CompensationCompleted(42, 200)"
+                    )
+                })
+                .expect("waiter 300 ask");
+            assert!(
+                matches!(
+                    res300,
+                    Ok(crate::SagaTerminalReply {
+                        outcome: SagaTerminalOutcome::Completed { .. },
+                        ..
+                    })
+                ),
+                "after_completed={after_completed}: expected (42, 300) Completed, got {res300:?}"
+            );
+
+            let rows_200 = journal
+                .read_run_for_type_bounded(R5SingleStep::saga_type(), SagaId::new(42), 200, 16)
+                .unwrap();
+            assert!(
+                rows_200.is_empty(),
+                "after_completed={after_completed}: expected zero journal rows for (42, 200), got {rows_200:?}"
+            );
+            if after_completed {
+                let rows_100 = journal
+                    .read_run_for_type_bounded(R5SingleStep::saga_type(), SagaId::new(42), 100, 16)
+                    .unwrap();
+                assert!(
+                    rows_100
+                        .iter()
+                        .any(|e| matches!(e.event, SagaChoreographyEvent::SagaCompleted { .. })),
+                    "expected (42, 100) SagaCompleted journal record intact"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round6_admission_pending_compensating_failures_survive_false_completion_and_failure() {
+        struct R6CompChain;
+        const R6_COMP_STEPS: &[SagaWorkflowStepContract] = &[
+            SagaWorkflowStepContract {
+                step_name: "a",
+                participant_id: "pa",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+            SagaWorkflowStepContract {
+                step_name: "b",
+                participant_id: "pb",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+            SagaWorkflowStepContract {
+                step_name: "c",
+                participant_id: "pc",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+        ];
+        impl SagaWorkflowContract for R6CompChain {
+            fn saga_type() -> &'static str {
+                "round6_pending_comp_chain"
+            }
+            fn first_step() -> &'static str {
+                "a"
+            }
+            fn steps() -> &'static [SagaWorkflowStepContract] {
+                R6_COMP_STEPS
+            }
+            fn terminal_policy() -> TerminalPolicy {
+                TerminalPolicy::new_unchecked(
+                    Self::saga_type().into(),
+                    "r6-comp-policy".into(),
+                    FailureAuthority::OnlySteps(HashSet::from(["b".into()])),
+                    SuccessCriteria::AllOf(HashSet::from(["b".into()])),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+            }
+        }
+
+        // Test both variants:
+        // variant 1 (accepted_false_fail = false): StepFailed(a, true) -> StepCompleted(a, false, false)
+        // variant 2 (accepted_false_fail = true):  StepAccepted(a, true) -> StepFailed(a, true) -> StepFailed(a, false)
+        for accepted_false_fail in [false, true] {
+            let now = SagaContext::now_millis();
+            let base = r5_ctx(
+                R6CompChain::saga_type(),
+                if accepted_false_fail { 6202 } else { 6201 },
+                "a",
+                now,
+            );
+
+            // (A) Live AdmissionIndex check:
+            let mut events = vec![started(&base)];
+            if accepted_false_fail {
+                events.push(SagaChoreographyEvent::StepAccepted {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    execution_id: crate::StepExecutionId::new("exec-a"),
+                    deadline_at_millis: now.saturating_add(30_000),
+                    hard_deadline_at_millis: now.saturating_add(60_000),
+                    timeouts_enabled: true,
+                    timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                        requires_compensation: true,
+                    },
+                    compensation_available: true,
+                });
+                events.push(SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "comp fail".into(),
+                    requires_compensation: true,
+                });
+                events.push(SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "late false".into(),
+                    requires_compensation: false,
+                });
+            } else {
+                events.push(SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "comp fail".into(),
+                    requires_compensation: true,
+                });
+                events.push(completed(&base, "a", 1, false));
+            }
+            events.push(completed(&base, "c", 2, true));
+            events.push(SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("b"),
+                participant_id: "pb".into(),
+                error_code: None,
+                error: "b failed".into(),
+                requires_compensation: false,
+            });
+            events.push(SagaChoreographyEvent::CompensationRequested {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                failed_step: "b".into(),
+                reason: "b failed".into(),
+                failure: crate::SagaFailureDetails::new("b", "pb", None, "b failed", now + 1),
+                steps_to_compensate: vec!["c".into()],
+            });
+            events.push(SagaChoreographyEvent::CompensationCompleted {
+                context: base.next_step_unchecked("a"),
+            });
+            events.push(SagaChoreographyEvent::CompensationCompleted {
+                context: base.next_step_unchecked("c"),
+            });
+            events.push(SagaChoreographyEvent::SagaFailed {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "b failed".into(),
+                failure: Some(crate::SagaFailureDetails::new(
+                    "b",
+                    "pb",
+                    None,
+                    "b failed",
+                    now + 1,
+                )),
+            });
+
+            let live_index =
+                AdmissionIndex::from_events(AdmissionLimits::with_capacity(8), events.iter());
+            let dup_a = SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                error_code: None,
+                error: "duplicate comp fail".into(),
+                requires_compensation: true,
+            };
+            assert_eq!(
+                live_index.fence(&dup_a),
+                Fence::Drop,
+                "live accepted_false_fail={accepted_false_fail}: duplicate StepFailed(a, true) must Drop"
+            );
+
+            // (B) Durable bus + compaction + reload check:
+            let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+            let make_bus = || {
+                let bus = SagaChoreographyBus::with_config(
+                    SagaBusConfig::default()
+                        .with_watchdog_tick_interval(Duration::from_millis(25))
+                        .with_resolver_mailbox_capacity(1024)
+                        .with_waiter_capacity(64),
+                );
+                bus.register_workflow_contract_provider::<R6CompChain>()
+                    .unwrap();
+                let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+                let sink = Arc::clone(&seen);
+                let sink_sub = bus
+                    .subscribe_checked_fn(R6CompChain::saga_type(), move |e| {
+                        sink.lock().unwrap().push(e.clone());
+                        true
+                    })
+                    .unwrap();
+                let sa = bus
+                    .subscribe_workflow_step_fn(R6CompChain::saga_type(), "a", |_| true)
+                    .unwrap();
+                let sb = bus
+                    .subscribe_workflow_step_fn(R6CompChain::saga_type(), "b", |_| true)
+                    .unwrap();
+                let sc = bus
+                    .subscribe_workflow_step_fn(R6CompChain::saga_type(), "c", |_| true)
+                    .unwrap();
+                bus.attach_durable_terminal_resolver_for_contract::<R6CompChain, _>(
+                    "r6-comp-res",
+                    Arc::clone(&journal),
+                )
+                .unwrap();
+                bus.activate_terminal_resolver_recovery_for_contract::<R6CompChain>()
+                    .unwrap();
+                (bus, seen, (sink_sub, sa, sb, sc))
+            };
+
+            {
+                let (bus, seen, _subs) = make_bus();
+                bus.publish_strict(started(&base)).unwrap();
+                if accepted_false_fail {
+                    bus.publish_strict(SagaChoreographyEvent::StepAccepted {
+                        context: base.next_step_unchecked("a"),
+                        participant_id: "pa".into(),
+                        execution_id: crate::StepExecutionId::new("exec-a"),
+                        deadline_at_millis: now.saturating_add(30_000),
+                        hard_deadline_at_millis: now.saturating_add(60_000),
+                        timeouts_enabled: true,
+                        timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                            requires_compensation: true,
+                        },
+                        compensation_available: true,
+                    })
+                    .unwrap();
+                    bus.publish_strict(SagaChoreographyEvent::StepFailed {
+                        context: base.next_step_unchecked("a"),
+                        participant_id: "pa".into(),
+                        error_code: None,
+                        error: "comp fail".into(),
+                        requires_compensation: true,
+                    })
+                    .unwrap();
+                    bus.publish_strict(SagaChoreographyEvent::StepFailed {
+                        context: base.next_step_unchecked("a"),
+                        participant_id: "pa".into(),
+                        error_code: None,
+                        error: "late false".into(),
+                        requires_compensation: false,
+                    })
+                    .unwrap();
+                } else {
+                    bus.publish_strict(SagaChoreographyEvent::StepFailed {
+                        context: base.next_step_unchecked("a"),
+                        participant_id: "pa".into(),
+                        error_code: None,
+                        error: "comp fail".into(),
+                        requires_compensation: true,
+                    })
+                    .unwrap();
+                    bus.publish_strict(completed(&base, "a", 1, false)).unwrap();
+                }
+                bus.publish_strict(completed(&base, "c", 2, true)).unwrap();
+                bus.publish_strict(SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("b"),
+                    participant_id: "pb".into(),
+                    error_code: None,
+                    error: "b failed".into(),
+                    requires_compensation: false,
+                })
+                .unwrap();
+                assert!(wait_until(Duration::from_secs(3), || {
+                    seen.lock().unwrap().iter().any(|e| {
+                        e.context().saga_id == base.saga_id
+                            && matches!(
+                                e,
+                                SagaChoreographyEvent::CompensationRequested {
+                                    steps_to_compensate,
+                                    ..
+                                } if steps_to_compensate.as_slice() == [Box::<str>::from("c")]
+                            )
+                    })
+                }));
+                bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
+                    context: base.next_step_unchecked("a"),
+                })
+                .unwrap();
+                bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
+                    context: base.next_step_unchecked("c"),
+                })
+                .unwrap();
+                assert!(wait_until(Duration::from_secs(3), || {
+                    seen.lock().unwrap().iter().any(|e| {
+                        e.context().saga_id == base.saga_id
+                            && matches!(e, SagaChoreographyEvent::SagaFailed { .. })
+                    })
+                }));
+                // Check live bus gate fence before compaction as well.
+                let gate = bus
+                    .read_state()
+                    .runtimes
+                    .get(R6CompChain::saga_type())
+                    .map(|r| Arc::clone(&r.gate))
+                    .unwrap();
+                assert_eq!(
+                    gate.fence(&dup_a),
+                    Fence::Drop,
+                    "live bus accepted_false_fail={accepted_false_fail}: duplicate StepFailed(a, true) must Drop"
+                );
+            }
+
+            let _ = journal.compact_terminal_detail(64).unwrap();
+
+            let (bus, seen, _subs) = make_bus();
+            let gate = bus
+                .read_state()
+                .runtimes
+                .get(R6CompChain::saga_type())
+                .map(|r| Arc::clone(&r.gate))
+                .unwrap();
+            assert_eq!(
+                gate.fence(&dup_a),
+                Fence::Drop,
+                "compacted reload accepted_false_fail={accepted_false_fail}: duplicate StepFailed(a, true) must Drop"
+            );
+            bus.publish_strict(dup_a).unwrap();
+            // Ensure no SagaQuarantined is emitted for the dropped duplicate.
+            let quarantined = wait_until(Duration::from_millis(150), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == base.saga_id
+                        && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })
+                })
+            });
+            assert!(
+                !quarantined,
+                "accepted_false_fail={accepted_false_fail}: duplicate StepFailed(a, true) must not quarantine"
+            );
+        }
+    }
 }

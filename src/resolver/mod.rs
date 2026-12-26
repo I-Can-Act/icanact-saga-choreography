@@ -1331,6 +1331,14 @@ impl TerminalResolver {
             return Vec::new();
         }
 
+        if matches!(event, SagaChoreographyEvent::CompensationCompleted { .. })
+            && !self.states.get(&saga_id).is_some_and(|state| {
+                state.run_started_at_millis == run_started_at && state.is_rolling_back()
+            })
+        {
+            return Vec::new();
+        }
+
         if let Some(existing) = self.states.get(&saga_id) {
             if run_started_at != existing.run_started_at_millis
                 && let SagaChoreographyEvent::SagaQuarantined {
@@ -2619,7 +2627,9 @@ fn apply_step_failure(
     let was_accepted = state.accepted_steps.remove(step_name.as_ref()).is_some();
     state.set_flag(step_name.as_ref(), StepFlags::STARTED);
     let newly_failed = state.set_flag(step_name.as_ref(), StepFlags::FAILED);
-    close_definitive_accepted_potential(state, input.context, input.requires_compensation);
+    if newly_failed {
+        close_definitive_accepted_potential(state, input.context, input.requires_compensation);
+    }
     let authorized = policy.failure_authority.is_authorized(step_name.as_ref());
     let upgrades_pending_failure = match &mut state.phase {
         ResolutionPhase::Forward {
