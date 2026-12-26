@@ -128,7 +128,17 @@ fn earlier_kept_effect_does_not_poison_a_later_idle_run() {
     let mut actor = actor();
     let old = ctx(100);
     started(&actor, &old);
-    result(&actor, &old);
+    actor
+        .record_forward_outcome_strict(&ParticipantForwardOutcome {
+            context: old.clone(),
+            saga_input: vec![1],
+            output: vec![7],
+            compensation_data: vec![42],
+            effect: None,
+            receipt: None,
+            recorded_at_millis: 102,
+        })
+        .unwrap();
     actor
         .retain_terminal_saga_strict(
             &old,
@@ -136,8 +146,17 @@ fn earlier_kept_effect_does_not_poison_a_later_idle_run() {
             "successful business effect kept",
         )
         .unwrap();
+    assert_eq!(
+        actor.terminal_run_outcome_strict(&old).unwrap(),
+        Some(ParticipantTerminalKind::Completed)
+    );
     let new = ctx(200);
-    actor.admit_participant_event_strict(&new).unwrap();
+    assert!(
+        actor
+            .admit_participant_event_strict(&new)
+            .unwrap()
+            .is_admitted()
+    );
     actor
         .retain_terminal_saga_strict(&new, ParticipantTerminalKind::Failed, "no work began")
         .unwrap();
