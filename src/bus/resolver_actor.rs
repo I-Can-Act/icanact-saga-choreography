@@ -1132,17 +1132,45 @@ impl TerminalResolverActor {
             }
             filtered_outputs.push(output);
         }
-        if matches!(event, SagaChoreographyEvent::CompensationCompleted { .. })
-            && filtered_outputs.is_empty()
-            && !self.resolver.is_comp_completed_for_run(
-                event_ctx.saga_id,
-                event_ctx.saga_started_at_millis,
-                event_ctx.step_name.as_ref(),
-            )
-        {
+        let ignored_comp_event = if filtered_outputs.is_empty() {
+            match event {
+                SagaChoreographyEvent::CompensationStarted { .. }
+                    if !self.resolver.is_comp_started_for_run(
+                        event_ctx.saga_id,
+                        event_ctx.saga_started_at_millis,
+                        event_ctx.step_name.as_ref(),
+                    ) =>
+                {
+                    Some("terminal_resolver_ignored_unowned_compensation_started")
+                }
+                SagaChoreographyEvent::CompensationAccepted { execution_id, .. }
+                    if !self.resolver.has_seen_comp_execution_for_run(
+                        event_ctx.saga_id,
+                        event_ctx.saga_started_at_millis,
+                        event_ctx.step_name.as_ref(),
+                        execution_id,
+                    ) =>
+                {
+                    Some("terminal_resolver_ignored_unowned_compensation_accepted")
+                }
+                SagaChoreographyEvent::CompensationCompleted { .. }
+                    if !self.resolver.is_comp_completed_for_run(
+                        event_ctx.saga_id,
+                        event_ctx.saga_started_at_millis,
+                        event_ctx.step_name.as_ref(),
+                    ) =>
+                {
+                    Some("terminal_resolver_ignored_unowned_compensation_completed")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(ignored_event) = ignored_comp_event {
             tracing::warn!(
                 target: "core::saga",
-                event = "terminal_resolver_ignored_unowned_compensation_completed",
+                event = ignored_event,
                 saga_type = self.saga_type.as_ref(),
                 saga_id = %event_ctx.saga_id,
                 step = event_ctx.step_name.as_ref()

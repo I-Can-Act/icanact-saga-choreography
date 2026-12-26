@@ -5581,3 +5581,91 @@ fn round6_duplicate_non_compensating_failure_preserves_accepted_rollback_obligat
         );
     }
 }
+
+#[test]
+fn round7_stray_compensation_started_and_accepted_do_not_allocate_or_evict() {
+    let policy = TerminalPolicy::new_unchecked(
+        "order_lifecycle".into(),
+        "r7-stray-comp".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(HashSet::from(["a".into()])),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        &[],
+    );
+
+    let make_stray = |is_accepted: bool, started_at: u64| {
+        let context = ctx_at("a", 42, started_at, started_at);
+        if is_accepted {
+            SagaChoreographyEvent::CompensationAccepted {
+                context,
+                participant_id: "pa".into(),
+                execution_id: StepExecutionId::new("stray-comp-exec"),
+                deadline_at_millis: started_at + 10_000,
+                hard_deadline_at_millis: started_at + 20_000,
+            }
+        } else {
+            SagaChoreographyEvent::CompensationStarted { context }
+        }
+    };
+
+    for is_accepted in [false, true] {
+        // 1. Unseen saga_id: must not allocate a phantom Active state.
+        let mut resolver = TerminalResolver::new(policy.clone());
+        let out = resolver.ingest(&make_stray(is_accepted, 200));
+        assert!(out.is_empty());
+        assert!(
+            !resolver.states.contains_key(&SagaId::new(42)),
+            "is_accepted={is_accepted}: stray compensation event for unseen saga_id must not allocate state"
+        );
+
+        // 2. After completed (42, 100): stray (42, 200) must not evict (42, 100).
+        let mut resolver_completed = TerminalResolver::new(policy.clone());
+        let r100 = ctx_at("a", 42, 100, 100);
+        let _ = resolver_completed.ingest(&SagaChoreographyEvent::SagaStarted {
+            context: r100.clone(),
+            payload: Vec::new(),
+        });
+        let completed = resolver_completed.ingest(&completed_effect(&r100, "a"));
+        assert!(matches!(
+            completed.as_slice(),
+            [SagaChoreographyEvent::SagaCompleted { .. }]
+        ));
+        let out = resolver_completed.ingest(&make_stray(is_accepted, 200));
+        assert!(out.is_empty());
+        let state = resolver_completed
+            .states
+            .get(&SagaId::new(42))
+            .unwrap_or_else(|| {
+                panic!("is_accepted={is_accepted}: completed (42, 100) must not be evicted")
+            });
+        assert_eq!(state.run_started_at_millis, 100);
+        assert_eq!(
+            state.terminal_kind(),
+            Some(ParticipantTerminalKind::Completed)
+        );
+
+        // 3. After failed (42, 100): stray (42, 200) must not evict (42, 100).
+        let mut resolver_failed = TerminalResolver::new(policy.clone());
+        let r100 = ctx_at("a", 42, 100, 100);
+        let _ = resolver_failed.ingest(&SagaChoreographyEvent::SagaStarted {
+            context: r100.clone(),
+            payload: Vec::new(),
+        });
+        let failed = resolver_failed.ingest(&safe_rejection(&r100, "a"));
+        assert!(matches!(
+            failed.as_slice(),
+            [SagaChoreographyEvent::SagaFailed { .. }]
+        ));
+        let out = resolver_failed.ingest(&make_stray(is_accepted, 200));
+        assert!(out.is_empty());
+        let state = resolver_failed
+            .states
+            .get(&SagaId::new(42))
+            .unwrap_or_else(|| {
+                panic!("is_accepted={is_accepted}: failed (42, 100) must not be evicted")
+            });
+        assert_eq!(state.run_started_at_millis, 100);
+        assert_eq!(state.terminal_kind(), Some(ParticipantTerminalKind::Failed));
+    }
+}
