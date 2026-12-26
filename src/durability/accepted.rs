@@ -12,7 +12,6 @@ use super::{
 use crate::state_ext::{SagaStateStoreError, analyze_entries};
 use crate::support::{
     AcceptedWorkflowCompensation, AcceptedWorkflowStep, QuarantinePersistOptions,
-    UnpersistedQuarantineFence,
 };
 use crate::{
     AcceptedCompensationCompletion, AcceptedCompensationFailure, AcceptedStepCompletion,
@@ -624,13 +623,7 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
             .saga_support_mut()
             .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
     {
-        run.unpersisted_quarantine_fence
-            .get_or_insert_with(|| UnpersistedQuarantineFence {
-                context: accepted.context.clone(),
-                reason: reason.into(),
-                at_millis: now,
-                escalate_completed: false,
-            });
+        run.record_unpersisted_fence(accepted.context.clone(), reason.into(), now, false);
     }
 }
 
@@ -677,6 +670,8 @@ where
     let saga_type = context.saga_type.clone();
     validate_execution_id(&execution_id)?;
     validate_accepted_policy(&policy, &execution_id)?;
+    crate::context::validate_saga_context(&context)
+        .map_err(|err| accepted_durability_error(saga_id, execution_id.clone(), err.into()))?;
 
     let has_run_record = admit_low_level_accept(actor, &context, &execution_id)?;
     if actor
@@ -1109,13 +1104,7 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
             .saga_support_mut()
             .run_state_mut(&context.saga_type, context.saga_id)
         {
-            run.unpersisted_quarantine_fence
-                .get_or_insert_with(|| UnpersistedQuarantineFence {
-                    context: context.clone(),
-                    reason: reason.into(),
-                    at_millis: now,
-                    escalate_completed: false,
-                });
+            run.record_unpersisted_fence(context.clone(), reason.into(), now, false);
         }
         return Err(durability(source));
     }
@@ -1130,14 +1119,8 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
     if let Some(run) = actor
         .saga_support_mut()
         .run_state_mut(&context.saga_type, context.saga_id)
-        && run
-            .unpersisted_quarantine_fence
-            .as_ref()
-            .is_some_and(|fence| {
-                fence.context.saga_started_at_millis == context.saga_started_at_millis
-            })
     {
-        run.unpersisted_quarantine_fence = None;
+        run.clear_persisted_fence(context.saga_started_at_millis, None);
     }
     Ok(SagaChoreographyEvent::SagaQuarantined {
         step: context.step_name.clone(),
@@ -1531,7 +1514,7 @@ where
             state.complete_compensation(completion.completed_at_millis),
         ));
     }
-    run.resolved_steps.insert(execution_id);
+    run.resolved_compensations.insert(execution_id);
     let mut context = accepted.context;
     context.event_timestamp_millis = completion.completed_at_millis;
     Ok(SagaChoreographyEvent::CompensationCompleted { context })
@@ -1564,13 +1547,18 @@ where
                     loaded_entries: Some(&entries),
                     loaded_analysis: None,
                     include_terminal_tombstone: true,
-                    resolved_execution_id: Some(&execution_id),
+                    resolved_execution_id: None,
                     strict_persistence: true,
                     override_completed: false,
                     log_event_prefix: "accepted_compensation_quarantine",
                 },
             )
             .map_err(|source| accepted_store_error(saga_id, execution_id.clone(), source))?;
+        actor
+            .saga_support_mut()
+            .ensure_run_state(saga_type, saga_id)
+            .resolved_compensations
+            .insert(execution_id);
         let mut context = accepted.context;
         context.event_timestamp_millis = failure.failed_at_millis;
         let step = context.step_name.clone();
@@ -1601,7 +1589,7 @@ where
             failure.failed_at_millis,
         )));
     }
-    run.resolved_steps.insert(execution_id);
+    run.resolved_compensations.insert(execution_id);
     let mut context = accepted.context;
     context.event_timestamp_millis = failure.failed_at_millis;
     Ok(SagaChoreographyEvent::CompensationFailed {
@@ -1632,7 +1620,7 @@ where
     }
     if actor
         .saga_support()
-        .has_resolved_workflow_step_for_type(saga_type, saga_id, execution_id)
+        .has_resolved_workflow_compensation_for_type(saga_type, saga_id, execution_id)
     {
         return Err(AcceptedStepError::AlreadyResolved {
             saga_id,

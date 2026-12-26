@@ -1331,12 +1331,7 @@ fn round1_admit_event_retry_failure_preserves_run1_fence_and_calls_on_quarantine
     participant
         .saga
         .ensure_run_state(&r1.saga_type, r1.saga_id)
-        .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-        context: r1.clone(),
-        reason: "r1 original fence".into(),
-        at_millis: 101,
-        escalate_completed: false,
-    });
+        .record_unpersisted_fence(r1.clone(), "r1 original fence".into(), 101, false);
 
     let mut emitted = Vec::new();
     handle_saga_event_with_emit(
@@ -1355,7 +1350,7 @@ fn round1_admit_event_retry_failure_preserves_run1_fence_and_calls_on_quarantine
     let fence = participant
         .saga
         .run_state("order_lifecycle", r1.saga_id)
-        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .and_then(|r| r.earliest_unpersisted_fence())
         .expect("r1 fence must stay intact");
     assert_eq!(fence.context.saga_started_at_millis, 100);
     assert_eq!(fence.reason.as_ref(), "r1 original fence");
@@ -1391,7 +1386,7 @@ fn round1_fail_compensation_ambiguous_sets_unpersisted_fence_on_store_failure() 
     let fence = participant
         .saga
         .run_state(&ctx.saga_type, ctx.saga_id)
-        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .and_then(|r| r.earliest_unpersisted_fence())
         .expect(
             "ambiguous compensation with store failure must latch unpersisted_quarantine_fence",
         );
@@ -1535,7 +1530,7 @@ fn round1_fail_compensation_ambiguous_sets_unpersisted_fence_on_store_failure() 
     let direct_fence = direct
         .0
         .run_state(&ctx2.saga_type, ctx2.saga_id)
-        .and_then(|r| r.unpersisted_quarantine_fence.as_ref())
+        .and_then(|r| r.earliest_unpersisted_fence())
         .expect(
             "fail_compensation ambiguous on write outage must latch unpersisted_quarantine_fence",
         );
@@ -1982,12 +1977,7 @@ fn round2_saga_quarantined_ingress_latches_fence_on_high_water_and_read_and_writ
     a_fence
         .saga
         .ensure_run_state(&ctx.saga_type, ctx.saga_id)
-        .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-        context: ctx.clone(),
-        reason: "newer fence".into(),
-        at_millis: 100,
-        escalate_completed: false,
-    });
+        .record_unpersisted_fence(ctx.clone(), "newer fence".into(), 100, false);
     let mut older_ctx2 = ctx;
     older_ctx2.saga_started_at_millis = 50;
     let mut emitted = Vec::new();
@@ -2695,4 +2685,191 @@ fn round4_stale_saga_quarantined_during_read_outage_ignored_and_preserves_live_r
             .map(|(k, _)| k),
         Some(ParticipantTerminalKind::Completed)
     );
+}
+
+#[test]
+fn round5_admit_event_uses_promoted_fence_timestamp_after_persisting_secondary() {
+    let mut actor = ToggleTestParticipant::new(None);
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(9550)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let r1_5 = DeterministicContextBuilder::default()
+        .with_saga_id(9550)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(150)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(9550)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(200)
+        .build();
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &r1,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r1 done".into(),
+                    recorded_at_millis: 101,
+                },
+            ],
+        )
+        .unwrap();
+    actor.saga.apply_volatile_quarantine(
+        "order_lifecycle",
+        r2.saga_id,
+        "auth r2",
+        205,
+        Some(200),
+        None,
+    );
+    {
+        let run = actor.saga.ensure_run_state("order_lifecycle", r2.saga_id);
+        run.record_unpersisted_fence(r1.clone(), "spec r1".into(), 102, false);
+        run.record_unpersisted_fence(r2.clone(), "auth r2".into(), 205, true);
+    }
+
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut actor,
+        SagaChoreographyEvent::SagaStarted {
+            context: r1_5.clone(),
+            payload: vec![1],
+        },
+        |e| emitted.push(e),
+    );
+    assert!(
+        emitted.is_empty(),
+        "R1.5(150) < promoted persisted R2(200) must be ignored, got {emitted:?}"
+    );
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("order_lifecycle", r1.saga_id)
+        .unwrap();
+    assert_eq!(
+        analyze_entries(&entries, Some(&r1))
+            .terminal_of(&r1)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed)
+    );
+    assert_eq!(
+        analyze_entries(&entries, Some(&r2))
+            .terminal_of(&r2)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+    assert_eq!(
+        analyze_entries(&entries, Some(&r1_5)).terminal_of(&r1_5),
+        None,
+        "phantom R1.5 must NOT be durably quarantined"
+    );
+}
+
+#[test]
+fn round5_admit_event_outage_ignores_stale_intermediate_run_over_secondary_fence() {
+    let mut actor = ToggleTestParticipant::new(None);
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(9551)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(9551)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(200)
+        .build();
+    let r3 = DeterministicContextBuilder::default()
+        .with_saga_id(9551)
+        .with_saga_type("order_lifecycle")
+        .with_step_name("risk_check")
+        .with_started_at_millis(300)
+        .build();
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &r1,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r1 done".into(),
+                    recorded_at_millis: 101,
+                },
+            ],
+        )
+        .unwrap();
+    actor.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.saga.apply_volatile_quarantine(
+        "order_lifecycle",
+        r3.saga_id,
+        "auth r3",
+        305,
+        Some(300),
+        None,
+    );
+    {
+        let run = actor.saga.ensure_run_state("order_lifecycle", r3.saga_id);
+        run.record_unpersisted_fence(r1.clone(), "spec r1".into(), 102, false);
+        run.record_unpersisted_fence(r3.clone(), "auth r3".into(), 305, true);
+    }
+
+    let mut emitted = Vec::new();
+    handle_saga_event_with_emit(
+        &mut actor,
+        SagaChoreographyEvent::SagaStarted {
+            context: r2.clone(),
+            payload: vec![1],
+        },
+        |e| emitted.push(e),
+    );
+    assert!(
+        emitted.is_empty(),
+        "stale intermediate R2(200) must be ignored when volatile run is R3(300), got {emitted:?}"
+    );
+    // Once store heals, retrying the fence clears speculative R1 and persists R3(300) — never R2(200)!
+    actor.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = actor
+        .saga
+        .retry_unpersisted_quarantine_fence("order_lifecycle", r1.saga_id)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        crate::support::RetryQuarantineFenceOutcome::PersistedQuarantine(300)
+    );
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("order_lifecycle", r1.saga_id)
+        .unwrap();
+    assert_eq!(
+        analyze_entries(&entries, Some(&r3))
+            .terminal_of(&r3)
+            .map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+    assert_eq!(analyze_entries(&entries, Some(&r2)).terminal_of(&r2), None);
 }
