@@ -953,6 +953,20 @@ impl TerminalResolver {
         self.states.remove(&saga_id).is_some()
     }
 
+    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
+    /// recorded `COMP_COMPLETED` for `step`.
+    pub(crate) fn is_comp_completed_for_run(
+        &self,
+        saga_id: SagaId,
+        started_at: u64,
+        step: &str,
+    ) -> bool {
+        self.states.get(&saga_id).is_some_and(|state| {
+            state.run_started_at_millis == started_at
+                && state.has_flag(step, StepFlags::COMP_COMPLETED)
+        })
+    }
+
     /// Latches a tracked run matching `(saga_id, started_at_millis)` as
     /// quarantined so suppressed/retained delivery-side quarantines stop
     /// churning `PollTimeouts`.
