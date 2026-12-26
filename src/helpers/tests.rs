@@ -4473,3 +4473,229 @@ fn round9_post_admission_fail_step_and_begin_step_skipped_completed_return_none_
         "begin_step start failure on Completed run must clear Executing volatile state to Completed"
     );
 }
+
+#[test]
+fn round11_accept_step_write_outage_completed_non_empty_comp_data_emits_quarantine() {
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(11_001)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let mut actor = completed_write_fail_actor(&ctx);
+    let policy = crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap();
+    let mut emitted = Vec::new();
+    let notif = accept_step(
+        &mut actor,
+        &who,
+        &ctx,
+        vec![1],
+        AcceptedOutput {
+            execution_id: crate::StepExecutionId::new("exec-11001"),
+            policy,
+            compensation_data: vec![42, 43],
+        },
+        105,
+        &mut |e| emitted.push(e),
+    );
+    assert!(
+        matches!(notif, Notification::Quarantined(_)),
+        "expected Notification::Quarantined on write outage with non-empty compensation_data"
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined event to be emitted, got {emitted:?}"
+    );
+    let run = actor
+        .saga_support()
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(
+        run.earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "must retain authoritative escalate_completed unpersisted fence"
+    );
+}
+
+#[test]
+fn round11_accept_step_pre_batch_error_retains_compensation_data_and_overrides_completed() {
+    struct HealthyActor {
+        saga: SagaParticipantSupport<InMemoryParticipantStore>,
+    }
+    impl HasSagaParticipantSupport for HealthyActor {
+        type Store = InMemoryParticipantStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    impl SagaParticipant for HealthyActor {
+        fn step_name(&self) -> &str {
+            "risk_check"
+        }
+        fn saga_types(&self) -> &[&'static str] {
+            &["order_lifecycle"]
+        }
+        fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
+            unreachable!()
+        }
+        fn compensate_step(
+            &mut self,
+            _: &SagaContext,
+            _: &[u8],
+        ) -> Result<CompensationOutput, CompensationError> {
+            unreachable!()
+        }
+    }
+
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(11_002)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let mut actor = HealthyActor {
+        saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+    };
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &ctx,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: ctx.saga_started_at_millis,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: ctx.saga_started_at_millis + 1,
+                },
+            ],
+        )
+        .unwrap();
+
+    let policy = crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap();
+    let mut emitted = Vec::new();
+    let notif = accept_step(
+        &mut actor,
+        &who,
+        &ctx,
+        vec![1],
+        AcceptedOutput {
+            execution_id: crate::StepExecutionId::new(""),
+            policy,
+            compensation_data: vec![7, 8, 9],
+        },
+        105,
+        &mut |e| emitted.push(e),
+    );
+    assert!(
+        matches!(notif, Notification::Quarantined(_)),
+        "expected Notification::Quarantined on pre-batch error with non-empty compensation_data"
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined event, got {emitted:?}"
+    );
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries.iter().any(|e| matches!(
+            &e.event,
+            ParticipantEvent::ParticipantReconciliationEvidence { compensation_data, .. }
+                if compensation_data == &vec![7, 8, 9]
+        )),
+        "expected durable ParticipantReconciliationEvidence with compensation_data, got {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "expected durable ParticipantEvent::Quarantined, got {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Quarantined,
+                ..
+            }
+        )),
+        "expected durable ParticipantTerminalRecorded(Quarantined), got {entries:?}"
+    );
+}
+
+#[test]
+fn round11_post_effect_persist_result_write_outage_overrides_completed() {
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(11_003)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let mut actor = completed_write_fail_actor(&ctx);
+    let result = StepResult {
+        output: vec![1, 2],
+        compensation_data: vec![3, 4],
+        effect: Some("charge".into()),
+        receipt: None,
+    };
+    let mut emitted = Vec::new();
+    let res = persist_result(&mut actor, &who, &ctx, &result, 105, &mut |e| {
+        emitted.push(e)
+    });
+    assert!(
+        matches!(res, Err(Some(_))),
+        "expected Err(Some(..)) on write outage with concurrent Completed, got {res:?}"
+    );
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined event, got {emitted:?}"
+    );
+    let run = actor
+        .saga_support()
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(
+        run.earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "must retain authoritative escalate_completed unpersisted fence"
+    );
+}

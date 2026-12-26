@@ -621,7 +621,7 @@ fn persist_quarantine_batch<A: SagaStateExt>(
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
-            override_completed: false,
+            override_completed: true,
             log_event_prefix: "accepted_quarantine",
         },
     );

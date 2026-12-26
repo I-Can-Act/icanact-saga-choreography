@@ -7487,3 +7487,280 @@ fn round10_hydrate_recovered_run_reconciled_completed_does_not_evict_unrelated_t
         Some(ParticipantTerminalKind::Completed),
     );
 }
+
+#[test]
+fn round11_retain_failed_accepted_result_write_outage_records_authoritative_fence() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct WriteOutageStore {
+        inner: InMemoryParticipantStore,
+        fail_writes: AtomicBool,
+    }
+    impl ParticipantStore for WriteOutageStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected: Option<u64>,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            self.inner.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.is_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.inner.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.inner.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.inner.prune_resolved_before(cutoff, limit)
+        }
+    }
+    struct OutageActor {
+        saga: SagaParticipantSupport<WriteOutageStore>,
+        active: Option<ActiveSagaExecution>,
+    }
+    impl HasSagaParticipantSupport for OutageActor {
+        type Store = WriteOutageStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    impl HasActiveSagaExecution for OutageActor {
+        fn active_saga_execution_slot(&mut self) -> &mut Option<ActiveSagaExecution> {
+            &mut self.active
+        }
+    }
+
+    let mut actor = OutageActor {
+        saga: SagaParticipantSupport::new(WriteOutageStore {
+            inner: InMemoryParticipantStore::new(),
+            fail_writes: AtomicBool::new(false),
+        }),
+        active: None,
+    };
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(11_011)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec = crate::StepExecutionId::new("exec-11011");
+    super::accept_workflow_step_at(
+        &mut actor,
+        ctx.clone(),
+        "alpha_step".into(),
+        exec.clone(),
+        round10_accepted_policy(),
+        vec![1],
+        vec![2],
+        1_001,
+    )
+    .unwrap();
+
+    // Inject write-only outage during completion.
+    actor.saga.store.fail_writes.store(true, Ordering::Relaxed);
+    let err = super::AcceptedStepHandle::new(&mut actor, "alpha_workflow", ctx.saga_id, exec)
+        .complete(crate::AcceptedStepCompletion {
+            output: vec![9],
+            compensation_data: vec![10],
+            completed_at_millis: 1_005,
+        });
+    assert!(err.is_err(), "expected forward outcome write failure");
+
+    let run = actor
+        .saga
+        .run_state("alpha_workflow", ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(
+        run.earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "retain_failed_accepted_result write outage must record authoritative (escalate_completed=true) fence"
+    );
+
+    // Concurrent Completed tombstone arrives before write recovery.
+    actor
+        .saga
+        .store
+        .inner
+        .append_for_run(
+            &ctx,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: ctx.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "concurrent".into(),
+                recorded_at_millis: 1_006,
+            },
+        )
+        .unwrap();
+
+    // Writes recover; retry must persist Quarantined instead of clearing the fence.
+    actor.saga.store.fail_writes.store(false, Ordering::Relaxed);
+    actor
+        .saga
+        .retry_unpersisted_quarantine_fence(&ctx.saga_type, ctx.saga_id)
+        .unwrap();
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.tombstone_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined),
+        "authoritative fence must escalate concurrent Completed tombstone to Quarantined on retry"
+    );
+}
+
+#[test]
+fn round11_recovery_ignores_implicit_quarantined_after_closed_completed_run() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let mut support = SagaParticipantSupport::new(Round10FaultStore::default());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(11_012)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(100)
+        .build();
+    support
+        .store
+        .inner
+        .append_batch_for_run(
+            &ctx,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 101,
+                },
+                ParticipantEvent::Quarantined {
+                    reason: "implicit post-close".into(),
+                    quarantined_at_millis: 105,
+                },
+            ],
+        )
+        .unwrap();
+
+    let entries = support
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.terminal_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+    );
+    assert_eq!(
+        super::classify_recovery(&entries, 200),
+        super::RecoveryDecision::TerminalNoAction,
+        "classify_recovery must ignore implicit Quarantined after closed Completed run"
+    );
+
+    *support.store.override_unresolved.lock().unwrap() = Some(vec![ctx.saga_id]);
+    let events = super::recover_participant_startup_for_saga_type(
+        &mut support,
+        "alpha_step",
+        "alpha_workflow",
+    )
+    .unwrap();
+    assert!(
+        events.is_empty(),
+        "recovery must emit zero events for closed Completed run with trailing implicit Quarantined, got {events:?}"
+    );
+    let run = support
+        .run_state("alpha_workflow", ctx.saga_id)
+        .expect("run 100 must be hydrated");
+    assert!(
+        run.terminal_completed && !run.quarantined,
+        "run 100 must hydrate as Completed and not quarantined"
+    );
+}

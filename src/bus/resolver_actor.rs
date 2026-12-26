@@ -440,8 +440,11 @@ impl TerminalResolverActor {
                     Ok(_) => {
                         for &idx in &to_persist_indices {
                             let event = &filtered[idx];
-                            let _ = self.gate.observe(event);
-                            if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                            let is_quarantine =
+                                matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+                            if !self.gate.observe(event) && is_quarantine {
+                                self.gate.raise_durable_quarantine(event.context());
+                            } else if is_quarantine {
                                 self.gate.mark_quarantine_durable(event.context());
                             }
                         }
@@ -1341,27 +1344,26 @@ impl TerminalResolverActor {
             }
             return;
         }
-        let releasing_idx = if capacity == ObserveCapacity::FingerprintFull {
-            let idx = filtered_outputs.iter().position(|output| {
+        let releasing_idx = if persist_outputs {
+            filtered_outputs.iter().position(|output| {
                 matches!(
                     output,
                     SagaChoreographyEvent::SagaCompleted { .. }
                         | SagaChoreographyEvent::SagaQuarantined { .. }
                 ) && output.context().saga_id == event_ctx.saga_id
                     && output.context().saga_started_at_millis == event_ctx.saga_started_at_millis
-            });
-            if idx.is_none() {
-                let extra_quarantines = filtered_outputs
-                    .into_iter()
-                    .filter(|o| matches!(o, SagaChoreographyEvent::SagaQuarantined { .. }))
-                    .collect();
-                self.handle_capacity_quarantine_with_extra(event_ctx, extra_quarantines);
-                return;
-            }
-            idx
+            })
         } else {
             None
         };
+        if capacity == ObserveCapacity::FingerprintFull && releasing_idx.is_none() {
+            let extra_quarantines = filtered_outputs
+                .into_iter()
+                .filter(|o| matches!(o, SagaChoreographyEvent::SagaQuarantined { .. }))
+                .collect();
+            self.handle_capacity_quarantine_with_extra(event_ctx, extra_quarantines);
+            return;
+        }
         if !already_journaled && let Some(journal) = self.gate.journal.as_ref().cloned() {
             let append_res = if !persist_outputs || batch_outputs.is_empty() {
                 journal.append(event.clone()).map(|_| ())
@@ -1410,22 +1412,45 @@ impl TerminalResolverActor {
                 }
                 return;
             }
+            let mut same_run_quarantine_persisted = false;
             if let Some(rel_idx) = releasing_idx {
                 let rel_output = &filtered_outputs[rel_idx];
                 let is_quarantine =
                     matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. });
+                same_run_quarantine_persisted = is_quarantine;
                 if !self.gate.observe(rel_output) && is_quarantine {
                     self.gate.raise_durable_quarantine(rel_output.context());
                 } else if is_quarantine {
                     self.gate.mark_quarantine_durable(rel_output.context());
                 }
             }
-            if !self.gate.observe(event) {
+            if self.gate.observe(event) {
+                if incoming_quarantine {
+                    self.gate.mark_quarantine_durable(event_ctx);
+                }
+            } else if incoming_quarantine {
+                self.gate.raise_durable_quarantine(event_ctx);
+            } else if !same_run_quarantine_persisted {
+                let mut persisted_quarantines = Vec::new();
+                for &idx in &batch_outputs {
+                    if Some(idx) == releasing_idx {
+                        continue;
+                    }
+                    let output = &filtered_outputs[idx];
+                    if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                        if !self.gate.observe(output) {
+                            self.gate.raise_durable_quarantine(output.context());
+                        } else {
+                            self.gate.mark_quarantine_durable(output.context());
+                        }
+                        persisted_quarantines.push(output.clone());
+                    }
+                }
+                if !persisted_quarantines.is_empty() {
+                    self.publish_terminal_events_inner(persisted_quarantines, true, false);
+                }
                 self.handle_capacity_quarantine(event_ctx);
                 return;
-            }
-            if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                self.gate.mark_quarantine_durable(event_ctx);
             }
             for &idx in &batch_outputs {
                 if Some(idx) == releasing_idx {
