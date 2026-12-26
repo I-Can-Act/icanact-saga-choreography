@@ -765,9 +765,7 @@ impl TerminalResolverActor {
         }
         let max_pops = {
             let mut index = self.gate.index();
-            if index.has_unqueued_pending_fence()
-                && index.pending_durable_quarantine.len() < index.limits().max_ids
-            {
+            if index.has_unqueued_pending_fence() {
                 index.refill_pending_fences(self.saga_type.as_ref());
             }
             index.pending_durable_quarantine.len()
@@ -797,10 +795,7 @@ impl TerminalResolverActor {
         }
         let woke = {
             let mut index = self.gate.index();
-            if drained_or_persisted
-                && index.has_unqueued_pending_fence()
-                && index.pending_durable_quarantine.len() < index.limits().max_ids
-            {
+            if drained_or_persisted && index.has_unqueued_pending_fence() {
                 index.refill_pending_fences(self.saga_type.as_ref());
             }
             self.gate.sync_watchdog_work(&index)
