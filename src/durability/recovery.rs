@@ -143,21 +143,25 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
                         active_segment = win_open.then_some((win_type, win_started));
                     }
                 }
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type,
+                    saga_started_at_millis,
+                    ..
+                } => {
+                    let seg = (saga_type.as_ref(), *saga_started_at_millis);
+                    active_segment = Some(seg);
+                    if seg == (win_type, win_started) {
+                        win_open = true;
+                        win_closed = false;
+                    }
+                }
                 _ => {
-                    let is_recon = matches!(
-                        &entry.event,
-                        ParticipantEvent::ParticipantReconciliationEvidence { .. }
-                            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
-                    );
                     if is_segment_anchor_event(&entry.event)
                         && let Some(seg) = explicit
-                        && !(is_recon && win_open && seg != (win_type, win_started))
+                        && !(win_open && seg != (win_type, win_started))
+                        && !(win_closed && seg == (win_type, win_started))
                     {
                         active_segment = Some(seg);
-                        if seg == (win_type, win_started) {
-                            win_open = true;
-                            win_closed = false;
-                        }
                     }
                 }
             }

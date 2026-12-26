@@ -998,7 +998,7 @@ where
                             == Some(crate::ParticipantTerminalKind::Completed)
                             && analysis.terminal_of(&ctx).map(|(k, _)| k)
                                 != Some(crate::ParticipantTerminalKind::Quarantined);
-                        if !already_completed && (has_effect || ambiguous_durable) {
+                        if has_effect || (!already_completed && ambiguous_durable) {
                             let reason: Box<str> = if let Some(effect) = cancelled_effect.as_deref()
                             {
                                 format!("async effect dispatch '{effect}' cancelled mid-flight")
@@ -1064,7 +1064,7 @@ where
                             include_terminal_tombstone: true,
                             resolved_execution_id: None,
                             strict_persistence: false,
-                            override_completed: false,
+                            override_completed: has_effect,
                             log_event_prefix: "async_cancel_quarantine",
                         },
                     );
@@ -4988,6 +4988,256 @@ mod tests {
                     && !r.quarantined
             }),
             "volatile state must converge cleanly on SkippedAlreadyCompleted (run.state/dependency_fired cleared, not quarantined)"
+        );
+    }
+
+    #[test]
+    fn round12_p1_2_reconcile_cancelled_async_mid_flight_effect_overrides_completed_and_records_authoritative_fence()
+     {
+        use std::sync::atomic::AtomicBool;
+        struct ToggleWriteFailStore {
+            inner: InMemoryParticipantStore,
+            fail_writes: AtomicBool,
+        }
+        impl ParticipantStore for ToggleWriteFailStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: crate::ParticipantEvent,
+            ) -> Result<u64, JournalError> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(JournalError::Storage("write outage".into()));
+                }
+                self.inner.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Vec<u64>, JournalError> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(JournalError::Storage("write outage".into()));
+                }
+                self.inner.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected: Option<u64>,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(JournalError::Storage("write outage".into()));
+                }
+                self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, JournalError> {
+                self.inner.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
+                self.inner.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
+                self.inner.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+                self.inner.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+                self.inner.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
+                self.inner.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, JournalError> {
+                self.inner.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, JournalError> {
+                self.inner.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, JournalError> {
+                self.inner.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+                self.inner.max_run_start_millis()
+            }
+        }
+
+        // Variant A: concurrent Completed in store with in_flight_effect = Some("charge")
+        // must still quarantine & publish SagaQuarantined.
+        let sid_a = SagaId::new(12_201);
+        let ctx_a = SagaContext::from_parts_unchecked(
+            sid_a,
+            "wf",
+            "step_a",
+            12_201,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let inner_a = InMemoryParticipantStore::new();
+        inner_a
+            .append_batch_for_run(
+                &ctx_a,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx_a.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: ctx_a.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        let mut support_a = SagaParticipantSupport::new(inner_a);
+        let bus_a = crate::SagaChoreographyBus::new();
+        let captured_a = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb_a = Arc::clone(&captured_a);
+        let _sub_a = bus_a
+            .subscribe_checked_fn("wf", move |ev| {
+                cap_cb_a.lock().unwrap().push(ev.clone());
+                true
+            })
+            .unwrap();
+        support_a.attach_bus(bus_a).unwrap();
+        {
+            let run = support_a.ensure_run_state("wf", sid_a);
+            run.run_started_at_millis = Some(100);
+            run.in_flight_effect = Some("charge".into());
+        }
+        let guard_a = support_a.arm_async_in_flight_with_phase(
+            &ctx_a,
+            Some("worker_p".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard_a);
+        support_a.reconcile_cancelled_async();
+        assert!(
+            captured_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "mid-flight effect cancel with concurrent Completed must emit SagaQuarantined"
+        );
+        let entries_a = support_a.store.read_for_saga_type("wf", sid_a).unwrap();
+        let analysis_a = crate::state_ext::analyze_entries(&entries_a, Some(&ctx_a));
+        assert_eq!(
+            analysis_a.tombstone_of(&ctx_a).map(|(k, _)| k),
+            Some(crate::ParticipantTerminalKind::Quarantined),
+            "mid-flight effect cancel must escalate concurrent Completed tombstone to Quarantined"
+        );
+
+        // Variant B: write outage during mid-flight effect cancel records escalate_completed = true
+        // fence so a subsequent Completed tombstone does not clear it on retry.
+        let sid_b = SagaId::new(12_202);
+        let ctx_b = SagaContext::from_parts_unchecked(
+            sid_b,
+            "wf",
+            "step_a",
+            12_202,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        let inner_b = InMemoryParticipantStore::new();
+        inner_b
+            .append_for_run(
+                &ctx_b,
+                crate::ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx_b.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 200,
+                },
+            )
+            .unwrap();
+        let mut support_b = SagaParticipantSupport::new(ToggleWriteFailStore {
+            inner: inner_b,
+            fail_writes: AtomicBool::new(true),
+        });
+        {
+            let run = support_b.ensure_run_state("wf", sid_b);
+            run.run_started_at_millis = Some(200);
+            run.in_flight_effect = Some("charge".into());
+        }
+        let guard_b = support_b.arm_async_in_flight_with_phase(
+            &ctx_b,
+            Some("worker_p".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard_b);
+        support_b.reconcile_cancelled_async();
+        let run_b = support_b
+            .run_state("wf", sid_b)
+            .expect("run state must exist");
+        assert!(run_b.quarantined, "volatile state must be quarantined");
+        assert!(
+            run_b
+                .earliest_unpersisted_fence()
+                .is_some_and(|f| f.context.saga_started_at_millis == 200 && f.escalate_completed),
+            "mid-flight effect cancel write outage must record escalate_completed=true fence"
+        );
+        support_b
+            .store
+            .inner
+            .append_for_run(
+                &ctx_b,
+                crate::ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx_b.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    outcome: crate::ParticipantTerminalKind::Completed,
+                    reason: "concurrent".into(),
+                    recorded_at_millis: 201,
+                },
+            )
+            .unwrap();
+        support_b.store.fail_writes.store(false, Ordering::SeqCst);
+        support_b
+            .retry_unpersisted_quarantine_fence("wf", sid_b)
+            .unwrap();
+        let entries_b = support_b.store.read_for_saga_type("wf", sid_b).unwrap();
+        let analysis_b = crate::state_ext::analyze_entries(&entries_b, Some(&ctx_b));
+        assert_eq!(
+            analysis_b.tombstone_of(&ctx_b).map(|(k, _)| k),
+            Some(crate::ParticipantTerminalKind::Quarantined),
+            "authoritative fence from mid-flight effect cancel must escalate concurrent Completed on retry"
         );
     }
 }

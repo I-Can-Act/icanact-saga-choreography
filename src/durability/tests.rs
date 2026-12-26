@@ -7764,3 +7764,337 @@ fn round11_recovery_ignores_implicit_quarantined_after_closed_completed_run() {
         "run 100 must hydrate as Completed and not quarantined"
     );
 }
+
+#[test]
+fn round12_p1_3_retain_late_accepted_completion_write_outage_records_authoritative_fence() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct WriteOutageStore {
+        inner: InMemoryParticipantStore,
+        fail_writes: AtomicBool,
+    }
+    impl ParticipantStore for WriteOutageStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected: Option<u64>,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            self.inner.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.is_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.inner.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.inner.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.inner.prune_resolved_before(cutoff, limit)
+        }
+    }
+    struct Actor(SagaParticipantSupport<WriteOutageStore>);
+    impl HasSagaParticipantSupport for Actor {
+        type Store = WriteOutageStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.0
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.0
+        }
+    }
+
+    let mut actor = Actor(SagaParticipantSupport::new(WriteOutageStore {
+        inner: InMemoryParticipantStore::new(),
+        fail_writes: AtomicBool::new(false),
+    }));
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(12_013)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec = crate::StepExecutionId::new("late_12013");
+    actor
+        .record_event_for_run_strict(
+            &ctx,
+            ParticipantEvent::AcceptedStepRecorded {
+                context: ctx.clone(),
+                participant_id: "alpha_step".into(),
+                execution_id: exec.clone(),
+                idle_timeout_millis: 1000,
+                hard_timeout_millis: 10000,
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                saga_input: vec![],
+                compensation_data: vec![],
+                accepted_at_millis: 1_000,
+                deadline_at_millis: 2_000,
+                hard_deadline_at_millis: 11_000,
+            },
+        )
+        .unwrap();
+
+    // Inject write outage so retain_late_accepted_completion fails to persist batch.
+    actor.0.store.fail_writes.store(true, Ordering::Relaxed);
+    let err = actor
+        .accepted_step(&ctx.saga_type, ctx.saga_id, exec)
+        .complete(crate::AcceptedStepCompletion {
+            completed_at_millis: 1_500,
+            output: vec![1],
+            compensation_data: vec![2],
+        })
+        .unwrap_err();
+    assert!(matches!(err, crate::AcceptedStepError::Durability { .. }));
+
+    let run = actor
+        .0
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(
+        run.earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "retain_late_accepted_completion write outage must record escalate_completed=true fence"
+    );
+
+    // Concurrent Completed tombstone arrives before write recovery.
+    actor
+        .0
+        .store
+        .inner
+        .append_for_run(
+            &ctx,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: ctx.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "concurrent".into(),
+                recorded_at_millis: 1_501,
+            },
+        )
+        .unwrap();
+    actor.0.store.fail_writes.store(false, Ordering::Relaxed);
+    actor
+        .0
+        .retry_unpersisted_quarantine_fence(&ctx.saga_type, ctx.saga_id)
+        .unwrap();
+    let entries = actor
+        .0
+        .store
+        .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+        .unwrap();
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.tombstone_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined),
+        "authoritative fence must escalate concurrent Completed tombstone to Quarantined on retry"
+    );
+}
+
+#[test]
+fn round12_p2_1_current_run_non_boundary_events_do_not_reset_win_closed_or_hijack_active_segment() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(12_021)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(100)
+        .build();
+    let r2 = DeterministicContextBuilder::default()
+        .with_saga_id(12_021)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(200)
+        .build();
+
+    // Scenario 1: [ParticipantRunRecorded(R1), ParticipantTerminalRecorded(R1, Completed),
+    //              ParticipantDependencyCompletedRecorded(R1), Quarantined] -> TerminalNoAction.
+    let s1_entries = vec![
+        crate::JournalEntry {
+            sequence: 1,
+            recorded_at_millis: 100,
+            event: ParticipantEvent::ParticipantRunRecorded {
+                saga_type: r1.saga_type.clone(),
+                saga_started_at_millis: 100,
+                recorded_at_millis: 100,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 2,
+            recorded_at_millis: 101,
+            event: ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: r1.saga_type.clone(),
+                saga_started_at_millis: 100,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "done".into(),
+                recorded_at_millis: 101,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 3,
+            recorded_at_millis: 102,
+            event: ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                context: r1.clone(),
+                recorded_at_millis: 102,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 4,
+            recorded_at_millis: 103,
+            event: ParticipantEvent::Quarantined {
+                reason: "implicit post-close".into(),
+                quarantined_at_millis: 103,
+            },
+        },
+    ];
+    let s1_analysis = crate::state_ext::analyze_entries(&s1_entries, Some(&r1));
+    assert_eq!(
+        s1_analysis.terminal_of(&r1).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+    );
+    assert_eq!(
+        super::classify_recovery(&s1_entries, 200),
+        super::RecoveryDecision::TerminalNoAction,
+        "non-boundary ParticipantDependencyCompletedRecorded must not reset win_closed"
+    );
+
+    // Scenario 2: [ParticipantRunRecorded(R1=100), ParticipantTerminalRecorded(R1=100, Completed),
+    //              ParticipantRunRecorded(R2=200), ParticipantDependencyCompletedRecorded(R1=100),
+    //              Quarantined] -> ReplayPanicQuarantine for R2.
+    let s2_entries = vec![
+        crate::JournalEntry {
+            sequence: 1,
+            recorded_at_millis: 100,
+            event: ParticipantEvent::ParticipantRunRecorded {
+                saga_type: r1.saga_type.clone(),
+                saga_started_at_millis: 100,
+                recorded_at_millis: 100,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 2,
+            recorded_at_millis: 101,
+            event: ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: r1.saga_type.clone(),
+                saga_started_at_millis: 100,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "done".into(),
+                recorded_at_millis: 101,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 3,
+            recorded_at_millis: 200,
+            event: ParticipantEvent::ParticipantRunRecorded {
+                saga_type: r2.saga_type.clone(),
+                saga_started_at_millis: 200,
+                recorded_at_millis: 200,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 4,
+            recorded_at_millis: 201,
+            event: ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                context: r1.clone(),
+                recorded_at_millis: 201,
+            },
+        },
+        crate::JournalEntry {
+            sequence: 5,
+            recorded_at_millis: 202,
+            event: ParticipantEvent::Quarantined {
+                reason: "r2 implicit panic quarantine".into(),
+                quarantined_at_millis: 202,
+            },
+        },
+    ];
+    let cur = super::recovery::current_run(&s2_entries);
+    assert_eq!(cur.identity, Some(("alpha_workflow", 200)));
+    assert!(
+        cur.entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "R1 non-boundary event must not hijack R2 active_segment and drop R2's implicit Quarantined"
+    );
+    assert_eq!(
+        super::classify_recovery(&s2_entries, 300),
+        super::RecoveryDecision::ReplayPanicQuarantine,
+        "R2 implicit Quarantined must classify as ReplayPanicQuarantine"
+    );
+}

@@ -4699,3 +4699,191 @@ fn round11_post_effect_persist_result_write_outage_overrides_completed() {
         "must retain authoritative escalate_completed unpersisted fence"
     );
 }
+
+#[test]
+fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
+    use crate::JournalError;
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(12_001)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let make_result = || StepResult {
+        output: vec![1, 2],
+        compensation_data: vec![3, 4],
+        effect: Some("charge".into()),
+        receipt: None,
+    };
+
+    // Case A: readable store with concurrent Completed tombstone + write outage.
+    let mut actor = completed_write_fail_actor(&ctx);
+    let mut emitted = Vec::new();
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        finish_dispatch_outcome(
+            &mut actor,
+            &who,
+            &ctx,
+            vec![0],
+            make_result(),
+            Err(Box::new("dispatch boom")),
+            &mut |e| emitted.push(e),
+        )
+    }));
+    assert!(panic_res.is_err(), "dispatch panic must re-unwind");
+    assert!(
+        emitted
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined event on dispatch panic with concurrent Completed + write outage, got {emitted:?}"
+    );
+    let run = actor
+        .saga_support()
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(
+        run.earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "dispatch panic write outage must retain authoritative escalate_completed fence"
+    );
+
+    // Case B: volatile Completed exact run + read error must NOT bypass quarantine for dispatch panic.
+    struct FailAllStore;
+    impl ParticipantStore for FailAllStore {
+        fn append_for_run(
+            &self,
+            _: &SagaContext,
+            _: ParticipantEvent,
+        ) -> Result<u64, JournalError> {
+            Err(JournalError::Storage("write outage".into()))
+        }
+        fn append_batch_for_run(
+            &self,
+            _: &SagaContext,
+            _: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, JournalError> {
+            Err(JournalError::Storage("write outage".into()))
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            _: &SagaContext,
+            _: Option<u64>,
+            _: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, JournalError> {
+            Err(JournalError::Storage("write outage".into()))
+        }
+        fn read_for_saga_type(
+            &self,
+            _: &str,
+            _: SagaId,
+        ) -> Result<Vec<JournalEntry>, JournalError> {
+            Err(JournalError::Storage("read outage".into()))
+        }
+        fn prune_for_saga_type(&self, _: &str, _: SagaId) -> Result<(), JournalError> {
+            Err(JournalError::Storage("prune outage".into()))
+        }
+        fn check_and_mark_for_run(&self, _: &SagaContext, _: &str) -> Result<bool, JournalError> {
+            Err(JournalError::Storage("idempotency outage".into()))
+        }
+        fn is_processed_for_run(&self, _: &SagaContext, _: &str) -> Result<bool, JournalError> {
+            Err(JournalError::Storage("idempotency outage".into()))
+        }
+        fn mark_processed_for_run(&self, _: &SagaContext, _: &str) -> Result<(), JournalError> {
+            Err(JournalError::Storage("idempotency outage".into()))
+        }
+        fn remove_processed_for_run(&self, _: &SagaContext, _: &str) -> Result<(), JournalError> {
+            Err(JournalError::Storage("idempotency outage".into()))
+        }
+        fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+            Ok(Vec::new())
+        }
+        fn admit_and_record_intent(
+            &self,
+            _: &SagaContext,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::StoreAdmission, JournalError> {
+            Err(JournalError::Storage("admit outage".into()))
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+            Ok(Vec::new())
+        }
+        fn compact_terminal_detail(&self, _: usize) -> Result<usize, JournalError> {
+            Ok(0)
+        }
+        fn prune_resolved_before(&self, _: u64, _: usize) -> Result<usize, JournalError> {
+            Ok(0)
+        }
+    }
+    struct FailAllActor {
+        saga: SagaParticipantSupport<FailAllStore>,
+    }
+    impl HasSagaParticipantSupport for FailAllActor {
+        type Store = FailAllStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    let ctx_b = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(12_002)
+        .with_step_name("risk_check")
+        .with_started_at_millis(200)
+        .build();
+    let mut actor_b = FailAllActor {
+        saga: SagaParticipantSupport::new(FailAllStore),
+    };
+    {
+        let run = actor_b
+            .saga
+            .ensure_run_state(&ctx_b.saga_type, ctx_b.saga_id);
+        run.run_started_at_millis = Some(ctx_b.saga_started_at_millis);
+        run.terminal_latched = true;
+        run.terminal_completed = true;
+        run.quarantined = false;
+    }
+    let mut emitted_b = Vec::new();
+    let panic_res_b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        finish_dispatch_outcome(
+            &mut actor_b,
+            &who,
+            &ctx_b,
+            vec![0],
+            make_result(),
+            Err(Box::new("dispatch boom during read outage")),
+            &mut |e| emitted_b.push(e),
+        )
+    }));
+    assert!(panic_res_b.is_err(), "dispatch panic must re-unwind");
+    assert!(
+        emitted_b
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "dispatch panic with volatile Completed + read outage must still emit SagaQuarantined, got {emitted_b:?}"
+    );
+    let run_b = actor_b
+        .saga_support()
+        .run_state(&ctx_b.saga_type, ctx_b.saga_id)
+        .expect("run state must exist");
+    assert!(
+        run_b.quarantined,
+        "volatile state must be quarantined even on read outage"
+    );
+    assert!(
+        run_b
+            .earliest_unpersisted_fence()
+            .is_some_and(
+                |f| f.context.saga_started_at_millis == ctx_b.saga_started_at_millis
+                    && f.escalate_completed
+            ),
+        "dispatch panic read+write outage must record authoritative escalate_completed fence"
+    );
+}

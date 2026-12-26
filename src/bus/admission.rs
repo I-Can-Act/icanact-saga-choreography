@@ -1724,6 +1724,27 @@ impl ResolverGate {
         let _ = self.sync_watchdog_work(&index);
     }
 
+    /// Raises a quarantine in memory and mirrors it for lock-decoupled checks
+    /// while durable persistence is pending, without queuing a retry fence or
+    /// latching `overflowed` before persistence is attempted.
+    pub(crate) fn raise_quarantine_for_pending_persist(&self, context: &SagaContext) {
+        let mut index = self.index();
+        let was_absent = !index.contains(context.saga_id);
+        let raised = index.raise(
+            context.saga_id,
+            context.saga_started_at_millis,
+            RunPhase::Quarantined,
+        );
+        if raised
+            && self.journal.is_some()
+            && was_absent
+            && let Some(entry) = index.ids.get_mut(&context.saga_id)
+        {
+            entry.incomplete = true;
+        }
+        index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
+    }
+
     /// Atomically checks whether this exact run is already quarantined (either
     /// in memory or with a pending durable fence); if not, raises it to
     /// `RunPhase::Quarantined` (preserving `incomplete = true` if a durable
