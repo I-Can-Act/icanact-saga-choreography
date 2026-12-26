@@ -201,6 +201,7 @@ pub(crate) struct BorrowedRunEvidence<'a> {
     pub(crate) reconciliation_effect: Option<&'a str>,
     pub(crate) reconciliation_receipt: Option<&'a str>,
     pub(crate) undo_intent_open: bool,
+    pub(crate) accepted_compensation_pending: bool,
     pub(crate) undo_required: bool,
     pub(crate) undo_completed: bool,
     pub(crate) quarantined: bool,
@@ -703,9 +704,20 @@ where
         .is_some_and(|run| {
             run.matches_unpersisted_fence(context.saga_started_at_millis, previous_tombstone)
         });
+    let older_run_quarantined = analysis.runs.iter().any(|r| {
+        r.saga_type == context.saga_type.as_ref()
+            && r.started_at < context.saga_started_at_millis
+            && r.effective_terminal().map(|(k, _)| k) == Some(ParticipantTerminalKind::Quarantined)
+    }) || matches!(
+        actor
+            .saga_support()
+            .unpersisted_fence_admission(context, analysis),
+        Some(ParticipantAdmission::QuarantinedReuse { .. })
+    );
     let already_quarantined = evidence.quarantined
         || previous_tombstone == Some(ParticipantTerminalKind::Quarantined)
-        || fenced_quarantine;
+        || fenced_quarantine
+        || older_run_quarantined;
     let (unsafe_failure, unsafe_completion) = if outcome != ParticipantTerminalKind::Quarantined {
         let effective_ordinary = previous_tombstone.unwrap_or(outcome);
         (
@@ -1019,11 +1031,18 @@ impl<'a> EvidenceFold<'a> {
                     }
                 }
             }
-            ParticipantEvent::CompensationStarted { .. }
-            | ParticipantEvent::AcceptedCompensationRecorded { .. } => {
+            ParticipantEvent::CompensationStarted { .. } => {
                 self.undo_seen = true;
                 self.evidence.undo_required = true;
                 self.evidence.undo_intent_open = true;
+                self.evidence.forward_definitively_rejected = false;
+                self.evidence.forward_failed_cleanly = false;
+            }
+            ParticipantEvent::AcceptedCompensationRecorded { .. } => {
+                self.undo_seen = true;
+                self.evidence.undo_required = true;
+                self.evidence.undo_intent_open = true;
+                self.evidence.accepted_compensation_pending = true;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.forward_failed_cleanly = false;
             }
@@ -1031,6 +1050,7 @@ impl<'a> EvidenceFold<'a> {
                 self.undo_seen = true;
                 self.evidence.undo_required = true;
                 self.evidence.undo_intent_open = false;
+                self.evidence.accepted_compensation_pending = false;
                 self.evidence.undo_completed = true;
                 self.evidence.accepted_forward_pending = false;
                 self.evidence.forward_intent_open = false;
@@ -1046,6 +1066,7 @@ impl<'a> EvidenceFold<'a> {
                 self.undo_seen = true;
                 self.evidence.undo_required = true;
                 self.evidence.undo_intent_open = true;
+                self.evidence.accepted_compensation_pending = false;
                 self.evidence.needs_reconciliation = true;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.forward_failed_cleanly = false;
@@ -1082,6 +1103,7 @@ impl<'a> EvidenceFold<'a> {
                 ..
             } => {
                 self.evidence.quarantined = true;
+                self.evidence.accepted_compensation_pending = false;
                 self.evidence.forward_definitively_rejected = false;
                 self.evidence.forward_failed_cleanly = false;
             }
@@ -3293,5 +3315,120 @@ mod tests {
         );
         let run = actor.saga.run_state("wf", r2.saga_id).expect("run exists");
         assert!(!run.has_unpersisted_fence());
+    }
+
+    #[test]
+    fn round6_retain_terminal_respects_earlier_run_quarantine() {
+        let mk_ctx = |sid: u64, ts: u64| {
+            DeterministicContextBuilder::default()
+                .with_saga_id(sid)
+                .with_saga_type("wf")
+                .with_step_name("step_a")
+                .with_started_at_millis(ts)
+                .build()
+        };
+
+        // Case A: durable R1 quarantined -> retain_terminal_saga_strict(&R2, Completed) escalates to Quarantined.
+        let mut actor_a = DummyParticipant::new();
+        let a1 = mk_ctx(790, 100);
+        let a2 = mk_ctx(790, 200);
+        assert!(
+            actor_a
+                .admit_participant_event_strict(&a1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_a
+            .retain_terminal_saga_strict(&a1, ParticipantTerminalKind::Quarantined, "r1 q")
+            .unwrap();
+        actor_a
+            .record_event_for_run_strict(
+                &a2,
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: a2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 200,
+                },
+            )
+            .unwrap();
+        actor_a
+            .retain_terminal_saga_strict(&a2, ParticipantTerminalKind::Completed, "r2 done")
+            .unwrap();
+        assert_eq!(
+            actor_a.terminal_run_outcome_strict(&a2).unwrap(),
+            Some(ParticipantTerminalKind::Quarantined)
+        );
+
+        // Case B: unpersisted R1 fence -> retain_terminal_saga_strict(&R2, Completed) escalates to Quarantined without clearing R1's fence.
+        let mut actor_b = DummyParticipant::new();
+        let b1 = mk_ctx(791, 100);
+        let b2 = mk_ctx(791, 200);
+        assert!(
+            actor_b
+                .admit_participant_event_strict(&b1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_b
+            .retain_terminal_saga_strict(&b1, ParticipantTerminalKind::Failed, "r1 failed")
+            .unwrap();
+        assert!(
+            actor_b
+                .admit_participant_event_strict(&b2)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_b
+            .saga
+            .ensure_run_state("wf", b1.saga_id)
+            .record_unpersisted_fence(b1, "r1 unpersisted".into(), 105, false);
+        actor_b
+            .retain_terminal_saga_strict(&b2, ParticipantTerminalKind::Completed, "r2 done")
+            .unwrap();
+        assert_eq!(
+            actor_b.terminal_run_outcome_strict(&b2).unwrap(),
+            Some(ParticipantTerminalKind::Quarantined)
+        );
+        let run_b = actor_b
+            .saga
+            .run_state("wf", b2.saga_id)
+            .expect("run exists");
+        assert_eq!(
+            run_b
+                .earliest_unpersisted_fence()
+                .map(|f| f.context.saga_started_at_millis),
+            Some(100),
+            "escalating R2 must not clear R1's unpersisted fence"
+        );
+
+        // Case C: regression guard: R0 Completed, R1 Quarantined -> retain_terminal_saga_strict(&R0, Completed) stays Completed.
+        let mut actor_c = DummyParticipant::new();
+        let c0 = mk_ctx(792, 50);
+        let c1 = mk_ctx(792, 100);
+        assert!(
+            actor_c
+                .admit_participant_event_strict(&c0)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_c
+            .retain_terminal_saga_strict(&c0, ParticipantTerminalKind::Completed, "c0 done")
+            .unwrap();
+        assert!(
+            actor_c
+                .admit_participant_event_strict(&c1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor_c
+            .retain_terminal_saga_strict(&c1, ParticipantTerminalKind::Quarantined, "c1 q")
+            .unwrap();
+        actor_c
+            .retain_terminal_saga_strict(&c0, ParticipantTerminalKind::Completed, "c0 replay")
+            .unwrap();
+        assert_eq!(
+            actor_c.terminal_run_outcome_strict(&c0).unwrap(),
+            Some(ParticipantTerminalKind::Completed)
+        );
     }
 }
