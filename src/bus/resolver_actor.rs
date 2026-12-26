@@ -373,6 +373,7 @@ impl TerminalResolverActor {
         self.fence_live(quarantine.context());
         if self.gate.phase(quarantine.context()) != Some(RunPhase::Quarantined)
             && !self.gate.is_fence_pending(quarantine.context())
+            && !self.gate.quarantine_durable(quarantine.context())
         {
             self.gate.mark_unpersisted(quarantine.context());
         }
@@ -930,12 +931,14 @@ impl TerminalResolverActor {
                     self.track_pending_fence(context);
                     if self.gate.phase(context) != Some(RunPhase::Quarantined)
                         && !self.gate.is_fence_pending(context)
+                        && !self.gate.quarantine_durable(context)
                     {
                         self.gate.mark_unpersisted(context);
                     }
                 }
             }
-        } else if !self.gate.observe(event) && !persisted {
+        } else if !self.gate.observe(event) && !persisted && !self.gate.quarantine_durable(context)
+        {
             // Neither resident nor persisted: never recoverable from the journal.
             self.gate.mark_unpersisted(event.context());
         }
@@ -1022,6 +1025,7 @@ impl TerminalResolverActor {
                             self.fence_live(output.context());
                             if self.gate.phase(output.context()) != Some(RunPhase::Quarantined)
                                 && !self.gate.is_fence_pending(output.context())
+                                && !self.gate.quarantine_durable(output.context())
                             {
                                 self.gate.mark_unpersisted(output.context());
                             }
@@ -1550,7 +1554,11 @@ impl TerminalResolverActor {
             return;
         }
         if !already_journaled && !self.gate.observe(event) {
-            self.handle_capacity_quarantine(event_ctx);
+            let extra_quarantines = filtered_outputs
+                .into_iter()
+                .filter(|o| matches!(o, SagaChoreographyEvent::SagaQuarantined { .. }))
+                .collect();
+            self.handle_capacity_quarantine_with_extra(event_ctx, extra_quarantines);
             return;
         }
         self.prune_pre_activation_compensation_requests(event, &filtered_outputs);

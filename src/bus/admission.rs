@@ -190,6 +190,18 @@ impl PendingFenceKeys {
             .is_some_and(|starts| starts.range(..started_at_millis).next().is_some())
     }
 
+    pub(super) fn has_newer_than(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
+        self.by_id.get(&saga_id).is_some_and(|starts| {
+            starts
+                .range((
+                    std::ops::Bound::Excluded(started_at_millis),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some()
+        })
+    }
+
     pub(super) fn insert(&mut self, key: (SagaId, u64)) -> bool {
         let inserted = self.by_id.entry(key.0).or_default().insert(key.1);
         if inserted {
@@ -326,6 +338,16 @@ impl RunEntry {
             self.accepted.clear();
             self.fingerprint_count = 0;
         }
+        cleared
+    }
+
+    fn clear_quarantine_tracking(&mut self) -> usize {
+        self.rollback_owned_steps.clear();
+        self.rollback_requested_steps.clear();
+        let cleared = self.clear_fingerprints();
+        self.compensated_steps.clear();
+        self.pending_compensating_failures.clear();
+        self.settled_primary_failure = None;
         cleared
     }
 }
@@ -660,6 +682,16 @@ impl AdmissionIndex {
 
     /// Only a validated journal row or a successful append counts as durable.
     fn mark_quarantine_durable(&mut self, context: &SagaContext) {
+        if self
+            .run(context)
+            .is_some_and(|run| run.phase != RunPhase::Quarantined)
+        {
+            let _ = self.raise(
+                context.saga_id,
+                context.saga_started_at_millis,
+                RunPhase::Quarantined,
+            );
+        }
         if let Some(run) = self.run_mut(context) {
             run.quarantine_durable = true;
         }
@@ -860,16 +892,13 @@ impl AdmissionIndex {
         if self.ephemeral && !was_terminal && run.phase.is_ordinary_terminal() {
             self.ordinary_runs.push_back((saga_id, started));
         }
-        if run.phase == RunPhase::Quarantined
-            || (run.phase == RunPhase::Completed && !run.had_rollback)
-        {
+        if run.phase == RunPhase::Quarantined {
+            let cleared = run.clear_quarantine_tracking();
+            self.fingerprints = self.fingerprints.saturating_sub(cleared);
+        } else if run.phase == RunPhase::Completed && !run.had_rollback {
             let cleared = run.clear_fingerprints();
             self.fingerprints = self.fingerprints.saturating_sub(cleared);
             run.compensated_steps.clear();
-            if run.phase == RunPhase::Quarantined {
-                run.pending_compensating_failures.clear();
-                run.settled_primary_failure = None;
-            }
         }
         if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
             entry.queued_for_eviction = true;
@@ -1288,6 +1317,30 @@ impl AdmissionIndex {
         })
     }
 
+    /// Returns `true` if any newer run (`started_at_millis > context.saga_started_at_millis`)
+    /// of the same `saga_id` has a pending or mirrored quarantine.
+    pub(super) fn has_newer_quarantine(&self, context: &SagaContext) -> bool {
+        if self
+            .pending_fence_keys
+            .has_newer_than(context.saga_id, context.saga_started_at_millis)
+        {
+            return true;
+        }
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&context.saga_id)
+            .is_some_and(|starts| {
+                starts
+                    .range((
+                        std::ops::Bound::Excluded(context.saga_started_at_millis),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some()
+            })
+    }
+
     /// Replay, quarantine and active-ownership rules for a new start.
     fn start_refusal(&self, start: &SagaContext) -> Option<String> {
         if self.has_pending_fence_for_id(start.saga_id)
@@ -1382,12 +1435,13 @@ impl AdmissionIndex {
                 return Fence::RetainOnly;
             }
             if !matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
-                && self.ids.get(&context.saga_id).is_some_and(|entry| {
-                    entry.runs.iter().any(|run| {
-                        run.started_at_millis > context.saga_started_at_millis
-                            || run.phase == RunPhase::Active
-                    })
-                })
+                && (self.has_newer_quarantine(context)
+                    || self.ids.get(&context.saga_id).is_some_and(|entry| {
+                        entry.runs.iter().any(|run| {
+                            run.started_at_millis > context.saga_started_at_millis
+                                || run.phase == RunPhase::Active
+                        })
+                    }))
             {
                 return Fence::Drop;
             }
@@ -1529,16 +1583,13 @@ impl ResolverGate {
                         staged_run.rollback_owned_steps.clear();
                         staged_run.rollback_requested_steps.clear();
                     }
-                    if staged_run.phase == RunPhase::Quarantined
-                        || (staged_run.phase == RunPhase::Completed && !staged_run.had_rollback)
-                    {
+                    if staged_run.phase == RunPhase::Quarantined {
+                        let cleared = staged_run.clear_quarantine_tracking();
+                        staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
+                    } else if staged_run.phase == RunPhase::Completed && !staged_run.had_rollback {
                         let cleared = staged_run.clear_fingerprints();
                         staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
                         staged_run.compensated_steps.clear();
-                        if staged_run.phase == RunPhase::Quarantined {
-                            staged_run.pending_compensating_failures.clear();
-                            staged_run.settled_primary_failure = None;
-                        }
                     } else {
                         for step in &existing_run.completed_compensable {
                             if staged_run.insert_completed_compensable(step.as_ref()) {
@@ -1597,6 +1648,17 @@ impl ResolverGate {
             }
             return Ok(());
         };
+        for run in &mut new_entry.runs {
+            if index
+                .pending_fence_keys
+                .contains(&(saga_id, run.started_at_millis))
+                || index.is_mirrored_exact(saga_id, run.started_at_millis)
+            {
+                run.phase = RunPhase::Quarantined;
+                run.quarantine_durable |= index.is_mirrored_durable(saga_id, run.started_at_millis);
+                let _ = run.clear_quarantine_tracking();
+            }
+        }
         let new_ids_delta = usize::from(!index.ids.contains_key(&saga_id));
         let new_runs = new_entry.runs.len();
         let new_active = new_entry.active_count();
