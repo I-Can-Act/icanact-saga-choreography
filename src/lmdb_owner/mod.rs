@@ -1913,22 +1913,7 @@ fn run_start_millis(key: &str) -> Result<u64, String> {
     parse_u64_fixed_20(raw, "run start")
 }
 
-/// Validates invariants on a decoded `SagaContext` read from durable storage.
-pub(crate) fn validate_saga_context(ctx: &crate::SagaContext) -> Result<(), String> {
-    if ctx.saga_started_at_millis == 0
-        || ctx.saga_started_at_millis > crate::context::MAX_OBSERVABLE_RUN_START_MILLIS
-    {
-        return Err(format!(
-            "corrupt SagaContext: invalid saga_started_at_millis={}",
-            ctx.saga_started_at_millis
-        ));
-    }
-    if ctx.step_name.is_empty() {
-        return Err("corrupt SagaContext: empty step_name".into());
-    }
-    crate::workflow_contract::validate_saga_topic(&ctx.saga_type)
-        .map_err(|reason| format!("corrupt SagaContext: invalid saga_type: {reason}"))
-}
+pub(crate) use crate::context::validate_saga_context;
 
 /// Validates invariants on a zero-copy archived `SagaContext` read from durable storage.
 pub(crate) fn validate_archived_saga_context(
@@ -2101,6 +2086,10 @@ impl IndexedStore {
                                 .next()
                                 .is_some();
                         if has_dedupe_orphans
+                            || meta
+                                .get(txn, &counter_guard)
+                                .map_err(LmdbTxError::Heed)?
+                                .is_some()
                             || runs
                                 .prefix_iter(txn, &namespace)
                                 .map_err(LmdbTxError::Heed)?

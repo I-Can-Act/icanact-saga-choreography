@@ -1058,10 +1058,20 @@ where
         },
     );
 
+    let normalized_step: Box<str> =
+        if !step_name.is_empty() && step_name != crate::TERMINAL_RESOLVER_STEP {
+            step_name.into()
+        } else {
+            "active_panic".into()
+        };
+    let mut q_ctx = context.clone();
+    if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+        q_ctx.step_name = normalized_step.clone();
+    }
     let emitted = SagaChoreographyEvent::SagaQuarantined {
-        context: context.clone(),
+        context: q_ctx,
         reason,
-        step: step_name.to_string().into_boxed_str(),
+        step: normalized_step,
         participant_id,
     };
 

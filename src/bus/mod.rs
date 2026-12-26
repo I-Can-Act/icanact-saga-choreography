@@ -1524,7 +1524,7 @@ impl SagaChoreographyBus {
     /// admission or shortfall errors. Prefer [`Self::publish_strict`].
     #[must_use]
     pub fn publish_best_effort(&self, event: SagaChoreographyEvent) -> PublishStats {
-        self.publish_with_admission(event, PublishOrigin::External)
+        self.publish_with_admission(event, PublishOrigin::External, false)
             .0
     }
 
@@ -1543,6 +1543,7 @@ impl SagaChoreographyBus {
         &self,
         event: SagaChoreographyEvent,
         origin: PublishOrigin,
+        fanout_participants: bool,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
         if origin.is_external_like()
             && let Err(reason) = validate_external_event_context(&event, origin)
@@ -1623,7 +1624,14 @@ impl SagaChoreographyBus {
             start_snapshot = Some(snapshot);
         }
         let topic = event.context().saga_type.clone();
-        self.fanout_with_snapshot(topic.as_ref(), event, true, origin, start_snapshot)
+        self.fanout_with_snapshot(
+            topic.as_ref(),
+            event,
+            true,
+            origin,
+            start_snapshot,
+            fanout_participants,
+        )
     }
 
     /// Publishes `event` with admission enforcement and returns delivery statistics or an error
@@ -1633,7 +1641,7 @@ impl SagaChoreographyBus {
         &self,
         event: SagaChoreographyEvent,
     ) -> Result<PublishStats, SagaBusPublishError> {
-        let (stats, error) = self.publish_with_admission(event, PublishOrigin::External);
+        let (stats, error) = self.publish_with_admission(event, PublishOrigin::External, false);
         match error {
             Some(error) => Err(error),
             None => Ok(stats),
@@ -1644,11 +1652,24 @@ impl SagaChoreographyBus {
     /// recovery events, allowing pre-activation replay of persisted
     /// resolver-authored `CompensationRequested` events without relaxing
     /// external `publish_strict` authority checks.
+    #[cfg(test)]
     pub(crate) fn publish_participant_recovery(
         &self,
         event: SagaChoreographyEvent,
     ) -> Result<PublishStats, SagaBusPublishError> {
-        let (stats, error) = self.publish_with_admission(event, PublishOrigin::ParticipantRecovery);
+        self.publish_participant_recovery_with_fanout(event, false)
+    }
+
+    pub(crate) fn publish_participant_recovery_with_fanout(
+        &self,
+        event: SagaChoreographyEvent,
+        fanout_participants: bool,
+    ) -> Result<PublishStats, SagaBusPublishError> {
+        let (stats, error) = self.publish_with_admission(
+            event,
+            PublishOrigin::ParticipantRecovery,
+            fanout_participants,
+        );
         match error {
             Some(error) => Err(error),
             None => Ok(stats),
@@ -1678,7 +1699,7 @@ impl SagaChoreographyBus {
         include_resolver: bool,
         origin: PublishOrigin,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
-        self.fanout_with_snapshot(topic, event, include_resolver, origin, None)
+        self.fanout_with_snapshot(topic, event, include_resolver, origin, None, false)
     }
 
     fn fanout_with_snapshot(
@@ -1688,6 +1709,7 @@ impl SagaChoreographyBus {
         include_resolver: bool,
         origin: PublishOrigin,
         start_snapshot: Option<StartConfiguration>,
+        fanout_participants: bool,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
         if origin.is_external_like()
             && let Err(reason) = validate_external_event_context(&event, origin)
@@ -1745,10 +1767,14 @@ impl SagaChoreographyBus {
                         && !gate.activated.load(Ordering::Acquire)
                         && include_resolver =>
                 {
-                    // During pre-activation participant startup recovery, ingest
-                    // directly into the unactivated resolver without fanning out
-                    // spurious live rollback requests.
-                    if let Some((resolver_ref, gate)) = resolver.as_ref() {
+                    if fanout_participants {
+                        // Fall through to normal fanout so bound participants
+                        // receive CompensationRequested (with owner-step shortfall
+                        // checking) and the resolver receives it too.
+                    } else if let Some((resolver_ref, gate)) = resolver.as_ref() {
+                        // During pre-activation participant startup recovery, ingest
+                        // directly into the unactivated resolver without fanning out
+                        // spurious live rollback requests.
                         return match gate.open_ingress(
                             Arc::downgrade(&self.inner),
                             resolver_ref,
@@ -2365,7 +2391,7 @@ impl SagaChoreographyBus {
         saga_type: &str,
         event: SagaChoreographyEvent,
     ) -> PublishStats {
-        self.fanout_with_snapshot(saga_type, event, true, PublishOrigin::External, None)
+        self.fanout_with_snapshot(saga_type, event, true, PublishOrigin::External, None, false)
             .0
     }
 
@@ -2863,13 +2889,18 @@ impl SagaChoreographyBus {
         let loser = {
             let mut state = self.write_state();
             let detaching = state.detaching_types.contains(saga_type_topic.as_ref());
+            let contract_mismatch = state
+                .workflow_contracts_by_saga_type
+                .get(saga_type_topic.as_ref())
+                .is_some_and(|c| runtime.policy.workflow_steps() != c.steps);
             let unshared =
                 Self::check_journal_unshared(&state, &saga_type_topic, &runtime.gate.journal);
             if detaching
+                || contract_mismatch
                 || state.runtimes.contains_key(saga_type_topic.as_ref())
                 || unshared.is_err()
             {
-                Some((runtime, detaching, unshared))
+                Some((runtime, detaching, contract_mismatch, unshared))
             } else {
                 state
                     .terminal_policies_by_saga_type
@@ -2883,10 +2914,18 @@ impl SagaChoreographyBus {
                 None
             }
         };
-        if let Some((loser, detaching, unshared)) = loser {
+        if let Some((loser, detaching, contract_mismatch, unshared)) = loser {
             loser.gate.detached.store(true, Ordering::Release);
             self.inner.bus.unsubscribe(loser.subscription);
             shutdown_resolver_handle(&loser.handle);
+            if contract_mismatch {
+                return Err(SagaBusSetupError::ConflictingPolicy {
+                    saga_type: saga_type_topic,
+                    detail:
+                        "terminal policy workflow_steps do not match registered workflow contract"
+                            .into(),
+                });
+            }
             unshared?;
             if detaching {
                 return Err(SagaBusSetupError::ConflictingPolicy {

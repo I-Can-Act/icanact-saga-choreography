@@ -1128,7 +1128,22 @@ impl TerminalResolver {
                 false,
                 &delivered_steps,
             ) {
+                if resolver_output_matches(&emitted, event) {
+                    continue;
+                }
                 let emitted_ctx = emitted.context();
+                if emitted.is_terminal() {
+                    let run_id = emitted_ctx.saga_id;
+                    let run_started = emitted_ctx.saga_started_at_millis;
+                    for (entry_key, bucket) in &mut unpublished_by_key {
+                        if entry_key.0 == run_id && entry_key.1 == run_started {
+                            for idx in bucket.drain(..) {
+                                unpublished[idx] = None;
+                            }
+                        }
+                    }
+                    unpublished_by_key.retain(|_, bucket| !bucket.is_empty());
+                }
                 let emitted_key = (
                     emitted_ctx.saga_id,
                     emitted_ctx.saga_started_at_millis,
@@ -3047,6 +3062,7 @@ fn accepted_step_timeout_events(
     }
 
     let mut timeout_events = Vec::new();
+    let mut last_failed_context = None;
     for (_, step_name, accepted, hard_timeout) in expired {
         let timeout_kind = timeout_kind_label(hard_timeout);
         let mut context = state.last_context.next_step_unchecked(step_name.clone());
@@ -3077,7 +3093,7 @@ fn accepted_step_timeout_events(
                 });
                 // Leave `accepted_steps` intact until `apply_step_failure` removes it
                 // so `was_accepted` is observed accurately.
-                apply_step_failure(
+                if apply_step_failure(
                     policy,
                     state,
                     StepFailureInput {
@@ -3089,7 +3105,10 @@ fn accepted_step_timeout_events(
                         check_unwinnable_dag: true,
                     },
                     &mut timeout_events,
-                );
+                ) {
+                    last_failed_context = Some(context);
+                    state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
+                }
             }
             AcceptedStepTimeoutOutcome::QuarantineSaga => {
                 state.accepted_steps.remove(step_name.as_ref());
@@ -3103,6 +3122,9 @@ fn accepted_step_timeout_events(
                 return Some(timeout_events);
             }
         }
+    }
+    if let Some(context) = last_failed_context {
+        state.last_context = context;
     }
     release_settled_failure(state, now_millis, &mut timeout_events);
     Some(timeout_events)

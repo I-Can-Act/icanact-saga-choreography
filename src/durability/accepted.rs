@@ -1081,9 +1081,24 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         now,
         true,
     ));
-    actor
-        .record_batch_for_run_strict(&context, batch)
-        .map_err(durability)?;
+    if let Err(source) = actor.record_batch_for_run_strict(&context, batch) {
+        actor.saga_support_mut().apply_volatile_quarantine(
+            &context.saga_type,
+            context.saga_id,
+            reason,
+            now,
+            Some(context.saga_started_at_millis),
+            None,
+        );
+        if let Some(run) = actor
+            .saga_support_mut()
+            .run_state_mut(&context.saga_type, context.saga_id)
+        {
+            run.unpersisted_quarantine_fence
+                .get_or_insert_with(|| (context.clone(), reason.into(), now));
+        }
+        return Err(durability(source));
+    }
     actor.saga_support_mut().apply_volatile_quarantine(
         &context.saga_type,
         context.saga_id,

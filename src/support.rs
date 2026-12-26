@@ -914,10 +914,20 @@ where
                         },
                     );
                     if let Some(bus) = &self.bus {
+                        let mut emit_ctx = q_ctx.clone();
+                        if emit_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+                            emit_ctx.step_name = if !participant_id.is_empty()
+                                && participant_id.as_ref() != crate::TERMINAL_RESOLVER_STEP
+                            {
+                                participant_id.clone()
+                            } else {
+                                "async_cancelled".into()
+                            };
+                        }
                         let event = SagaChoreographyEvent::SagaQuarantined {
-                            context: q_ctx.clone(),
+                            context: emit_ctx.clone(),
                             reason,
-                            step: q_ctx.step_name.clone(),
+                            step: emit_ctx.step_name.clone(),
                             participant_id,
                         };
                         match bus.publish_strict(event) {
@@ -1394,39 +1404,80 @@ where
         } else {
             None
         };
-        let (batch, target_already_quarantined) = if let Some(analysis) = opts.loaded_analysis {
-            let q = analysis.terminal_of(context).map(|(k, _)| k)
-                == Some(crate::ParticipantTerminalKind::Quarantined);
-            (
-                crate::helpers::build_quarantine_batch_from_analysis(
-                    Some(analysis),
-                    context,
+        let (batch, target_already_quarantined, target_is_completed) =
+            if let Some(analysis) = opts.loaded_analysis {
+                let q = analysis.terminal_of(context).map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Quarantined);
+                let completed = analysis.tombstone_of(context).map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Completed);
+                (
+                    crate::helpers::build_quarantine_batch_from_analysis(
+                        Some(analysis),
+                        context,
+                        reason,
+                        at_millis,
+                        opts.include_terminal_tombstone,
+                    ),
+                    q,
+                    completed,
+                )
+            } else {
+                let entries_slice = opts.loaded_entries.or(fetched.as_deref());
+                let analysis = entries_slice
+                    .map(|entries| crate::state_ext::analyze_entries(entries, Some(context)));
+                let q = analysis
+                    .as_ref()
+                    .and_then(|a| a.terminal_of(context))
+                    .map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Quarantined);
+                let completed = analysis
+                    .as_ref()
+                    .and_then(|a| a.tombstone_of(context))
+                    .map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Completed);
+                (
+                    crate::helpers::build_quarantine_batch_from_analysis(
+                        analysis.as_ref(),
+                        context,
+                        reason,
+                        at_millis,
+                        opts.include_terminal_tombstone,
+                    ),
+                    q,
+                    completed,
+                )
+            };
+        if target_is_completed {
+            let mut needs_refinalize = false;
+            if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
+                if run
+                    .unpersisted_quarantine_fence
+                    .as_ref()
+                    .is_some_and(|(fence_ctx, _, _)| {
+                        fence_ctx.saga_started_at_millis == context.saga_started_at_millis
+                    })
+                {
+                    run.unpersisted_quarantine_fence = None;
+                }
+                if run.quarantined
+                    && run.run_started_at_millis == Some(context.saga_started_at_millis)
+                {
+                    needs_refinalize = true;
+                }
+            }
+            if needs_refinalize {
+                self.unlatch_terminal_scope(&context.saga_type, context.saga_id);
+                self.finalize_volatile_terminal(
+                    &context.saga_type,
+                    context.saga_id,
+                    context.saga_started_at_millis,
+                    crate::ParticipantTerminalKind::Completed,
                     reason,
                     at_millis,
-                    opts.include_terminal_tombstone,
-                ),
-                q,
-            )
-        } else {
-            let entries_slice = opts.loaded_entries.or(fetched.as_deref());
-            let analysis = entries_slice
-                .map(|entries| crate::state_ext::analyze_entries(entries, Some(context)));
-            let q = analysis
-                .as_ref()
-                .and_then(|a| a.terminal_of(context))
-                .map(|(k, _)| k)
-                == Some(crate::ParticipantTerminalKind::Quarantined);
-            (
-                crate::helpers::build_quarantine_batch_from_analysis(
-                    analysis.as_ref(),
-                    context,
-                    reason,
-                    at_millis,
-                    opts.include_terminal_tombstone,
-                ),
-                q,
-            )
-        };
+                );
+            }
+            return Ok(());
+        }
         let batch_non_empty = !batch.is_empty();
         if batch_non_empty && let Err(error) = self.store.append_batch_for_run(context, batch) {
             if opts.strict_persistence {
@@ -2854,5 +2905,144 @@ mod tests {
             .expect("r1 fence must remain until r1 itself is persisted");
         assert_eq!(fence.0.saga_started_at_millis, 100);
         assert_eq!(fence.1.as_ref(), "r1 fence");
+    }
+
+    #[test]
+    fn round2_quarantine_support_run_on_completed_run_clears_fence_and_restores_completed() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(903);
+        let ctx = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            903,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        support
+            .store
+            .append_batch_for_run(
+                &ctx,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        // Simulate a stale volatile quarantine + unpersisted fence for the completed run.
+        support.apply_volatile_quarantine("wf", sid, "transient read fail", 102, Some(100), None);
+        support
+            .ensure_run_state("wf", sid)
+            .unpersisted_quarantine_fence = Some((ctx.clone(), "transient read fail".into(), 102));
+
+        support
+            .quarantine_support_run(
+                &ctx,
+                "late quarantine attempt",
+                103,
+                QuarantinePersistOptions {
+                    loaded_entries: None,
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: None,
+                    strict_persistence: false,
+                    log_event_prefix: "test",
+                },
+            )
+            .unwrap();
+
+        let run = support.run_state("wf", sid).expect("run should exist");
+        assert!(
+            run.unpersisted_quarantine_fence.is_none(),
+            "matching fence must clear once durable Completed is observed"
+        );
+        assert!(
+            !run.quarantined,
+            "must NOT remain volatile-quarantined when durable tombstone is Completed"
+        );
+        assert!(
+            run.terminal_completed && run.terminal_latched,
+            "must re-finalize volatile state as Completed"
+        );
+    }
+
+    #[test]
+    fn round2_reconcile_cancelled_async_normalizes_reserved_step_name() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let bus = crate::SagaChoreographyBus::new();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let _sub = bus
+            .subscribe_checked_fn("wf", move |ev| {
+                cap_cb.lock().unwrap().push(ev.clone());
+                true
+            })
+            .unwrap();
+        support.attach_bus(bus).unwrap();
+        let sid = SagaId::new(904);
+        let ctx = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            crate::TERMINAL_RESOLVER_STEP,
+            904,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        support
+            .store
+            .append_batch_for_run(
+                &ctx,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::StepExecutionStarted {
+                        attempt: 1,
+                        started_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        let guard = support.arm_async_in_flight_with_phase(
+            &ctx,
+            Some("worker_p".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard);
+        support.reconcile_cancelled_async();
+        let got = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|ev| matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. }))
+            .cloned();
+        let Some(SagaChoreographyEvent::SagaQuarantined { context, step, .. }) = got else {
+            panic!("expected SagaQuarantined delivered through bus.publish_strict");
+        };
+        assert_ne!(context.step_name.as_ref(), crate::TERMINAL_RESOLVER_STEP);
+        assert_eq!(context.step_name.as_ref(), "worker_p");
+        assert_eq!(step.as_ref(), "worker_p");
     }
 }

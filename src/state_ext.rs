@@ -664,10 +664,17 @@ where
     let evidence = &analysis.evidence;
     let already_quarantined =
         evidence.quarantined || previous_tombstone == Some(ParticipantTerminalKind::Quarantined);
-    let unsafe_failure =
-        outcome == ParticipantTerminalKind::Failed && evidence.failure_requires_quarantine();
-    let unsafe_completion =
-        outcome == ParticipantTerminalKind::Completed && evidence.completion_requires_quarantine();
+    let (unsafe_failure, unsafe_completion) = if outcome != ParticipantTerminalKind::Quarantined {
+        let effective_ordinary = previous_tombstone.unwrap_or(outcome);
+        (
+            effective_ordinary == ParticipantTerminalKind::Failed
+                && evidence.failure_requires_quarantine(),
+            effective_ordinary == ParticipantTerminalKind::Completed
+                && evidence.completion_requires_quarantine(),
+        )
+    } else {
+        (false, false)
+    };
     let effective_outcome = if already_quarantined || unsafe_failure || unsafe_completion {
         ParticipantTerminalKind::Quarantined
     } else {
@@ -819,6 +826,10 @@ pub(crate) fn compacted_failed_tombstone_owner(
 
 fn is_identifying_event(event: &ParticipantEvent) -> bool {
     matches!(event.run_scope(), EventRunScope::Explicit { .. })
+        && !matches!(
+            event,
+            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
+        )
 }
 
 fn has_empty_saga_type(event: &ParticipantEvent) -> bool {
@@ -831,6 +842,7 @@ fn is_forward_execution_marker(event: &ParticipantEvent) -> bool {
     matches!(
         event,
         ParticipantEvent::StepExecutionStarted { .. }
+            | ParticipantEvent::AcceptedStepRecorded { .. }
             | ParticipantEvent::StepExecutionCompleted { .. }
             | ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
             | ParticipantEvent::Quarantined { .. }
@@ -1031,6 +1043,7 @@ impl<'a> RunRecord<'a> {
 pub(crate) struct JournalAnalysis<'a> {
     pub(crate) has_legacy: bool,
     pub(crate) runs: Vec<RunRecord<'a>>,
+    pub(crate) active_open_run: Option<(&'a str, u64)>,
     pub(crate) evidence: BorrowedRunEvidence<'a>,
     pub(crate) completed_dependencies: HashSet<&'a str>,
     pub(crate) target_forward_execution_recorded: bool,
@@ -1196,6 +1209,9 @@ pub(crate) fn analyze_entries<'a>(
                     has_legacy = true;
                 }
                 saw_run_record = true;
+                suspended_open.retain(|(rt, rs, _)| {
+                    !(*rt == saga_type.as_ref() && *rs == *saga_started_at_millis)
+                });
                 if !active_closed
                     && let Some((prev_type, prev_started)) = active
                     && let Some(prev_idx) = active_idx
@@ -1216,9 +1232,6 @@ pub(crate) fn analyze_entries<'a>(
                 active_idx = Some(idx);
 
                 if matches_target_run((saga_type.as_ref(), *saga_started_at_millis)) {
-                    if !target_has_run_record {
-                        target_forward_execution_recorded = false;
-                    }
                     target_has_run_record = true;
                     target_run_slice_active = true;
                     record_target_seq(&mut target_last_seq, entry.sequence);
@@ -1235,12 +1248,18 @@ pub(crate) fn analyze_entries<'a>(
             } => {
                 if (active.is_none()
                     && segment_has_implicit
-                    && (!segment_identified || segment_mixed_owners))
+                    && (!segment_identified
+                        || segment_mixed_owners
+                        || segment_owner
+                            .is_some_and(|o| o != (saga_type.as_ref(), *saga_started_at_millis))))
                     || (active_closed && segment_has_start_orphan && !segment_identified)
                 {
                     has_legacy = true;
                 }
                 saw_terminal_record = true;
+                suspended_open.retain(|(rt, rs, _)| {
+                    !(*rt == saga_type.as_ref() && *rs == *saga_started_at_millis)
+                });
                 match runs.iter_mut().find(|r| {
                     r.saga_type == saga_type.as_ref() && r.started_at == *saga_started_at_millis
                 }) {
@@ -1262,9 +1281,14 @@ pub(crate) fn analyze_entries<'a>(
                     }
                 }
                 if active == Some((saga_type.as_ref(), *saga_started_at_millis)) {
-                    if let Some((restored_type, restored_started, restored_idx)) =
-                        suspended_open.pop()
-                    {
+                    let mut restored = None;
+                    while let Some((rt, rs, ridx)) = suspended_open.pop() {
+                        if runs[ridx].terminal_tombstone.is_none() {
+                            restored = Some((rt, rs, ridx));
+                            break;
+                        }
+                    }
+                    if let Some((restored_type, restored_started, restored_idx)) = restored {
                         active = Some((restored_type, restored_started));
                         active_idx = Some(restored_idx);
                         active_closed = false;
@@ -1272,6 +1296,7 @@ pub(crate) fn analyze_entries<'a>(
                             matches_target_run((restored_type, restored_started));
                     } else {
                         active_closed = true;
+                        target_run_slice_active = false;
                     }
                 }
                 segment_has_implicit = false;
@@ -1352,6 +1377,7 @@ pub(crate) fn analyze_entries<'a>(
                     segment_has_start_orphan = true;
                 }
             }
+            ParticipantEvent::ParticipantDependencyCompletedRecorded { .. } => {}
             _ => {
                 if active.is_none() {
                     segment_has_implicit = true;
@@ -1377,10 +1403,6 @@ pub(crate) fn analyze_entries<'a>(
             && same_target_ctx(context)
         {
             latest_target_comp_request_head = steps_to_compensate.first().map(AsRef::as_ref);
-        }
-
-        if target_run_slice_active && !active_closed && is_forward_execution_marker(event) {
-            target_forward_execution_recorded = true;
         }
 
         let explicit_belongs = match event.run_scope() {
@@ -1421,6 +1443,9 @@ pub(crate) fn analyze_entries<'a>(
                 let allow_after_close = !matches!(event, ParticipantEvent::Quarantined { .. });
                 if (!active_closed || allow_after_close) && active.is_some_and(matches_target_run) {
                     record_target_seq(&mut target_last_seq, entry.sequence);
+                    if !active_closed && is_forward_execution_marker(event) {
+                        target_forward_execution_recorded = true;
+                    }
                     fold.apply(entry);
                 } else if !saw_run_record && active.is_none() {
                     pre_run_implicit_indices.push(index);
@@ -1470,9 +1495,11 @@ pub(crate) fn analyze_entries<'a>(
         fold = merged;
     }
 
+    let _ = target_run_slice_active;
     JournalAnalysis {
         has_legacy,
         runs,
+        active_open_run: (!active_closed).then_some(active).flatten(),
         evidence: fold.evidence,
         completed_dependencies,
         target_forward_execution_recorded,
@@ -2212,5 +2239,369 @@ mod tests {
         );
         assert_eq!(analysis.evidence.output, &[9]);
         assert!(!analysis.evidence.quarantined);
+    }
+
+    #[test]
+    fn round2_target_forward_execution_marker_not_cleared_by_late_header_or_polluted_by_other_explicit()
+     {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(401)
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(401)
+            .with_started_at_millis(200)
+            .build();
+        let policy = crate::AcceptedStepPolicy::try_new(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(10),
+            crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+        )
+        .unwrap();
+
+        // Case A: explicit marker before ParticipantRunRecorded for r1 must NOT be cleared.
+        let before_header = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 100,
+                event: ParticipantEvent::AcceptedStepRecorded {
+                    context: r1.clone(),
+                    participant_id: "p".into(),
+                    execution_id: crate::StepExecutionId::new("e1"),
+                    idle_timeout_millis: policy.idle_timeout.as_millis() as u64,
+                    hard_timeout_millis: policy.hard_timeout.as_millis() as u64,
+                    timeout_outcome: policy.timeout_outcome.clone(),
+                    saga_input: vec![],
+                    compensation_data: vec![],
+                    accepted_at_millis: 100,
+                    deadline_at_millis: 1100,
+                    hard_deadline_at_millis: 10100,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 101,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 101,
+                },
+            },
+        ];
+        assert!(
+            analyze_entries(&before_header, Some(&r1)).target_forward_execution_recorded,
+            "ParticipantRunRecorded must not clear prior explicit forward marker"
+        );
+
+        // Case B: explicit marker belonging to r2 inside r1's open slice must NOT pollute r1.
+        let polluted_slice = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 100,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 100,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 200,
+                event: ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                    outcome: crate::ParticipantForwardOutcome {
+                        context: r2.clone(),
+                        output: vec![1],
+                        saga_input: vec![],
+                        compensation_data: vec![],
+                        effect: None,
+                        receipt: None,
+                        recorded_at_millis: 200,
+                    },
+                },
+            },
+        ];
+        assert!(
+            !analyze_entries(&polluted_slice, Some(&r1)).target_forward_execution_recorded,
+            "other run's explicit marker must not pollute r1's forward marker"
+        );
+
+        // Case C: explicit AcceptedStepRecorded alone counts as forward execution marker.
+        let accepted_only = vec![crate::JournalEntry {
+            sequence: 1,
+            recorded_at_millis: 100,
+            event: ParticipantEvent::AcceptedStepRecorded {
+                context: r1.clone(),
+                participant_id: "p".into(),
+                execution_id: crate::StepExecutionId::new("e2"),
+                idle_timeout_millis: 1000,
+                hard_timeout_millis: 10000,
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                saga_input: vec![],
+                compensation_data: vec![],
+                accepted_at_millis: 100,
+                deadline_at_millis: 1100,
+                hard_deadline_at_millis: 10100,
+            },
+        }];
+        assert!(
+            analyze_entries(&accepted_only, Some(&r1)).target_forward_execution_recorded,
+            "AcceptedStepRecorded must be treated as a forward execution marker"
+        );
+    }
+
+    #[test]
+    fn round2_retain_terminal_preserves_completed_on_late_failed_and_escalates_failed_with_effect()
+    {
+        let mut actor = DummyParticipant::new();
+        let c1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(402)
+            .with_started_at_millis(100)
+            .build();
+        actor.admit_participant_event_strict(&c1).unwrap();
+        actor
+            .record_forward_outcome_strict(&crate::ParticipantForwardOutcome {
+                context: c1.clone(),
+                output: vec![1],
+                saga_input: vec![],
+                compensation_data: vec![9],
+                effect: Some("charge".into()),
+                receipt: Some("r1".into()),
+                recorded_at_millis: 101,
+            })
+            .unwrap();
+        actor
+            .retain_terminal_saga_strict(&c1, ParticipantTerminalKind::Completed, "done")
+            .unwrap();
+        // Late Failed on a Completed run with business effect MUST stay Completed, not Quarantined.
+        let outcome = super::retain_terminal_saga_with_outcome_strict(
+            &mut actor,
+            &c1,
+            ParticipantTerminalKind::Failed,
+            "late failed",
+        )
+        .unwrap();
+        assert_eq!(outcome, ParticipantTerminalKind::Completed);
+        assert_eq!(
+            actor.terminal_run_outcome_strict(&c1).unwrap(),
+            Some(ParticipantTerminalKind::Completed)
+        );
+
+        // Failed tombstone followed by late unreversed forward effect + late Completed MUST escalate to Quarantined.
+        let c2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(403)
+            .with_started_at_millis(100)
+            .build();
+        actor.admit_participant_event_strict(&c2).unwrap();
+        actor
+            .retain_terminal_saga_strict(&c2, ParticipantTerminalKind::Failed, "failed early")
+            .unwrap();
+        actor
+            .record_forward_outcome_strict(&crate::ParticipantForwardOutcome {
+                context: c2.clone(),
+                output: vec![2],
+                saga_input: vec![],
+                compensation_data: vec![8],
+                effect: Some("charge".into()),
+                receipt: Some("r2".into()),
+                recorded_at_millis: 105,
+            })
+            .unwrap();
+        let outcome2 = super::retain_terminal_saga_with_outcome_strict(
+            &mut actor,
+            &c2,
+            ParticipantTerminalKind::Completed,
+            "late completed",
+        )
+        .unwrap();
+        assert_eq!(outcome2, ParticipantTerminalKind::Quarantined);
+    }
+
+    #[test]
+    fn round2_suspended_open_skips_closed_runs_and_tracks_active_open_run() {
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(404)
+            .with_started_at_millis(200)
+            .build();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(404)
+            .with_started_at_millis(100)
+            .build();
+        let entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 200,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 200,
+                },
+            },
+            // Interleaved older r1 pushes r2 onto suspended_open.
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 201,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 201,
+                },
+            },
+            // r2 closes out-of-band while r1 is active!
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 202,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r2 done".into(),
+                    recorded_at_millis: 202,
+                },
+            },
+            // Now r1 closes; suspended_open must NOT reopen already-closed r2!
+            crate::JournalEntry {
+                sequence: 4,
+                recorded_at_millis: 203,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r1 done".into(),
+                    recorded_at_millis: 203,
+                },
+            },
+        ];
+        let analysis = analyze_entries(&entries, Some(&r2));
+        assert_eq!(analysis.active_open_run, None);
+
+        // Also ensure re-recording r1 while r2 is suspended doesn't duplicate/corrupt stack.
+        let reopen_entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 200,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 200,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 201,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    recorded_at_millis: 201,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 202,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    recorded_at_millis: 202,
+                },
+            },
+        ];
+        let a2 = analyze_entries(&reopen_entries, Some(&r2));
+        assert_eq!(a2.active_open_run, Some(("wf", 200)));
+    }
+
+    #[test]
+    fn round2_dependency_completed_does_not_suppress_legacy_and_mismatched_owner_flags_legacy() {
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(405)
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(405)
+            .with_started_at_millis(200)
+            .build();
+
+        // Case A: DependencyCompleted + implicit event + TerminalRecorded must flag LegacyHistory.
+        let dep_entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 100,
+                event: ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                    context: r1.clone(),
+                    recorded_at_millis: 100,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 101,
+                event: ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 101,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 102,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r1.saga_type.clone(),
+                    saga_started_at_millis: 100,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 102,
+                },
+            },
+        ];
+        assert!(
+            analyze_entries(&dep_entries, Some(&r1)).has_legacy,
+            "ParticipantDependencyCompletedRecorded must not suppress LegacyHistory before terminal"
+        );
+
+        // Case B: Implicit event owned by r1 closed by r2's terminal must flag LegacyHistory.
+        let mismatch_entries = vec![
+            crate::JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 100,
+                event: ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                    outcome: crate::ParticipantForwardOutcome {
+                        context: r1.clone(),
+                        output: vec![1],
+                        saga_input: vec![],
+                        compensation_data: vec![],
+                        effect: None,
+                        receipt: None,
+                        recorded_at_millis: 100,
+                    },
+                },
+            },
+            crate::JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 101,
+                event: ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 101,
+                },
+            },
+            crate::JournalEntry {
+                sequence: 3,
+                recorded_at_millis: 200,
+                event: ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: r2.saga_type.clone(),
+                    saga_started_at_millis: 200,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "r2 done".into(),
+                    recorded_at_millis: 200,
+                },
+            },
+        ];
+        assert!(
+            analyze_entries(&mismatch_entries, Some(&r2)).has_legacy,
+            "mismatched segment_owner at ParticipantTerminalRecorded must flag LegacyHistory"
+        );
     }
 }

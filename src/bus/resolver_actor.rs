@@ -729,8 +729,6 @@ impl TerminalResolverActor {
     /// quarantine.
     fn escalate_late_effect(&mut self, event: &SagaChoreographyEvent) {
         let context = event.context();
-        self.retain_evidence(event);
-        self.fence_live(context);
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
             context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: "a compensable effect materialised after the saga resolved".into(),
@@ -738,9 +736,57 @@ impl TerminalResolverActor {
             participant_id: "unknown".into(),
         };
         let cross_run = self.resolver.ingest(&quarantine);
-        let mut outputs = vec![quarantine];
-        outputs.extend(self.fence_outputs(cross_run));
-        self.publish_terminal_events(outputs);
+        let cross_run = self.fence_outputs(cross_run);
+        let mut outputs = Vec::with_capacity(1 + cross_run.len());
+        outputs.push(quarantine);
+        outputs.extend(cross_run);
+        if let Some(journal) = self.gate.journal.as_ref().cloned() {
+            let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+                && self.gate.take_prejournaled(context);
+            let mut batch = Vec::with_capacity(usize::from(!already_journaled) + outputs.len());
+            if !already_journaled {
+                batch.push(event.clone());
+            }
+            batch.extend(outputs.iter().cloned());
+            match journal.append_batch(&batch) {
+                Ok(_) => {
+                    let _ = self.gate.observe(event);
+                    for output in &outputs {
+                        let _ = self.gate.observe(output);
+                        if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                            self.gate.mark_quarantine_durable(output.context());
+                        }
+                    }
+                    if self.activated {
+                        self.publish_terminal_events_inner(outputs, true, false);
+                    } else {
+                        self.held_events.extend(outputs);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "terminal_resolver_escalation_append_failed",
+                        saga_type = self.saga_type.as_ref(),
+                        saga_id = %context.saga_id,
+                        error = ?error
+                    );
+                    for output in &outputs {
+                        if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                            self.fence_live(output.context());
+                            if self.gate.phase(output.context()) != Some(RunPhase::Quarantined) {
+                                self.gate.mark_unpersisted(output.context());
+                            }
+                        }
+                    }
+                    self.publish_terminal_events(outputs);
+                }
+            }
+        } else {
+            let _ = self.gate.observe(event);
+            self.fence_live(context);
+            self.publish_terminal_events(outputs);
+        }
     }
 
     fn handle_capacity_quarantine(&mut self, context: &SagaContext) {
@@ -960,10 +1006,19 @@ impl TerminalResolverActor {
         }
         let outputs = self.resolver.ingest_delivered(event, &delivered);
         let persist_outputs = self.activated && !already_journaled && self.gate.journal.is_some();
+        let incoming_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+        let event_ctx = event.context();
         let mut filtered_outputs = Vec::with_capacity(outputs.len());
         let mut batch_outputs = Vec::new();
         for output in outputs {
             let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
+            if incoming_quarantine
+                && is_quarantine
+                && output.context().saga_id == event_ctx.saga_id
+                && output.context().saga_started_at_millis == event_ctx.saga_started_at_millis
+            {
+                continue;
+            }
             if persist_outputs && !is_quarantine && self.gate.is_quarantined(output.context()) {
                 let ctx = output.context();
                 self.resolver
@@ -980,7 +1035,6 @@ impl TerminalResolverActor {
             }
             filtered_outputs.push(output);
         }
-        let event_ctx = event.context();
         let releasing_idx = if capacity == ObserveCapacity::FingerprintFull {
             let idx = filtered_outputs.iter().position(|output| {
                 matches!(
