@@ -15,7 +15,7 @@ use crate::helpers::{
     WorkflowAsyncAdapter, WorkflowSyncAdapter, handle_async_step_core, handle_sync_step_core,
     quarantine_run_local_no_bus,
 };
-use crate::support::QuarantinePersistOptions;
+use crate::support::{QuarantinePersistOptions, QuarantinePersistOutcome};
 use crate::{
     AsyncSagaParticipant, AsyncSagaWorkflowParticipant, DependencySpec,
     HasAsyncSagaWorkflowParticipants, HasSagaParticipantSupport, HasSagaWorkflowParticipants,
@@ -1044,7 +1044,7 @@ where
         return None;
     }
 
-    let _ = saga.quarantine_support_run(
+    let outcome = saga.quarantine_support_run(
         context,
         &reason,
         now,
@@ -1058,6 +1058,12 @@ where
             log_event_prefix: "panic_quarantine_journal",
         },
     );
+    if matches!(
+        outcome,
+        Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
+    ) {
+        return None;
+    }
 
     let normalized_step: Box<str> =
         if !step_name.is_empty() && step_name != crate::TERMINAL_RESOLVER_STEP {

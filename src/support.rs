@@ -469,6 +469,13 @@ impl RunVolatileState {
     }
 }
 
+/// Outcome of [`SagaParticipantSupport::quarantine_support_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuarantinePersistOutcome {
+    Quarantined,
+    SkippedAlreadyCompleted,
+}
+
 /// Options controlling the unified [`SagaParticipantSupport::quarantine_support_run`] path.
 pub(crate) struct QuarantinePersistOptions<'a> {
     pub(crate) loaded_entries: Option<&'a [JournalEntry]>,
@@ -1047,7 +1054,7 @@ where
                 }) = quarantine_target
                 {
                     let now = SagaContext::now_millis();
-                    let _ = self.quarantine_support_run(
+                    let outcome = self.quarantine_support_run(
                         &q_ctx,
                         &reason,
                         now,
@@ -1061,7 +1068,11 @@ where
                             log_event_prefix: "async_cancel_quarantine",
                         },
                     );
-                    if let Some(bus) = &self.bus {
+                    if !matches!(
+                        outcome,
+                        Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
+                    ) && let Some(bus) = &self.bus
+                    {
                         let mut emit_ctx = q_ctx.clone();
                         if emit_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
                             emit_ctx.step_name = if !participant_id.is_empty()
@@ -1589,9 +1600,15 @@ where
         reason: &str,
         at_millis: u64,
         opts: QuarantinePersistOptions<'_>,
-    ) -> Result<(), JournalError> {
+    ) -> Result<QuarantinePersistOutcome, JournalError> {
         self.quarantine_support_run_inner(context, reason, at_millis, opts)
-            .map(|_| ())
+            .map(|skipped_already_completed| {
+                if skipped_already_completed {
+                    QuarantinePersistOutcome::SkippedAlreadyCompleted
+                } else {
+                    QuarantinePersistOutcome::Quarantined
+                }
+            })
     }
 
     fn quarantine_support_run_inner(
@@ -4588,5 +4605,174 @@ mod tests {
                 "order r1_first={r1_first}: R2 must be durably Quarantined"
             );
         }
+    }
+
+    #[test]
+    fn round8_reconcile_cancelled_async_does_not_publish_quarantine_for_completed_run_after_read_recovers()
+     {
+        use std::sync::atomic::AtomicUsize;
+        struct FailFirstReadStore {
+            inner: InMemoryParticipantStore,
+            remaining_read_failures: AtomicUsize,
+        }
+        impl ParticipantStore for FailFirstReadStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: crate::ParticipantEvent,
+            ) -> Result<u64, JournalError> {
+                self.inner.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Vec<u64>, JournalError> {
+                self.inner.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected: Option<u64>,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, JournalError> {
+                let prev = self.remaining_read_failures.load(Ordering::SeqCst);
+                if prev > 0
+                    && self
+                        .remaining_read_failures
+                        .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    return Err(JournalError::Storage("transient read outage".into()));
+                }
+                self.inner.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
+                self.inner.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
+                self.inner.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+                self.inner.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+                self.inner.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
+                self.inner.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, JournalError> {
+                self.inner.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, JournalError> {
+                self.inner.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, JournalError> {
+                self.inner.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+                self.inner.max_run_start_millis()
+            }
+        }
+
+        let sid = SagaId::new(9801);
+        let ctx = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step_a",
+            9801,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let inner = InMemoryParticipantStore::new();
+        inner
+            .append_batch_for_run(
+                &ctx,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        let mut support = SagaParticipantSupport::new(FailFirstReadStore {
+            inner,
+            remaining_read_failures: AtomicUsize::new(1),
+        });
+        let bus = crate::SagaChoreographyBus::new();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let _sub = bus
+            .subscribe_checked_fn("wf", move |ev| {
+                cap_cb.lock().unwrap().push(ev.clone());
+                true
+            })
+            .unwrap();
+        support.attach_bus(bus).unwrap();
+
+        let guard = support.arm_async_in_flight_with_phase(
+            &ctx,
+            Some("worker_p".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard);
+        support.reconcile_cancelled_async();
+
+        let published = captured.lock().unwrap();
+        assert!(
+            !published
+                .iter()
+                .any(|ev| matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "must not publish SagaQuarantined when recovered read observes Completed, got {published:?}"
+        );
+        let entries = support.store.read_for_saga_type("wf", sid).unwrap();
+        assert_eq!(
+            crate::state_ext::analyze_entries(&entries, Some(&ctx))
+                .terminal_of(&ctx)
+                .map(|(k, _)| k),
+            Some(crate::ParticipantTerminalKind::Completed),
+            "Completed run must remain Completed"
+        );
     }
 }

@@ -25,7 +25,9 @@ use crate::state_ext::{
     BorrowedRunEvidence, JournalAnalysis, analyze_entries, check_high_water_healthy,
     retain_terminal_event_from_analysis_strict,
 };
-use crate::support::{QuarantinePersistOptions, RetryQuarantineFenceOutcome};
+use crate::support::{
+    QuarantinePersistOptions, QuarantinePersistOutcome, RetryQuarantineFenceOutcome,
+};
 use crate::{
     ActiveSagaExecutionPhase, AsyncSagaParticipant, AsyncSagaWorkflowParticipant,
     CompensationError, CompensationOutput, DependencySpec, EffectDispatchError,
@@ -1257,17 +1259,17 @@ where
                         step: who.step.clone(),
                         participant_id: who.participant_id.clone(),
                     });
-                } else {
-                    quarantine_run(
-                        actor,
-                        who,
-                        context,
-                        None,
-                        None,
-                        reason_box.clone(),
-                        actor.now_millis(),
-                        emit,
-                    );
+                } else if !quarantine_run(
+                    actor,
+                    who,
+                    context,
+                    None,
+                    None,
+                    reason_box.clone(),
+                    actor.now_millis(),
+                    emit,
+                ) {
+                    return AdmitOutcome::Ignored;
                 }
                 return AdmitOutcome::Quarantined {
                     context: context.clone(),
@@ -1295,7 +1297,7 @@ where
         }
         if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
             let reason: Box<str> = format!("participant high-water check failed: {error}").into();
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 context,
@@ -1304,11 +1306,13 @@ where
                 reason.clone(),
                 actor.now_millis(),
                 emit,
-            );
-            return AdmitOutcome::Quarantined {
-                context: context.clone(),
-                reason,
-            };
+            ) {
+                return AdmitOutcome::Quarantined {
+                    context: context.clone(),
+                    reason,
+                };
+            }
+            return AdmitOutcome::Ignored;
         }
         return AdmitOutcome::Ignored;
     }
@@ -1355,7 +1359,7 @@ where
             }
             if !event.is_terminal() || matches!(event, SagaChoreographyEvent::SagaFailed { .. }) {
                 let reason: Box<str> = format!("participant admission failed: {error}").into();
-                quarantine_run(
+                if quarantine_run(
                     actor,
                     who,
                     context,
@@ -1364,11 +1368,13 @@ where
                     reason.clone(),
                     actor.now_millis(),
                     emit,
-                );
-                return AdmitOutcome::Quarantined {
-                    context: context.clone(),
-                    reason,
-                };
+                ) {
+                    return AdmitOutcome::Quarantined {
+                        context: context.clone(),
+                        reason,
+                    };
+                }
+                return AdmitOutcome::Ignored;
             }
             return AdmitOutcome::Ignored;
         }
@@ -1414,7 +1420,7 @@ where
                 || (matches!(other, ParticipantAdmission::LegacyHistory) && !event.is_terminal())
             {
                 let reason: Box<str> = format!("participant admission refused: {other:?}").into();
-                quarantine_run(
+                if quarantine_run(
                     actor,
                     who,
                     context,
@@ -1423,11 +1429,12 @@ where
                     reason.clone(),
                     actor.now_millis(),
                     emit,
-                );
-                return AdmitOutcome::Quarantined {
-                    context: context.clone(),
-                    reason,
-                };
+                ) {
+                    return AdmitOutcome::Quarantined {
+                        context: context.clone(),
+                        reason,
+                    };
+                }
             }
             return AdmitOutcome::Ignored;
         }
@@ -1464,7 +1471,7 @@ where
                 Err(error) => {
                     let reason: Box<str> =
                         format!("dependency observation unavailable; step not run: {error}").into();
-                    quarantine_run(
+                    if quarantine_run(
                         actor,
                         who,
                         context,
@@ -1473,11 +1480,13 @@ where
                         reason.clone(),
                         now,
                         emit,
-                    );
-                    return AdmitOutcome::Quarantined {
-                        context: context.clone(),
-                        reason,
-                    };
+                    ) {
+                        return AdmitOutcome::Quarantined {
+                            context: context.clone(),
+                            reason,
+                        };
+                    }
+                    return AdmitOutcome::Ignored;
                 }
             };
             drop(analysis);
@@ -2124,6 +2133,9 @@ fn latch_local_unpersisted_quarantine<A>(
 
 /// Evidence-preserving quarantine delegating persist-and-latch to
 /// [`crate::SagaParticipantSupport::quarantine_support_run`], then emitting `SagaQuarantined`.
+///
+/// Returns `true` if the run was quarantined and `SagaQuarantined` was emitted, or `false`
+/// if persistence was skipped because the run was already durably `Completed`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quarantine_run<A, F>(
     actor: &mut A,
@@ -2134,11 +2146,12 @@ pub(crate) fn quarantine_run<A, F>(
     reason: Box<str>,
     now: u64,
     emit: &mut F,
-) where
+) -> bool
+where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
 {
-    let _ = actor.saga_support_mut().quarantine_support_run(
+    let outcome = actor.saga_support_mut().quarantine_support_run(
         context,
         &reason,
         now,
@@ -2152,6 +2165,12 @@ pub(crate) fn quarantine_run<A, F>(
             log_event_prefix: "saga_quarantine",
         },
     );
+    if matches!(
+        outcome,
+        Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
+    ) {
+        return false;
+    }
 
     let mut q_ctx = context.clone();
     if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
@@ -2163,6 +2182,7 @@ pub(crate) fn quarantine_run<A, F>(
         step: who.step.clone(),
         participant_id: who.participant_id.clone(),
     });
+    true
 }
 
 /// Fail-closed quarantine helper for detached-bus runtime ingress.
@@ -3011,7 +3031,7 @@ where
     ctx.event_timestamp_millis = now;
 
     if is_ambiguous {
-        let _ = actor.saga_support_mut().quarantine_support_run(
+        let outcome = actor.saga_support_mut().quarantine_support_run(
             &ctx,
             &reason,
             now,
@@ -3025,6 +3045,12 @@ where
                 log_event_prefix: "ambiguous_compensation_quarantine",
             },
         );
+        if matches!(
+            outcome,
+            Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
+        ) {
+            return Notification::None;
+        }
         emit(SagaChoreographyEvent::SagaQuarantined {
             context: ctx,
             reason: reason.clone(),
