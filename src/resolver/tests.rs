@@ -5067,3 +5067,149 @@ fn restore_for_recovery_clears_stale_pre_terminal_unpublished_outputs_on_termina
         );
     }
 }
+
+#[test]
+fn round2_restore_for_recovery_drains_stale_preterminal_and_skips_matching_echo() {
+    let policy = TerminalPolicy::try_new(
+        "order_lifecycle".into(),
+        "order/round2-restore".into(),
+        FailureAuthority::AnyParticipant,
+        SuccessCriteria::AllOf(HashSet::from(["b".into()])),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        &[],
+    )
+    .unwrap();
+
+    // Case 1: non-terminal event resolves run into terminal -> drains stale unpublished CompensationRequested.
+    let base = ctx_at("a", 9801, 1_000, 1_000);
+    let events = vec![
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: Vec::new(),
+        },
+        completed_effect(&base, "a"),
+        SagaChoreographyEvent::StepFailed {
+            context: base.next_step_unchecked("b"),
+            participant_id: "pb".into(),
+            error_code: None,
+            error: "boom".into(),
+            requires_compensation: false,
+        },
+        // CompensationFailed resolves the run to SagaQuarantined without a prior SagaQuarantined row.
+        SagaChoreographyEvent::CompensationFailed {
+            context: base.next_step_unchecked("a"),
+            participant_id: "pa".into(),
+            is_ambiguous: false,
+            error: "undo failed".into(),
+        },
+    ];
+    let mut resolver = TerminalResolver::new(policy.clone());
+    let unpublished = resolver.restore_for_recovery(&events);
+    assert!(
+        !unpublished
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::CompensationRequested { .. })),
+        "stale pre-terminal CompensationRequested must be drained when replayed event resolves run, got {unpublished:?}"
+    );
+    assert!(
+        unpublished
+            .iter()
+            .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "resolved SagaQuarantined must still be emitted, got {unpublished:?}"
+    );
+
+    // Case 2: replayed SagaQuarantined on a newer run after a cleanly completed older run
+    // echoes a matching SagaQuarantined from ingest_event_internal — must NOT appear in unpublished.
+    let base_q1 = ctx_at("a", 9802, 2_000, 2_000);
+    let base_q2 = ctx_at("a", 9802, 2_500, 2_500);
+    let q_event = SagaChoreographyEvent::SagaQuarantined {
+        context: base_q2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+        reason: "external quarantine".into(),
+        step: "a".into(),
+        participant_id: "pa".into(),
+    };
+    let mut resolver_q = TerminalResolver::new(policy);
+    let unpublished_q = resolver_q.restore_for_recovery(&[
+        SagaChoreographyEvent::SagaStarted {
+            context: base_q1.clone(),
+            payload: Vec::new(),
+        },
+        SagaChoreographyEvent::StepCompleted {
+            context: base_q1.next_step_unchecked("b"),
+            compensation_available: false,
+            has_declared_effect: false,
+            output: Vec::new(),
+            saga_input: Vec::new(),
+        },
+        SagaChoreographyEvent::SagaCompleted {
+            context: base_q1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+        },
+        q_event,
+    ]);
+    assert!(
+        unpublished_q.is_empty(),
+        "replayed SagaQuarantined must not echo itself into unpublished, got {unpublished_q:?}"
+    );
+}
+
+#[test]
+fn round2_accepted_step_timeout_updates_last_context_and_progress() {
+    let policy = TerminalPolicy::try_new(
+        "order_lifecycle".into(),
+        "order/round2-timeout-progress".into(),
+        FailureAuthority::OnlySteps(HashSet::from(["create_order".into()])),
+        SuccessCriteria::AllOf(HashSet::from(["create_order".into()])),
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+        &[],
+    )
+    .unwrap();
+    let mut resolver = TerminalResolver::new(policy);
+    let start = ctx_at("risk_check", 9803, 1_000, 1_000);
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::SagaStarted {
+            context: start.clone(),
+            payload: Vec::new(),
+        },
+        1_000,
+    );
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::StepAccepted {
+            context: start.next_step_unchecked("risk_check"),
+            participant_id: "risk-svc".into(),
+            execution_id: StepExecutionId::new("exec-1"),
+            deadline_at_millis: 1_200,
+            hard_deadline_at_millis: 1_400,
+            timeouts_enabled: true,
+            timeout_outcome: AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: false,
+            },
+            compensation_available: false,
+        },
+        1_000,
+    );
+    let _ = resolver.ingest_at(
+        &SagaChoreographyEvent::StepStarted {
+            context: start.next_step_unchecked("create_order"),
+        },
+        1_000,
+    );
+
+    // At t=1_250, risk_check times out with an unauthorized non-terminal StepFailed.
+    // This must update last_progress_at_millis to 1_250 and last_context.step_name to "risk_check".
+    let emitted = resolver.poll_timeouts_at(1_250);
+    assert!(
+        emitted.iter().any(|e| matches!(
+            e,
+            SagaChoreographyEvent::StepFailed { context, .. } if context.step_name.as_ref() == "risk_check"
+        )),
+        "expected unauthorized StepFailed for timed-out risk_check, got {emitted:?}"
+    );
+    let state = resolver
+        .states
+        .get(&start.saga_id)
+        .expect("run still active");
+    assert_eq!(state.last_progress_at_millis, 1_250);
+    assert_eq!(state.last_context.step_name.as_ref(), "risk_check");
+}

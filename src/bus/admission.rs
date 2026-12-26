@@ -230,8 +230,7 @@ pub(super) struct RunEntry {
     completed_compensable: HashSet<Box<str>>,
     /// Irreversible declared-effect steps completed while the run was open.
     completed_irreversible: HashSet<Box<str>>,
-    /// Steps whose compensation obligation is settled (`CompensationCompleted`,
-    /// or `StepFailed { requires_compensation: false }` during rollback).
+    /// Steps whose compensation obligation is settled (`CompensationCompleted`).
     compensated_steps: HashSet<Box<str>>,
     /// Steps with pre-failure `StepFailed { requires_compensation: true }`.
     pending_compensating_failures: HashSet<Box<str>>,
@@ -473,17 +472,19 @@ impl AdmissionIndex {
         self.ids.contains_key(&saga_id)
     }
 
-    fn unmirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) {
+    fn unmirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
         let mut mirror = self
             .quarantine_mirror
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(starts) = mirror.get_mut(&saga_id) {
-            starts.remove(&started_at_millis);
-            if starts.is_empty() {
-                mirror.remove(&saga_id);
-            }
+        let Some(starts) = mirror.get_mut(&saga_id) else {
+            return false;
+        };
+        let removed = starts.remove(&started_at_millis);
+        if starts.is_empty() {
+            mirror.remove(&saga_id);
         }
+        removed
     }
 
     pub(super) fn sync_has_unqueued_pending_fence(&mut self) {
@@ -524,9 +525,7 @@ impl AdmissionIndex {
             self.sync_has_unqueued_pending_fence();
             removed = true;
         }
-        if removed {
-            self.unmirror_quarantine(saga_id, started_at_millis);
-        }
+        removed |= self.unmirror_quarantine(saga_id, started_at_millis);
         removed
     }
 
@@ -791,8 +790,8 @@ impl AdmissionIndex {
         {
             let cleared = run.clear_fingerprints();
             self.fingerprints = self.fingerprints.saturating_sub(cleared);
+            run.compensated_steps.clear();
             if run.phase == RunPhase::Quarantined {
-                run.compensated_steps.clear();
                 run.pending_compensating_failures.clear();
                 run.settled_primary_failure = None;
             }
@@ -919,22 +918,15 @@ impl AdmissionIndex {
         // Record rollback/compensation progress before terminal early return so
         // `had_rollback` and `compensated_steps` stay aligned with TerminalResolver.
         match event {
-            SagaChoreographyEvent::CompensationRequested { .. }
-            | SagaChoreographyEvent::CompensationStarted { .. }
-            | SagaChoreographyEvent::CompensationAccepted { .. }
-            | SagaChoreographyEvent::CompensationFailed { .. } => {
-                run.had_rollback = true;
+            SagaChoreographyEvent::CompensationRequested { .. } => {
+                if run.phase == RunPhase::Active {
+                    run.had_rollback = true;
+                }
             }
             SagaChoreographyEvent::CompensationCompleted { context } => {
-                run.had_rollback = true;
-                run.compensated_steps.insert(context.step_name.clone());
-            }
-            SagaChoreographyEvent::StepFailed {
-                context,
-                requires_compensation: false,
-                ..
-            } if run.had_rollback => {
-                run.compensated_steps.insert(context.step_name.clone());
+                if run.had_rollback || journal_row {
+                    run.compensated_steps.insert(context.step_name.clone());
+                }
             }
             SagaChoreographyEvent::StepFailed {
                 context,
@@ -1381,8 +1373,8 @@ impl ResolverGate {
                     {
                         let cleared = staged_run.clear_fingerprints();
                         staged.fingerprints = staged.fingerprints.saturating_sub(cleared);
+                        staged_run.compensated_steps.clear();
                         if staged_run.phase == RunPhase::Quarantined {
-                            staged_run.compensated_steps.clear();
                             staged_run.pending_compensating_failures.clear();
                             staged_run.settled_primary_failure = None;
                         }
