@@ -1700,11 +1700,18 @@ impl ResolverGate {
     /// or latching `overflowed`.
     pub(super) fn raise_durable_quarantine(&self, context: &SagaContext) {
         let mut index = self.index();
+        let was_absent = !index.contains(context.saga_id);
         let _ = index.raise(
             context.saga_id,
             context.saga_started_at_millis,
             RunPhase::Quarantined,
         );
+        if self.journal.is_some()
+            && was_absent
+            && let Some(entry) = index.ids.get_mut(&context.saga_id)
+        {
+            entry.incomplete = true;
+        }
         index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
         index.mark_quarantine_durable(context);
         let key = (context.saga_id, context.saga_started_at_millis);
@@ -1715,6 +1722,41 @@ impl ResolverGate {
             index.sync_has_unqueued_pending_fence();
         }
         let _ = self.sync_watchdog_work(&index);
+    }
+
+    /// Atomically checks whether this exact run is already quarantined (either
+    /// in memory or with a pending durable fence); if not, raises it to
+    /// `RunPhase::Quarantined` (preserving `incomplete = true` if a durable
+    /// `saga_id` was absent), mirrors the quarantine, queues any needed durable
+    /// fence, wakes the watchdog outside `admission.lock()`, and returns `true`.
+    pub(super) fn raise_quarantined_if_unquarantined(&self, context: &SagaContext) -> bool {
+        let woke = {
+            let mut index = self.index();
+            let key = (context.saga_id, context.saga_started_at_millis);
+            if index.pending_fence_keys.contains(&key)
+                || index.phase(context) == Some(RunPhase::Quarantined)
+            {
+                return false;
+            }
+            let was_absent = !index.contains(context.saga_id);
+            let raised = index.raise(
+                context.saga_id,
+                context.saga_started_at_millis,
+                RunPhase::Quarantined,
+            );
+            if self.journal.is_some()
+                && was_absent
+                && let Some(entry) = index.ids.get_mut(&context.saga_id)
+            {
+                entry.incomplete = true;
+            }
+            if !index.ephemeral && (!raised || self.journal.is_some()) {
+                index.queue_pending_fence_or_overflow(context);
+            }
+            self.sync_watchdog_work(&index)
+        };
+        self.notify_watchdog_if_needed(woke);
+        true
     }
 
     pub(super) fn evict_reconciled_quarantine(
@@ -1806,7 +1848,14 @@ impl ResolverGate {
     pub(super) fn raise(&self, context: &SagaContext, phase: RunPhase) -> bool {
         let woke = {
             let mut index = self.index();
+            let was_absent = !index.contains(context.saga_id);
             let raised = index.raise(context.saga_id, context.saga_started_at_millis, phase);
+            if self.journal.is_some()
+                && was_absent
+                && let Some(entry) = index.ids.get_mut(&context.saga_id)
+            {
+                entry.incomplete = true;
+            }
             if phase == RunPhase::Quarantined
                 && !index.ephemeral
                 && (!raised || self.journal.is_some())
@@ -1830,11 +1879,20 @@ impl ResolverGate {
     pub(super) fn raise_with_successors_quarantined(&self, context: &SagaContext) -> Vec<u64> {
         let (successor_starts, woke) = {
             let mut index = self.index();
+            let mut woke = false;
+            let _ = self.ensure_resident(&mut index, context.saga_id, &mut woke);
+            let was_absent = !index.contains(context.saga_id);
             let raised = index.raise(
                 context.saga_id,
                 context.saga_started_at_millis,
                 RunPhase::Quarantined,
             );
+            if self.journal.is_some()
+                && was_absent
+                && let Some(entry) = index.ids.get_mut(&context.saga_id)
+            {
+                entry.incomplete = true;
+            }
             if !index.ephemeral && (!raised || self.journal.is_some()) {
                 index.queue_pending_fence_or_overflow(context);
             }
@@ -1847,7 +1905,7 @@ impl ResolverGate {
                     index.queue_pending_fence_or_overflow(&successor_ctx);
                 }
             }
-            let woke = self.sync_watchdog_work(&index);
+            woke |= self.sync_watchdog_work(&index);
             (successor_starts, woke)
         };
         self.notify_watchdog_if_needed(woke);

@@ -7048,3 +7048,442 @@ fn round9_recovery_completed_and_failed_runs_with_reconciliation_emit_and_hydrat
         );
     }
 }
+
+#[derive(Default)]
+struct Round10FaultStore {
+    inner: InMemoryParticipantStore,
+    fail_accepted_append: std::sync::atomic::AtomicBool,
+    fail_read_once: std::sync::atomic::AtomicBool,
+    override_unresolved: std::sync::Mutex<Option<Vec<crate::SagaId>>>,
+}
+
+impl ParticipantStore for Round10FaultStore {
+    fn append_for_run(
+        &self,
+        context: &crate::SagaContext,
+        event: crate::ParticipantEvent,
+    ) -> Result<u64, crate::JournalError> {
+        if self
+            .fail_accepted_append
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(event, crate::ParticipantEvent::AcceptedStepRecorded { .. })
+        {
+            return Err(crate::JournalError::Storage(
+                "injected accepted metadata append failure".into(),
+            ));
+        }
+        self.inner.append_for_run(context, event)
+    }
+    fn append_batch_for_run(
+        &self,
+        context: &crate::SagaContext,
+        events: Vec<crate::ParticipantEvent>,
+    ) -> Result<Vec<u64>, crate::JournalError> {
+        self.inner.append_batch_for_run(context, events)
+    }
+    fn read_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: crate::SagaId,
+    ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+        if self
+            .fail_read_once
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::JournalError::Storage(
+                "injected transient read failure".into(),
+            ));
+        }
+        self.inner.read_for_saga_type(saga_type, saga_id)
+    }
+    fn prune_for_saga_type(
+        &self,
+        saga_type: &str,
+        saga_id: crate::SagaId,
+    ) -> Result<(), crate::JournalError> {
+        self.inner.prune_for_saga_type(saga_type, saga_id)
+    }
+    fn check_and_mark_for_run(
+        &self,
+        context: &crate::SagaContext,
+        key: &str,
+    ) -> Result<bool, crate::JournalError> {
+        self.inner.check_and_mark_for_run(context, key)
+    }
+    fn remove_processed_for_run(
+        &self,
+        context: &crate::SagaContext,
+        key: &str,
+    ) -> Result<(), crate::JournalError> {
+        self.inner.remove_processed_for_run(context, key)
+    }
+    fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+        self.inner.list_sagas()
+    }
+    fn admit_and_record_intent(
+        &self,
+        c: &crate::SagaContext,
+        key: &str,
+        trigger: &str,
+    ) -> Result<crate::StoreAdmission, crate::JournalError> {
+        self.inner.admit_and_record_intent(c, key, trigger)
+    }
+    fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+        if let Some(ids) = self.override_unresolved.lock().unwrap().clone() {
+            return Ok(ids);
+        }
+        self.inner.unresolved_saga_ids()
+    }
+    fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+        self.inner.compact_terminal_detail(limit)
+    }
+    fn prune_resolved_before(
+        &self,
+        cutoff: u64,
+        limit: usize,
+    ) -> Result<usize, crate::JournalError> {
+        self.inner.prune_resolved_before(cutoff, limit)
+    }
+    fn is_processed_for_run(
+        &self,
+        context: &crate::SagaContext,
+        key: &str,
+    ) -> Result<bool, crate::JournalError> {
+        self.inner.is_processed_for_run(context, key)
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        context: &crate::SagaContext,
+        expected_last_seq: Option<u64>,
+        events: Vec<crate::ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+        self.inner
+            .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
+    }
+}
+
+struct Round10Actor {
+    saga: SagaParticipantSupport<Round10FaultStore>,
+    active: Option<ActiveSagaExecution>,
+}
+
+impl Default for Round10Actor {
+    fn default() -> Self {
+        Self {
+            saga: SagaParticipantSupport::new(Round10FaultStore::default()),
+            active: None,
+        }
+    }
+}
+
+impl HasSagaParticipantSupport for Round10Actor {
+    type Store = Round10FaultStore;
+
+    fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+        &self.saga
+    }
+
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+        &mut self.saga
+    }
+}
+
+impl HasActiveSagaExecution for Round10Actor {
+    fn active_saga_execution_slot(&mut self) -> &mut Option<ActiveSagaExecution> {
+        &mut self.active
+    }
+}
+
+fn round10_seed_completed_run(store: &Round10FaultStore, ctx: &crate::SagaContext) {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    store
+        .inner
+        .append_batch_for_run(
+            ctx,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: ctx.saga_started_at_millis,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: ctx.saga_started_at_millis + 5,
+                },
+            ],
+        )
+        .unwrap();
+}
+
+fn round10_accepted_policy() -> crate::AcceptedStepPolicy {
+    crate::AcceptedStepPolicy::try_new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(10),
+        crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+    )
+    .unwrap()
+}
+
+#[test]
+fn round10_accepted_metadata_failure_read_error_does_not_overwrite_completed_run() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let mut actor = Round10Actor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(10_001)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    round10_seed_completed_run(&actor.saga.store, &ctx);
+    actor
+        .saga
+        .store
+        .fail_accepted_append
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    actor
+        .saga
+        .store
+        .fail_read_once
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let err = super::accept_started_workflow_step(
+        &mut actor,
+        ctx.clone(),
+        "alpha_step".into(),
+        crate::StepExecutionId::new("exec-10001"),
+        round10_accepted_policy(),
+        vec![1],
+        Vec::new(),
+    );
+    assert!(err.is_err(), "expected metadata append failure");
+
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "read failure during accepted metadata quarantine must not overwrite Completed run with Quarantined, got {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Quarantined,
+                ..
+            }
+        )),
+        "read failure during accepted metadata quarantine must not append Quarantined terminal tombstone, got {entries:?}"
+    );
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.tombstone_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+        "durable journal must remain Completed"
+    );
+}
+
+#[test]
+fn round10_accepted_metadata_failure_healthy_completed_empty_comp_data_does_not_latch_volatile_quarantine()
+ {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let mut actor = Round10Actor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(10_002)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    round10_seed_completed_run(&actor.saga.store, &ctx);
+    actor
+        .saga
+        .ensure_run_state(&ctx.saga_type, ctx.saga_id)
+        .run_started_at_millis = Some(ctx.saga_started_at_millis);
+    actor
+        .saga
+        .store
+        .fail_accepted_append
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let err = super::accept_started_workflow_step(
+        &mut actor,
+        ctx.clone(),
+        "alpha_step".into(),
+        crate::StepExecutionId::new("exec-10002"),
+        round10_accepted_policy(),
+        vec![1],
+        Vec::new(),
+    );
+    assert!(err.is_err(), "expected metadata append failure");
+
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "healthy Completed run with empty compensation_data must stay Completed durably, got {entries:?}"
+    );
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.tombstone_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+    );
+
+    let run = actor
+        .saga
+        .run_state("alpha_workflow", ctx.saga_id)
+        .expect("run state should be converged to Completed");
+    assert!(
+        !run.quarantined,
+        "healthy Completed run with empty compensation_data must not latch volatile quarantine"
+    );
+    assert!(
+        run.terminal_completed,
+        "healthy Completed run with empty compensation_data should converge volatile state to Completed"
+    );
+}
+
+#[test]
+fn round10_accepted_metadata_failure_healthy_completed_non_empty_comp_data_persists_full_quarantine()
+ {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let mut actor = Round10Actor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(10_003)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    round10_seed_completed_run(&actor.saga.store, &ctx);
+    actor
+        .saga
+        .store
+        .fail_accepted_append
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let err = super::accept_started_workflow_step(
+        &mut actor,
+        ctx.clone(),
+        "alpha_step".into(),
+        crate::StepExecutionId::new("exec-10003"),
+        round10_accepted_policy(),
+        vec![1],
+        vec![42, 43],
+    );
+    assert!(err.is_err(), "expected metadata append failure");
+
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantReconciliationEvidence { .. }
+        )),
+        "expected durable ParticipantReconciliationEvidence, got {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "expected durable ParticipantEvent::Quarantined, got {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Quarantined,
+                ..
+            }
+        )),
+        "expected durable ParticipantTerminalRecorded(Quarantined), got {entries:?}"
+    );
+    let run = actor
+        .saga
+        .run_state("alpha_workflow", ctx.saga_id)
+        .expect("run state must exist");
+    assert!(run.quarantined, "volatile state must be quarantined");
+}
+
+#[test]
+fn round10_hydrate_recovered_run_reconciled_completed_does_not_evict_unrelated_terminal_latch() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    let mut support =
+        SagaParticipantSupport::new(Round10FaultStore::default()).with_latch_retention(1);
+    let ctx1 = DeterministicContextBuilder::default()
+        .with_saga_id(10_011)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let ctx2 = DeterministicContextBuilder::default()
+        .with_saga_id(10_012)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(2_000)
+        .build();
+    round10_seed_completed_run(&support.store, &ctx1);
+    round10_seed_completed_run(&support.store, &ctx2);
+    support
+        .store
+        .inner
+        .append_for_run(
+            &ctx2,
+            ParticipantEvent::ParticipantReconciliationEvidence {
+                context: ctx2.clone(),
+                output: vec![1],
+                compensation_data: vec![2],
+                reason: "post-terminal reconciliation evidence".into(),
+                recorded_at_millis: 2_010,
+            },
+        )
+        .unwrap();
+    *support.store.override_unresolved.lock().unwrap() = Some(vec![ctx1.saga_id, ctx2.saga_id]);
+
+    let events = super::recover_participant_startup_for_saga_type(
+        &mut support,
+        "alpha_step",
+        "alpha_workflow",
+    )
+    .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, crate::SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined for reconciled run, got {events:?}"
+    );
+
+    let run1 = support
+        .run_state("alpha_workflow", ctx1.saga_id)
+        .expect("unrelated Completed terminal latch for Saga 1 must NOT be evicted by Saga 2");
+    assert!(run1.terminal_latched);
+    assert!(run1.terminal_completed);
+    assert!(!run1.quarantined);
+
+    let run2 = support
+        .run_state("alpha_workflow", ctx2.saga_id)
+        .expect("reconciled Saga 2 must be hydrated");
+    assert!(run2.quarantined);
+    assert!(!run2.terminal_completed);
+    let entries2 = support
+        .store
+        .read_for_saga_type("alpha_workflow", ctx2.saga_id)
+        .unwrap();
+    let analysis2 = crate::state_ext::analyze_entries(&entries2, Some(&ctx2));
+    assert_eq!(
+        analysis2.tombstone_of(&ctx2).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+    );
+}

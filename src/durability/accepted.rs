@@ -571,60 +571,36 @@ fn quarantine_accepted_metadata_failure<A: SagaStateExt>(
 ) {
     let reason = format!("accepted step metadata persistence failed: {cause}");
     let now = actor.now_millis();
-    let entries = actor
-        .saga_store()
-        .read_for_saga_type(&accepted.context.saga_type, accepted.context.saga_id)
-        .ok();
-    let analysis = entries
-        .as_deref()
-        .map(|e| crate::state_ext::analyze_entries(e, Some(&accepted.context)));
-    let mut batch = Vec::new();
-    let mut persist_failed = entries.is_none();
-    if !accepted.compensation_data.is_empty() {
-        batch.push(ParticipantEvent::ParticipantReconciliationEvidence {
-            context: accepted.context.clone(),
-            output: Vec::new(),
-            compensation_data: accepted.compensation_data.clone(),
-            reason: reason.as_str().into(),
-            recorded_at_millis: now,
-        });
-    }
-    batch.extend(crate::helpers::build_quarantine_batch_from_analysis(
-        analysis.as_ref(),
-        &accepted.context,
-        &reason,
-        now,
-        true,
-        false,
-    ));
-    if !batch.is_empty()
-        && let Err(error) = actor
-            .saga_store()
-            .append_batch_for_run(&accepted.context, batch)
+    let has_comp_data = !accepted.compensation_data.is_empty();
+    if has_comp_data
+        && let Err(error) = actor.retain_reconciliation_evidence_strict(
+            &accepted.context,
+            &[],
+            &accepted.compensation_data,
+            &reason,
+        )
     {
-        persist_failed = true;
         tracing::error!(
             target: "core::saga",
-            event = "accepted_step_reconciliation_and_quarantine_failed",
+            event = "accepted_step_reconciliation_evidence_failed",
             saga_id = accepted.context.saga_id.get(),
             error = %error
         );
     }
-    actor.saga_support_mut().apply_volatile_quarantine(
-        &accepted.context.saga_type,
-        accepted.context.saga_id,
+    let _ = actor.saga_support_mut().quarantine_support_run(
+        &accepted.context,
         &reason,
         now,
-        Some(accepted.context.saga_started_at_millis),
-        None,
+        QuarantinePersistOptions {
+            loaded_entries: None,
+            loaded_analysis: None,
+            include_terminal_tombstone: true,
+            resolved_execution_id: None,
+            strict_persistence: false,
+            override_completed: has_comp_data,
+            log_event_prefix: "accepted_metadata_quarantine",
+        },
     );
-    if persist_failed
-        && let Some(run) = actor
-            .saga_support_mut()
-            .run_state_mut(&accepted.context.saga_type, accepted.context.saga_id)
-    {
-        run.record_unpersisted_fence(accepted.context.clone(), reason.into(), now, false);
-    }
 }
 
 fn persist_quarantine_batch<A: SagaStateExt>(

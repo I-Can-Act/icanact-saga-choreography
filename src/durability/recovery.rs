@@ -1015,7 +1015,13 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     if let Some((run_type, run_started)) = run.identity
         && run_type == saga_type
     {
-        hydrate_run_fence(support, saga_type, saga_id, run_started, run.terminal);
+        let effective_terminal =
+            if older_quarantined.is_some() || snap.has_reconciliation || snap.has_quarantined {
+                Some(ParticipantTerminalKind::Quarantined)
+            } else {
+                run.terminal
+            };
+        hydrate_run_fence(support, saga_type, saga_id, run_started, effective_terminal);
     }
     if let Some((_, old_reason)) = older_quarantined {
         support.apply_volatile_quarantine(
