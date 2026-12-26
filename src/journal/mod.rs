@@ -342,6 +342,8 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
                         budget_left = 0;
                     }
                 }
+            } else if !held_keeps.is_empty() {
+                remaining = true;
             }
         } else if !held_keeps.is_empty() {
             remaining = true;
@@ -1545,6 +1547,163 @@ mod round9_regression_tests {
             .append_batch_for_run_if_unchanged(&target, Some(999), vec![run_recorded(&other)])
             .unwrap_err();
         assert!(matches!(err, JournalError::Storage(_)));
+    }
+}
+
+#[cfg(test)]
+mod round10_regression_tests {
+    use super::*;
+    use crate::{DeterministicContextBuilder, ParticipantTerminalKind, SagaContext};
+
+    fn ctx(id: u64) -> SagaContext {
+        DeterministicContextBuilder::default()
+            .with_saga_id(id)
+            .build()
+    }
+
+    fn completed_at(c: &SagaContext, at: u64) -> ParticipantEvent {
+        ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            outcome: ParticipantTerminalKind::Completed,
+            reason: "done".into(),
+            recorded_at_millis: at,
+        }
+    }
+
+    fn failed_at(c: &SagaContext, at: u64) -> ParticipantEvent {
+        ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            outcome: ParticipantTerminalKind::Failed,
+            reason: "failed".into(),
+            recorded_at_millis: at,
+        }
+    }
+
+    fn run_recorded(c: &SagaContext) -> ParticipantEvent {
+        ParticipantEvent::ParticipantRunRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            recorded_at_millis: 1,
+        }
+    }
+
+    fn comp_completed(completed_at_millis: u64) -> ParticipantEvent {
+        ParticipantEvent::CompensationCompleted {
+            completed_at_millis,
+        }
+    }
+
+    fn assert_partial_marker_prune_keeps_run_compactable(store: &impl ParticipantStore) {
+        for id in 1..=255 {
+            let c = ctx(id);
+            store
+                .append_for_run(&c, completed_at(&c, 100 + id))
+                .unwrap();
+        }
+        let failed = ctx(1000);
+        store
+            .append_batch_for_run(
+                &failed,
+                vec![
+                    run_recorded(&failed),
+                    comp_completed(1),
+                    failed_at(&failed, 500),
+                ],
+            )
+            .unwrap();
+        assert!(store.check_and_mark_for_run(&failed, "m1").unwrap());
+        assert!(store.check_and_mark_for_run(&failed, "m2").unwrap());
+
+        // 255 completed runs consume 255 units of the 256 batch budget, leaving 1 unit
+        // for the failed run: 1 dedupe marker is removed while markers_remain == true.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 256);
+
+        let after_prune = store
+            .read_for_saga_type(&failed.saga_type, failed.saga_id)
+            .unwrap();
+        assert_eq!(after_prune.len(), 3);
+        assert!(
+            after_prune
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        );
+        assert!(
+            after_prune
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::CompensationCompleted { .. }))
+        );
+        assert!(after_prune.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Failed,
+                ..
+            }
+        )));
+        let remaining_markers = [
+            store.is_processed_for_run(&failed, "m1").unwrap(),
+            store.is_processed_for_run(&failed, "m2").unwrap(),
+        ]
+        .into_iter()
+        .filter(|&present| present)
+        .count();
+        assert_eq!(remaining_markers, 1);
+
+        // Because ParticipantRunRecorded is still retained, the run must NOT have been
+        // marked compacted: compact_terminal_detail must compact it now.
+        let compacted = store.compact_terminal_detail(256).unwrap();
+        assert!(
+            compacted > 0,
+            "expected compact_terminal_detail to compact held ParticipantRunRecorded, got {compacted}"
+        );
+        let after_compact = store
+            .read_for_saga_type(&failed.saga_type, failed.saga_id)
+            .unwrap();
+        assert_eq!(after_compact.len(), 2);
+        assert!(
+            !after_compact
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        );
+        assert!(
+            after_compact
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::CompensationCompleted { .. }))
+        );
+        assert!(after_compact.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Failed,
+                ..
+            }
+        )));
+
+        // Subsequent prune removes the remaining marker, proof row, and fence.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            store
+                .read_for_saga_type(&failed.saga_type, failed.saga_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.is_processed_for_run(&failed, "m1").unwrap());
+        assert!(!store.is_processed_for_run(&failed, "m2").unwrap());
+    }
+
+    #[test]
+    fn round10_memory_partial_marker_prune_keeps_run_compactable() {
+        assert_partial_marker_prune_keeps_run_compactable(
+            &InMemoryParticipantStore::with_capacity(512, 16),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round10_lmdb_partial_marker_prune_keeps_run_compactable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "round10_p").unwrap();
+        assert_partial_marker_prune_keeps_run_compactable(&store);
     }
 }
 
