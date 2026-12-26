@@ -1893,6 +1893,12 @@ where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
 {
+    let has_comp_data = !accepted.compensation_data.is_empty();
+    let saved_comp_data = if has_comp_data {
+        accepted.compensation_data.clone()
+    } else {
+        Vec::new()
+    };
     match crate::durability::accept_started_workflow_step(
         actor,
         exec_context.clone(),
@@ -1908,7 +1914,26 @@ where
         }
         Err(error) => {
             let reason: Box<str> = format!("accepted step persistence failed: {error:?}").into();
-            if quarantine_run(
+            // In `accept_started_workflow_step`, only `record_accepted_step_batch` failure
+            // returns `Durability` and runs `quarantine_accepted_metadata_failure`. Pre-batch
+            // errors return early before retaining non-empty `compensation_data`.
+            if has_comp_data
+                && !matches!(error, crate::AcceptedStepError::Durability { .. })
+                && let Err(evidence_error) = actor.retain_reconciliation_evidence_strict(
+                    exec_context,
+                    &[],
+                    &saved_comp_data,
+                    &reason,
+                )
+            {
+                tracing::error!(
+                    target: "core::saga",
+                    event = "accepted_step_reconciliation_evidence_failed",
+                    saga_id = exec_context.saga_id.get(),
+                    error = %evidence_error
+                );
+            }
+            if quarantine_run_with_override(
                 actor,
                 who,
                 exec_context,
@@ -1916,6 +1941,7 @@ where
                 None,
                 reason.clone(),
                 now,
+                has_comp_data,
                 emit,
             ) {
                 Notification::Quarantined(reason)
@@ -1961,7 +1987,7 @@ where
                 &reason,
                 "saga_reconciliation_evidence_failed",
             );
-            if quarantine_run(
+            if quarantine_run_with_override(
                 actor,
                 who,
                 exec_context,
@@ -1969,6 +1995,7 @@ where
                 None,
                 reason.clone(),
                 now,
+                true,
                 emit,
             ) {
                 Err(Some(reason))
@@ -2037,7 +2064,7 @@ where
             &reason,
             "saga_reconciliation_evidence_failed",
         );
-        if quarantine_run(
+        if quarantine_run_with_override(
             actor,
             who,
             exec_context,
@@ -2045,6 +2072,7 @@ where
             None,
             reason.clone(),
             now,
+            true,
             emit,
         ) {
             return Err(Some(reason));
@@ -2181,6 +2209,38 @@ where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
 {
+    quarantine_run_with_override(
+        actor,
+        who,
+        context,
+        loaded_entries,
+        loaded_analysis,
+        reason,
+        now,
+        false,
+        emit,
+    )
+}
+
+/// Same as [`quarantine_run`], allowing post-effect and evidence-carrying callers
+/// to override a concurrent durable `Completed` tombstone.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quarantine_run_with_override<A, F>(
+    actor: &mut A,
+    who: &Who,
+    context: &SagaContext,
+    loaded_entries: Option<&[JournalEntry]>,
+    loaded_analysis: Option<&JournalAnalysis<'_>>,
+    reason: Box<str>,
+    now: u64,
+    override_completed: bool,
+    emit: &mut F,
+) -> bool
+where
+    A: SagaStateExt,
+    F: FnMut(SagaChoreographyEvent),
+{
     let outcome = actor.saga_support_mut().quarantine_support_run(
         context,
         &reason,
@@ -2191,7 +2251,7 @@ where
             include_terminal_tombstone: true,
             resolved_execution_id: None,
             strict_persistence: false,
-            override_completed: false,
+            override_completed,
             log_event_prefix: "saga_quarantine",
         },
     );
@@ -2313,7 +2373,7 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                 &reason,
                 "saga_reconciliation_evidence_failed",
             );
-            if quarantine_run(
+            if quarantine_run_with_override(
                 actor,
                 who,
                 exec_context,
@@ -2321,6 +2381,7 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                 None,
                 reason.clone(),
                 now,
+                true,
                 emit,
             ) {
                 return Notification::Quarantined(reason);

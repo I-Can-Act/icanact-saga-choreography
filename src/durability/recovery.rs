@@ -125,6 +125,7 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
     let run_entries = if let Some((win_type, win_started)) = identity {
         let mut active_segment: Option<(&str, u64)> = None;
         let mut win_open = false;
+        let mut win_closed = false;
         let mut filtered = Vec::new();
         for entry in entries {
             let explicit = entry.event.explicit_run_identity();
@@ -137,6 +138,7 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
                     let seg = (saga_type.as_ref(), *saga_started_at_millis);
                     if seg == (win_type, win_started) {
                         win_open = false;
+                        win_closed = true;
                     } else if active_segment == Some(seg) {
                         active_segment = win_open.then_some((win_type, win_started));
                     }
@@ -154,6 +156,7 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
                         active_segment = Some(seg);
                         if seg == (win_type, win_started) {
                             win_open = true;
+                            win_closed = false;
                         }
                     }
                 }
@@ -163,7 +166,10 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
                 None => !has_older_run,
             };
             let include = explicit == Some((win_type, win_started))
-                || (explicit.is_none() && in_matching_segment);
+                || (explicit.is_none()
+                    && in_matching_segment
+                    && !(win_closed
+                        && matches!(entry.event, ParticipantEvent::Quarantined { .. })));
             if include {
                 filtered.push(entry);
             }
