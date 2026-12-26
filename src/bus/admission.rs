@@ -1737,6 +1737,15 @@ impl ResolverGate {
                 && !index.quarantine_durable(context))
     }
 
+    /// Returns `true` when this exact run (not merely an older run of the same
+    /// `saga_id`) is quarantined in memory or has a pending durable fence.
+    pub(super) fn is_run_quarantined(&self, context: &SagaContext) -> bool {
+        let index = self.index();
+        let key = (context.saga_id, context.saga_started_at_millis);
+        index.pending_fence_keys.contains(&key)
+            || index.phase(context) == Some(RunPhase::Quarantined)
+    }
+
     pub(super) fn is_fence_pending(&self, context: &SagaContext) -> bool {
         self.index()
             .pending_fence_keys
@@ -1812,6 +1821,37 @@ impl ResolverGate {
         };
         self.notify_watchdog_if_needed(woke);
         woke
+    }
+
+    /// Raises `context` and all of its existing non-quarantined successors to
+    /// `RunPhase::Quarantined` atomically under a single `admission` lock.
+    /// Returns the raised successor `saga_started_at_millis` values so callers
+    /// can complete replies and broadcast diagnostics after releasing the lock.
+    pub(super) fn raise_with_successors_quarantined(&self, context: &SagaContext) -> Vec<u64> {
+        let (successor_starts, woke) = {
+            let mut index = self.index();
+            let raised = index.raise(
+                context.saga_id,
+                context.saga_started_at_millis,
+                RunPhase::Quarantined,
+            );
+            if !index.ephemeral && (!raised || self.journal.is_some()) {
+                index.queue_pending_fence_or_overflow(context);
+            }
+            let successor_starts = index.successor_starts(context);
+            for &start in &successor_starts {
+                let mut successor_ctx = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
+                successor_ctx.saga_started_at_millis = start;
+                let succ_raised = index.raise(successor_ctx.saga_id, start, RunPhase::Quarantined);
+                if !index.ephemeral && (!succ_raised || self.journal.is_some()) {
+                    index.queue_pending_fence_or_overflow(&successor_ctx);
+                }
+            }
+            let woke = self.sync_watchdog_work(&index);
+            (successor_starts, woke)
+        };
+        self.notify_watchdog_if_needed(woke);
+        successor_starts
     }
 
     /// Ensures an unpersisted quarantine fence is queued, waking the watchdog

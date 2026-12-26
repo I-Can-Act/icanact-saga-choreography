@@ -288,27 +288,54 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             .next
             .checked_add(events.len() as u64)
             .ok_or(TerminalResolverJournalError::SequenceExhausted)?;
-        let mut new_summaries =
+        let mut simulated_summaries =
             std::collections::BTreeMap::<crate::journal::RunKey, RunSummary>::new();
         let mut staged = Vec::with_capacity(events.len());
         for event in events {
             let key = context_key(event.context());
             let kind = phase(event);
             let at = event.context().event_timestamp_millis;
-            if !state.runs.contains_key(&key) {
-                new_summaries
-                    .entry(key.clone())
-                    .or_default()
-                    .observe(kind, 0, at);
-            }
+            simulated_summaries
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    state
+                        .runs
+                        .get(&key)
+                        .map(|run| run.summary.clone())
+                        .unwrap_or_default()
+                })
+                .observe(kind, 0, at);
             staged.push((key, kind, at, event.clone()));
         }
-        let added_unresolved = new_summaries
-            .values()
-            .filter(|summary| !summary.ordinary())
-            .count();
-        if added_unresolved > 0
-            && state.unresolved.len().saturating_add(added_unresolved) > state.protected_capacity
+        let mut added_new_unresolved = 0usize;
+        let mut escalated_existing = 0usize;
+        let mut resolved_existing = 0usize;
+        for (key, summary) in &simulated_summaries {
+            let after_unresolved = !summary.ordinary();
+            match state.runs.get(key) {
+                None => {
+                    if after_unresolved {
+                        added_new_unresolved += 1;
+                    }
+                }
+                Some(existing) => {
+                    let before_unresolved = !existing.summary.ordinary();
+                    if !before_unresolved && after_unresolved {
+                        escalated_existing += 1;
+                    } else if before_unresolved && !after_unresolved {
+                        resolved_existing += 1;
+                    }
+                }
+            }
+        }
+        if added_new_unresolved > 0
+            && state
+                .unresolved
+                .len()
+                .saturating_add(escalated_existing)
+                .saturating_add(added_new_unresolved)
+                .saturating_sub(resolved_existing)
+                > state.protected_capacity
         {
             return Err(storage("protected run capacity exceeded"));
         }
@@ -316,8 +343,8 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
         for (key, kind, at, event) in staged {
             let sequence = state.next;
             state.next += 1;
-            // `MemoryRuns::insert` enforces `terminal_capacity` eviction on ordinary runs.
-            state.insert(
+            // Enforce `terminal_capacity` eviction once after the whole batch is applied.
+            state.insert_without_evict(
                 key,
                 sequence,
                 TerminalResolverJournalEntry { sequence, event },
@@ -326,6 +353,7 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
             );
             sequences.push(sequence);
         }
+        state.evict_ordinary();
         debug_assert_eq!(state.next, next);
         Ok(sequences)
     }
@@ -429,8 +457,12 @@ impl TerminalResolverJournal for InMemoryTerminalResolverJournal {
     ) -> Result<usize, TerminalResolverJournalError> {
         Ok(self
             .state()?
-            .maintain(Some(cutoff_millis), batch_limit, |_, _| {
-                RowDisposition::Delete
+            .maintain(Some(cutoff_millis), batch_limit, |e, s| {
+                if keep_effect(e, s) {
+                    RowDisposition::Keep
+                } else {
+                    RowDisposition::Delete
+                }
             }))
     }
 }
@@ -813,7 +845,15 @@ pub mod lmdb {
                 .maintain(
                     Some(cutoff_millis),
                     batch_limit,
-                    |_, _, _, _| Ok(RowDisposition::Delete),
+                    |key, bytes, summary, scratch| {
+                        decide_resolver_compaction_row(
+                            &self.db.namespace,
+                            key,
+                            bytes,
+                            summary,
+                            scratch,
+                        )
+                    },
                     None,
                 )
                 .map_err(storage)
@@ -2256,6 +2296,287 @@ mod wave1c_tests {
         let dir = tempfile::tempdir().unwrap();
         failed_run_compaction_retains_non_effect_step_completed(
             &lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_fail_nc").unwrap(),
+        );
+    }
+
+    fn resolver_ctx_at(saga_type: &str, saga_id: u64, ts: u64) -> crate::SagaContext {
+        let mut c = DeterministicContextBuilder::default()
+            .with_saga_type(saga_type)
+            .with_saga_id(saga_id)
+            .build();
+        c.event_timestamp_millis = ts;
+        c
+    }
+
+    fn resolver_step_completed(
+        saga_type: &str,
+        saga_id: u64,
+        step: &str,
+        ts: u64,
+    ) -> SagaChoreographyEvent {
+        let mut c = resolver_ctx_at(saga_type, saga_id, ts);
+        c.step_name = step.into();
+        SagaChoreographyEvent::StepCompleted {
+            context: c,
+            output: vec![],
+            saga_input: vec![],
+            compensation_available: true,
+            has_declared_effect: true,
+        }
+    }
+
+    fn resolver_step_started(
+        saga_type: &str,
+        saga_id: u64,
+        step: &str,
+        ts: u64,
+    ) -> SagaChoreographyEvent {
+        let mut c = resolver_ctx_at(saga_type, saga_id, ts);
+        c.step_name = step.into();
+        SagaChoreographyEvent::StepStarted { context: c }
+    }
+
+    fn resolver_completed(saga_type: &str, saga_id: u64, ts: u64) -> SagaChoreographyEvent {
+        let mut c = resolver_ctx_at(saga_type, saga_id, ts)
+            .next_step_unchecked(crate::TERMINAL_RESOLVER_STEP);
+        c.event_timestamp_millis = ts;
+        SagaChoreographyEvent::SagaCompleted { context: c }
+    }
+
+    fn resolver_failed(saga_type: &str, saga_id: u64, ts: u64) -> SagaChoreographyEvent {
+        let mut c = resolver_ctx_at(saga_type, saga_id, ts)
+            .next_step_unchecked(crate::TERMINAL_RESOLVER_STEP);
+        c.event_timestamp_millis = ts;
+        SagaChoreographyEvent::SagaFailed {
+            context: c,
+            reason: "failed".into(),
+            failure: None,
+        }
+    }
+
+    fn resolver_quarantined(saga_type: &str, saga_id: u64, ts: u64) -> SagaChoreographyEvent {
+        let mut c = resolver_ctx_at(saga_type, saga_id, ts)
+            .next_step_unchecked(crate::TERMINAL_RESOLVER_STEP);
+        c.event_timestamp_millis = ts;
+        SagaChoreographyEvent::SagaQuarantined {
+            context: c,
+            reason: "quarantined".into(),
+            step: "step_a".into(),
+            participant_id: "p1".into(),
+        }
+    }
+
+    fn resolver_started(saga_type: &str, saga_id: u64, ts: u64) -> SagaChoreographyEvent {
+        crate::saga_started(resolver_ctx_at(saga_type, saga_id, ts), vec![])
+    }
+
+    // P1-1 helper for TerminalResolverJournal: 255 expired completed runs + 1 expired failed run
+    // with Keep proof rows (StepCompleted). After first prune (budget 256), the failed run's proof
+    // rows MUST still be intact alongside its Failed fence. Second prune removes them together.
+    fn assert_resolver_partial_prune_preserves_failed_proof(
+        journal: &impl TerminalResolverJournal,
+        saga_type: &str,
+    ) {
+        for id in 1..=255 {
+            journal
+                .append(resolver_completed(saga_type, id, 100 + id))
+                .unwrap();
+        }
+        journal
+            .append_batch(&[
+                resolver_step_completed(saga_type, 1000, "s1", 401),
+                resolver_step_completed(saga_type, 1000, "s2", 402),
+                resolver_failed(saga_type, 1000, 500),
+            ])
+            .unwrap();
+
+        assert_eq!(journal.prune_resolved_before(10_000, 256).unwrap(), 255);
+        let after_first = journal
+            .read_saga_for_type_bounded(saga_type, SagaId::new(1000), usize::MAX)
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .filter(|e| matches!(e.event, SagaChoreographyEvent::StepCompleted { .. }))
+                .count(),
+            2,
+            "failed run proof rows must NOT be partially deleted while fence remains"
+        );
+        assert!(
+            after_first
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::SagaFailed { .. }))
+        );
+
+        assert_eq!(journal.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            journal
+                .read_saga_for_type_bounded(saga_type, SagaId::new(1000), usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // P1-1 helper for TerminalResolverJournal: single expired failed run with >255 detail rows +
+    // Keep proof rows + Failed fence.
+    fn assert_resolver_large_failed_run_prune_preserves_proof(
+        journal: &impl TerminalResolverJournal,
+        saga_type: &str,
+    ) {
+        let mut events = Vec::new();
+        for i in 1..=254 {
+            events.push(resolver_step_started(
+                saga_type,
+                2000,
+                &format!("step_{i}"),
+                i,
+            ));
+        }
+        events.push(resolver_step_completed(saga_type, 2000, "p1", 300));
+        events.push(resolver_step_completed(saga_type, 2000, "p2", 301));
+        events.push(resolver_failed(saga_type, 2000, 500));
+        journal.append_batch(&events).unwrap();
+
+        assert_eq!(journal.prune_resolved_before(10_000, 256).unwrap(), 1);
+        let after_first = journal
+            .read_saga_for_type_bounded(saga_type, SagaId::new(2000), usize::MAX)
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .filter(|e| matches!(e.event, SagaChoreographyEvent::StepCompleted { .. }))
+                .count(),
+            2,
+            "Keep proof rows must survive intermediate prune batch"
+        );
+        assert!(
+            after_first
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::SagaFailed { .. }))
+        );
+
+        assert_eq!(journal.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            journal
+                .read_saga_for_type_bounded(saga_type, SagaId::new(2000), usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn round9_memory_resolver_partial_prune_preserves_failed_proof() {
+        let journal = InMemoryTerminalResolverJournal::with_capacity(512, 16);
+        assert_resolver_partial_prune_preserves_failed_proof(&journal, "wf_r9_p");
+    }
+
+    #[test]
+    fn round9_memory_resolver_large_failed_run_prune_preserves_proof() {
+        let journal = InMemoryTerminalResolverJournal::with_capacity(512, 16);
+        assert_resolver_large_failed_run_prune_preserves_proof(&journal, "wf_r9_p");
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_resolver_partial_prune_preserves_failed_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_r9_p").unwrap();
+        assert_resolver_partial_prune_preserves_failed_proof(&journal, "wf_r9_p");
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_resolver_large_failed_run_prune_preserves_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_r9_p").unwrap();
+        assert_resolver_large_failed_run_prune_preserves_proof(&journal, "wf_r9_p");
+    }
+
+    // P1-2: InMemoryTerminalResolverJournal::append_batch must defer eviction until end of batch.
+    #[test]
+    fn round9_memory_resolver_append_batch_defers_eviction_until_end() {
+        let saga_type = "wf_r9_evict";
+        // Case 1: terminal_capacity = 1, R1 completed at ts=1000.
+        // Batch [Completed(R2, ts=500), Quarantined(R2, ts=600)] must preserve both events.
+        let j1 = InMemoryTerminalResolverJournal::with_capacity(1, 4);
+        j1.append(resolver_completed(saga_type, 1, 1000)).unwrap();
+        j1.append_batch(&[
+            resolver_completed(saga_type, 2, 500),
+            resolver_quarantined(saga_type, 2, 600),
+        ])
+        .unwrap();
+        let r2_rows = j1
+            .read_saga_for_type_bounded(saga_type, SagaId::new(2), usize::MAX)
+            .unwrap();
+        assert_eq!(r2_rows.len(), 2, "both R2 events must survive append_batch");
+        assert!(
+            r2_rows
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::SagaCompleted { .. }))
+        );
+        assert!(
+            r2_rows
+                .iter()
+                .any(|e| matches!(e.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+        );
+
+        // Case 2: terminal_capacity = 2, R1 completed at ts=1000, R2 completed at ts=2000.
+        // Batch [Completed(R3, ts=300), Quarantined(R3, ts=310)] must NOT spuriously evict R1.
+        let j2 = InMemoryTerminalResolverJournal::with_capacity(2, 4);
+        j2.append(resolver_completed(saga_type, 10, 1000)).unwrap();
+        j2.append(resolver_completed(saga_type, 20, 2000)).unwrap();
+        j2.append_batch(&[
+            resolver_completed(saga_type, 30, 300),
+            resolver_quarantined(saga_type, 30, 310),
+        ])
+        .unwrap();
+        assert_eq!(
+            j2.read_saga_for_type_bounded(saga_type, SagaId::new(10), usize::MAX)
+                .unwrap()
+                .len(),
+            1,
+            "R1 must not be spuriously evicted by R3's transient Completed->Quarantined transition"
+        );
+        assert_eq!(
+            j2.read_saga_for_type_bounded(saga_type, SagaId::new(20), usize::MAX)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // P2-1: InMemoryTerminalResolverJournal::append_batch protected-capacity accounting must
+    // track existing runs transitioning into or out of unresolved in multi-run batches.
+    #[test]
+    fn round9_memory_resolver_append_batch_protected_capacity_transitions() {
+        let saga_type = "wf_r9_cap";
+        // Case A: R1 is active (unresolved = 1 == protected_capacity).
+        // Batch [SagaCompleted(R1), SagaStarted(R2)] has net unresolved = 1 -> allowed.
+        let j_resolve = InMemoryTerminalResolverJournal::with_capacity(4, 1);
+        j_resolve
+            .append(resolver_started(saga_type, 1, 100))
+            .unwrap();
+        j_resolve
+            .append_batch(&[
+                resolver_completed(saga_type, 1, 101),
+                resolver_started(saga_type, 2, 102),
+            ])
+            .expect("resolving R1 in the same batch should free capacity for R2");
+
+        // Case B: R1 is completed (unresolved = 0, protected_capacity = 1).
+        // Batch [SagaQuarantined(R1), SagaStarted(R2)] yields unresolved = 2 > 1 -> rejected.
+        let j_escalate = InMemoryTerminalResolverJournal::with_capacity(4, 1);
+        j_escalate
+            .append(resolver_completed(saga_type, 1, 100))
+            .unwrap();
+        let err = j_escalate
+            .append_batch(&[
+                resolver_quarantined(saga_type, 1, 101),
+                resolver_started(saga_type, 2, 102),
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err, TerminalResolverJournalError::Storage(msg) if msg.contains("protected run capacity exceeded"))
         );
     }
 }

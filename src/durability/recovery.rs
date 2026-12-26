@@ -1034,6 +1034,24 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         support.latch_terminal_scope(saga_type, saga_id, true);
         return Ok(());
     }
+    if snap.has_reconciliation || snap.has_quarantined {
+        let reason = snap
+            .panic_quarantine_reason
+            .or(snap.latest_quarantine_reason)
+            .or(snap.latest_reconciliation.map(|(_, r)| r))
+            .unwrap_or("participant run requires reconciliation");
+        support.apply_volatile_quarantine(
+            saga_type,
+            saga_id,
+            reason,
+            now_millis,
+            run.identity
+                .filter(|(t, _)| *t == saga_type)
+                .map(|(_, s)| s),
+            None,
+        );
+        return Ok(());
+    }
     if run.terminal.is_some() {
         return Ok(());
     }
@@ -1058,24 +1076,6 @@ fn hydrate_recovered_run<S: ParticipantStore>(
                 .dependency_completions = seen;
             support.track_orphan_candidate(saga_type, saga_id);
         }
-    }
-    if snap.has_reconciliation || snap.has_quarantined {
-        let reason = snap
-            .panic_quarantine_reason
-            .or(snap.latest_quarantine_reason)
-            .or(snap.latest_reconciliation.map(|(_, r)| r))
-            .unwrap_or("participant run requires reconciliation");
-        support.apply_volatile_quarantine(
-            saga_type,
-            saga_id,
-            reason,
-            now_millis,
-            run.identity
-                .filter(|(t, _)| *t == saga_type)
-                .map(|(_, s)| s),
-            None,
-        );
-        return Ok(());
     }
     if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
@@ -1636,10 +1636,15 @@ fn collect_recovered_run<S: ParticipantStore>(
         run.terminal,
         Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
     ) && older_quarantined.is_none()
+        && !snap.has_quarantined
+        && !snap.has_reconciliation
     {
         return Ok((out, Vec::new()));
     }
-    if run.terminal == Some(ParticipantTerminalKind::Quarantined) || older_quarantined.is_some() {
+    if run.terminal == Some(ParticipantTerminalKind::Quarantined)
+        || older_quarantined.is_some()
+        || (run.terminal.is_some() && (snap.has_quarantined || snap.has_reconciliation))
+    {
         let Some((_, started_at)) = run.identity else {
             return Err(unidentified_run_error(saga_id, "quarantine"));
         };

@@ -545,7 +545,8 @@ where
                                 emit,
                             ) {
                                 Ok(()) => Notification::Compensated,
-                                Err(reason) => Notification::Quarantined(reason),
+                                Err(Some(reason)) => Notification::Quarantined(reason),
+                                Err(None) => Notification::None,
                             }
                         }
                         CompensationStart::Quarantined(reason) => Notification::Quarantined(reason),
@@ -603,7 +604,7 @@ fn commit_terminal<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
             if analysis.evidence.completion_requires_quarantine() {
                 let reason: Box<str> =
                     "saga completed with unresolved participant intent/effect/undo".into();
-                quarantine_run(
+                if quarantine_run(
                     actor,
                     who,
                     event.context(),
@@ -612,8 +613,10 @@ fn commit_terminal<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                     reason.clone(),
                     now,
                     emit,
-                );
-                return (Notification::Quarantined(reason), false);
+                ) {
+                    return (Notification::Quarantined(reason), false);
+                }
+                return (Notification::None, false);
             }
             match retain_terminal_with_outcome(actor, analysis, event) {
                 Some(ParticipantTerminalKind::Completed) => (Notification::Completed, true),
@@ -1609,7 +1612,7 @@ where
     };
     let reason: Box<str> =
         format!("saga failed ({reason}) with unresolved participant intent/effect/undo").into();
-    quarantine_run(
+    if quarantine_run(
         actor,
         who,
         context,
@@ -1618,8 +1621,11 @@ where
         reason.clone(),
         now,
         emit,
-    );
-    FailedResolution::Escalated(reason)
+    ) {
+        FailedResolution::Escalated(reason)
+    } else {
+        FailedResolution::NotRetained
+    }
 }
 
 fn forward_already_confirmed_from_evidence(evidence: &BorrowedRunEvidence<'_>) -> bool {
@@ -1757,7 +1763,7 @@ where
     if analysis.target_forward_execution_recorded {
         let reason: Box<str> =
             "forward execution already has durable intent/evidence; reconciliation required".into();
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -1766,8 +1772,10 @@ where
             reason.clone(),
             now,
             emit,
-        );
-        return BeginStepOutcome::Quarantined(reason);
+        ) {
+            return BeginStepOutcome::Quarantined(reason);
+        }
+        return BeginStepOutcome::Ignored;
     }
     match actor
         .saga_store()
@@ -1780,7 +1788,7 @@ where
         Err(error) => {
             let reason: Box<str> =
                 format!("step intent persistence failed; effect not run: {error}").into();
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -1789,8 +1797,10 @@ where
                 reason.clone(),
                 now,
                 emit,
-            );
-            return BeginStepOutcome::Quarantined(reason);
+            ) {
+                return BeginStepOutcome::Quarantined(reason);
+            }
+            return BeginStepOutcome::Ignored;
         }
     }
 
@@ -1813,7 +1823,7 @@ where
         context: exec_context.clone(),
     };
     if let Err(reason) = start(actor, started.clone()) {
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -1822,8 +1832,10 @@ where
             reason.clone(),
             now,
             emit,
-        );
-        return BeginStepOutcome::Quarantined(reason);
+        ) {
+            return BeginStepOutcome::Quarantined(reason);
+        }
+        return BeginStepOutcome::Ignored;
     }
     emit(started);
     BeginStepOutcome::Started
@@ -1896,7 +1908,7 @@ where
         }
         Err(error) => {
             let reason: Box<str> = format!("accepted step persistence failed: {error:?}").into();
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -1905,8 +1917,11 @@ where
                 reason.clone(),
                 now,
                 emit,
-            );
-            Notification::Quarantined(reason)
+            ) {
+                Notification::Quarantined(reason)
+            } else {
+                Notification::None
+            }
         }
     }
 }
@@ -1920,7 +1935,7 @@ fn persist_result<A, F>(
     result: &StepResult,
     now: u64,
     emit: &mut F,
-) -> Result<(), Box<str>>
+) -> Result<(), Option<Box<str>>>
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -1946,7 +1961,7 @@ where
                 &reason,
                 "saga_reconciliation_evidence_failed",
             );
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -1955,8 +1970,11 @@ where
                 reason.clone(),
                 now,
                 emit,
-            );
-            Err(reason)
+            ) {
+                Err(Some(reason))
+            } else {
+                Err(None)
+            }
         }
     }
 }
@@ -1991,7 +2009,7 @@ fn finish_step<A, F>(
     result: StepResult,
     now: u64,
     emit: &mut F,
-) -> Result<(), Box<str>>
+) -> Result<(), Option<Box<str>>>
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -2019,7 +2037,7 @@ where
             &reason,
             "saga_reconciliation_evidence_failed",
         );
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -2028,8 +2046,10 @@ where
             reason.clone(),
             now,
             emit,
-        );
-        return Err(reason);
+        ) {
+            return Err(Some(reason));
+        }
+        return Err(None);
     }
     let support = actor.saga_support_mut();
     let run = support.ensure_run_state(&exec_context.saga_type, exec_context.saga_id);
@@ -2057,25 +2077,34 @@ pub(crate) fn build_quarantine_batch_from_analysis(
     include_terminal_tombstone: bool,
     override_completed: bool,
 ) -> Vec<ParticipantEvent> {
-    let (has_run_record, already_quarantined, tombstone_is_quarantined, tombstone_is_completed) =
-        match analysis {
-            Some(analysis) => {
-                let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
-                let q = analysis.evidence.quarantined
-                    || tombstone == Some(ParticipantTerminalKind::Quarantined);
-                let is_latest_open_run = analysis.active_open_run
-                    == Some((context.saga_type.as_ref(), context.saga_started_at_millis));
-                (
-                    analysis.target_has_run_record && is_latest_open_run,
-                    q,
-                    tombstone == Some(ParticipantTerminalKind::Quarantined),
-                    tombstone == Some(ParticipantTerminalKind::Completed),
-                )
-            }
-            None => (false, false, false, false),
-        };
+    let (
+        has_run_record,
+        already_quarantined,
+        effective_quarantined,
+        tombstone_is_quarantined,
+        tombstone_is_completed,
+    ) = match analysis {
+        Some(analysis) => {
+            let tombstone = analysis.tombstone_of(context).map(|(k, _)| k);
+            let q = analysis.evidence.quarantined
+                || tombstone == Some(ParticipantTerminalKind::Quarantined);
+            let eff_q = q
+                || analysis.terminal_of(context).map(|(k, _)| k)
+                    == Some(ParticipantTerminalKind::Quarantined);
+            let is_latest_open_run = analysis.active_open_run
+                == Some((context.saga_type.as_ref(), context.saga_started_at_millis));
+            (
+                analysis.target_has_run_record && is_latest_open_run,
+                q,
+                eff_q,
+                tombstone == Some(ParticipantTerminalKind::Quarantined),
+                tombstone == Some(ParticipantTerminalKind::Completed),
+            )
+        }
+        None => (false, false, false, false, false),
+    };
 
-    if tombstone_is_completed && !already_quarantined && !override_completed {
+    if tombstone_is_completed && !effective_quarantined && !override_completed {
         return Vec::new();
     }
 
@@ -2136,6 +2165,7 @@ fn latch_local_unpersisted_quarantine<A>(
 ///
 /// Returns `true` if the run was quarantined and `SagaQuarantined` was emitted, or `false`
 /// if persistence was skipped because the run was already durably `Completed`.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quarantine_run<A, F>(
     actor: &mut A,
@@ -2198,7 +2228,7 @@ pub(crate) fn quarantine_run_local_no_bus<A>(
     let exec_context = trigger_context.next_step_unchecked(who.step.clone());
     let now = actor.now_millis();
     let mut emitted = Vec::new();
-    quarantine_run(
+    let _ = quarantine_run(
         actor,
         who,
         &exec_context,
@@ -2241,13 +2271,15 @@ fn commit_step_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
         let notification =
             match finish_step(actor, who, exec_context, saga_input, result, now, emit) {
                 Ok(()) => Notification::None,
-                Err(reason) => Notification::Quarantined(reason),
+                Err(Some(reason)) => Notification::Quarantined(reason),
+                Err(None) => Notification::None,
             };
         return (None, notification);
     }
     match persist_result(actor, who, exec_context, &result, now, emit) {
         Ok(()) => (Some(result), Notification::None),
-        Err(reason) => (None, Notification::Quarantined(reason)),
+        Err(Some(reason)) => (None, Notification::Quarantined(reason)),
+        Err(None) => (None, Notification::None),
     }
 }
 
@@ -2281,7 +2313,7 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                 &reason,
                 "saga_reconciliation_evidence_failed",
             );
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -2290,13 +2322,16 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
                 reason.clone(),
                 now,
                 emit,
-            );
-            return Notification::Quarantined(reason);
+            ) {
+                return Notification::Quarantined(reason);
+            }
+            return Notification::None;
         }
     }
     match finish_step(actor, who, exec_context, saga_input, result, now, emit) {
         Ok(()) => Notification::None,
-        Err(reason) => Notification::Quarantined(reason),
+        Err(Some(reason)) => Notification::Quarantined(reason),
+        Err(None) => Notification::None,
     }
 }
 
@@ -2314,7 +2349,8 @@ fn commit_compensation_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
         Ok(CompensationOutput::Completed) => {
             match complete_compensation(actor, who, exec_context, now, emit) {
                 Ok(()) => Notification::Compensated,
-                Err(reason) => Notification::Quarantined(reason),
+                Err(Some(reason)) => Notification::Quarantined(reason),
+                Err(None) => Notification::None,
             }
         }
         Ok(CompensationOutput::Accepted {
@@ -2378,7 +2414,7 @@ where
         },
     ) {
         let q_reason: Box<str> = format!("step failure persistence failed: {store_error}").into();
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -2387,8 +2423,10 @@ where
             q_reason.clone(),
             now,
             emit,
-        );
-        return Notification::Quarantined(q_reason);
+        ) {
+            return Notification::Quarantined(q_reason);
+        }
+        return Notification::None;
     }
 
     if let Some(run) = actor
@@ -2555,7 +2593,7 @@ fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEve
 ) -> Result<Vec<JournalEntry>, CompensationStart> {
     if let Err(error) = actor.record_event_for_run_strict(context, request_event) {
         let reason: Box<str> = format!("compensation request persistence failed: {error:?}").into();
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -2564,8 +2602,10 @@ fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEve
             reason.clone(),
             now,
             emit,
-        );
-        return Err(CompensationStart::Quarantined(reason));
+        ) {
+            return Err(CompensationStart::Quarantined(reason));
+        }
+        return Err(CompensationStart::Skip);
     }
     actor
         .saga_store()
@@ -2573,7 +2613,7 @@ fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEve
         .map_err(|error| {
             let reason: Box<str> =
                 format!("undo evidence unavailable before local cache use: {error}").into();
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -2582,8 +2622,11 @@ fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEve
                 reason.clone(),
                 now,
                 emit,
-            );
-            CompensationStart::Quarantined(reason)
+            ) {
+                CompensationStart::Quarantined(reason)
+            } else {
+                CompensationStart::Skip
+            }
         })
 }
 
@@ -2688,7 +2731,7 @@ where
                 Err(error) => {
                     let reason: Box<str> =
                         format!("compensation intent persistence failed: {error:?}").into();
-                    quarantine_run(
+                    if quarantine_run(
                         actor,
                         who,
                         exec_context,
@@ -2697,8 +2740,10 @@ where
                         reason.clone(),
                         now,
                         emit,
-                    );
-                    return CompensationStart::Quarantined(reason);
+                    ) {
+                        return CompensationStart::Quarantined(reason);
+                    }
+                    return CompensationStart::Skip;
                 }
             }
         } else {
@@ -2739,7 +2784,7 @@ where
                 {
                     let reason: Box<str> =
                         format!("compensation request persistence failed: {error:?}").into();
-                    quarantine_run(
+                    if quarantine_run(
                         actor,
                         who,
                         exec_context,
@@ -2748,8 +2793,10 @@ where
                         reason.clone(),
                         now,
                         emit,
-                    );
-                    return CompensationStart::Quarantined(reason);
+                    ) {
+                        return CompensationStart::Quarantined(reason);
+                    }
+                    return CompensationStart::Skip;
                 }
                 if let Some(accepted) = actor
                     .saga_support_mut()
@@ -2769,7 +2816,7 @@ where
                 {
                     let reason: Box<str> =
                         format!("compensation request persistence failed: {error:?}").into();
-                    quarantine_run(
+                    if quarantine_run(
                         actor,
                         who,
                         exec_context,
@@ -2778,11 +2825,13 @@ where
                         reason.clone(),
                         now,
                         emit,
-                    );
-                    return CompensationStart::Quarantined(reason);
+                    ) {
+                        return CompensationStart::Quarantined(reason);
+                    }
+                    return CompensationStart::Skip;
                 }
                 let reason: Box<str> = msg.into();
-                quarantine_run(
+                if quarantine_run(
                     actor,
                     who,
                     exec_context,
@@ -2791,8 +2840,10 @@ where
                     reason.clone(),
                     now,
                     emit,
-                );
-                return CompensationStart::Quarantined(reason);
+                ) {
+                    return CompensationStart::Quarantined(reason);
+                }
+                return CompensationStart::Skip;
             }
             UndoClassification::Confirmed(outcome) => {
                 let completed = SagaParticipantState::new(
@@ -2827,7 +2878,7 @@ where
                     let reason: Box<str> =
                         "volatile state disagreed with durable journal during compensation; reconciliation required"
                             .into();
-                    quarantine_run(
+                    if quarantine_run(
                         actor,
                         who,
                         exec_context,
@@ -2836,8 +2887,9 @@ where
                         reason.clone(),
                         now,
                         emit,
-                    );
-                    return CompensationStart::Quarantined(reason);
+                    ) {
+                        return CompensationStart::Quarantined(reason);
+                    }
                 }
                 return CompensationStart::Skip;
             }
@@ -2864,7 +2916,7 @@ where
         if let Err(error) = persist_res {
             let reason: Box<str> =
                 format!("compensation intent persistence failed: {error:?}").into();
-            quarantine_run(
+            if quarantine_run(
                 actor,
                 who,
                 exec_context,
@@ -2873,8 +2925,10 @@ where
                 reason.clone(),
                 now,
                 emit,
-            );
-            return CompensationStart::Quarantined(reason);
+            ) {
+                return CompensationStart::Quarantined(reason);
+            }
+            return CompensationStart::Skip;
         }
     }
 
@@ -2915,7 +2969,7 @@ fn complete_no_effect_compensation<A, F>(
     exec_context: &SagaContext,
     now: u64,
     emit: &mut F,
-) -> Result<(), Box<str>>
+) -> Result<(), Option<Box<str>>>
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -2928,7 +2982,7 @@ where
     ) {
         let reason: Box<str> =
             format!("no-effect compensation proof persistence failed: {error:?}").into();
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -2937,8 +2991,10 @@ where
             reason.clone(),
             now,
             emit,
-        );
-        return Err(reason);
+        ) {
+            return Err(Some(reason));
+        }
+        return Err(None);
     }
     let state = SagaParticipantState::new(
         context.saga_id,
@@ -2969,7 +3025,7 @@ fn complete_compensation<A, F>(
     exec_context: &SagaContext,
     now: u64,
     emit: &mut F,
-) -> Result<(), Box<str>>
+) -> Result<(), Option<Box<str>>>
 where
     A: SagaStateExt,
     F: FnMut(SagaChoreographyEvent),
@@ -2981,7 +3037,7 @@ where
         },
     ) {
         let reason: Box<str> = format!("compensation result persistence failed: {error:?}").into();
-        quarantine_run(
+        if quarantine_run(
             actor,
             who,
             exec_context,
@@ -2990,8 +3046,10 @@ where
             reason.clone(),
             now,
             emit,
-        );
-        return Err(reason);
+        ) {
+            return Err(Some(reason));
+        }
+        return Err(None);
     }
     if let Some(run) = actor
         .saga_support_mut()
@@ -3070,8 +3128,10 @@ where
     ) {
         let q_reason: Box<str> =
             format!("compensation failure persistence failed: {store_error}").into();
-        quarantine_run(actor, who, &ctx, None, None, q_reason.clone(), now, emit);
-        return Notification::Quarantined(q_reason);
+        if quarantine_run(actor, who, &ctx, None, None, q_reason.clone(), now, emit) {
+            return Notification::Quarantined(q_reason);
+        }
+        return Notification::None;
     }
 
     if let Some(run) = actor

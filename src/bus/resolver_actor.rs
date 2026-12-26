@@ -402,12 +402,16 @@ impl TerminalResolverActor {
         }
         let mut filtered: Vec<SagaChoreographyEvent> = Vec::with_capacity(terminal_events.len());
         let mut to_persist_indices: Vec<usize> = Vec::new();
+        let mut suppressed_for_fence: Vec<SagaContext> = Vec::new();
         for event in terminal_events {
             let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
             if !is_quarantine && self.gate.is_quarantined(event.context()) {
                 let ctx = event.context();
                 self.resolver
                     .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
+                if self.gate.journal.is_some() && !self.gate.quarantine_durable(ctx) {
+                    suppressed_for_fence.push(ctx.clone());
+                }
                 continue;
             }
             if !already_persisted {
@@ -469,6 +473,13 @@ impl TerminalResolverActor {
             }
         }
 
+        for ctx in suppressed_for_fence {
+            let key = (ctx.saga_id, ctx.saga_started_at_millis);
+            if !failed_runs.contains(&key) {
+                self.flush_quarantine_fence_if_pending(&ctx);
+            }
+        }
+
         if activate_before_broadcast {
             {
                 let mut index = self.gate.index();
@@ -521,9 +532,7 @@ impl TerminalResolverActor {
                 SagaChoreographyEvent::SagaQuarantined { .. }
             );
             if !is_quarantine && self.gate.is_quarantined(terminal_event.context()) {
-                let ctx = terminal_event.context();
-                self.resolver
-                    .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
+                self.flush_quarantine_fence_if_pending(terminal_event.context());
                 continue;
             }
             let is_terminal = terminal_event.is_terminal();
@@ -836,11 +845,33 @@ impl TerminalResolverActor {
         }
     }
 
+    fn flush_quarantine_fence_if_pending(&mut self, ctx: &SagaContext) {
+        self.resolver
+            .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
+        if self.gate.journal.is_some() && !self.gate.quarantine_durable(ctx) {
+            if !self.gate.is_run_quarantined(ctx) {
+                self.fence_live(ctx);
+            }
+            let _ = self.append_fence(ctx);
+        }
+    }
+
     /// A compensable effect materialised after an ordinary terminal, or an
     /// active/unknown successor ran behind a quarantined older run. Retain the
     /// evidence, raise the live fence, latch the resolver, and escalate to
     /// quarantine.
     fn escalate_late_effect(&mut self, event: &SagaChoreographyEvent) {
+        let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+            && self.gate.journal.is_some()
+            && self.gate.take_prejournaled(event.context());
+        self.escalate_late_effect_with_prejournaled(event, already_journaled);
+    }
+
+    fn escalate_late_effect_with_prejournaled(
+        &mut self,
+        event: &SagaChoreographyEvent,
+        already_journaled: bool,
+    ) {
         let context = event.context();
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
             context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
@@ -857,8 +888,6 @@ impl TerminalResolverActor {
         outputs.push(quarantine);
         outputs.extend(cross_run);
         if let Some(journal) = self.gate.journal.as_ref().cloned() {
-            let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
-                && self.gate.take_prejournaled(context);
             let mut batch = Vec::with_capacity(usize::from(!already_journaled) + outputs.len());
             if !already_journaled {
                 batch.push(event.clone());
@@ -1112,6 +1141,51 @@ impl TerminalResolverActor {
         } else {
             HashSet::new()
         };
+        let event_ctx = event.context();
+        let unowned_comp_event = match event {
+            SagaChoreographyEvent::CompensationStarted { .. }
+                if !self.resolver.is_rolling_back_for_run(
+                    event_ctx.saga_id,
+                    event_ctx.saga_started_at_millis,
+                ) =>
+            {
+                Some("terminal_resolver_ignored_unowned_compensation_started")
+            }
+            SagaChoreographyEvent::CompensationAccepted { .. }
+                if !self.resolver.is_rolling_back_for_run(
+                    event_ctx.saga_id,
+                    event_ctx.saga_started_at_millis,
+                ) =>
+            {
+                Some("terminal_resolver_ignored_unowned_compensation_accepted")
+            }
+            SagaChoreographyEvent::CompensationCompleted { .. }
+                if !self.resolver.is_rolling_back_for_run(
+                    event_ctx.saga_id,
+                    event_ctx.saga_started_at_millis,
+                ) =>
+            {
+                Some("terminal_resolver_ignored_unowned_compensation_completed")
+            }
+            SagaChoreographyEvent::CompensationFailed { .. }
+                if !self
+                    .resolver
+                    .has_run(event_ctx.saga_id, event_ctx.saga_started_at_millis) =>
+            {
+                Some("terminal_resolver_ignored_unowned_compensation_failed")
+            }
+            _ => None,
+        };
+        if let Some(ignored_event) = unowned_comp_event {
+            tracing::warn!(
+                target: "core::saga",
+                event = ignored_event,
+                saga_type = self.saga_type.as_ref(),
+                saga_id = %event_ctx.saga_id,
+                step = event_ctx.step_name.as_ref()
+            );
+            return;
+        }
         let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
             && self.gate.journal.is_some()
             && self.gate.take_prejournaled(event.context());
@@ -1216,27 +1290,30 @@ impl TerminalResolverActor {
             return;
         }
         if !incoming_quarantine && self.gate.is_quarantined(event_ctx) {
-            self.resolver
-                .latch_quarantined_for_run(event_ctx.saga_id, event_ctx.saga_started_at_millis);
-            if already_journaled {
-                if self.gate.journal.is_some() && self.gate.quarantine_pending(event_ctx) {
-                    let _ = self.append_fence(event_ctx);
+            if self.gate.is_run_quarantined(event_ctx) {
+                self.resolver
+                    .latch_quarantined_for_run(event_ctx.saga_id, event_ctx.saga_started_at_millis);
+                if already_journaled {
+                    if self.gate.journal.is_some() && self.gate.quarantine_pending(event_ctx) {
+                        let _ = self.append_fence(event_ctx);
+                    }
+                } else {
+                    self.retain_evidence(event);
+                }
+                let extra_quarantines = Self::drop_same_run_quarantine_echo(
+                    filtered_outputs
+                        .into_iter()
+                        .filter(|output| {
+                            matches!(output, SagaChoreographyEvent::SagaQuarantined { .. })
+                        })
+                        .collect(),
+                    event_ctx,
+                );
+                if !extra_quarantines.is_empty() {
+                    self.publish_terminal_events(extra_quarantines);
                 }
             } else {
-                self.retain_evidence(event);
-            }
-            self.fence_successors(event);
-            let extra_quarantines = Self::drop_same_run_quarantine_echo(
-                filtered_outputs
-                    .into_iter()
-                    .filter(|output| {
-                        matches!(output, SagaChoreographyEvent::SagaQuarantined { .. })
-                    })
-                    .collect(),
-                event_ctx,
-            );
-            if !extra_quarantines.is_empty() {
-                self.publish_terminal_events(extra_quarantines);
+                self.escalate_late_effect_with_prejournaled(event, already_journaled);
             }
             return;
         }

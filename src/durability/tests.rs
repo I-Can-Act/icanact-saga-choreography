@@ -2119,7 +2119,7 @@ fn pre_admission_quarantine_run_does_not_poison_completed_run_one_or_trip_legacy
     let mut r2 = r1.clone();
     r2.saga_started_at_millis += 10;
     let who = crate::helpers::Who::from_parts("alpha_step", "alpha_step".into());
-    crate::helpers::quarantine_run(
+    assert!(crate::helpers::quarantine_run(
         &mut actor,
         &who,
         &r2,
@@ -2128,7 +2128,7 @@ fn pre_admission_quarantine_run_does_not_poison_completed_run_one_or_trip_legacy
         "pre-admission failure".into(),
         r2.saga_started_at_millis,
         &mut |_| {},
-    );
+    ));
     let entries = actor
         .saga
         .store
@@ -6884,4 +6884,167 @@ fn round7_accept_step_retries_unpersisted_quarantine_fence() {
         Some(ParticipantTerminalKind::Quarantined),
         "accept_step retry must durably persist R1 as Quarantined"
     );
+}
+
+#[test]
+fn round9_persist_active_panic_quarantine_escalates_completed_run_with_effect_reconciliation() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind, SagaChoreographyEvent};
+    let mut actor = WorkflowTestActor::default();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9981)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    actor
+        .saga
+        .store
+        .append_batch_for_run(
+            &ctx,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: 1_000,
+                    recorded_at_millis: 1_000,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: 1_000,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: 1_005,
+                },
+                ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                    context: ctx.clone(),
+                    output: vec![1],
+                    compensation_data: vec![2],
+                    effect: Some("charge".into()),
+                    receipt: Some("rcpt-1".into()),
+                    reason: "late effect outcome mismatch".into(),
+                    recorded_at_millis: 1_010,
+                },
+            ],
+        )
+        .unwrap();
+
+    let bus = crate::SagaChoreographyBus::new();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_cb = std::sync::Arc::clone(&captured);
+    let _sub = bus
+        .subscribe_checked_fn("alpha_workflow", move |ev| {
+            cap_cb.lock().unwrap().push(ev.clone());
+            true
+        })
+        .unwrap();
+    actor.saga.attach_bus(bus).unwrap();
+
+    let payload: &(dyn std::any::Any + Send) = &"boom";
+    super::publish_active_saga_panic_quarantine(
+        &mut actor.saga,
+        &ctx,
+        crate::ActiveSagaExecutionPhase::StepExecution,
+        payload,
+        "alpha_step",
+        "alpha_step".into(),
+    );
+
+    let entries = actor
+        .saga
+        .store
+        .read_for_saga_type("alpha_workflow", ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
+        "expected durable ParticipantEvent::Quarantined on Completed run with effect reconciliation evidence, got {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Quarantined,
+                ..
+            }
+        )),
+        "expected durable ParticipantTerminalRecorded(Quarantined), got {entries:?}"
+    );
+    let published = captured.lock().unwrap();
+    assert!(
+        published
+            .iter()
+            .any(|ev| matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. })),
+        "expected SagaQuarantined to be published, got {published:?}"
+    );
+}
+
+#[test]
+fn round9_recovery_completed_and_failed_runs_with_reconciliation_emit_and_hydrate_quarantined() {
+    use crate::{ParticipantEvent, ParticipantTerminalKind, SagaChoreographyEvent};
+    for (idx, outcome) in [
+        ParticipantTerminalKind::Completed,
+        ParticipantTerminalKind::Failed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(9985 + idx as u64)
+            .with_saga_type("alpha_workflow")
+            .with_step_name("alpha_step")
+            .with_started_at_millis(1_000)
+            .build();
+        support
+            .store
+            .append_batch_for_run(
+                &ctx,
+                vec![
+                    ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 1_000,
+                        recorded_at_millis: 1_000,
+                    },
+                    ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 1_000,
+                        outcome,
+                        reason: "terminal".into(),
+                        recorded_at_millis: 1_005,
+                    },
+                    ParticipantEvent::ParticipantReconciliationEvidence {
+                        context: ctx.clone(),
+                        output: vec![1],
+                        compensation_data: vec![2],
+                        reason: "post-terminal reconciliation evidence".into(),
+                        recorded_at_millis: 1_010,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let events = super::recover_participant_startup_for_saga_type(
+            &mut support,
+            "alpha_step",
+            "alpha_workflow",
+        )
+        .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "outcome={outcome:?}: recovery must emit SagaQuarantined when reconciliation evidence exists, got {events:?}"
+        );
+        let run = support
+            .run_state("alpha_workflow", ctx.saga_id)
+            .expect("recovered run must be hydrated");
+        assert!(
+            run.quarantined,
+            "outcome={outcome:?}: hydrated volatile run must be quarantined"
+        );
+        assert!(
+            !run.terminal_completed,
+            "outcome={outcome:?}: hydrated volatile run must not remain terminal_completed"
+        );
+    }
 }

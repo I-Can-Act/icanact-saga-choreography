@@ -251,6 +251,7 @@ impl<T: ParticipantStore + ?Sized> ParticipantStore for std::sync::Arc<T> {
 }
 
 pub(crate) const MAX_DEDUPE_KEY_BYTES: usize = 4096;
+pub(crate) const MAINTENANCE_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowDisposition {
@@ -281,6 +282,7 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
     collect_markers: impl FnOnce(usize) -> Result<(Vec<MK>, bool), Err>,
 ) -> Result<RunMaintenancePlan<K, MK>, Err> {
     let mut held_header = None;
+    let mut held_keeps = Vec::new();
     let mut deletes = Vec::new();
     let mut remaining = false;
     for item in rows {
@@ -290,11 +292,15 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
         };
         match disposition {
             RowDisposition::Keep if !is_prune => continue,
+            RowDisposition::Keep => {
+                held_keeps.push(key);
+                continue;
+            }
             RowDisposition::HoldUntilFinal if held_header.is_none() => {
                 held_header = Some(key);
                 continue;
             }
-            RowDisposition::Keep | RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
+            RowDisposition::HoldUntilFinal | RowDisposition::Delete => {}
         }
         if deletes.len() == budget {
             remaining = true;
@@ -303,7 +309,9 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
         deletes.push(key);
     }
     if !remaining && let Some(header) = held_header {
-        if deletes.len() < budget {
+        if is_prune && !held_keeps.is_empty() {
+            held_keeps.push(header);
+        } else if deletes.len() < budget {
             deletes.push(header);
         } else {
             remaining = true;
@@ -312,13 +320,31 @@ pub(crate) fn plan_run_maintenance<K, MK, E, Err>(
     let mut budget_left = budget - deletes.len();
     let mut markers = Vec::new();
     let mut remove_fence = false;
-    if is_prune && !remaining && budget_left > 0 {
-        let (collected, markers_remain) = collect_markers(budget_left)?;
-        budget_left -= collected.len();
-        markers = collected;
-        if !markers_remain && budget_left > 0 {
-            budget_left -= 1;
-            remove_fence = true;
+    if is_prune && !remaining {
+        if budget_left > 0 {
+            let (collected, markers_remain) = collect_markers(budget_left)?;
+            budget_left -= collected.len();
+            markers = collected;
+            if !markers_remain {
+                let final_cost = held_keeps.len().saturating_add(1);
+                if final_cost <= budget_left {
+                    deletes.extend(held_keeps);
+                    budget_left -= final_cost;
+                    remove_fence = true;
+                } else if !held_keeps.is_empty() {
+                    if budget == MAINTENANCE_BATCH_SIZE && deletes.is_empty() && markers.is_empty()
+                    {
+                        deletes.extend(held_keeps);
+                        budget_left = 0;
+                        remove_fence = true;
+                    } else {
+                        remaining = true;
+                        budget_left = 0;
+                    }
+                }
+            }
+        } else if !held_keeps.is_empty() {
+            remaining = true;
         }
     }
     Ok(RunMaintenancePlan {
@@ -424,6 +450,17 @@ impl<E> MemoryRuns<E> {
         Ok(())
     }
     pub fn insert(&mut self, key: RunKey, sequence: u64, entry: E, phase: u8, at: u64) {
+        self.insert_without_evict(key, sequence, entry, phase, at);
+        self.evict_ordinary();
+    }
+    pub fn insert_without_evict(
+        &mut self,
+        key: RunKey,
+        sequence: u64,
+        entry: E,
+        phase: u8,
+        at: u64,
+    ) {
         self.max_run_start_millis = self.max_run_start_millis.max(key.2);
         self.by_saga.entry(key.0).or_default().insert(key.clone());
         let run = self.runs.entry(key.clone()).or_default();
@@ -450,6 +487,8 @@ impl<E> MemoryRuns<E> {
         } else {
             self.unresolved.insert(key);
         }
+    }
+    pub fn evict_ordinary(&mut self) {
         while self.ordinary_by_age.len() > self.terminal_capacity {
             let (_, _, oldest) = self.ordinary_by_age.pop_first().unwrap();
             if self.runs.get(&oldest).is_some_and(|r| r.summary.ordinary()) {
@@ -478,20 +517,20 @@ impl<E> MemoryRuns<E> {
         keep: impl Fn(&E, &RunSummary) -> RowDisposition,
     ) -> usize {
         let mut changed = 0;
-        let mut rows_left = 256;
+        let mut rows_left = MAINTENANCE_BATCH_SIZE;
         let keys: Vec<_> = match cutoff {
             Some(c) => self
                 .ordinary_by_age
                 .iter()
                 .take_while(|(fence_at, _, _)| *fence_at < c)
-                .take(limit.min(256))
+                .take(limit.min(MAINTENANCE_BATCH_SIZE))
                 .map(|(_, _, key)| key.clone())
                 .collect(),
             None => self
                 .runs
                 .iter()
                 .filter(|(_, r)| r.summary.ordinary() && !r.summary.compacted)
-                .take(limit.min(256))
+                .take(limit.min(MAINTENANCE_BATCH_SIZE))
                 .map(|(key, _)| key.clone())
                 .collect(),
         };
@@ -798,7 +837,7 @@ impl InMemoryParticipantStore {
         for (key, event, phase, at) in staged {
             let sequence = state.next;
             state.next += 1;
-            state.insert(
+            state.insert_without_evict(
                 key,
                 sequence,
                 JournalEntry {
@@ -811,6 +850,7 @@ impl InMemoryParticipantStore {
             );
             sequences.push(sequence);
         }
+        state.evict_ordinary();
         debug_assert_eq!(state.next, next);
         Ok(sequences)
     }
@@ -952,6 +992,7 @@ impl ParticipantStore for InMemoryParticipantStore {
     ) -> Result<Option<Vec<u64>>, JournalError> {
         crate::context::validate_saga_context(context).map_err(storage)?;
         let key = context_key(context);
+        validate_batch_events(context.saga_id, Some(&key), &events)?;
         let mut state = self.state()?;
         let actual_last_seq = state
             .runs
@@ -1150,6 +1191,360 @@ mod capacity_guard_tests {
         assert!(
             matches!(err, JournalError::Storage(msg) if msg.contains("protected run capacity exceeded"))
         );
+    }
+}
+
+#[cfg(test)]
+mod round9_regression_tests {
+    use super::*;
+    use crate::{DeterministicContextBuilder, ParticipantTerminalKind, SagaContext};
+
+    fn ctx(id: u64) -> SagaContext {
+        DeterministicContextBuilder::default()
+            .with_saga_id(id)
+            .build()
+    }
+
+    fn completed_at(c: &SagaContext, at: u64) -> ParticipantEvent {
+        ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            outcome: ParticipantTerminalKind::Completed,
+            reason: "done".into(),
+            recorded_at_millis: at,
+        }
+    }
+
+    fn failed_at(c: &SagaContext, at: u64) -> ParticipantEvent {
+        ParticipantEvent::ParticipantTerminalRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            outcome: ParticipantTerminalKind::Failed,
+            reason: "failed".into(),
+            recorded_at_millis: at,
+        }
+    }
+
+    fn run_recorded(c: &SagaContext) -> ParticipantEvent {
+        ParticipantEvent::ParticipantRunRecorded {
+            saga_type: c.saga_type.clone(),
+            saga_started_at_millis: c.saga_started_at_millis,
+            recorded_at_millis: 1,
+        }
+    }
+
+    fn comp_completed(completed_at_millis: u64) -> ParticipantEvent {
+        ParticipantEvent::CompensationCompleted {
+            completed_at_millis,
+        }
+    }
+
+    fn detail_row(attempt: u32) -> ParticipantEvent {
+        ParticipantEvent::StepExecutionStarted {
+            attempt,
+            started_at_millis: 2,
+        }
+    }
+
+    // P1-1 helper: 255 expired completed runs (1 fence row each) + 1 expired failed run
+    // with header + 2 Keep proof rows + Failed fence. First prune budget (256) deletes
+    // the 255 completed runs (budget left = 1); the failed run must remain completely
+    // intact (all Keep proof rows + header + fence) until the second prune call removes
+    // them atomically together.
+    fn assert_partial_prune_preserves_failed_proof(store: &impl ParticipantStore) {
+        for id in 1..=255 {
+            let c = ctx(id);
+            store
+                .append_for_run(&c, completed_at(&c, 100 + id))
+                .unwrap();
+        }
+        let failed = ctx(1000);
+        store
+            .append_batch_for_run(
+                &failed,
+                vec![
+                    run_recorded(&failed),
+                    comp_completed(1),
+                    comp_completed(2),
+                    failed_at(&failed, 500),
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 255);
+        let after_first = store
+            .read_for_saga_type(&failed.saga_type, failed.saga_id)
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .filter(|e| matches!(e.event, ParticipantEvent::CompensationCompleted { .. }))
+                .count(),
+            2,
+            "failed run proof rows must NOT be partially deleted while fence remains"
+        );
+        assert!(after_first.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        )));
+
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            store
+                .read_for_saga_type(&failed.saga_type, failed.saga_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // P1-1 helper: single expired failed run with 254 detail rows + Keep proof rows + header + fence.
+    // Call 1 deletes the 254 detail rows; header, both Keep proof rows, and fence must stay intact.
+    fn assert_large_failed_run_prune_preserves_proof_until_final(store: &impl ParticipantStore) {
+        let failed = ctx(2000);
+        let mut events = vec![run_recorded(&failed)];
+        for attempt in 1..=254 {
+            events.push(detail_row(attempt));
+        }
+        events.push(comp_completed(1));
+        events.push(comp_completed(2));
+        events.push(failed_at(&failed, 500));
+        store.append_batch_for_run(&failed, events).unwrap();
+
+        // First prune removes 256 detail rows; Keep proof rows, header, and fence survive.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        let after_first = store
+            .read_for_saga_type(&failed.saga_type, failed.saga_id)
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .filter(|e| matches!(e.event, ParticipantEvent::CompensationCompleted { .. }))
+                .count(),
+            2,
+            "Keep proof rows must survive intermediate prune batch"
+        );
+        assert!(
+            after_first
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        );
+        assert!(after_first.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        )));
+
+        // Second prune removes remaining detail rows + header + proof rows + fence atomically.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            store
+                .read_for_saga_type(&failed.saga_type, failed.saga_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // P1-1 helper: single expired failed run with >255 Keep proof rows + header + fence.
+    fn assert_over_budget_keep_proof_run_prunes_atomically(store: &impl ParticipantStore) {
+        let failed = ctx(3000);
+        let mut events = vec![run_recorded(&failed), detail_row(1)];
+        for attempt in 1u64..=260 {
+            events.push(comp_completed(5 + attempt));
+        }
+        events.push(failed_at(&failed, 500));
+        store.append_batch_for_run(&failed, events).unwrap();
+
+        // First prune removes only the 1 Delete row; all 260 Keep rows, header, and fence stay.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        let after_first = store
+            .read_for_saga_type(&failed.saga_type, failed.saga_id)
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .filter(|e| matches!(e.event, ParticipantEvent::CompensationCompleted { .. }))
+                .count(),
+            260,
+            "all Keep proof rows must remain intact until the final atomic prune commit"
+        );
+        assert!(
+            after_first
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        );
+        assert!(after_first.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        )));
+
+        // Second prune starts with full 256 budget and zero Delete rows/markers; deletes all
+        // Keep proof rows, header, and fence atomically.
+        assert_eq!(store.prune_resolved_before(10_000, 256).unwrap(), 1);
+        assert!(
+            store
+                .read_for_saga_type(&failed.saga_type, failed.saga_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn round9_memory_participant_partial_prune_preserves_failed_proof() {
+        assert_partial_prune_preserves_failed_proof(&InMemoryParticipantStore::with_capacity(
+            512, 16,
+        ));
+    }
+
+    #[test]
+    fn round9_memory_participant_large_failed_run_prune_preserves_proof() {
+        assert_large_failed_run_prune_preserves_proof_until_final(
+            &InMemoryParticipantStore::with_capacity(512, 16),
+        );
+    }
+
+    #[test]
+    fn round9_memory_participant_over_budget_keep_proof_prunes_atomically() {
+        assert_over_budget_keep_proof_run_prunes_atomically(
+            &InMemoryParticipantStore::with_capacity(512, 16),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_participant_partial_prune_preserves_failed_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "round9_p").unwrap();
+        assert_partial_prune_preserves_failed_proof(&store);
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_participant_large_failed_run_prune_preserves_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "round9_p").unwrap();
+        assert_large_failed_run_prune_preserves_proof_until_final(&store);
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_participant_over_budget_keep_proof_prunes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "round9_p").unwrap();
+        assert_over_budget_keep_proof_run_prunes_atomically(&store);
+    }
+
+    // P1-2: InMemoryParticipantStore::batch must evict ordinary runs only after the full batch.
+    #[test]
+    fn round9_memory_participant_batch_defers_eviction_until_end() {
+        // Case 1: terminal_capacity = 1, R1 completed at ts=1000.
+        // Batch on R2: [Completed(ts=500), Quarantined(ts=600)] must NOT evict R2 mid-batch.
+        let store = InMemoryParticipantStore::with_capacity(1, 4);
+        let r1 = ctx(1);
+        let r2 = ctx(2);
+        store.append_for_run(&r1, completed_at(&r1, 1000)).unwrap();
+        store
+            .admit_and_record_intent(&r2, "dedupe-r2", "start")
+            .unwrap();
+        store
+            .append_batch_for_run(
+                &r2,
+                vec![
+                    completed_at(&r2, 500),
+                    ParticipantEvent::Quarantined {
+                        reason: "late quarantine".into(),
+                        quarantined_at_millis: 600,
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(store.is_processed_for_run(&r2, "dedupe-r2").unwrap());
+        let r2_rows = store.read_for_saga_type(&r2.saga_type, r2.saga_id).unwrap();
+        assert!(
+            r2_rows
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::ParticipantRunRecorded { .. }))
+        );
+        assert!(r2_rows.iter().any(|e| matches!(
+            e.event,
+            ParticipantEvent::ParticipantTerminalRecorded { .. }
+        )));
+        assert!(
+            r2_rows
+                .iter()
+                .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. }))
+        );
+
+        // Case 2: terminal_capacity = 2, R1 completed at ts=1000, R2 completed at ts=2000.
+        // Batch on R3: [Completed(ts=300), Quarantined(ts=310)] must NOT spuriously evict R1.
+        let store2 = InMemoryParticipantStore::with_capacity(2, 4);
+        let r1 = ctx(10);
+        let r2 = ctx(20);
+        let r3 = ctx(30);
+        store2.append_for_run(&r1, completed_at(&r1, 1000)).unwrap();
+        store2.append_for_run(&r2, completed_at(&r2, 2000)).unwrap();
+        store2
+            .append_batch_for_run(
+                &r3,
+                vec![
+                    completed_at(&r3, 300),
+                    ParticipantEvent::Quarantined {
+                        reason: "late quarantine".into(),
+                        quarantined_at_millis: 310,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store2
+                .read_for_saga_type(&r1.saga_type, r1.saga_id)
+                .unwrap()
+                .len(),
+            1,
+            "R1 must not be spuriously evicted by R3's transient Completed->Quarantined transition"
+        );
+        assert_eq!(
+            store2
+                .read_for_saga_type(&r2.saga_type, r2.saga_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // P2-2: InMemoryParticipantStore::append_batch_for_run_if_unchanged validation-order parity with LMDB.
+    #[test]
+    fn round9_memory_participant_cas_validates_events_before_seq_check() {
+        let store = InMemoryParticipantStore::with_capacity(16, 4);
+        let target = ctx(1);
+        let mut other = ctx(2);
+        other.saga_started_at_millis += 1;
+        store
+            .append_for_run(&target, run_recorded(&target))
+            .unwrap();
+        let err = store
+            .append_batch_for_run_if_unchanged(
+                &target,
+                Some(999), // stale expected_last_seq
+                vec![run_recorded(&other)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, JournalError::Storage(_)));
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn round9_lmdb_participant_cas_validates_events_before_seq_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lmdb::LmdbParticipantStore::open(dir.path(), "round9_cas").unwrap();
+        let target = ctx(1);
+        let mut other = ctx(2);
+        other.saga_started_at_millis += 1;
+        store
+            .append_for_run(&target, run_recorded(&target))
+            .unwrap();
+        let err = store
+            .append_batch_for_run_if_unchanged(&target, Some(999), vec![run_recorded(&other)])
+            .unwrap_err();
+        assert!(matches!(err, JournalError::Storage(_)));
     }
 }
 
