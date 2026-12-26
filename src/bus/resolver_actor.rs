@@ -403,13 +403,14 @@ impl TerminalResolverActor {
         let mut filtered: Vec<SagaChoreographyEvent> = Vec::with_capacity(terminal_events.len());
         let mut to_persist_indices: Vec<usize> = Vec::new();
         let mut suppressed_for_fence: Vec<SagaContext> = Vec::new();
+        let mut suppressed_fence_keys: HashSet<(SagaId, u64)> = HashSet::new();
         for event in terminal_events {
             let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
             if !is_quarantine && self.gate.is_quarantined(event.context()) {
                 let ctx = event.context();
                 self.resolver
                     .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
-                if self.gate.journal.is_some() && !self.gate.quarantine_durable(ctx) {
+                if suppressed_fence_keys.insert((ctx.saga_id, ctx.saga_started_at_millis)) {
                     suppressed_for_fence.push(ctx.clone());
                 }
                 continue;
@@ -473,10 +474,13 @@ impl TerminalResolverActor {
             }
         }
 
+        let mut synthesized_fences: Vec<SagaChoreographyEvent> = Vec::new();
         for ctx in suppressed_for_fence {
             let key = (ctx.saga_id, ctx.saga_started_at_millis);
-            if !failed_runs.contains(&key) {
-                self.flush_quarantine_fence_if_pending(&ctx);
+            if !failed_runs.contains(&key)
+                && let Some(fence) = self.flush_quarantine_fence_if_pending(&ctx)
+            {
+                synthesized_fences.push(fence);
             }
         }
 
@@ -507,7 +511,10 @@ impl TerminalResolverActor {
         };
         let bus = SagaChoreographyBus { inner };
 
-        for quarantine in append_failure_quarantines {
+        for quarantine in append_failure_quarantines
+            .into_iter()
+            .chain(synthesized_fences)
+        {
             let _ = bus.complete_terminal_reply_from_event(
                 &quarantine,
                 self.responder.as_ref(),
@@ -532,7 +539,19 @@ impl TerminalResolverActor {
                 SagaChoreographyEvent::SagaQuarantined { .. }
             );
             if !is_quarantine && self.gate.is_quarantined(terminal_event.context()) {
-                self.flush_quarantine_fence_if_pending(terminal_event.context());
+                if let Some(fence) =
+                    self.flush_quarantine_fence_if_pending(terminal_event.context())
+                {
+                    let _ = bus.complete_terminal_reply_from_event(
+                        &fence,
+                        self.responder.as_ref(),
+                        PublishOrigin::Resolver,
+                    );
+                    bus.broadcast_without_resolver_ingress(fence.clone());
+                    if self.gate.has_successor(fence.context()) {
+                        self.fence_successors(&fence);
+                    }
+                }
                 continue;
             }
             let is_terminal = terminal_event.is_terminal();
@@ -845,15 +864,17 @@ impl TerminalResolverActor {
         }
     }
 
-    fn flush_quarantine_fence_if_pending(&mut self, ctx: &SagaContext) {
+    fn flush_quarantine_fence_if_pending(
+        &mut self,
+        ctx: &SagaContext,
+    ) -> Option<SagaChoreographyEvent> {
         self.resolver
             .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
+        let newly_raised = self.gate.raise_quarantined_if_unquarantined(ctx);
         if self.gate.journal.is_some() && !self.gate.quarantine_durable(ctx) {
-            if !self.gate.is_run_quarantined(ctx) {
-                self.fence_live(ctx);
-            }
             let _ = self.append_fence(ctx);
         }
+        newly_raised.then(|| self.fence_event(ctx))
     }
 
     /// A compensable effect materialised after an ordinary terminal, or an
@@ -897,8 +918,11 @@ impl TerminalResolverActor {
                 Ok(_) => {
                     let _ = self.gate.observe(event);
                     for output in &outputs {
-                        let _ = self.gate.observe(output);
-                        if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                        let is_quarantine =
+                            matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
+                        if !self.gate.observe(output) && is_quarantine {
+                            self.gate.raise_durable_quarantine(output.context());
+                        } else if is_quarantine {
                             self.gate.mark_quarantine_durable(output.context());
                         }
                     }
@@ -1388,8 +1412,11 @@ impl TerminalResolverActor {
             }
             if let Some(rel_idx) = releasing_idx {
                 let rel_output = &filtered_outputs[rel_idx];
-                let _ = self.gate.observe(rel_output);
-                if matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                let is_quarantine =
+                    matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. });
+                if !self.gate.observe(rel_output) && is_quarantine {
+                    self.gate.raise_durable_quarantine(rel_output.context());
+                } else if is_quarantine {
                     self.gate.mark_quarantine_durable(rel_output.context());
                 }
             }
@@ -1405,8 +1432,10 @@ impl TerminalResolverActor {
                     continue;
                 }
                 let output = &filtered_outputs[idx];
-                let _ = self.gate.observe(output);
-                if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
+                if !self.gate.observe(output) && is_quarantine {
+                    self.gate.raise_durable_quarantine(output.context());
+                } else if is_quarantine {
                     self.gate.mark_quarantine_durable(output.context());
                 }
             }
