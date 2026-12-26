@@ -79,6 +79,8 @@ fn is_segment_anchor_event(event: &ParticipantEvent) -> bool {
             | ParticipantEvent::AcceptedStepRecorded { .. }
             | ParticipantEvent::AcceptedCompensationRecorded { .. }
             | ParticipantEvent::ParticipantDependencyCompletedRecorded { .. }
+            | ParticipantEvent::ParticipantReconciliationEvidence { .. }
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { .. }
     )
 }
 
@@ -100,38 +102,63 @@ pub(super) fn current_run(entries: &[JournalEntry]) -> CurrentRun<'_> {
             }
         }
     }
-    let terminal_info = identity.and_then(|(run_type, run_started)| {
-        entries.iter().rev().find_map(|entry| match &entry.event {
-            ParticipantEvent::ParticipantTerminalRecorded {
+    let mut terminal_info: Option<(ParticipantTerminalKind, &str)> = None;
+    if let Some((run_type, run_started)) = identity {
+        for entry in entries {
+            if let ParticipantEvent::ParticipantTerminalRecorded {
                 saga_type,
                 saga_started_at_millis,
                 outcome,
                 reason,
                 ..
-            } if saga_type.as_ref() == run_type && *saga_started_at_millis == run_started => {
-                Some((*outcome, reason.as_ref()))
+            } = &entry.event
+                && saga_type.as_ref() == run_type
+                && *saga_started_at_millis == run_started
+                && (*outcome == ParticipantTerminalKind::Quarantined || terminal_info.is_none())
+            {
+                terminal_info = Some((*outcome, reason.as_ref()));
             }
-            _ => None,
-        })
-    });
+        }
+    }
     let terminal = terminal_info.map(|(outcome, _)| outcome);
     let terminal_reason = terminal_info.map(|(_, reason)| reason);
     let run_entries = if let Some((win_type, win_started)) = identity {
         let mut active_segment: Option<(&str, u64)> = None;
+        let mut win_open = false;
         let mut filtered = Vec::new();
         for entry in entries {
             let explicit = entry.event.explicit_run_identity();
-            if is_segment_anchor_event(&entry.event)
-                && let Some(seg) = explicit
-            {
-                active_segment = Some(seg);
+            match &entry.event {
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type,
+                    saga_started_at_millis,
+                    ..
+                } => {
+                    let seg = (saga_type.as_ref(), *saga_started_at_millis);
+                    if seg == (win_type, win_started) {
+                        win_open = false;
+                    } else if active_segment == Some(seg) {
+                        active_segment = win_open.then_some((win_type, win_started));
+                    }
+                }
+                _ => {
+                    if is_segment_anchor_event(&entry.event)
+                        && let Some(seg) = explicit
+                    {
+                        active_segment = Some(seg);
+                        if seg == (win_type, win_started) {
+                            win_open = true;
+                        }
+                    }
+                }
             }
             let in_matching_segment = match active_segment {
                 Some(seg) => seg == (win_type, win_started),
                 None => !has_older_run,
             };
-            let explicit_matches = explicit.is_none_or(|id| id == (win_type, win_started));
-            if in_matching_segment && explicit_matches {
+            let include = explicit == Some((win_type, win_started))
+                || (explicit.is_none() && in_matching_segment);
+            if include {
                 filtered.push(entry);
             }
         }
@@ -1269,14 +1296,15 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                 }
                 continue;
             }
-            let wrote_event = {
+            let wrote_events = {
                 let run = current_run(&entries);
                 let older_quarantined =
                     older_quarantined_run_from_analysis(&initial_analysis, saga_type, run.identity);
                 let snap =
                     RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
-                let (recovered, wrote_event) = match collect_recovered_run(
+                let (recovered, wrote_events) = match collect_recovered_run(
                     &support.store,
+                    &entries,
                     saga_id,
                     recorded_type,
                     &run,
@@ -1295,7 +1323,7 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                     }
                 };
                 out.extend(recovered);
-                if wrote_event.is_none() {
+                if wrote_events.is_empty() {
                     match hydrate_recovered_run(
                         support,
                         saga_id,
@@ -1316,10 +1344,10 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                         }
                     }
                 }
-                wrote_event
+                wrote_events
             };
-            if let Some(written) = wrote_event {
-                entries.push(written);
+            if !wrote_events.is_empty() {
+                entries.extend(wrote_events);
                 let post_analysis = crate::state_ext::analyze_entries(&entries, None);
                 let run = current_run(&entries);
                 let older_quarantined =
@@ -1472,6 +1500,7 @@ pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
 #[allow(clippy::too_many_arguments)]
 fn emit_or_persist_quarantine<S: ParticipantStore>(
     journal: &S,
+    existing_entries: &[JournalEntry],
     out: &mut Vec<SagaChoreographyEvent>,
     context: &SagaContext,
     reason: &str,
@@ -1479,13 +1508,11 @@ fn emit_or_persist_quarantine<S: ParticipantStore>(
     participant_id: Box<str>,
     at_millis: u64,
     already_persisted: bool,
-) -> Result<Option<JournalEntry>, RecoveryCollectionError> {
-    let wrote_entry = if already_persisted {
-        None
+) -> Result<Vec<JournalEntry>, RecoveryCollectionError> {
+    let wrote_entries = if already_persisted {
+        Vec::new()
     } else {
-        Some(persist_recovery_quarantine(
-            journal, context, reason, at_millis,
-        )?)
+        persist_recovery_quarantine(journal, existing_entries, context, reason, at_millis)?
     };
     if should_replay_quarantine(journal, context)? {
         let mut event_ctx = context.clone();
@@ -1498,7 +1525,7 @@ fn emit_or_persist_quarantine<S: ParticipantStore>(
             participant_id,
         });
     }
-    Ok(wrote_entry)
+    Ok(wrote_entries)
 }
 
 fn should_replay_quarantine<S: ParticipantStore>(
@@ -1516,30 +1543,43 @@ fn should_replay_quarantine<S: ParticipantStore>(
 
 fn persist_recovery_quarantine<S: ParticipantStore>(
     journal: &S,
+    existing_entries: &[JournalEntry],
     context: &SagaContext,
     reason: &str,
     at_millis: u64,
-) -> Result<JournalEntry, RecoveryCollectionError> {
-    let event = ParticipantEvent::Quarantined {
-        reason: reason.into(),
-        quarantined_at_millis: at_millis,
-    };
-    let seq = journal
-        .append_for_run(context, event.clone())
+) -> Result<Vec<JournalEntry>, RecoveryCollectionError> {
+    let analysis = crate::state_ext::analyze_entries(existing_entries, Some(context));
+    let batch = crate::helpers::build_quarantine_batch_from_analysis(
+        Some(&analysis),
+        context,
+        reason,
+        at_millis,
+        false,
+    );
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sequences = journal
+        .append_batch_for_run(context, batch.clone())
         .map_err(|source| RecoveryCollectionError::PersistRecovery {
             saga_id: context.saga_id,
             source,
         })?;
-    Ok(JournalEntry {
-        sequence: seq,
-        recorded_at_millis: at_millis,
-        event,
-    })
+    Ok(batch
+        .into_iter()
+        .zip(sequences)
+        .map(|(event, sequence)| JournalEntry {
+            sequence,
+            recorded_at_millis: at_millis,
+            event,
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_recovered_run<S: ParticipantStore>(
     journal: &S,
+    existing_entries: &[JournalEntry],
     saga_id: SagaId,
     recorded_type: Option<&str>,
     run: &CurrentRun<'_>,
@@ -1548,11 +1588,11 @@ fn collect_recovered_run<S: ParticipantStore>(
     step_name: &str,
     saga_type: &str,
     now: u64,
-) -> Result<(Vec<SagaChoreographyEvent>, Option<JournalEntry>), RecoveryCollectionError> {
+) -> Result<(Vec<SagaChoreographyEvent>, Vec<JournalEntry>), RecoveryCollectionError> {
     let mut out = Vec::new();
     match recorded_type {
-        Some(recorded) if recorded != saga_type => return Ok((out, None)),
-        None => return Ok((out, None)),
+        Some(recorded) if recorded != saga_type => return Ok((out, Vec::new())),
+        None => return Ok((out, Vec::new())),
         Some(_) => {}
     }
     if matches!(
@@ -1560,7 +1600,7 @@ fn collect_recovered_run<S: ParticipantStore>(
         Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
     ) && older_quarantined.is_none()
     {
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if run.terminal == Some(ParticipantTerminalKind::Quarantined) || older_quarantined.is_some() {
         let Some((_, started_at)) = run.identity else {
@@ -1583,7 +1623,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 participant_id,
             });
         }
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some((context, reason)) = snap.latest_reconciliation
         && context.saga_type.as_ref() == saga_type
@@ -1604,7 +1644,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 participant_id,
             });
         }
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     match &snap.accepted_comp {
         AcceptedCompensationScan::Failed {
@@ -1641,11 +1681,12 @@ fn collect_recovered_run<S: ParticipantStore>(
                         participant_id,
                     });
                 }
-                return Ok((out, None));
+                return Ok((out, Vec::new()));
             }
             let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
+                    existing_entries,
                     &mut out,
                     &accepted.context,
                     "failed accepted compensation recovery missing durable compensation request",
@@ -1665,7 +1706,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 error: (*error).into(),
                 is_ambiguous: *is_ambiguous,
             });
-            return Ok((out, None));
+            return Ok((out, Vec::new()));
         }
         AcceptedCompensationScan::Completed {
             accepted,
@@ -1676,6 +1717,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
+                    existing_entries,
                     &mut out,
                     &accepted.context,
                     "completed accepted compensation recovery missing durable compensation request",
@@ -1690,7 +1732,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             context.event_timestamp_millis = *completed_at_millis;
             out.push(request);
             out.push(SagaChoreographyEvent::CompensationCompleted { context });
-            return Ok((out, None));
+            return Ok((out, Vec::new()));
         }
         AcceptedCompensationScan::Pending(accepted)
             if accepted.context.saga_type.as_ref() == saga_type
@@ -1699,6 +1741,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             let Some(request) = snap.latest_comp_request() else {
                 let wrote = emit_or_persist_quarantine(
                     journal,
+                    existing_entries,
                     &mut out,
                     &accepted.context,
                     "accepted compensation recovery missing durable compensation request",
@@ -1714,7 +1757,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 accepted,
                 accepted.context.clone(),
             ));
-            let mut wrote_entry = None;
+            let mut wrote_entries = Vec::new();
             if let Some(timeout_event) =
                 startup_accepted_compensation_timeout_event(accepted.clone(), now)
             {
@@ -1722,8 +1765,9 @@ fn collect_recovered_run<S: ParticipantStore>(
                     context, reason, ..
                 } = &timeout_event
                 {
-                    wrote_entry = emit_or_persist_quarantine(
+                    wrote_entries = emit_or_persist_quarantine(
                         journal,
+                        existing_entries,
                         &mut out,
                         &accepted.context,
                         reason,
@@ -1736,13 +1780,13 @@ fn collect_recovered_run<S: ParticipantStore>(
                     out.push(timeout_event);
                 }
             }
-            return Ok((out, wrote_entry));
+            return Ok((out, wrote_entries));
         }
         _ => {}
     }
     if let Some(ack) = snap.proven_undo_ack(run.identity, saga_type, step_name) {
         out.push(ack);
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
@@ -1771,6 +1815,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 .into();
             let wrote = emit_or_persist_quarantine(
                 journal,
+                existing_entries,
                 &mut out,
                 req_ctx,
                 "unstarted compensation recovery missing durable compensation state",
@@ -1784,7 +1829,7 @@ fn collect_recovered_run<S: ParticipantStore>(
         if let Some(request) = snap.unstarted_comp_request_event() {
             out.push(request);
         }
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(accepted) = snap.accepted_step.as_ref()
         && accepted.context.saga_type.as_ref() == saga_type
@@ -1802,7 +1847,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 error.into(),
                 failed_at_millis,
             ));
-            return Ok((out, None));
+            return Ok((out, Vec::new()));
         }
         if let Some(timeout_event) = startup_accepted_step_timeout_event(accepted.clone(), now) {
             if let SagaChoreographyEvent::StepFailed {
@@ -1824,9 +1869,9 @@ fn collect_recovered_run<S: ParticipantStore>(
                     error,
                     context.event_timestamp_millis,
                 ));
-                return Ok((out, None));
+                return Ok((out, Vec::new()));
             }
-            let mut wrote_entry = None;
+            let mut wrote_entries = Vec::new();
             match &timeout_event {
                 SagaChoreographyEvent::StepFailed {
                     context,
@@ -1845,7 +1890,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                             saga_id,
                             source,
                         })?;
-                    wrote_entry = Some(JournalEntry {
+                    wrote_entries.push(JournalEntry {
                         sequence: seq,
                         recorded_at_millis: context.event_timestamp_millis,
                         event: failed_event,
@@ -1855,8 +1900,9 @@ fn collect_recovered_run<S: ParticipantStore>(
                 SagaChoreographyEvent::SagaQuarantined {
                     context, reason, ..
                 } => {
-                    wrote_entry = emit_or_persist_quarantine(
+                    wrote_entries = emit_or_persist_quarantine(
                         journal,
+                        existing_entries,
                         &mut out,
                         &accepted.context,
                         reason,
@@ -1870,14 +1916,14 @@ fn collect_recovered_run<S: ParticipantStore>(
                     out.push(timeout_event);
                 }
             }
-            return Ok((out, wrote_entry));
+            return Ok((out, wrote_entries));
         }
         out.push(step_accepted_event(
             accepted,
             accepted.context.clone(),
             true,
         ));
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some((accepted, error, failed_at_millis)) = snap.rejected_accepted_step.as_ref()
         && accepted.context.saga_type.as_ref() == saga_type
@@ -1892,14 +1938,14 @@ fn collect_recovered_run<S: ParticipantStore>(
             error: (*error).into(),
             requires_compensation: false,
         });
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(outcome) = snap.confirmed_clean()
         && outcome.context.saga_type.as_ref() == saga_type
         && outcome.context.step_name.as_ref() == step_name
     {
         out.push(outcome.completion_event());
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some((error, requires_compensation, failed_at_millis)) = snap.plain_step_failure
         && !snap.undo_requested
@@ -1918,7 +1964,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             error: error.into(),
             requires_compensation,
         });
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(reason) = snap.panic_quarantine_reason {
         let Some((_, started_at)) = run.identity else {
@@ -1934,7 +1980,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 participant_id,
             });
         }
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(reason) = snap.latest_quarantine_reason {
         let Some((_, started_at)) = run.identity else {
@@ -1950,7 +1996,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 participant_id,
             });
         }
-        return Ok((out, None));
+        return Ok((out, Vec::new()));
     }
     if let Some(uncertainty) = snap.uncertainty() {
         let Some((_, started_at)) = run.identity else {
@@ -1960,6 +2006,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
         let wrote = emit_or_persist_quarantine(
             journal,
+            existing_entries,
             &mut out,
             &context,
             uncertainty,
@@ -1970,7 +2017,7 @@ fn collect_recovered_run<S: ParticipantStore>(
         )?;
         return Ok((out, wrote));
     }
-    Ok((out, None))
+    Ok((out, Vec::new()))
 }
 
 fn unidentified_run_error(saga_id: SagaId, what: &str) -> RecoveryCollectionError {
