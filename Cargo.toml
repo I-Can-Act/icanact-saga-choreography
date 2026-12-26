@@ -24,7 +24,7 @@ rkyv = { version = "0.8", features = ["std", "bytecheck"] }
 thiserror = "2"
 tokio = { version = "1", features = ["time", "sync"], optional = true }
 tracing = "0.1"
-shared-lmdb = { git = "ssh://git@github.com/moofone/shared-lmdb.git", rev = "cb355fa83601279215c5a817197e8a5a4405bce3", optional = true }
+shared-lmdb = { git = "ssh://git@github.com/moofone/shared-lmdb.git", rev = "50d61c9e0fd0fbbc87b4e97bb550881f66ab986d", optional = true }
 blake3 = { version = "1", optional = true }
 
 # Optional observability
