@@ -500,7 +500,12 @@ impl TerminalResolverActor {
                 }
             } else {
                 for &idx in &to_persist_indices {
-                    let _ = self.gate.observe(&filtered[idx]);
+                    let event = &filtered[idx];
+                    if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                        let ctx = event.context();
+                        persisted_quarantine_keys.insert((ctx.saga_id, ctx.saga_started_at_millis));
+                    }
+                    let _ = self.gate.observe(event);
                 }
             }
         }

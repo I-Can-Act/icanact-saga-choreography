@@ -8098,3 +8098,368 @@ fn round12_p2_1_current_run_non_boundary_events_do_not_reset_win_closed_or_hijac
         "R2 implicit Quarantined must classify as ReplayPanicQuarantine"
     );
 }
+
+#[test]
+fn round13_p1_retain_late_accepted_completion_retry_escalates_concurrent_completed_with_authoritative_fence()
+ {
+    use crate::{ParticipantEvent, ParticipantTerminalKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct WriteOutageStore {
+        inner: InMemoryParticipantStore,
+        fail_writes: AtomicBool,
+    }
+    impl ParticipantStore for WriteOutageStore {
+        fn append_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: ParticipantEvent,
+        ) -> Result<u64, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_for_run(c, e)
+        }
+        fn append_batch_for_run(
+            &self,
+            c: &crate::SagaContext,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Vec<u64>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run(c, e)
+        }
+        fn append_batch_for_run_if_unchanged(
+            &self,
+            c: &crate::SagaContext,
+            expected: Option<u64>,
+            e: Vec<ParticipantEvent>,
+        ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+            if self.fail_writes.load(Ordering::Relaxed) {
+                return Err(crate::JournalError::Storage("write outage".into()));
+            }
+            self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+        }
+        fn read_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<Vec<crate::JournalEntry>, crate::JournalError> {
+            self.inner.read_for_saga_type(t, id)
+        }
+        fn prune_for_saga_type(
+            &self,
+            t: &str,
+            id: crate::SagaId,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.prune_for_saga_type(t, id)
+        }
+        fn check_and_mark_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.check_and_mark_for_run(c, k)
+        }
+        fn is_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<bool, crate::JournalError> {
+            self.inner.is_processed_for_run(c, k)
+        }
+        fn remove_processed_for_run(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+        ) -> Result<(), crate::JournalError> {
+            self.inner.remove_processed_for_run(c, k)
+        }
+        fn list_sagas(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.list_sagas()
+        }
+        fn admit_and_record_intent(
+            &self,
+            c: &crate::SagaContext,
+            k: &str,
+            t: &str,
+        ) -> Result<crate::StoreAdmission, crate::JournalError> {
+            self.inner.admit_and_record_intent(c, k, t)
+        }
+        fn unresolved_saga_ids(&self) -> Result<Vec<crate::SagaId>, crate::JournalError> {
+            self.inner.unresolved_saga_ids()
+        }
+        fn compact_terminal_detail(&self, limit: usize) -> Result<usize, crate::JournalError> {
+            self.inner.compact_terminal_detail(limit)
+        }
+        fn prune_resolved_before(
+            &self,
+            cutoff: u64,
+            limit: usize,
+        ) -> Result<usize, crate::JournalError> {
+            self.inner.prune_resolved_before(cutoff, limit)
+        }
+    }
+    struct Actor(SagaParticipantSupport<WriteOutageStore>);
+    impl HasSagaParticipantSupport for Actor {
+        type Store = WriteOutageStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.0
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.0
+        }
+    }
+
+    let make_actor = || {
+        Actor(SagaParticipantSupport::new(WriteOutageStore {
+            inner: InMemoryParticipantStore::new(),
+            fail_writes: AtomicBool::new(false),
+        }))
+    };
+
+    let record_accepted =
+        |actor: &mut Actor, ctx: &crate::SagaContext, exec: &crate::StepExecutionId| {
+            actor
+                .record_event_for_run_strict(
+                    ctx,
+                    ParticipantEvent::AcceptedStepRecorded {
+                        context: ctx.clone(),
+                        participant_id: "alpha_step".into(),
+                        execution_id: exec.clone(),
+                        idle_timeout_millis: 1_000,
+                        hard_timeout_millis: 10_000,
+                        timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+                        saga_input: vec![],
+                        compensation_data: vec![],
+                        accepted_at_millis: 1_000,
+                        deadline_at_millis: 2_000,
+                        hard_deadline_at_millis: 11_000,
+                    },
+                )
+                .unwrap();
+        };
+
+    let completion = crate::AcceptedStepCompletion {
+        completed_at_millis: 1_500,
+        output: vec![10, 20, 30],
+        compensation_data: vec![40, 50],
+    };
+
+    // Case 1: Authoritative fence (escalate_completed = true) latched on write outage,
+    // concurrent Completed tombstone lands, then caller retries accepted_step.complete().
+    let mut actor = make_actor();
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(13_001)
+        .with_saga_type("wf")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let exec = crate::StepExecutionId::new("late_1");
+    record_accepted(&mut actor, &ctx, &exec);
+
+    // No volatile accepted_step; first call hits write outage and latches authoritative fence.
+    actor.0.store.fail_writes.store(true, Ordering::Relaxed);
+    let err = actor
+        .accepted_step(&ctx.saga_type, ctx.saga_id, exec.clone())
+        .complete(completion.clone())
+        .unwrap_err();
+    assert!(matches!(err, crate::AcceptedStepError::Durability { .. }));
+    {
+        let run = actor
+            .0
+            .run_state(&ctx.saga_type, ctx.saga_id)
+            .expect("run state must exist after write outage");
+        assert!(
+            run.earliest_unpersisted_fence().is_some_and(|f| {
+                f.context.saga_started_at_millis == ctx.saga_started_at_millis
+                    && f.escalate_completed
+            }),
+            "expected authoritative unpersisted fence after write outage"
+        );
+    }
+
+    // Concurrent Completed tombstone lands and writes recover.
+    actor
+        .0
+        .store
+        .inner
+        .append_for_run(
+            &ctx,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: ctx.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "concurrent completed".into(),
+                recorded_at_millis: 1_501,
+            },
+        )
+        .unwrap();
+    actor.0.store.fail_writes.store(false, Ordering::Relaxed);
+
+    // Retry complete(): must escalate to Quarantined and persist reconciliation evidence.
+    let event = actor
+        .accepted_step(&ctx.saga_type, ctx.saga_id, exec)
+        .complete(completion.clone())
+        .expect(
+            "retry with authoritative fence must quarantine rather than return AlreadyTerminal",
+        );
+    assert!(
+        matches!(event, crate::SagaChoreographyEvent::SagaQuarantined { .. }),
+        "expected SagaQuarantined event, got {event:?}"
+    );
+
+    let entries = actor
+        .0
+        .store
+        .read_for_saga_type(&ctx.saga_type, ctx.saga_id)
+        .unwrap();
+    assert!(
+        entries.iter().any(|entry| matches!(
+            &entry.event,
+            ParticipantEvent::ParticipantReconciliationEvidence {
+                output,
+                compensation_data,
+                ..
+            } if output == &completion.output && compensation_data == &completion.compensation_data
+        )),
+        "journal must retain ParticipantReconciliationEvidence with output and compensation_data"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(&entry.event, ParticipantEvent::Quarantined { .. })),
+        "journal must contain ParticipantEvent::Quarantined"
+    );
+    let analysis = crate::state_ext::analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.tombstone_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined),
+        "journal tombstone must be escalated to Quarantined"
+    );
+    let run = actor
+        .0
+        .run_state(&ctx.saga_type, ctx.saga_id)
+        .expect("run state must still exist");
+    assert!(
+        !run.has_unpersisted_fence(),
+        "authoritative unpersisted fence must be cleared after durable quarantine"
+    );
+
+    // Case 2 (negative guard): cleanly Completed run with NO fence still returns AlreadyTerminal.
+    let mut clean_actor = make_actor();
+    let clean_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(13_002)
+        .with_saga_type("wf")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let clean_exec = crate::StepExecutionId::new("late_1");
+    record_accepted(&mut clean_actor, &clean_ctx, &clean_exec);
+    clean_actor
+        .0
+        .store
+        .inner
+        .append_for_run(
+            &clean_ctx,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: clean_ctx.saga_type.clone(),
+                saga_started_at_millis: clean_ctx.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "clean completed".into(),
+                recorded_at_millis: 1_501,
+            },
+        )
+        .unwrap();
+    clean_actor
+        .0
+        .ensure_run_state(&clean_ctx.saga_type, clean_ctx.saga_id)
+        .terminal_latched = true;
+    let err = clean_actor
+        .accepted_step(&clean_ctx.saga_type, clean_ctx.saga_id, clean_exec)
+        .complete(completion.clone())
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::AcceptedStepError::AlreadyTerminal { .. }),
+        "cleanly Completed run without fence must return AlreadyTerminal, got {err:?}"
+    );
+    let clean_entries = clean_actor
+        .0
+        .store
+        .read_for_saga_type(&clean_ctx.saga_type, clean_ctx.saga_id)
+        .unwrap();
+    let clean_analysis = crate::state_ext::analyze_entries(&clean_entries, Some(&clean_ctx));
+    assert_eq!(
+        clean_analysis.tombstone_of(&clean_ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+        "clean Completed tombstone must not be overwritten"
+    );
+    assert!(
+        !clean_entries.iter().any(|entry| matches!(
+            entry.event,
+            ParticipantEvent::ParticipantReconciliationEvidence { .. }
+                | ParticipantEvent::Quarantined { .. }
+        )),
+        "clean Completed run must not gain evidence or quarantine events"
+    );
+
+    // Case 3 (negative guard): Completed run with only a speculative (escalate_completed=false)
+    // fence still returns AlreadyTerminal without overwriting Completed.
+    let mut spec_actor = make_actor();
+    let spec_ctx = DeterministicContextBuilder::default()
+        .with_saga_id(13_003)
+        .with_saga_type("wf")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let spec_exec = crate::StepExecutionId::new("late_1");
+    record_accepted(&mut spec_actor, &spec_ctx, &spec_exec);
+    spec_actor
+        .0
+        .store
+        .inner
+        .append_for_run(
+            &spec_ctx,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: spec_ctx.saga_type.clone(),
+                saga_started_at_millis: spec_ctx.saga_started_at_millis,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "clean completed".into(),
+                recorded_at_millis: 1_501,
+            },
+        )
+        .unwrap();
+    let spec_run = spec_actor
+        .0
+        .ensure_run_state(&spec_ctx.saga_type, spec_ctx.saga_id);
+    spec_run.terminal_latched = true;
+    spec_run.record_unpersisted_fence(spec_ctx.clone(), "speculative".into(), 1_500, false);
+    let err = spec_actor
+        .accepted_step(&spec_ctx.saga_type, spec_ctx.saga_id, spec_exec)
+        .complete(completion)
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::AcceptedStepError::AlreadyTerminal { .. }),
+        "Completed run with only speculative fence must return AlreadyTerminal, got {err:?}"
+    );
+    let spec_entries = spec_actor
+        .0
+        .store
+        .read_for_saga_type(&spec_ctx.saga_type, spec_ctx.saga_id)
+        .unwrap();
+    let spec_analysis = crate::state_ext::analyze_entries(&spec_entries, Some(&spec_ctx));
+    assert_eq!(
+        spec_analysis.tombstone_of(&spec_ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Completed),
+        "Completed tombstone must not be overwritten by speculative fence"
+    );
+    assert!(
+        !spec_entries.iter().any(|entry| matches!(
+            entry.event,
+            ParticipantEvent::ParticipantReconciliationEvidence { .. }
+                | ParticipantEvent::Quarantined { .. }
+        )),
+        "speculative-fence Completed run must not gain evidence or quarantine events"
+    );
+}

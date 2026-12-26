@@ -1101,6 +1101,7 @@ impl AdmissionIndex {
             } else {
                 self.overflowed = true;
             }
+            self.mirror_quarantine(key.0, key.1);
             return;
         }
         self.pending_fence_keys.insert(key);
@@ -1771,6 +1772,7 @@ impl ResolverGate {
             {
                 entry.incomplete = true;
             }
+            index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
             if !index.ephemeral && (!raised || self.journal.is_some()) {
                 index.queue_pending_fence_or_overflow(context);
             }
@@ -1877,15 +1879,15 @@ impl ResolverGate {
             {
                 entry.incomplete = true;
             }
-            if phase == RunPhase::Quarantined
-                && !index.ephemeral
-                && (!raised || self.journal.is_some())
-            {
-                // Keep unpersisted quarantines in `pending_durable_quarantine`
-                // so they survive even when `saga_id` is already in `ids` at
-                // run capacity, mark `has_unqueued_pending_fence` if resident
-                // and queue-full, or latch `overflowed = true` if unqueueable.
-                index.queue_pending_fence_or_overflow(context);
+            if phase == RunPhase::Quarantined {
+                index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
+                if !index.ephemeral && (!raised || self.journal.is_some()) {
+                    // Keep unpersisted quarantines in `pending_durable_quarantine`
+                    // so they survive even when `saga_id` is already in `ids` at
+                    // run capacity, mark `has_unqueued_pending_fence` if resident
+                    // and queue-full, or latch `overflowed = true` if unqueueable.
+                    index.queue_pending_fence_or_overflow(context);
+                }
             }
             self.sync_watchdog_work(&index)
         };
@@ -1914,6 +1916,7 @@ impl ResolverGate {
             {
                 entry.incomplete = true;
             }
+            index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
             if !index.ephemeral && (!raised || self.journal.is_some()) {
                 index.queue_pending_fence_or_overflow(context);
             }
@@ -1922,6 +1925,7 @@ impl ResolverGate {
                 let mut successor_ctx = context.next_step_unchecked(TERMINAL_RESOLVER_STEP);
                 successor_ctx.saga_started_at_millis = start;
                 let succ_raised = index.raise(successor_ctx.saga_id, start, RunPhase::Quarantined);
+                index.mirror_quarantine(successor_ctx.saga_id, start);
                 if !index.ephemeral && (!succ_raised || self.journal.is_some()) {
                     index.queue_pending_fence_or_overflow(&successor_ctx);
                 }
@@ -2035,7 +2039,7 @@ impl ResolverGate {
         if let Err(reason) = self.ensure_resident(index, context.saga_id, woke) {
             return Err(Refusal {
                 reason,
-                reject_run_waiter: true,
+                reject_run_waiter: index.phase(context).is_none(),
             });
         }
         if let Some(reason) = index.start_refusal(context) {

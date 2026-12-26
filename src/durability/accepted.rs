@@ -1034,19 +1034,28 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
             &recomputed
         }
     };
+    let previous_tombstone = analysis.tombstone_of(&context).map(|(k, _)| k);
+    let fenced_quarantine = actor
+        .saga_support()
+        .run_state(&context.saga_type, context.saga_id)
+        .is_some_and(|run| {
+            run.matches_unpersisted_fence(context.saga_started_at_millis, previous_tombstone)
+        });
     let outcome = analysis.terminal_of(&context).map(|(k, _)| k);
-    if outcome == Some(ParticipantTerminalKind::Completed) {
+    if outcome == Some(ParticipantTerminalKind::Completed) && !fenced_quarantine {
         return Err(original_error);
     }
     if outcome == Some(ParticipantTerminalKind::Failed)
         && analysis.evidence.forward_outcome.is_some()
         && !analysis.evidence.failure_requires_quarantine()
+        && !fenced_quarantine
     {
         return Err(original_error);
     }
     if outcome.is_none()
         && analysis.evidence.forward_outcome.is_some()
         && !analysis.evidence.needs_reconciliation
+        && !fenced_quarantine
     {
         return Err(AcceptedStepError::AlreadyResolved {
             saga_id,
@@ -1069,7 +1078,7 @@ fn retain_late_accepted_completion<'a, A: SagaStateExt>(
         reason,
         now,
         true,
-        false,
+        fenced_quarantine,
     ));
     if let Err(source) = actor.record_batch_for_run_strict(&context, batch) {
         actor.saga_support_mut().apply_volatile_quarantine(
