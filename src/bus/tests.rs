@@ -12749,4 +12749,284 @@ mod wave3_tests {
             "expected Completed for (1, 100), got {reply:?}"
         );
     }
+
+    #[test]
+    fn round14_p1_already_persisted_unresident_quarantine_does_not_overflow_or_duplicate() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let sink = Arc::clone(&seen);
+        let _sink_sub = bus
+            .subscribe_checked_fn(R5SingleStep::saga_type(), move |e| {
+                sink.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let (gate, mut actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(2),
+            "r14-p1-already-persisted",
+        );
+
+        let r1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+        let r2 = r5_ctx(R5SingleStep::saga_type(), 2, "a", 100);
+        let r3 = r5_ctx(R5SingleStep::saga_type(), 3, "a", 100);
+        assert!(gate.raise_quarantined_if_unquarantined(&r1));
+        assert!(gate.raise_quarantined_if_unquarantined(&r2));
+        // Simulate an already-persisted durable quarantine for r3 that could not
+        // fit in resident ids or pending_durable_quarantine (mirror-only).
+        gate.raise_durable_quarantine(&r3);
+        assert!(
+            !gate.index().is_overflowed(),
+            "precondition: raise_durable_quarantine must not latch overflowed"
+        );
+        assert!(
+            !gate.index().contains(r3.saga_id),
+            "precondition: r3 must be unresident"
+        );
+        assert!(
+            gate.is_quarantined(&r3),
+            "precondition: r3 must be in quarantine_mirror"
+        );
+
+        let w3 = register_run_waiter(&bus, &r3);
+        actor.publish_terminal_events_inner(
+            vec![
+                SagaChoreographyEvent::SagaCompleted {
+                    context: r3.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                },
+                SagaChoreographyEvent::SagaQuarantined {
+                    context: r3.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                    reason: "real timeout reason".into(),
+                    step: "a".into(),
+                    participant_id: "pa".into(),
+                },
+            ],
+            true,
+            false,
+        );
+
+        assert!(
+            !gate.index().is_overflowed(),
+            "already-persisted unresident quarantine must not latch overflowed"
+        );
+        let journal_entries = journal.read_all().unwrap();
+        let r3_journal_quarantines = journal_entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.event,
+                    SagaChoreographyEvent::SagaQuarantined { context, .. }
+                        if context.saga_id == r3.saga_id
+                            && context.saga_started_at_millis == r3.saga_started_at_millis
+                )
+            })
+            .count();
+        assert_eq!(
+            r3_journal_quarantines, 0,
+            "must not append duplicate generic SagaQuarantined row for already-persisted r3: {journal_entries:?}"
+        );
+        let reply = w3
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter for r3 must resolve")
+            .unwrap();
+        assert!(
+            matches!(
+                &reply,
+                Ok(crate::SagaTerminalReply {
+                    outcome: SagaTerminalOutcome::Quarantined { reason, .. },
+                    ..
+                }) if reason.as_ref() == "real timeout reason"
+            ),
+            "expected waiter for r3 to resolve with real timeout reason, got {reply:?}"
+        );
+        let events = seen.lock().unwrap();
+        let r3_quarantines: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SagaChoreographyEvent::SagaQuarantined {
+                    context, reason, ..
+                } if context.saga_id == r3.saga_id
+                    && context.saga_started_at_millis == r3.saga_started_at_millis =>
+                {
+                    Some(reason.as_ref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            r3_quarantines,
+            vec!["real timeout reason"],
+            "must broadcast only the real timeout reason without a duplicate generic fence"
+        );
+    }
+
+    #[test]
+    fn round14_p1_mirror_only_quarantine_does_not_re_synthesize_generic_fence() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let sink = Arc::clone(&seen);
+        let _sink_sub = bus
+            .subscribe_checked_fn(R5SingleStep::saga_type(), move |e| {
+                sink.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+
+        let limits = AdmissionLimits::with_capacity(1);
+        let admission = AdmissionIndex::ephemeral(limits);
+        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let gate = Arc::new(ResolverGate {
+            saga_type: R5SingleStep::saga_type().into(),
+            journal: None,
+            mailbox_capacity: 64,
+            limits,
+            _release: bus.inner.release.guard(),
+            activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
+            detached: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            backlog: AtomicUsize::new(0),
+            has_watchdog_work: AtomicBool::new(false),
+            poll_pending: AtomicBool::new(false),
+            watchdog: Arc::clone(&bus.inner.watchdog),
+            quarantine_mirror,
+            admission: Mutex::new(admission),
+            ingress: IngressOrder::default(),
+        });
+        let mut actor = TerminalResolverActor {
+            resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
+            recovery_events: Vec::new(),
+            held_events: Vec::new(),
+            held_quarantine_replies: Default::default(),
+            activated: true,
+            gate: Arc::clone(&gate),
+            bus: Arc::downgrade(&bus.inner),
+            responder: Arc::from("r14-p1-mirror-only"),
+            saga_type: R5SingleStep::saga_type().into(),
+            last_fence_error_log: None,
+            suppressed_fence_errors: 0,
+            _release: bus.inner.release.guard(),
+        };
+
+        let r1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+        let r2 = r5_ctx(R5SingleStep::saga_type(), 2, "a", 200);
+        assert!(gate.observe(&started(&r1)));
+        assert!(gate.raise_quarantined_if_unquarantined(&r2));
+        assert!(
+            !gate.index().contains(r2.saga_id),
+            "precondition: r2 must be mirror-only"
+        );
+        assert!(
+            !gate.raise_quarantined_if_unquarantined(&r2),
+            "mirror-only quarantined r2 must not be re-raised"
+        );
+
+        seen.lock().unwrap().clear();
+        actor.publish_terminal_events(vec![SagaChoreographyEvent::SagaCompleted {
+            context: r2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+        }]);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "SagaCompleted(r2) must be suppressed without synthesizing a duplicate generic SagaQuarantined: {:?}",
+            *seen.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn round14_p2_mirror_only_quarantine_classified_by_is_run_quarantined_and_has_older_quarantine()
+    {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+
+        let limits = AdmissionLimits::with_capacity(2);
+        let admission = AdmissionIndex::ephemeral(limits);
+        let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+        let gate = Arc::new(ResolverGate {
+            saga_type: R5SingleStep::saga_type().into(),
+            journal: None,
+            mailbox_capacity: 64,
+            limits,
+            _release: bus.inner.release.guard(),
+            activated: AtomicBool::new(true),
+            recovery_finished: AtomicBool::new(true),
+            detached: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            backlog: AtomicUsize::new(0),
+            has_watchdog_work: AtomicBool::new(false),
+            poll_pending: AtomicBool::new(false),
+            watchdog: Arc::clone(&bus.inner.watchdog),
+            quarantine_mirror,
+            admission: Mutex::new(admission),
+            ingress: IngressOrder::default(),
+        });
+
+        let s100 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 100);
+        let s200 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 200);
+        let a100 = r5_ctx(R5SingleStep::saga_type(), 20, "a", 100);
+
+        // (S, 200) Completed and (A, 100) Active fill the 2-slot ephemeral index.
+        assert!(gate.observe(&started(&s200)));
+        assert!(gate.observe(&SagaChoreographyEvent::SagaCompleted {
+            context: s200.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+        }));
+        assert!(gate.observe(&started(&a100)));
+        assert_eq!(gate.phase(&s200), Some(RunPhase::Completed));
+        assert_eq!(gate.phase(&a100), Some(RunPhase::Active));
+        assert_eq!(
+            gate.fence(&SagaChoreographyEvent::StepStarted {
+                context: s200.clone(),
+            }),
+            Fence::Drop,
+            "precondition: without older quarantine, StepStarted(S, 200) drops"
+        );
+
+        // Quarantining (S, 100) cannot evict (S, 200) (sole completed run of protected id S)
+        // or (A, 100) (Active), so (S, 100) lands in quarantine_mirror only.
+        assert!(gate.raise_quarantined_if_unquarantined(&s100));
+        assert_eq!(
+            gate.phase(&s100),
+            None,
+            "precondition: (S, 100) must be mirror-only"
+        );
+        assert!(
+            gate.is_run_quarantined(&s100),
+            "mirror-only quarantined run (S, 100) must be reported by is_run_quarantined"
+        );
+        assert!(
+            !gate.is_run_quarantined(&s200),
+            "is_run_quarantined must stay exact and not report (S, 200) as directly quarantined"
+        );
+        assert!(
+            gate.index().has_older_quarantine(&s200),
+            "has_older_quarantine must see mirror-only older quarantine (S, 100) for (S, 200)"
+        );
+        assert_eq!(
+            gate.fence(&SagaChoreographyEvent::StepStarted { context: s200 }),
+            Fence::Escalate,
+            "StepStarted(S, 200) must escalate behind mirror-only older quarantine (S, 100)"
+        );
+    }
 }
