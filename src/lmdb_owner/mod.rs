@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::journal::{
-    MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary, plan_run_maintenance,
+    MAINTENANCE_BATCH_SIZE, MAX_DEDUPE_KEY_BYTES, RowDisposition, RunKey, RunSummary,
+    plan_run_maintenance,
 };
 use shared_lmdb::heed::types::{Bytes, DecodeIgnore, Str};
 use shared_lmdb::heed::{Database, EnvOpenOptions, WithoutTls};
@@ -2770,7 +2771,7 @@ fn maintain_with_tables(
             (candidates, false)
         };
         let mut changed = 0;
-        let mut budget = 256;
+        let mut budget = MAINTENANCE_BATCH_SIZE;
         let mut scratch = rkyv::util::AlignedVec::<16>::new();
         for (idx_key, run) in candidates {
             if budget == 0 {
