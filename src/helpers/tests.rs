@@ -1633,7 +1633,7 @@ fn round2_quarantine_run_normalizes_reserved_step_name() {
         .build();
     let who = Who::from_parts("risk_check", "risk_check".into());
     let mut emitted = Vec::new();
-    quarantine_run(
+    assert!(quarantine_run(
         &mut participant,
         &who,
         &ctx,
@@ -1642,7 +1642,7 @@ fn round2_quarantine_run_normalizes_reserved_step_name() {
         "boom".into(),
         101,
         &mut |e| emitted.push(e),
-    );
+    ));
     match emitted.as_slice() {
         [SagaChoreographyEvent::SagaQuarantined { context, step, .. }] => {
             assert_eq!(context.step_name.as_ref(), "risk_check");
@@ -4104,5 +4104,372 @@ fn round8_admit_event_transient_read_failure_on_completed_run_ignores() {
     assert!(
         emitted.is_empty(),
         "must emit zero SagaQuarantined events for durably Completed R2, got {emitted:?}"
+    );
+}
+
+#[test]
+fn round9_build_quarantine_batch_escalates_completed_run_with_effect_reconciliation() {
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(9001)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let entries = vec![
+        JournalEntry {
+            sequence: 1,
+            recorded_at_millis: 100,
+            event: ParticipantEvent::ParticipantRunRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: 100,
+                recorded_at_millis: 100,
+            },
+        },
+        JournalEntry {
+            sequence: 2,
+            recorded_at_millis: 101,
+            event: ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: ctx.saga_type.clone(),
+                saga_started_at_millis: 100,
+                outcome: ParticipantTerminalKind::Completed,
+                reason: "done".into(),
+                recorded_at_millis: 101,
+            },
+        },
+        JournalEntry {
+            sequence: 3,
+            recorded_at_millis: 102,
+            event: ParticipantEvent::ParticipantEffectReconciliationEvidence {
+                context: ctx.clone(),
+                output: vec![1],
+                compensation_data: vec![2],
+                effect: Some("charge".into()),
+                receipt: Some("rcpt-1".into()),
+                reason: "effect mismatch".into(),
+                recorded_at_millis: 102,
+            },
+        },
+    ];
+    let analysis = analyze_entries(&entries, Some(&ctx));
+    assert_eq!(
+        analysis.terminal_of(&ctx).map(|(k, _)| k),
+        Some(ParticipantTerminalKind::Quarantined)
+    );
+    let batch =
+        build_quarantine_batch_from_analysis(Some(&analysis), &ctx, "panic", 103, true, false);
+    assert!(
+        batch
+            .iter()
+            .any(|e| matches!(e, ParticipantEvent::Quarantined { .. })),
+        "batch must include Quarantined when reconciliation escalated Completed run, got {batch:?}"
+    );
+    assert!(
+        batch.iter().any(|e| matches!(
+            e,
+            ParticipantEvent::ParticipantTerminalRecorded {
+                outcome: ParticipantTerminalKind::Quarantined,
+                ..
+            }
+        )),
+        "batch must include ParticipantTerminalRecorded(Quarantined), got {batch:?}"
+    );
+}
+
+struct WriteFailReadableStore {
+    inner: InMemoryParticipantStore,
+}
+
+impl ParticipantStore for WriteFailReadableStore {
+    fn append_for_run(
+        &self,
+        _c: &SagaContext,
+        _e: ParticipantEvent,
+    ) -> Result<u64, crate::JournalError> {
+        Err(crate::JournalError::Storage("write failed".into()))
+    }
+    fn append_batch_for_run(
+        &self,
+        _c: &SagaContext,
+        _e: Vec<ParticipantEvent>,
+    ) -> Result<Vec<u64>, crate::JournalError> {
+        Err(crate::JournalError::Storage("write failed".into()))
+    }
+    fn append_batch_for_run_if_unchanged(
+        &self,
+        _c: &SagaContext,
+        _expected: Option<u64>,
+        _e: Vec<ParticipantEvent>,
+    ) -> Result<Option<Vec<u64>>, crate::JournalError> {
+        Err(crate::JournalError::Storage("write failed".into()))
+    }
+    fn read_for_saga_type(
+        &self,
+        t: &str,
+        id: SagaId,
+    ) -> Result<Vec<JournalEntry>, crate::JournalError> {
+        self.inner.read_for_saga_type(t, id)
+    }
+    fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), crate::JournalError> {
+        self.inner.prune_for_saga_type(t, id)
+    }
+    fn check_and_mark_for_run(
+        &self,
+        c: &SagaContext,
+        k: &str,
+    ) -> Result<bool, crate::JournalError> {
+        self.inner.check_and_mark_for_run(c, k)
+    }
+    fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, crate::JournalError> {
+        self.inner.is_processed_for_run(c, k)
+    }
+    fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), crate::JournalError> {
+        self.inner.mark_processed_for_run(c, k)
+    }
+    fn remove_processed_for_run(
+        &self,
+        c: &SagaContext,
+        k: &str,
+    ) -> Result<(), crate::JournalError> {
+        self.inner.remove_processed_for_run(c, k)
+    }
+    fn list_sagas(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+        self.inner.list_sagas()
+    }
+    fn admit_and_record_intent(
+        &self,
+        _c: &SagaContext,
+        _k: &str,
+        _t: &str,
+    ) -> Result<StoreAdmission, crate::JournalError> {
+        Ok(StoreAdmission::Admitted)
+    }
+    fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, crate::JournalError> {
+        self.inner.unresolved_saga_ids()
+    }
+    fn compact_terminal_detail(&self, l: usize) -> Result<usize, crate::JournalError> {
+        self.inner.compact_terminal_detail(l)
+    }
+    fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, crate::JournalError> {
+        self.inner.prune_resolved_before(c, l)
+    }
+    fn max_run_start_millis(&self) -> Result<u64, crate::JournalError> {
+        self.inner.max_run_start_millis()
+    }
+}
+
+struct WriteFailActor {
+    saga: SagaParticipantSupport<WriteFailReadableStore>,
+}
+
+impl HasSagaParticipantSupport for WriteFailActor {
+    type Store = WriteFailReadableStore;
+    fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+        &self.saga
+    }
+    fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+        &mut self.saga
+    }
+}
+
+impl SagaParticipant for WriteFailActor {
+    fn step_name(&self) -> &str {
+        "risk_check"
+    }
+    fn saga_types(&self) -> &[&'static str] {
+        &["order_lifecycle"]
+    }
+    fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
+        unreachable!()
+    }
+    fn compensate_step(
+        &mut self,
+        _: &SagaContext,
+        _: &[u8],
+    ) -> Result<CompensationOutput, CompensationError> {
+        unreachable!()
+    }
+}
+
+fn completed_write_fail_actor(ctx: &SagaContext) -> WriteFailActor {
+    let inner = InMemoryParticipantStore::new();
+    inner
+        .append_batch_for_run(
+            ctx,
+            vec![
+                ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    recorded_at_millis: ctx.saga_started_at_millis,
+                },
+                ParticipantEvent::ParticipantTerminalRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: ctx.saga_started_at_millis,
+                    outcome: ParticipantTerminalKind::Completed,
+                    reason: "done".into(),
+                    recorded_at_millis: ctx.saga_started_at_millis + 1,
+                },
+            ],
+        )
+        .unwrap();
+    WriteFailActor {
+        saga: SagaParticipantSupport::new(WriteFailReadableStore { inner }),
+    }
+}
+
+#[test]
+fn round9_post_admission_fail_compensation_skipped_completed_returns_none_and_clears_volatile() {
+    let who = Who::from_parts("risk_check", "risk_check".into());
+    for (idx, err) in [
+        CompensationError::Ambiguous {
+            reason: "ambig".into(),
+        },
+        CompensationError::Terminal {
+            reason: "term".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_type("order_lifecycle")
+            .with_saga_id(9010 + idx as u64)
+            .with_step_name("risk_check")
+            .with_started_at_millis(100)
+            .build();
+        let mut actor = completed_write_fail_actor(&ctx);
+        let compensating = SagaParticipantState::new(
+            ctx.saga_id,
+            ctx.saga_type.clone(),
+            "risk_check".into(),
+            ctx.correlation_id,
+            ctx.trace_id,
+            ctx.initiator_peer_id,
+            ctx.saga_started_at_millis,
+        )
+        .trigger("dep", 100)
+        .start_execution(100)
+        .complete(vec![], vec![], 101)
+        .start_compensation(102);
+        {
+            let run = actor
+                .saga_support_mut()
+                .ensure_run_state(&ctx.saga_type, ctx.saga_id);
+            run.run_started_at_millis = Some(ctx.saga_started_at_millis);
+            run.state = Some(SagaStateEntry::Compensating(compensating));
+        }
+        let mut emitted = Vec::new();
+        let notif = fail_compensation(&mut actor, &who, &ctx, err, 105, &mut |e| emitted.push(e));
+        assert!(
+            matches!(notif, Notification::None),
+            "case {idx}: expected Notification::None when Completed"
+        );
+        assert!(
+            emitted.is_empty(),
+            "case {idx}: must emit no SagaQuarantined when Completed, got {emitted:?}"
+        );
+        assert!(
+            !actor.is_saga_active_for_type(&ctx.saga_type, ctx.saga_id),
+            "case {idx}: volatile Compensating state must converge to non-active Completed"
+        );
+        let run = actor
+            .saga_support()
+            .run_state(&ctx.saga_type, ctx.saga_id)
+            .expect("completed latch must remain");
+        assert!(run.terminal_latched && run.terminal_completed && !run.quarantined);
+    }
+}
+
+#[test]
+fn round9_post_admission_fail_step_and_begin_step_skipped_completed_return_none_and_clear_volatile()
+{
+    let who = Who::from_parts("risk_check", "risk_check".into());
+
+    // fail_step persistence failure on already-Completed journal
+    let ctx1 = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(9020)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let mut actor1 = completed_write_fail_actor(&ctx1);
+    let executing = SagaParticipantState::new(
+        ctx1.saga_id,
+        ctx1.saga_type.clone(),
+        "risk_check".into(),
+        ctx1.correlation_id,
+        ctx1.trace_id,
+        ctx1.initiator_peer_id,
+        ctx1.saga_started_at_millis,
+    )
+    .trigger("dep", 100)
+    .start_execution(100);
+    {
+        let run = actor1
+            .saga_support_mut()
+            .ensure_run_state(&ctx1.saga_type, ctx1.saga_id);
+        run.run_started_at_millis = Some(ctx1.saga_started_at_millis);
+        run.state = Some(SagaStateEntry::Executing(executing));
+    }
+    let mut emitted1 = Vec::new();
+    let notif = fail_step(
+        &mut actor1,
+        &who,
+        &ctx1,
+        StepError::Terminal {
+            reason: "boom".into(),
+        },
+        105,
+        &mut |e| emitted1.push(e),
+    );
+    assert!(
+        matches!(notif, Notification::None),
+        "fail_step on Completed run must return Notification::None"
+    );
+    assert!(
+        emitted1.is_empty(),
+        "fail_step on Completed run must emit no SagaQuarantined, got {emitted1:?}"
+    );
+    assert!(
+        !actor1.is_saga_active_for_type(&ctx1.saga_type, ctx1.saga_id),
+        "fail_step on Completed run must clear Executing volatile state to Completed"
+    );
+
+    // begin_step start failure on already-Completed journal
+    let ctx2 = DeterministicContextBuilder::default()
+        .with_saga_type("order_lifecycle")
+        .with_saga_id(9021)
+        .with_step_name("risk_check")
+        .with_started_at_millis(100)
+        .build();
+    let mut actor2 = completed_write_fail_actor(&ctx2);
+    let entries = actor2
+        .saga_store()
+        .read_for_saga_type(&ctx2.saga_type, ctx2.saga_id)
+        .unwrap();
+    let analysis = analyze_entries(&entries, Some(&ctx2));
+    let mut emitted2 = Vec::new();
+    let outcome = begin_step(
+        &mut actor2,
+        &who,
+        &ctx2,
+        &ctx2,
+        &entries,
+        &analysis,
+        "start",
+        105,
+        &mut |e| emitted2.push(e),
+        &mut |_a, _ev| Err("publish start failed".into()),
+    );
+    assert!(
+        matches!(outcome, BeginStepOutcome::Ignored),
+        "begin_step start failure on Completed run must return Ignored"
+    );
+    assert!(
+        emitted2.is_empty(),
+        "begin_step start failure on Completed run must emit no SagaQuarantined, got {emitted2:?}"
+    );
+    assert!(
+        !actor2.is_saga_active_for_type(&ctx2.saga_type, ctx2.saga_id),
+        "begin_step start failure on Completed run must clear Executing volatile state to Completed"
     );
 }

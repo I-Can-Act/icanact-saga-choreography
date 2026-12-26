@@ -994,10 +994,10 @@ where
                             ev.forward_result_recorded && ev.forward_outcome.is_none();
                         let ambiguous_durable =
                             ev.forward_intent_open || ev.undo_intent_open || unconfirmed_result;
-                        let already_completed = matches!(
-                            analysis.tombstone_of(&ctx).map(|(k, _)| k),
-                            Some(crate::ParticipantTerminalKind::Completed)
-                        );
+                        let already_completed = analysis.tombstone_of(&ctx).map(|(k, _)| k)
+                            == Some(crate::ParticipantTerminalKind::Completed)
+                            && analysis.terminal_of(&ctx).map(|(k, _)| k)
+                                != Some(crate::ParticipantTerminalKind::Quarantined);
                         if !already_completed && (has_effect || ambiguous_durable) {
                             let reason: Box<str> = if let Some(effect) = cancelled_effect.as_deref()
                             {
@@ -1071,46 +1071,48 @@ where
                     if !matches!(
                         outcome,
                         Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
-                    ) && let Some(bus) = &self.bus
-                    {
-                        let mut emit_ctx = q_ctx.clone();
-                        if emit_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-                            emit_ctx.step_name = if !participant_id.is_empty()
-                                && participant_id.as_ref() != crate::TERMINAL_RESOLVER_STEP
+                    ) {
+                        if let Some(bus) = &self.bus {
+                            let mut emit_ctx = q_ctx.clone();
+                            if emit_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
+                                emit_ctx.step_name = if !participant_id.is_empty()
+                                    && participant_id.as_ref() != crate::TERMINAL_RESOLVER_STEP
+                                {
+                                    participant_id.clone()
+                                } else {
+                                    "async_cancelled".into()
+                                };
+                            }
+                            let normalized_participant_id = if participant_id.is_empty()
+                                || participant_id.as_ref() == crate::TERMINAL_RESOLVER_STEP
                             {
-                                participant_id.clone()
+                                emit_ctx.step_name.clone()
                             } else {
-                                "async_cancelled".into()
+                                participant_id
                             };
-                        }
-                        let normalized_participant_id = if participant_id.is_empty()
-                            || participant_id.as_ref() == crate::TERMINAL_RESOLVER_STEP
-                        {
-                            emit_ctx.step_name.clone()
-                        } else {
-                            participant_id
-                        };
-                        let event = SagaChoreographyEvent::SagaQuarantined {
-                            context: emit_ctx.clone(),
-                            reason,
-                            step: emit_ctx.step_name.clone(),
-                            participant_id: normalized_participant_id,
-                        };
-                        match bus.publish_strict(event) {
-                            Ok(stats) => {
-                                self.mark_quarantine_published_if_delivered(&q_ctx, stats.delivered)
-                            }
-                            Err(err) => {
-                                tracing::error!(
-                                    target: "core::saga",
-                                    event = "async_cancel_quarantine_publish_failed",
-                                    saga_id = q_ctx.saga_id.get(),
-                                    error = ?err
-                                );
+                            let event = SagaChoreographyEvent::SagaQuarantined {
+                                context: emit_ctx.clone(),
+                                reason,
+                                step: emit_ctx.step_name.clone(),
+                                participant_id: normalized_participant_id,
+                            };
+                            match bus.publish_strict(event) {
+                                Ok(stats) => self.mark_quarantine_published_if_delivered(
+                                    &q_ctx,
+                                    stats.delivered,
+                                ),
+                                Err(err) => {
+                                    tracing::error!(
+                                        target: "core::saga",
+                                        event = "async_cancel_quarantine_publish_failed",
+                                        saga_id = q_ctx.saga_id.get(),
+                                        error = ?err
+                                    );
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -1692,10 +1694,20 @@ where
         );
         if target_is_completed && !target_already_quarantined && !opts.override_completed {
             let mut needs_refinalize = false;
+            let mut needs_active_completed_cleanup = false;
             if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
                 run.clear_speculative_primary_and_promote(context.saga_started_at_millis);
                 if run.quarantined && !any_durably_quarantined && !run.has_unpersisted_fence() {
                     needs_refinalize = true;
+                } else if !run.quarantined
+                    && !any_durably_quarantined
+                    && !run.has_unpersisted_fence()
+                    && run
+                        .run_started_at_millis
+                        .is_none_or(|s| s == context.saga_started_at_millis)
+                    && (!run.terminal_latched || !run.terminal_completed || run.state.is_some())
+                {
+                    needs_active_completed_cleanup = true;
                 }
             }
             if needs_refinalize {
@@ -1715,6 +1727,19 @@ where
                         at_millis,
                     );
                 }
+            } else if needs_active_completed_cleanup {
+                self.clear_in_memory_saga_run_tracking_for_type(
+                    &context.saga_type,
+                    context.saga_id,
+                );
+                self.finalize_volatile_terminal(
+                    &context.saga_type,
+                    context.saga_id,
+                    context.saga_started_at_millis,
+                    crate::ParticipantTerminalKind::Completed,
+                    reason,
+                    at_millis,
+                );
             }
             return Ok(true);
         }
@@ -4773,6 +4798,196 @@ mod tests {
                 .map(|(k, _)| k),
             Some(crate::ParticipantTerminalKind::Completed),
             "Completed run must remain Completed"
+        );
+    }
+
+    #[test]
+    fn round9_reconcile_cancelled_async_cleans_volatile_state_on_skipped_completed() {
+        use std::sync::atomic::AtomicUsize;
+        struct FailFirstReadStore {
+            inner: InMemoryParticipantStore,
+            remaining_read_failures: AtomicUsize,
+        }
+        impl ParticipantStore for FailFirstReadStore {
+            fn append_for_run(
+                &self,
+                c: &SagaContext,
+                e: crate::ParticipantEvent,
+            ) -> Result<u64, JournalError> {
+                self.inner.append_for_run(c, e)
+            }
+            fn append_batch_for_run(
+                &self,
+                c: &SagaContext,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Vec<u64>, JournalError> {
+                self.inner.append_batch_for_run(c, e)
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                c: &SagaContext,
+                expected: Option<u64>,
+                e: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                self.inner.append_batch_for_run_if_unchanged(c, expected, e)
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, JournalError> {
+                let prev = self.remaining_read_failures.load(Ordering::SeqCst);
+                if prev > 0
+                    && self
+                        .remaining_read_failures
+                        .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    return Err(JournalError::Storage("transient read outage".into()));
+                }
+                self.inner.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
+                self.inner.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
+                self.inner.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+                self.inner.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+                self.inner.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
+                self.inner.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, JournalError> {
+                self.inner.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.inner.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, JournalError> {
+                self.inner.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, JournalError> {
+                self.inner.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+                self.inner.max_run_start_millis()
+            }
+        }
+
+        let sid = SagaId::new(9901);
+        let ctx = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step_a",
+            9901,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let inner = InMemoryParticipantStore::new();
+        inner
+            .append_batch_for_run(
+                &ctx,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: ctx.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        let mut support = SagaParticipantSupport::new(FailFirstReadStore {
+            inner,
+            remaining_read_failures: AtomicUsize::new(1),
+        });
+        let bus = crate::SagaChoreographyBus::new();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let _sub = bus
+            .subscribe_checked_fn("wf", move |ev| {
+                cap_cb.lock().unwrap().push(ev.clone());
+                true
+            })
+            .unwrap();
+        support.attach_bus(bus).unwrap();
+
+        let state = crate::SagaParticipantState::new(
+            sid,
+            "wf".into(),
+            "step_a".into(),
+            9901,
+            1,
+            PeerId::default(),
+            100,
+        )
+        .trigger("dep", 100)
+        .start_execution(100);
+        {
+            let run = support.ensure_run_state("wf", sid);
+            run.run_started_at_millis = Some(100);
+            run.state = Some(SagaStateEntry::Executing(state));
+            run.dependency_fired = true;
+            run.dependency_completions.insert("prev".into());
+        }
+
+        let guard = support.arm_async_in_flight_with_phase(
+            &ctx,
+            Some("worker_p".into()),
+            AsyncCancelPhase::Step,
+        );
+        drop(guard);
+        support.reconcile_cancelled_async();
+
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|ev| !matches!(ev, SagaChoreographyEvent::SagaQuarantined { .. })),
+            "must not emit SagaQuarantined when recovered read sees Completed"
+        );
+        let run = support.run_state("wf", sid);
+        assert!(
+            run.is_none_or(|r| {
+                r.state.is_none()
+                    && !r.dependency_fired
+                    && r.dependency_completions.is_empty()
+                    && !r.quarantined
+            }),
+            "volatile state must converge cleanly on SkippedAlreadyCompleted (run.state/dependency_fired cleared, not quarantined)"
         );
     }
 }

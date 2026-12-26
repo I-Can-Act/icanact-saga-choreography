@@ -1030,19 +1030,6 @@ where
     let analysis = entries
         .as_deref()
         .map(|e| crate::state_ext::analyze_entries(e, Some(context)));
-    if let Some(ref a) = analysis
-        && a.tombstone_of(context).map(|(k, _)| k)
-            == Some(crate::ParticipantTerminalKind::Completed)
-    {
-        tracing::warn!(
-            target: "core::saga",
-            event = "panic_quarantine_skipped_completed_tombstone",
-            saga_id = context.saga_id.get(),
-            saga_type = %context.saga_type,
-            reason = %reason
-        );
-        return None;
-    }
 
     let outcome = saga.quarantine_support_run(
         context,
@@ -1062,6 +1049,13 @@ where
         outcome,
         Ok(QuarantinePersistOutcome::SkippedAlreadyCompleted)
     ) {
+        tracing::warn!(
+            target: "core::saga",
+            event = "panic_quarantine_skipped_completed_tombstone",
+            saga_id = context.saga_id.get(),
+            saga_type = %context.saga_type,
+            reason = %reason
+        );
         return None;
     }
 
