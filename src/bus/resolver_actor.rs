@@ -716,11 +716,14 @@ impl TerminalResolverActor {
 
     /// Raises and keeps resolver outputs; a quarantine for a run that is already
     /// fenced is a duplicate and is dropped.
-    fn fence_outputs(&mut self, outputs: Vec<SagaChoreographyEvent>) -> Vec<SagaChoreographyEvent> {
+    pub(super) fn fence_outputs(
+        &mut self,
+        outputs: Vec<SagaChoreographyEvent>,
+    ) -> Vec<SagaChoreographyEvent> {
         self.fence_outputs_with_mode(outputs, false)
     }
 
-    fn fence_outputs_pre_persist(
+    pub(super) fn fence_outputs_pre_persist(
         &mut self,
         outputs: Vec<SagaChoreographyEvent>,
     ) -> Vec<SagaChoreographyEvent> {
@@ -735,7 +738,7 @@ impl TerminalResolverActor {
         let mut kept = Vec::with_capacity(outputs.len());
         for output in outputs {
             if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                if self.gate.phase(output.context()) == Some(RunPhase::Quarantined) {
+                if self.gate.is_run_quarantined(output.context()) {
                     continue;
                 }
                 if pre_persist {

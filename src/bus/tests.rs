@@ -13029,4 +13029,286 @@ mod wave3_tests {
             "StepStarted(S, 200) must escalate behind mirror-only older quarantine (S, 100)"
         );
     }
+
+    #[test]
+    fn round15_p1_mirror_only_unpersisted_quarantine_persists_fence_before_retained_step_completed()
+    {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let journal = Arc::new(Round12ToggleFailJournal {
+            inner: InMemoryTerminalResolverJournal::default(),
+            fail_appends: AtomicBool::new(false),
+        });
+        let (gate, mut actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(1),
+            "r15-p1-mirror-only-fence",
+        );
+
+        let r99 = r5_ctx(R5SingleStep::saga_type(), 99, "a", 100);
+        let r88 = r5_ctx(R5SingleStep::saga_type(), 88, "a", 100);
+        let r1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+
+        // 1. Durably quarantine (99, 100) to fill ids (max_ids = 1).
+        let q99 = SagaChoreographyEvent::SagaQuarantined {
+            context: r99.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            reason: "seed durable quarantine".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+        actor.ingest_event(&q99, &HashSet::new());
+        assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
+        assert!(gate.quarantine_durable(&r99));
+        assert_eq!(gate.index().pending_durable_quarantine.len(), 0);
+
+        // 2. Enable write failures.
+        journal.fail_appends.store(true, Ordering::SeqCst);
+
+        // 3. Quarantine (88, 100) to fill pending_durable_quarantine (len == max_ids == 1).
+        assert!(gate.raise_quarantined_if_unquarantined(&r88));
+        assert_eq!(gate.index().pending_durable_quarantine.len(), 1);
+        assert!(!gate.index().is_overflowed());
+
+        // 4. Quarantine (1, 100) via capacity quarantine on StepStarted(1, 100) ->
+        //    overflows into quarantine_mirror only (overflowed == true, no journal row for 1).
+        actor.ingest_event(
+            &SagaChoreographyEvent::StepStarted {
+                context: r1.clone(),
+            },
+            &HashSet::new(),
+        );
+        assert!(gate.index().is_overflowed());
+        assert_eq!(gate.phase(&r1), None);
+        assert!(!gate.is_fence_pending(&r1));
+        assert!(gate.is_run_quarantined(&r1));
+        assert!(!gate.quarantine_durable(&r1));
+        let entries_before_recovery = journal.read_all().unwrap();
+        assert!(
+            entries_before_recovery
+                .iter()
+                .all(|e| e.event.context().saga_id != r1.saga_id),
+            "precondition: journal must have no rows for saga 1 before write recovery"
+        );
+
+        // 5. Recover journal writes.
+        journal.fail_appends.store(false, Ordering::SeqCst);
+
+        // 6. Deliver StepCompleted(1, 100, step="a").
+        actor.ingest_event(&completed(&r1, "a", 1, false), &HashSet::new());
+
+        let r1_events: Vec<SagaChoreographyEvent> = journal
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .filter(|e| {
+                e.context().saga_id == r1.saga_id
+                    && e.context().saga_started_at_millis == r1.saga_started_at_millis
+            })
+            .collect();
+        let quarantine_pos = r1_events
+            .iter()
+            .position(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }));
+        let step_completed_pos = r1_events
+            .iter()
+            .position(|e| matches!(e, SagaChoreographyEvent::StepCompleted { .. }));
+        assert!(
+            quarantine_pos.is_some()
+                && step_completed_pos.is_some()
+                && quarantine_pos < step_completed_pos,
+            "SagaQuarantined(1, 100) must be persisted BEFORE StepCompleted(1, 100); got: {r1_events:?}"
+        );
+
+        // Verify restart recovery reconstructs Quarantined, NOT SagaCompleted.
+        let mut recovered = crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy());
+        let mut recovered_outputs = Vec::new();
+        for event in &r1_events {
+            recovered_outputs.extend(recovered.ingest(event));
+        }
+        assert!(
+            !recovered_outputs
+                .iter()
+                .any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. })),
+            "restart recovery must not resurrect quarantined saga (1, 100) as SagaCompleted: {recovered_outputs:?}"
+        );
+    }
+
+    #[test]
+    fn round15_p2_1_admission_fence_returns_retain_only_for_mirror_only_quarantine() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+
+        // (a) Ephemeral resolver max_ids = 1: (S, 100) Quarantined in ids,
+        //     (S, 200) quarantined into quarantine_mirror only -> Fence::RetainOnly (not Escalate).
+        {
+            let limits = AdmissionLimits::with_capacity(1);
+            let admission = AdmissionIndex::ephemeral(limits);
+            let quarantine_mirror = Arc::clone(&admission.quarantine_mirror);
+            let gate = Arc::new(ResolverGate {
+                saga_type: R5SingleStep::saga_type().into(),
+                journal: None,
+                mailbox_capacity: 64,
+                limits,
+                _release: bus.inner.release.guard(),
+                activated: AtomicBool::new(true),
+                recovery_finished: AtomicBool::new(true),
+                detached: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
+                backlog: AtomicUsize::new(0),
+                has_watchdog_work: AtomicBool::new(false),
+                poll_pending: AtomicBool::new(false),
+                watchdog: Arc::clone(&bus.inner.watchdog),
+                quarantine_mirror,
+                admission: Mutex::new(admission),
+                ingress: IngressOrder::default(),
+            });
+
+            let s100 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 100);
+            let s200 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 200);
+            let _ = gate.raise(&s100, RunPhase::Quarantined);
+            assert!(gate.raise_quarantined_if_unquarantined(&s200));
+            assert_eq!(gate.phase(&s100), Some(RunPhase::Quarantined));
+            assert_eq!(gate.phase(&s200), None);
+            assert!(!gate.is_fence_pending(&s200));
+            assert!(gate.is_run_quarantined(&s200));
+
+            assert_eq!(
+                gate.fence(&SagaChoreographyEvent::StepStarted { context: s200 }),
+                Fence::RetainOnly,
+                "ephemeral mirror-only quarantined successor must return Fence::RetainOnly, not Fence::Escalate"
+            );
+        }
+
+        // (b) Durable resolver max_ids = 1: (99, 100) Quarantined in ids,
+        //     (S, 200) fenced via raise_quarantine_for_pending_persist (mirror-only,
+        //     overflowed == false, no journal rows for S) -> Fence::RetainOnly (not Pass).
+        {
+            let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+            let (gate, mut actor) = round11_actor_with_journal(
+                &bus,
+                Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+                AdmissionLimits::with_capacity(1),
+                "r15-p2-1-durable",
+            );
+
+            let r99 = r5_ctx(R5SingleStep::saga_type(), 99, "a", 100);
+            let s200 = r5_ctx(R5SingleStep::saga_type(), 10, "a", 200);
+            let q99 = SagaChoreographyEvent::SagaQuarantined {
+                context: r99.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "seed durable quarantine".into(),
+                step: "a".into(),
+                participant_id: "pa".into(),
+            };
+            actor.ingest_event(&q99, &HashSet::new());
+            assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
+            assert!(gate.quarantine_durable(&r99));
+
+            gate.raise_quarantine_for_pending_persist(&s200);
+            assert_eq!(gate.phase(&s200), None);
+            assert!(!gate.index().is_overflowed());
+            assert!(!gate.is_fence_pending(&s200));
+            assert!(gate.is_run_quarantined(&s200));
+            assert!(
+                journal
+                    .read_all()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.event.context().saga_id != s200.saga_id),
+                "precondition: journal must have no rows for saga S"
+            );
+
+            assert_eq!(
+                gate.fence(&SagaChoreographyEvent::StepStarted { context: s200 }),
+                Fence::RetainOnly,
+                "durable pre-persist mirror-only quarantined run must return Fence::RetainOnly, not Fence::Pass"
+            );
+        }
+    }
+
+    #[test]
+    fn round15_p2_2_fence_outputs_deduplicates_unresident_mirror_only_quarantine() {
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<R5SingleStep>()
+            .unwrap();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let (gate, mut actor) = round11_actor_with_journal(
+            &bus,
+            Arc::clone(&journal) as Arc<dyn TerminalResolverJournal>,
+            AdmissionLimits::with_capacity(1),
+            "r15-p2-2-dedup",
+        );
+
+        let r99 = r5_ctx(R5SingleStep::saga_type(), 99, "a", 100);
+        let r1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
+        let r2 = r5_ctx(R5SingleStep::saga_type(), 2, "a", 100);
+
+        let q99 = SagaChoreographyEvent::SagaQuarantined {
+            context: r99.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            reason: "seed durable quarantine".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+        actor.ingest_event(&q99, &HashSet::new());
+        assert_eq!(gate.phase(&r99), Some(RunPhase::Quarantined));
+
+        // r1: unresident mirror-only quarantine.
+        gate.raise_quarantine_for_pending_persist(&r1);
+        assert_eq!(gate.phase(&r1), None);
+        assert!(!gate.is_fence_pending(&r1));
+        assert!(gate.is_run_quarantined(&r1));
+
+        // r2: unresident pending_fence_keys quarantine.
+        assert!(gate.raise_quarantined_if_unquarantined(&r2));
+        assert_eq!(gate.phase(&r2), None);
+        assert!(gate.is_fence_pending(&r2));
+        assert!(gate.is_run_quarantined(&r2));
+
+        let q1 = SagaChoreographyEvent::SagaQuarantined {
+            context: r1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            reason: "duplicate r1".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+        let q2 = SagaChoreographyEvent::SagaQuarantined {
+            context: r2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            reason: "duplicate r2".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        };
+
+        assert!(
+            actor.fence_outputs(vec![q1.clone()]).is_empty(),
+            "fence_outputs must drop duplicate quarantine for mirror-only run (1, 100)"
+        );
+        assert!(
+            actor.fence_outputs_pre_persist(vec![q1]).is_empty(),
+            "fence_outputs_pre_persist must drop duplicate quarantine for mirror-only run (1, 100)"
+        );
+        assert!(
+            actor.fence_outputs(vec![q2.clone()]).is_empty(),
+            "fence_outputs must drop duplicate quarantine for pending-fence run (2, 100)"
+        );
+        assert!(
+            actor.fence_outputs_pre_persist(vec![q2]).is_empty(),
+            "fence_outputs_pre_persist must drop duplicate quarantine for pending-fence run (2, 100)"
+        );
+    }
 }

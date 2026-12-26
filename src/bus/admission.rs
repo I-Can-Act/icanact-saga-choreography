@@ -1309,6 +1309,7 @@ impl AdmissionIndex {
         if self
             .pending_fence_keys
             .contains(&(context.saga_id, context.saga_started_at_millis))
+            || self.is_mirrored_exact(context.saga_id, context.saga_started_at_millis)
         {
             return Fence::RetainOnly;
         }
@@ -1821,7 +1822,8 @@ impl ResolverGate {
         let index = self.index();
         let key = (context.saga_id, context.saga_started_at_millis);
         index.pending_fence_keys.contains(&key)
-            || (index.phase(context) == Some(RunPhase::Quarantined)
+            || ((index.phase(context) == Some(RunPhase::Quarantined)
+                || index.is_mirrored_exact(key.0, key.1))
                 && !index.quarantine_durable(context))
     }
 
