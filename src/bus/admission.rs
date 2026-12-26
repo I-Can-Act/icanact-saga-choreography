@@ -234,6 +234,8 @@ pub(super) struct RunEntry {
     compensated_steps: HashSet<Box<str>>,
     /// Steps `TerminalResolver` can own in `RollbackPlan` while the run is active.
     rollback_owned_steps: HashSet<Box<str>>,
+    /// Steps explicitly requested via `CompensationRequested` while the run is active.
+    rollback_requested_steps: HashSet<Box<str>>,
     /// Steps with pre-failure `StepFailed { requires_compensation: true }`.
     pending_compensating_failures: HashSet<Box<str>>,
     /// Primary failure step whose `requires_compensation: true` was already
@@ -255,6 +257,7 @@ impl RunEntry {
             completed_irreversible: HashSet::new(),
             compensated_steps: HashSet::new(),
             rollback_owned_steps: HashSet::new(),
+            rollback_requested_steps: HashSet::new(),
             pending_compensating_failures: HashSet::new(),
             settled_primary_failure: None,
             accepted: HashMap::new(),
@@ -782,6 +785,7 @@ impl AdmissionIndex {
         if was_active && run.phase != RunPhase::Active {
             self.active_runs = self.active_runs.saturating_sub(1);
             run.rollback_owned_steps.clear();
+            run.rollback_requested_steps.clear();
         }
         if !was_quarantined && run.phase == RunPhase::Quarantined {
             entered_quarantine = true;
@@ -932,6 +936,12 @@ impl AdmissionIndex {
             } if run.phase == RunPhase::Active => {
                 run.rollback_owned_steps.insert(context.step_name.clone());
             }
+            SagaChoreographyEvent::StepCompleted {
+                compensation_available: false,
+                ..
+            } if run.phase == RunPhase::Active && !run.had_rollback => {
+                run.rollback_owned_steps.remove(context.step_name.as_ref());
+            }
             SagaChoreographyEvent::CompensationRequested {
                 steps_to_compensate,
                 ..
@@ -941,6 +951,7 @@ impl AdmissionIndex {
                     for step in steps_to_compensate {
                         if !step.is_empty() && step.as_ref() != TERMINAL_RESOLVER_STEP {
                             run.rollback_owned_steps.insert(step.clone());
+                            run.rollback_requested_steps.insert(step.clone());
                         }
                     }
                 }
@@ -963,6 +974,20 @@ impl AdmissionIndex {
                 run.rollback_owned_steps.insert(context.step_name.clone());
                 run.pending_compensating_failures
                     .insert(context.step_name.clone());
+            }
+            SagaChoreographyEvent::StepFailed {
+                context,
+                requires_compensation: false,
+                ..
+            } if run.phase == RunPhase::Active
+                && !run
+                    .rollback_requested_steps
+                    .contains(context.step_name.as_ref())
+                && !run
+                    .completed_compensable
+                    .contains(context.step_name.as_ref()) =>
+            {
+                run.rollback_owned_steps.remove(context.step_name.as_ref());
             }
             SagaChoreographyEvent::SagaFailed {
                 failure: Some(failure),
@@ -1256,11 +1281,20 @@ impl AdmissionIndex {
                     Fence::Escalate
                 };
             }
-            return if self.overflowed || self.is_incomplete(context.saga_id) {
-                Fence::RetainOnly
-            } else {
-                Fence::Pass
-            };
+            if self.overflowed || self.is_incomplete(context.saga_id) {
+                return Fence::RetainOnly;
+            }
+            if !matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
+                && self.ids.get(&context.saga_id).is_some_and(|entry| {
+                    entry
+                        .runs
+                        .iter()
+                        .any(|run| run.started_at_millis > context.saga_started_at_millis)
+                })
+            {
+                return Fence::Drop;
+            }
+            return Fence::Pass;
         };
         match run.phase {
             RunPhase::Quarantined => Fence::RetainOnly,
@@ -1396,6 +1430,7 @@ impl ResolverGate {
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
                         staged_run.rollback_owned_steps.clear();
+                        staged_run.rollback_requested_steps.clear();
                     }
                     if staged_run.phase == RunPhase::Quarantined
                         || (staged_run.phase == RunPhase::Completed && !staged_run.had_rollback)
@@ -1424,6 +1459,9 @@ impl ResolverGate {
                         if staged_run.phase == RunPhase::Active {
                             for step in &existing_run.rollback_owned_steps {
                                 staged_run.rollback_owned_steps.insert(step.clone());
+                            }
+                            for step in &existing_run.rollback_requested_steps {
+                                staged_run.rollback_requested_steps.insert(step.clone());
                             }
                         }
                         for step in &existing_run.pending_compensating_failures {
@@ -1762,6 +1800,17 @@ impl ResolverGate {
 
     pub(super) fn has_successor(&self, context: &SagaContext) -> bool {
         self.index().has_successor(context)
+    }
+
+    /// True when `context` has no resident run entry while another run of the
+    /// same `saga_id` is still `Active`.
+    pub(super) fn is_untracked_behind_active(&self, context: &SagaContext) -> bool {
+        let index = self.index();
+        index.run(context).is_none()
+            && index
+                .ids
+                .get(&context.saga_id)
+                .is_some_and(|entry| entry.runs.iter().any(|run| run.phase == RunPhase::Active))
     }
 
     pub(super) fn successor_starts(&self, context: &SagaContext) -> Vec<u64> {

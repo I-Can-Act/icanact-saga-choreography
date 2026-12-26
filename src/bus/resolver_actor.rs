@@ -782,16 +782,25 @@ impl TerminalResolverActor {
         }
         // Storage failure cannot weaken the live fence; restart reconciliation
         // still requires a writable journal/application-owned durable evidence.
-        if !self.gate.observe(event) && !persisted {
+        if incoming_quarantine {
+            if !self.gate.observe(event) {
+                let _ = self.gate.raise(context, RunPhase::Quarantined);
+            }
+            if self.gate.journal.is_some() {
+                if persisted {
+                    self.gate.mark_quarantine_durable(context);
+                } else {
+                    self.track_pending_fence(context);
+                    if self.gate.phase(context) != Some(RunPhase::Quarantined)
+                        && !self.gate.is_fence_pending(context)
+                    {
+                        self.gate.mark_unpersisted(context);
+                    }
+                }
+            }
+        } else if !self.gate.observe(event) && !persisted {
             // Neither resident nor persisted: never recoverable from the journal.
             self.gate.mark_unpersisted(event.context());
-        }
-        if incoming_quarantine && self.gate.journal.is_some() {
-            if persisted {
-                self.gate.mark_quarantine_durable(context);
-            } else {
-                self.track_pending_fence(context);
-            }
         }
     }
 
@@ -1114,6 +1123,19 @@ impl TerminalResolverActor {
                 }
             }
             filtered_outputs.push(output);
+        }
+        if !incoming_quarantine
+            && filtered_outputs.is_empty()
+            && self.gate.is_untracked_behind_active(event_ctx)
+        {
+            tracing::warn!(
+                target: "core::saga",
+                event = "terminal_resolver_ignored_untracked_behind_active",
+                saga_type = self.saga_type.as_ref(),
+                saga_id = %event_ctx.saga_id,
+                event_type = event.event_type()
+            );
+            return;
         }
         let releasing_idx = if capacity == ObserveCapacity::FingerprintFull {
             let idx = filtered_outputs.iter().position(|output| {

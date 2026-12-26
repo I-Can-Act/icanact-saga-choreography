@@ -2242,6 +2242,12 @@ where
             let analysis = analyze_entries(&entries, Some(&accepted_context));
             if !analysis.inspect_admission(&accepted_context).is_admitted()
                 || !analysis.evidence.accepted_forward_pending
+                || analysis.evidence.undo_required
+                || analysis.evidence.undo_intent_open
+                || analysis.evidence.needs_reconciliation
+                || analysis.evidence.quarantined
+                || analysis.evidence.forward_result_recorded
+                || analysis.evidence.forward_outcome.is_some()
             {
                 return;
             }

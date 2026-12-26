@@ -8157,4 +8157,649 @@ mod wave3_tests {
             "escalation must persist exactly 1 SagaQuarantined for (1, 2000), got {persisted_q:?}"
         );
     }
+
+    #[test]
+    fn round4_stale_pruned_older_run_behind_newer_run_does_not_create_zombie() {
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let bus = SagaChoreographyBus::with_config(SagaBusConfig {
+            admission_capacity: 2,
+            ..SagaBusConfig::default()
+        });
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let seen_clone = Arc::clone(&seen);
+        for step in W3Chain::steps() {
+            let s = Arc::clone(&seen_clone);
+            let record = step.step_name == "a";
+            bus.subscribe_workflow_step_fn(W3Chain::saga_type(), step.step_name, move |e| {
+                if record {
+                    s.lock().unwrap().push(e.clone());
+                }
+                true
+            })
+            .unwrap();
+        }
+        bus.attach_durable_terminal_resolver_for_contract::<W3Chain, _>(
+            "qa-round4-1a",
+            Arc::clone(&journal),
+        )
+        .unwrap();
+        bus.activate_terminal_resolver_recovery(W3Chain::saga_type())
+            .unwrap();
+
+        let t0 = SagaContext::now_millis().saturating_sub(10_000);
+        let t1 = t0 + 100;
+        let t2 = t1 + 100;
+        let r_old = ctx(1, "a", t0);
+        let r_new = ctx(1, "a", t1);
+        let r_next = ctx(1, "a", t2);
+        let other2 = ctx(2, "a", t0);
+        let other3 = ctx(3, "a", t0);
+
+        // Complete (1, t0), then evict id 1 by completing ids 2 and 3.
+        bus.publish_strict(started(&r_old)).unwrap();
+        bus.publish_strict(completed(&r_old, "a", 1, false))
+            .unwrap();
+        bus.publish_strict(completed(&r_old, "b", 2, false))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r_old.saga_id
+                    && e.context().saga_started_at_millis == t0
+                    && matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+            })
+        }));
+
+        for other in [&other2, &other3] {
+            bus.publish_strict(started(other)).unwrap();
+            bus.publish_strict(completed(other, "a", 1, false)).unwrap();
+            bus.publish_strict(completed(other, "b", 2, false)).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == other.saga_id
+                        && matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+                })
+            }));
+        }
+
+        // Prune (1, t0) from the journal so it is completely absent.
+        let _ = journal
+            .prune_resolved_before(SagaContext::now_millis().saturating_add(1), 64)
+            .unwrap();
+        assert!(
+            journal
+                .read_saga_for_type_bounded(W3Chain::saga_type(), r_old.saga_id, 64)
+                .unwrap()
+                .is_empty(),
+            "precondition: (1, t0) must be pruned from journal"
+        );
+
+        // Start and complete (1, t1).
+        bus.publish_strict(started(&r_new)).unwrap();
+        bus.publish_strict(completed(&r_new, "a", 1, false))
+            .unwrap();
+        bus.publish_strict(completed(&r_new, "b", 2, false))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r_new.saga_id
+                    && e.context().saga_started_at_millis == t1
+                    && matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+            })
+        }));
+
+        let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
+        assert_eq!(gate.fence(&completed(&r_old, "a", 9, false)), Fence::Drop);
+
+        let before_count = journal.read_all().unwrap().len();
+        // Delayed non-start, non-quarantine event for pruned (1, t0).
+        bus.publish_strict(completed(&r_old, "a", 9, false))
+            .unwrap();
+        // Fence barrier via a clean check on a subsequent event.
+        thread::sleep(Duration::from_millis(100));
+
+        assert_eq!(
+            journal.read_all().unwrap().len(),
+            before_count,
+            "stale pruned older-run event must not be appended to journal"
+        );
+        assert_eq!(
+            gate.index().active_runs(),
+            0,
+            "stale pruned older-run event must not leave a zombie active run"
+        );
+        assert_eq!(gate.phase(&r_old), None);
+
+        // (1, t2) must start cleanly.
+        bus.publish_strict(started(&r_next))
+            .expect("(1, t2) must start cleanly after stale (1, t0) event");
+
+        // Fresh resolver attach + activate must not quarantine (1, t1).
+        let bus2 = SagaChoreographyBus::new();
+        let seen2 = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let seen2_clone = Arc::clone(&seen2);
+        let _setup2 = bus2
+            .workflow::<W3Chain>()
+            .unwrap()
+            .attach_durable_resolver("qa-round4-1a-reload", Arc::clone(&journal))
+            .unwrap();
+        let _sa2 = bus2
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", move |e| {
+                seen2_clone.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+        let _sb2 = bus2
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", |_| true)
+            .unwrap();
+        bus2.activate_terminal_resolver_recovery(W3Chain::saga_type())
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !seen2.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r_new.saga_id
+                    && e.context().saga_started_at_millis == t1
+                    && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })
+            }),
+            "fresh resolver attach+activate must not quarantine (1, t1), saw {:?}",
+            seen2.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn round4_unadmitted_newer_run_event_while_active_does_not_create_zombie() {
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let bus = SagaChoreographyBus::with_config(SagaBusConfig {
+            admission_capacity: 4,
+            ..SagaBusConfig::default()
+        });
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let seen_clone = Arc::clone(&seen);
+        for step in W3Chain::steps() {
+            let s = Arc::clone(&seen_clone);
+            let record = step.step_name == "a";
+            bus.subscribe_workflow_step_fn(W3Chain::saga_type(), step.step_name, move |e| {
+                if record {
+                    s.lock().unwrap().push(e.clone());
+                }
+                true
+            })
+            .unwrap();
+        }
+        bus.attach_durable_terminal_resolver_for_contract::<W3Chain, _>(
+            "qa-round4-1b",
+            Arc::clone(&journal),
+        )
+        .unwrap();
+        bus.activate_terminal_resolver_recovery(W3Chain::saga_type())
+            .unwrap();
+
+        let t0 = SagaContext::now_millis();
+        let r_active = ctx(1, "a", t0);
+        let r_unadmitted = ctx(1, "a", t0 + 100);
+        let r_next = ctx(1, "a", t0 + 200);
+
+        bus.publish_strict(started(&r_active)).unwrap();
+        // Unadmitted non-start, non-quarantine event for (1, t0 + 100) while (1, t0) is active.
+        bus.publish_strict(completed(&r_unadmitted, "a", 1, false))
+            .unwrap();
+        // Complete (1, t0) behind it as an ingress ordering barrier.
+        bus.publish_strict(completed(&r_active, "a", 2, false))
+            .unwrap();
+        bus.publish_strict(completed(&r_active, "b", 3, false))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r_active.saga_id
+                    && e.context().saga_started_at_millis == t0
+                    && matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+            })
+        }));
+
+        let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
+        assert!(
+            !journal.read_all().unwrap().iter().any(|entry| {
+                entry.event.context().saga_id == r_unadmitted.saga_id
+                    && entry.event.context().saga_started_at_millis == t0 + 100
+            }),
+            "unadmitted newer-run event must not be appended to journal"
+        );
+        assert_eq!(
+            gate.index().active_runs(),
+            0,
+            "unadmitted newer-run event must not leave a zombie active run"
+        );
+        assert_eq!(gate.phase(&r_unadmitted), None);
+
+        bus.publish_strict(started(&r_next))
+            .expect("(1, t0 + 200) must start cleanly after (1, t0) completes");
+    }
+
+    #[test]
+    fn round4_retain_evidence_preserves_confirmed_quarantine_on_incomplete_id_during_outage() {
+        struct ToggleOutageJournal {
+            inner: InMemoryTerminalResolverJournal,
+            offline: AtomicBool,
+        }
+        impl TerminalResolverJournal for ToggleOutageJournal {
+            fn append(
+                &self,
+                event: SagaChoreographyEvent,
+            ) -> Result<u64, TerminalResolverJournalError> {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(TerminalResolverJournalError::Storage(
+                        "injected outage".into(),
+                    ));
+                }
+                self.inner.append(event)
+            }
+            fn append_batch(
+                &self,
+                events: &[SagaChoreographyEvent],
+            ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(TerminalResolverJournalError::Storage(
+                        "injected outage".into(),
+                    ));
+                }
+                self.inner.append_batch(events)
+            }
+            fn read_all(
+                &self,
+            ) -> Result<Vec<crate::TerminalResolverJournalEntry>, TerminalResolverJournalError>
+            {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(TerminalResolverJournalError::Storage(
+                        "injected outage".into(),
+                    ));
+                }
+                self.inner.read_all()
+            }
+            fn read_saga_for_type_bounded(
+                &self,
+                saga_type: &str,
+                saga_id: SagaId,
+                max_entries: usize,
+            ) -> Result<Vec<crate::TerminalResolverJournalEntry>, TerminalResolverJournalError>
+            {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(TerminalResolverJournalError::Storage(
+                        "injected outage".into(),
+                    ));
+                }
+                self.inner
+                    .read_saga_for_type_bounded(saga_type, saga_id, max_entries)
+            }
+            fn visit_unresolved_runs_for_saga_type(
+                &self,
+                saga_type: &str,
+                visitor: &mut dyn FnMut(
+                    &crate::TerminalResolverJournalEntry,
+                )
+                    -> Result<(), TerminalResolverJournalError>,
+            ) -> Result<(), TerminalResolverJournalError> {
+                if self.offline.load(Ordering::SeqCst) {
+                    return Err(TerminalResolverJournalError::Storage(
+                        "injected outage".into(),
+                    ));
+                }
+                self.inner
+                    .visit_unresolved_runs_for_saga_type(saga_type, visitor)
+            }
+            delegate_journal!(inner: max_run_start_millis, maintenance);
+        }
+
+        let journal = Arc::new(ToggleOutageJournal {
+            inner: InMemoryTerminalResolverJournal::default(),
+            offline: AtomicBool::new(false),
+        });
+        let bus = SagaChoreographyBus::with_config(SagaBusConfig {
+            admission_capacity: 2,
+            ..SagaBusConfig::default()
+        });
+        bus.register_workflow_contract_provider::<W3Chain>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let seen_clone = Arc::clone(&seen);
+        for step in W3Chain::steps() {
+            let s = Arc::clone(&seen_clone);
+            let record = step.step_name == "a";
+            bus.subscribe_workflow_step_fn(W3Chain::saga_type(), step.step_name, move |e| {
+                if record {
+                    s.lock().unwrap().push(e.clone());
+                }
+                true
+            })
+            .unwrap();
+        }
+        bus.attach_durable_terminal_resolver_for_contract::<W3Chain, _>(
+            "qa-round4-2",
+            Arc::clone(&journal),
+        )
+        .unwrap();
+        bus.activate_terminal_resolver_recovery(W3Chain::saga_type())
+            .unwrap();
+
+        let t0 = SagaContext::now_millis();
+        let r1_old = ctx(1, "a", t0);
+        let r1_overflow = ctx(1, "a", t0 + 100);
+        let r1_next = ctx(1, "a", t0 + 200);
+        let r2 = ctx(2, "a", t0);
+
+        // Complete (1, t0) and start (2, t0) to fill max_ids = 2.
+        bus.publish_strict(started(&r1_old)).unwrap();
+        bus.publish_strict(completed(&r1_old, "a", 1, false))
+            .unwrap();
+        bus.publish_strict(completed(&r1_old, "b", 2, false))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r1_old.saga_id
+                    && e.context().saga_started_at_millis == t0
+                    && matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
+            })
+        }));
+        bus.publish_strict(started(&r2)).unwrap();
+
+        // Trigger incomplete = true on id = 1 via capacity overflow on (1, t0 + 100),
+        // then evict the reconciled quarantine for (1, t0 + 100).
+        bus.publish_strict(completed(&r1_overflow, "a", 3, true))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == r1_overflow.saga_id
+                    && e.context().saga_started_at_millis == t0 + 100
+                    && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })
+            })
+        }));
+        let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
+        let _ = bus.evict_reconciled_quarantine(&r1_overflow);
+        assert!(
+            gate.index()
+                .ids
+                .get(&r1_old.saga_id)
+                .is_some_and(|entry| entry.incomplete),
+            "precondition: id 1 must be resident and incomplete"
+        );
+
+        // Consume the cached Completed outcome so the waiter blocks for the
+        // resolver-confirmed Quarantine reply during outage.
+        let _ = bus.take_terminal_outcome_for_run(&r1_old);
+        // Register waiter for (1, t0) and inject read+write outage.
+        let waiter_rx = register_run_waiter(&bus, &r1_old);
+        journal.offline.store(true, Ordering::SeqCst);
+
+        bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
+            context: r1_old.next_step_unchecked("a"),
+            reason: "external quarantine during outage".into(),
+            step: "a".into(),
+            participant_id: "pa".into(),
+        })
+        .unwrap();
+        let reply = waiter_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("waiter must receive confirmed quarantine reply")
+            .expect("quarantine reply channel should succeed")
+            .expect("quarantine reply should be Ok");
+        assert!(
+            matches!(reply.outcome, SagaTerminalOutcome::Quarantined { .. }),
+            "expected Quarantined reply, got {:?}",
+            reply.outcome
+        );
+
+        // Outage clears; complete (2, t0) and wait for watchdog retry to persist fence.
+        journal.offline.store(false, Ordering::SeqCst);
+        bus.publish_strict(completed(&r2, "a", 4, false)).unwrap();
+        bus.publish_strict(completed(&r2, "b", 5, false)).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            gate.phase(&r1_old) == Some(RunPhase::Quarantined)
+                && journal
+                    .inner
+                    .read_saga_for_type_bounded(W3Chain::saga_type(), r1_old.saga_id, 64)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        entry.event.context().saga_started_at_millis == t0
+                            && matches!(entry.event, SagaChoreographyEvent::SagaQuarantined { .. })
+                    })
+        }));
+
+        assert!(
+            bus.publish_strict(started(&r1_next)).is_err(),
+            "SagaStarted(1, t0 + 200) must be rejected behind quarantined (1, t0)"
+        );
+    }
+
+    #[test]
+    fn round4_rollback_owned_steps_cleared_when_accepted_step_settles_without_compensation() {
+        let now = SagaContext::now_millis();
+        for use_step_failed in [false, true] {
+            let mut index = AdmissionIndex::durable(AdmissionLimits::with_capacity(8));
+            let base = ctx(9940 + u64::from(use_step_failed), "a", now);
+            assert!(index.observe(&started(&base)));
+            assert!(index.observe(&SagaChoreographyEvent::StepAccepted {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                execution_id: crate::StepExecutionId::new("exec-a"),
+                deadline_at_millis: now.saturating_add(30_000),
+                hard_deadline_at_millis: now.saturating_add(60_000),
+                timeouts_enabled: true,
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                    requires_compensation: true,
+                },
+                compensation_available: true,
+            }));
+            if use_step_failed {
+                assert!(index.observe(&SagaChoreographyEvent::StepFailed {
+                    context: base.next_step_unchecked("a"),
+                    participant_id: "pa".into(),
+                    error_code: None,
+                    error: "no effect failure".into(),
+                    requires_compensation: false,
+                }));
+            } else {
+                assert!(index.observe(&completed(&base, "a", 1, false)));
+            }
+            assert!(index.observe(&completed(&base, "b", 2, true)));
+            assert!(
+                index.observe(&SagaChoreographyEvent::CompensationRequested {
+                    context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                    failed_step: "c".into(),
+                    reason: "rollback".into(),
+                    failure: crate::SagaFailureDetails::new("c", "pc", None, "boom", now + 1),
+                    steps_to_compensate: vec!["b".into()],
+                })
+            );
+            // Spurious CompensationCompleted for "a" (already settled without compensation).
+            assert!(
+                index.observe(&SagaChoreographyEvent::CompensationCompleted {
+                    context: base.next_step_unchecked("a"),
+                })
+            );
+            assert!(
+                index.observe(&SagaChoreographyEvent::CompensationCompleted {
+                    context: base.next_step_unchecked("b"),
+                })
+            );
+            assert!(index.observe(&SagaChoreographyEvent::SagaFailed {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                reason: "failed".into(),
+                failure: None,
+            }));
+            let late_a = SagaChoreographyEvent::StepFailed {
+                context: base.next_step_unchecked("a"),
+                participant_id: "pa".into(),
+                error_code: None,
+                error: "late compensating failure on a".into(),
+                requires_compensation: true,
+            };
+            assert_eq!(
+                index.fence(&late_a),
+                Fence::Escalate,
+                "use_step_failed={use_step_failed}: spurious CompensationCompleted(a) must not suppress escalation"
+            );
+        }
+
+        // End-to-end bus check for StepCompleted(comp=false) variant using a 3-step workflow.
+        struct W4CompChain;
+        const W4_STEPS: &[SagaWorkflowStepContract] = &[
+            SagaWorkflowStepContract {
+                step_name: "a",
+                participant_id: "pa",
+                depends_on: DependencySpec::OnSagaStart,
+            },
+            SagaWorkflowStepContract {
+                step_name: "b",
+                participant_id: "pb",
+                depends_on: DependencySpec::After("a"),
+            },
+            SagaWorkflowStepContract {
+                step_name: "c",
+                participant_id: "pc",
+                depends_on: DependencySpec::After("b"),
+            },
+        ];
+        impl SagaWorkflowContract for W4CompChain {
+            fn saga_type() -> &'static str {
+                "wave4_comp_chain"
+            }
+            fn first_step() -> &'static str {
+                "a"
+            }
+            fn steps() -> &'static [SagaWorkflowStepContract] {
+                W4_STEPS
+            }
+            fn terminal_policy() -> TerminalPolicy {
+                TerminalPolicy::new_unchecked(
+                    Self::saga_type().into(),
+                    "w4-comp-policy".into(),
+                    FailureAuthority::AnyParticipant,
+                    SuccessCriteria::AllOf(HashSet::from(["c".into()])),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+            }
+        }
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let bus = SagaChoreographyBus::with_config(
+            SagaBusConfig::default()
+                .with_watchdog_tick_interval(Duration::from_millis(25))
+                .with_resolver_mailbox_capacity(1024)
+                .with_waiter_capacity(64),
+        );
+        bus.register_workflow_contract_provider::<W4CompChain>()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<SagaChoreographyEvent>::new()));
+        let sink = Arc::clone(&seen);
+        let _sink_sub = bus
+            .subscribe_checked_fn(W4CompChain::saga_type(), move |e| {
+                sink.lock().unwrap().push(e.clone());
+                true
+            })
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W4CompChain::saga_type(), "a", |_| true)
+            .unwrap();
+        let _sb = bus
+            .subscribe_workflow_step_fn(W4CompChain::saga_type(), "b", |_| true)
+            .unwrap();
+        let _sc = bus
+            .subscribe_workflow_step_fn(W4CompChain::saga_type(), "c", |_| true)
+            .unwrap();
+        bus.attach_durable_terminal_resolver_for_contract::<W4CompChain, _>(
+            "w4-comp-res",
+            Arc::clone(&journal),
+        )
+        .unwrap();
+        bus.activate_terminal_resolver_recovery_for_contract::<W4CompChain>()
+            .unwrap();
+        let base = SagaContext::from_parts_unchecked(
+            SagaId::new(9945),
+            W4CompChain::saga_type(),
+            "a",
+            9945,
+            9945,
+            9945,
+            0,
+            0,
+            [0; 32],
+            now,
+            now,
+        );
+        bus.publish_strict(started(&base)).unwrap();
+        bus.publish_strict(SagaChoreographyEvent::StepAccepted {
+            context: base.next_step_unchecked("a"),
+            participant_id: "pa".into(),
+            execution_id: crate::StepExecutionId::new("exec-a"),
+            deadline_at_millis: now.saturating_add(30_000),
+            hard_deadline_at_millis: now.saturating_add(60_000),
+            timeouts_enabled: true,
+            timeout_outcome: crate::AcceptedStepTimeoutOutcome::FailStep {
+                requires_compensation: true,
+            },
+            compensation_available: true,
+        })
+        .unwrap();
+        bus.publish_strict(completed(&base, "a", 1, false)).unwrap();
+        bus.publish_strict(completed(&base, "b", 2, true)).unwrap();
+        bus.publish_strict(SagaChoreographyEvent::StepFailed {
+            context: base.next_step_unchecked("c"),
+            participant_id: "pc".into(),
+            error_code: None,
+            error: "boom".into(),
+            requires_compensation: false,
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            seen.lock().unwrap().iter().any(|e| {
+                e.context().saga_id == base.saga_id
+                    && matches!(
+                        e,
+                        SagaChoreographyEvent::CompensationRequested {
+                            steps_to_compensate,
+                            ..
+                        } if steps_to_compensate.as_slice() == [Box::<str>::from("b")]
+                    )
+            })
+        }));
+        bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("a"),
+        })
+        .unwrap();
+        bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
+            context: base.next_step_unchecked("b"),
+        })
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == base.saga_id
+                        && matches!(e, SagaChoreographyEvent::SagaFailed { .. })
+                })
+            }),
+            "expected SagaFailed, saw {:?}",
+            seen.lock().unwrap()
+        );
+        bus.publish_strict(SagaChoreographyEvent::StepFailed {
+            context: base.next_step_unchecked("a"),
+            participant_id: "pa".into(),
+            error_code: None,
+            error: "late compensating failure on a".into(),
+            requires_compensation: true,
+        })
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                seen.lock().unwrap().iter().any(|e| {
+                    e.context().saga_id == base.saga_id
+                        && matches!(e, SagaChoreographyEvent::SagaQuarantined { .. })
+                })
+            }),
+            "bus must escalate late StepFailed(a, req_comp=true) to SagaQuarantined"
+        );
+    }
 }

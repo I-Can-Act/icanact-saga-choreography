@@ -933,7 +933,7 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
     if matches!(
         run.terminal,
         Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
-    ) || snap.last_event_terminal_no_action
+    ) || (snap.last_event_terminal_no_action && snap.uncertainty().is_none())
     {
         return RecoveryDecision::TerminalNoAction;
     }
