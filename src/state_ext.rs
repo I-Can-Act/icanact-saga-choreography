@@ -700,11 +700,8 @@ where
     let fenced_quarantine = actor
         .saga_support()
         .run_state(&context.saga_type, context.saga_id)
-        .and_then(|run| run.unpersisted_quarantine_fence.as_ref())
-        .is_some_and(|fence| {
-            fence.context.saga_started_at_millis == context.saga_started_at_millis
-                && (fence.escalate_completed
-                    || previous_tombstone != Some(ParticipantTerminalKind::Completed))
+        .is_some_and(|run| {
+            run.matches_unpersisted_fence(context.saga_started_at_millis, previous_tombstone)
         });
     let already_quarantined = evidence.quarantined
         || previous_tombstone == Some(ParticipantTerminalKind::Quarantined)
@@ -761,39 +758,14 @@ where
         if let Some(run) = actor
             .saga_support_mut()
             .run_state_mut(&context.saga_type, context.saga_id)
-            && run
-                .unpersisted_quarantine_fence
-                .as_ref()
-                .is_some_and(|fence| {
-                    fence.context.saga_started_at_millis == context.saga_started_at_millis
-                })
         {
-            run.unpersisted_quarantine_fence = None;
-            run.pending_newer_quarantine_fence = None;
+            run.clear_persisted_fence(context.saga_started_at_millis, Some(analysis));
         }
     } else if actor
-        .saga_support()
-        .run_state(&context.saga_type, context.saga_id)
-        .is_some_and(|run| {
-            run.pending_newer_quarantine_fence.is_none()
-                && run
-                    .unpersisted_quarantine_fence
-                    .as_ref()
-                    .is_some_and(|fence| {
-                        !fence.escalate_completed
-                            && analysis.tombstone_of(&fence.context).map(|(k, _)| k)
-                                == Some(ParticipantTerminalKind::Completed)
-                            && analysis.terminal_of(&fence.context).map(|(k, _)| k)
-                                != Some(ParticipantTerminalKind::Quarantined)
-                    })
-        })
+        .saga_support_mut()
+        .run_state_mut(&context.saga_type, context.saga_id)
+        .is_some_and(|run| run.clear_completed_speculative_fence(analysis))
     {
-        if let Some(run) = actor
-            .saga_support_mut()
-            .run_state_mut(&context.saga_type, context.saga_id)
-        {
-            run.unpersisted_quarantine_fence = None;
-        }
         let any_durably_quarantined = analysis.runs.iter().any(|r| {
             r.saga_type == context.saga_type.as_ref()
                 && r.effective_terminal().map(|(k, _)| k)
@@ -2944,12 +2916,7 @@ mod tests {
         actor
             .saga
             .ensure_run_state("wf", r1.saga_id)
-            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-            context: r1.clone(),
-            reason: "spec r1".into(),
-            at_millis: 105,
-            escalate_completed: false,
-        });
+            .record_unpersisted_fence(r1.clone(), "spec r1".into(), 105, false);
 
         assert!(
             actor
@@ -2965,7 +2932,7 @@ mod tests {
             .run_state("wf", r2.saga_id)
             .expect("run state exists");
         assert!(
-            run.unpersisted_quarantine_fence.is_none(),
+            !run.has_unpersisted_fence(),
             "speculative fence on Completed R1 must clear when R2 completes"
         );
         assert!(!run.quarantined, "sticky run.quarantined must be cleared");
@@ -3106,12 +3073,7 @@ mod tests {
         actor
             .saga
             .ensure_run_state("wf", ctx.saga_id)
-            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-            context: ctx.clone(),
-            reason: "fence".into(),
-            at_millis: 100,
-            escalate_completed: true,
-        });
+            .record_unpersisted_fence(ctx.clone(), "fence".into(), 100, true);
         actor.saga.set_accepted_step(
             "wf",
             ctx.saga_id,
@@ -3197,12 +3159,7 @@ mod tests {
         actor
             .saga
             .ensure_run_state("wf", r1.saga_id)
-            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-            context: r1.clone(),
-            reason: "spec".into(),
-            at_millis: 105,
-            escalate_completed: false,
-        });
+            .record_unpersisted_fence(r1.clone(), "spec".into(), 105, false);
         assert_eq!(
             actor.inspect_participant_event_strict(&r1).unwrap(),
             ParticipantAdmission::TerminalReplay {
@@ -3219,12 +3176,7 @@ mod tests {
         actor
             .saga
             .ensure_run_state("wf", r1.saga_id)
-            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-            context: r1.clone(),
-            reason: "auth".into(),
-            at_millis: 105,
-            escalate_completed: true,
-        });
+            .record_unpersisted_fence(r1.clone(), "auth".into(), 105, true);
         assert_eq!(
             actor.inspect_participant_event_strict(&r1).unwrap(),
             ParticipantAdmission::TerminalReplay {
@@ -3275,12 +3227,7 @@ mod tests {
         actor_b
             .saga
             .ensure_run_state("wf", b1.saga_id)
-            .unpersisted_quarantine_fence = Some(crate::support::UnpersistedQuarantineFence {
-            context: b1.clone(),
-            reason: "open fence".into(),
-            at_millis: 105,
-            escalate_completed: false,
-        });
+            .record_unpersisted_fence(b1.clone(), "open fence".into(), 105, false);
         assert!(matches!(
             actor_b.inspect_participant_event_strict(&b2).unwrap(),
             ParticipantAdmission::QuarantinedReuse { .. }
@@ -3290,5 +3237,61 @@ mod tests {
             ParticipantAdmission::QuarantinedReuse { .. }
         ));
         let _ = r2;
+    }
+
+    #[test]
+    fn round5_retain_terminal_respects_secondary_unpersisted_fence() {
+        let mut actor = DummyParticipant::new();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_id(785)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_id(785)
+            .with_saga_type("wf")
+            .with_step_name("step_a")
+            .with_started_at_millis(200)
+            .build();
+        assert!(
+            actor
+                .admit_participant_event_strict(&r1)
+                .unwrap()
+                .is_admitted()
+        );
+        actor
+            .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "r1 done")
+            .unwrap();
+        assert!(
+            actor
+                .admit_participant_event_strict(&r2)
+                .unwrap()
+                .is_admitted()
+        );
+        {
+            let run = actor.saga.ensure_run_state("wf", r2.saga_id);
+            run.record_unpersisted_fence(r1, "spec r1".into(), 105, false);
+            run.record_unpersisted_fence(r2.clone(), "auth r2".into(), 205, true);
+        }
+
+        let outcome = super::retain_terminal_saga_with_outcome_strict(
+            &mut actor,
+            &r2,
+            ParticipantTerminalKind::Completed,
+            "r2 done",
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ParticipantTerminalKind::Quarantined,
+            "authoritative secondary fence on R2 must escalate R2 terminal to Quarantined"
+        );
+        assert_eq!(
+            actor.terminal_run_outcome_strict(&r2).unwrap(),
+            Some(ParticipantTerminalKind::Quarantined)
+        );
+        let run = actor.saga.run_state("wf", r2.saga_id).expect("run exists");
+        assert!(!run.has_unpersisted_fence());
     }
 }

@@ -323,7 +323,9 @@ impl TerminalResolverActor {
         // Fence live FIRST so a transient append error on a representable
         // unseen run does not permanently latch `overflowed = true`.
         self.fence_live(quarantine.context());
-        if self.gate.phase(quarantine.context()) != Some(RunPhase::Quarantined) {
+        if self.gate.phase(quarantine.context()) != Some(RunPhase::Quarantined)
+            && !self.gate.is_fence_pending(quarantine.context())
+        {
             self.gate.mark_unpersisted(quarantine.context());
         }
         (quarantine, incoming_quarantine)
@@ -784,7 +786,11 @@ impl TerminalResolverActor {
         // still requires a writable journal/application-owned durable evidence.
         if incoming_quarantine {
             if !self.gate.observe(event) {
-                let _ = self.gate.raise(context, RunPhase::Quarantined);
+                if persisted {
+                    self.gate.raise_durable_quarantine(context);
+                } else {
+                    let _ = self.gate.raise(context, RunPhase::Quarantined);
+                }
             }
             if self.gate.journal.is_some() {
                 if persisted {
@@ -858,7 +864,9 @@ impl TerminalResolverActor {
                     for output in &outputs {
                         if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
                             self.fence_live(output.context());
-                            if self.gate.phase(output.context()) != Some(RunPhase::Quarantined) {
+                            if self.gate.phase(output.context()) != Some(RunPhase::Quarantined)
+                                && !self.gate.is_fence_pending(output.context())
+                            {
                                 self.gate.mark_unpersisted(output.context());
                             }
                         }
@@ -1124,16 +1132,20 @@ impl TerminalResolverActor {
             }
             filtered_outputs.push(output);
         }
-        if !incoming_quarantine
+        if matches!(event, SagaChoreographyEvent::CompensationCompleted { .. })
             && filtered_outputs.is_empty()
-            && self.gate.is_untracked_behind_active(event_ctx)
+            && !self.resolver.is_comp_completed_for_run(
+                event_ctx.saga_id,
+                event_ctx.saga_started_at_millis,
+                event_ctx.step_name.as_ref(),
+            )
         {
             tracing::warn!(
                 target: "core::saga",
-                event = "terminal_resolver_ignored_untracked_behind_active",
+                event = "terminal_resolver_ignored_unowned_compensation_completed",
                 saga_type = self.saga_type.as_ref(),
                 saga_id = %event_ctx.saga_id,
-                event_type = event.event_type()
+                step = event_ctx.step_name.as_ref()
             );
             return;
         }

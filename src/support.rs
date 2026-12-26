@@ -174,7 +174,7 @@ pub(crate) struct UnpersistedQuarantineFence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryQuarantineFenceOutcome {
     NonePending,
-    PersistedQuarantine,
+    PersistedQuarantine(u64),
     ClearedAlreadyCompleted,
 }
 
@@ -190,11 +190,12 @@ pub(crate) struct RunVolatileState {
     /// Set when volatile quarantine could not be durably persisted (PB-10).
     /// Blocks any newer run from unlatching or clearing this quarantine fence
     /// until the fence is successfully persisted or reconciled by an operator.
-    pub(crate) unpersisted_quarantine_fence: Option<UnpersistedQuarantineFence>,
+    /// Private so `(None, Some(_))` is structurally impossible.
+    unpersisted_quarantine_fence: Option<UnpersistedQuarantineFence>,
     /// Bounded secondary fence recorded when an authoritative quarantine or
     /// newer-run quarantine arrives during an outage behind a speculative
     /// (`escalate_completed: false`) primary fence.
-    pub(crate) pending_newer_quarantine_fence: Option<UnpersistedQuarantineFence>,
+    pending_newer_quarantine_fence: Option<UnpersistedQuarantineFence>,
     pub(crate) terminal_gen: Option<u64>,
     pub(crate) orphan_gen: Option<u64>,
     pub(crate) completed_gen: Option<u64>,
@@ -203,6 +204,7 @@ pub(crate) struct RunVolatileState {
     pub(crate) accepted_compensation: Option<AcceptedWorkflowCompensation>,
     pub(crate) in_flight_effect: Option<Box<str>>,
     pub(crate) resolved_steps: HashSet<StepExecutionId>,
+    pub(crate) resolved_compensations: HashSet<StepExecutionId>,
 }
 
 /// Reusable FIFO eviction index backed by generation tokens on `RunVolatileState`.
@@ -294,12 +296,182 @@ impl RunVolatileState {
         self.accepted_compensation = None;
         self.in_flight_effect = None;
         self.resolved_steps.clear();
+        self.resolved_compensations.clear();
     }
 
     pub(crate) fn clear_accepted_and_effect(&mut self) {
         self.accepted_step = None;
         self.accepted_compensation = None;
         self.in_flight_effect = None;
+    }
+
+    pub(crate) fn record_unpersisted_fence(
+        &mut self,
+        context: SagaContext,
+        reason: Box<str>,
+        at_millis: u64,
+        escalate_completed: bool,
+    ) {
+        let Some(primary) = self.unpersisted_quarantine_fence.as_mut() else {
+            self.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+                context,
+                reason,
+                at_millis,
+                escalate_completed,
+            });
+            return;
+        };
+        match context
+            .saga_started_at_millis
+            .cmp(&primary.context.saga_started_at_millis)
+        {
+            std::cmp::Ordering::Equal if escalate_completed => {
+                primary.escalate_completed = true;
+                primary.reason = reason;
+                primary.at_millis = at_millis;
+            }
+            std::cmp::Ordering::Greater if !primary.escalate_completed => {
+                match self.pending_newer_quarantine_fence.as_mut() {
+                    None => {
+                        self.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+                            context,
+                            reason,
+                            at_millis,
+                            escalate_completed,
+                        });
+                    }
+                    Some(secondary)
+                        if context.saga_started_at_millis
+                            < secondary.context.saga_started_at_millis =>
+                    {
+                        *secondary = UnpersistedQuarantineFence {
+                            context,
+                            reason,
+                            at_millis,
+                            escalate_completed,
+                        };
+                    }
+                    Some(secondary)
+                        if context.saga_started_at_millis
+                            == secondary.context.saga_started_at_millis
+                            && escalate_completed =>
+                    {
+                        secondary.escalate_completed = true;
+                        secondary.reason = reason;
+                        secondary.at_millis = at_millis;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn earliest_unpersisted_fence(&self) -> Option<&UnpersistedQuarantineFence> {
+        self.unpersisted_quarantine_fence
+            .as_ref()
+            .or(self.pending_newer_quarantine_fence.as_ref())
+    }
+
+    pub(crate) fn has_unpersisted_fence(&self) -> bool {
+        self.earliest_unpersisted_fence().is_some()
+    }
+
+    pub(crate) fn clear_speculative_primary_and_promote(&mut self, started_at: u64) -> bool {
+        if self
+            .unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(|fence| {
+                !fence.escalate_completed && fence.context.saga_started_at_millis == started_at
+            })
+        {
+            self.unpersisted_quarantine_fence = self.pending_newer_quarantine_fence.take();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_persisted_fence(
+        &mut self,
+        started_at: u64,
+        analysis: Option<&crate::state_ext::JournalAnalysis<'_>>,
+    ) {
+        if self
+            .unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(|fence| fence.context.saga_started_at_millis == started_at)
+        {
+            self.unpersisted_quarantine_fence = None;
+            self.pending_newer_quarantine_fence = None;
+        } else if self
+            .pending_newer_quarantine_fence
+            .as_ref()
+            .is_some_and(|fence| fence.context.saga_started_at_millis == started_at)
+        {
+            self.pending_newer_quarantine_fence = None;
+            if let Some(analysis) = analysis
+                && self
+                    .unpersisted_quarantine_fence
+                    .as_ref()
+                    .is_some_and(|primary| {
+                        !primary.escalate_completed
+                            && analysis.tombstone_of(&primary.context).map(|(k, _)| k)
+                                == Some(crate::ParticipantTerminalKind::Completed)
+                            && analysis.terminal_of(&primary.context).map(|(k, _)| k)
+                                != Some(crate::ParticipantTerminalKind::Quarantined)
+                    })
+            {
+                self.unpersisted_quarantine_fence = None;
+            }
+        }
+    }
+
+    pub(crate) fn clear_completed_speculative_fence(
+        &mut self,
+        analysis: &crate::state_ext::JournalAnalysis<'_>,
+    ) -> bool {
+        let is_completed_speculative = |fence: &UnpersistedQuarantineFence| {
+            !fence.escalate_completed
+                && analysis.tombstone_of(&fence.context).map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Completed)
+                && analysis.terminal_of(&fence.context).map(|(k, _)| k)
+                    != Some(crate::ParticipantTerminalKind::Quarantined)
+        };
+        if self
+            .pending_newer_quarantine_fence
+            .as_ref()
+            .is_some_and(is_completed_speculative)
+        {
+            self.pending_newer_quarantine_fence = None;
+        }
+        if self
+            .unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(is_completed_speculative)
+        {
+            self.unpersisted_quarantine_fence = self.pending_newer_quarantine_fence.take();
+            return !self.has_unpersisted_fence();
+        }
+        false
+    }
+
+    pub(crate) fn matches_unpersisted_fence(
+        &self,
+        started_at: u64,
+        previous_tombstone: Option<crate::ParticipantTerminalKind>,
+    ) -> bool {
+        let matches = |fence: &UnpersistedQuarantineFence| {
+            fence.context.saga_started_at_millis == started_at
+                && (fence.escalate_completed
+                    || previous_tombstone != Some(crate::ParticipantTerminalKind::Completed))
+        };
+        self.unpersisted_quarantine_fence
+            .as_ref()
+            .is_some_and(matches)
+            || self
+                .pending_newer_quarantine_fence
+                .as_ref()
+                .is_some_and(matches)
     }
 
     pub(crate) fn is_only_run_marker(&self) -> bool {
@@ -309,12 +481,12 @@ impl RunVolatileState {
             && !self.terminal_latched
             && !self.terminal_completed
             && !self.quarantined
-            && self.unpersisted_quarantine_fence.is_none()
-            && self.pending_newer_quarantine_fence.is_none()
+            && !self.has_unpersisted_fence()
             && self.accepted_step.is_none()
             && self.accepted_compensation.is_none()
             && self.in_flight_effect.is_none()
             && self.resolved_steps.is_empty()
+            && self.resolved_compensations.is_empty()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1271,6 +1443,7 @@ where
         };
         if is_newer {
             run.resolved_steps.clear();
+            run.resolved_compensations.clear();
             run.dependency_completions.clear();
             run.dependency_fired = false;
         }
@@ -1333,9 +1506,7 @@ where
 
     pub(crate) fn unlatch_terminal_scope(&mut self, saga_type: &str, saga_id: SagaId) {
         if let Some(run) = self.run_state_mut(saga_type, saga_id) {
-            if run.unpersisted_quarantine_fence.is_some()
-                || run.pending_newer_quarantine_fence.is_some()
-            {
+            if run.has_unpersisted_fence() {
                 // PB-10: Never clear a volatile quarantine that failed durable persistence.
                 return;
             }
@@ -1356,33 +1527,36 @@ where
         saga_type: &str,
         saga_id: SagaId,
     ) -> bool {
-        self.run_state(saga_type, saga_id).is_some_and(|run| {
-            run.unpersisted_quarantine_fence.is_some()
-                || run.pending_newer_quarantine_fence.is_some()
-        })
+        self.run_state(saga_type, saga_id)
+            .is_some_and(RunVolatileState::has_unpersisted_fence)
     }
 
     /// Evaluates whether an active unpersisted volatile quarantine fence blocks
     /// admission for `context`. A non-authoritative speculative fence is ignored
     /// only when the journal confirms that run is durably `Completed` and not
-    /// quarantined (in which case any `pending_newer_quarantine_fence` is checked).
+    /// quarantined (applied consistently to both primary and secondary slots).
     pub(crate) fn unpersisted_fence_admission(
         &self,
         context: &SagaContext,
         analysis: &crate::state_ext::JournalAnalysis<'_>,
     ) -> Option<crate::state_ext::ParticipantAdmission> {
         let run = self.run_state(&context.saga_type, context.saga_id)?;
+        let is_active = |fence: &UnpersistedQuarantineFence| {
+            fence.escalate_completed
+                || analysis.tombstone_of(&fence.context).map(|(k, _)| k)
+                    != Some(crate::ParticipantTerminalKind::Completed)
+                || analysis.terminal_of(&fence.context).map(|(k, _)| k)
+                    == Some(crate::ParticipantTerminalKind::Quarantined)
+        };
         let fence = run
             .unpersisted_quarantine_fence
             .as_ref()
-            .filter(|fence| {
-                fence.escalate_completed
-                    || analysis.tombstone_of(&fence.context).map(|(k, _)| k)
-                        != Some(crate::ParticipantTerminalKind::Completed)
-                    || analysis.terminal_of(&fence.context).map(|(k, _)| k)
-                        == Some(crate::ParticipantTerminalKind::Quarantined)
-            })
-            .or(run.pending_newer_quarantine_fence.as_ref())?;
+            .filter(|f| is_active(f))
+            .or_else(|| {
+                run.pending_newer_quarantine_fence
+                    .as_ref()
+                    .filter(|f| is_active(f))
+            })?;
         match context
             .saga_started_at_millis
             .cmp(&fence.context.saga_started_at_millis)
@@ -1412,20 +1586,10 @@ where
     ) -> Result<RetryQuarantineFenceOutcome, JournalError> {
         let Some(fence) = self
             .run_state(saga_type, saga_id)
-            .and_then(|run| run.unpersisted_quarantine_fence.clone())
+            .and_then(RunVolatileState::earliest_unpersisted_fence)
+            .cloned()
         else {
-            let promoted = if let Some(run) = self.run_state_mut(saga_type, saga_id)
-                && let Some(newer) = run.pending_newer_quarantine_fence.take()
-            {
-                run.unpersisted_quarantine_fence = Some(newer);
-                true
-            } else {
-                false
-            };
-            if !promoted {
-                return Ok(RetryQuarantineFenceOutcome::NonePending);
-            }
-            return self.retry_unpersisted_quarantine_fence(saga_type, saga_id);
+            return Ok(RetryQuarantineFenceOutcome::NonePending);
         };
         let cleared_already_completed = self.quarantine_support_run_inner(
             &fence.context,
@@ -1442,24 +1606,18 @@ where
             },
         )?;
         if cleared_already_completed {
-            let promoted = if let Some(run) = self.run_state_mut(saga_type, saga_id)
-                && let Some(newer) = run.pending_newer_quarantine_fence.take()
+            if self
+                .run_state(saga_type, saga_id)
+                .is_some_and(RunVolatileState::has_unpersisted_fence)
             {
-                run.unpersisted_quarantine_fence = Some(newer);
-                true
-            } else {
-                false
-            };
-            if promoted {
                 self.retry_unpersisted_quarantine_fence(saga_type, saga_id)
             } else {
                 Ok(RetryQuarantineFenceOutcome::ClearedAlreadyCompleted)
             }
         } else {
-            if let Some(run) = self.run_state_mut(saga_type, saga_id) {
-                run.pending_newer_quarantine_fence = None;
-            }
-            Ok(RetryQuarantineFenceOutcome::PersistedQuarantine)
+            Ok(RetryQuarantineFenceOutcome::PersistedQuarantine(
+                fence.context.saga_started_at_millis,
+            ))
         }
     }
 
@@ -1593,22 +1751,8 @@ where
         if target_is_completed && !target_already_quarantined && !opts.override_completed {
             let mut needs_refinalize = false;
             if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
-                if run
-                    .unpersisted_quarantine_fence
-                    .as_ref()
-                    .is_some_and(|fence| {
-                        !fence.escalate_completed
-                            && fence.context.saga_started_at_millis
-                                == context.saga_started_at_millis
-                    })
-                {
-                    run.unpersisted_quarantine_fence = None;
-                }
-                if run.quarantined
-                    && !any_durably_quarantined
-                    && run.pending_newer_quarantine_fence.is_none()
-                    && run.unpersisted_quarantine_fence.is_none()
-                {
+                run.clear_speculative_primary_and_promote(context.saga_started_at_millis);
+                if run.quarantined && !any_durably_quarantined && !run.has_unpersisted_fence() {
                     needs_refinalize = true;
                 }
             }
@@ -1661,32 +1805,18 @@ where
         );
         if let Some(run) = self.run_state_mut(&context.saga_type, context.saga_id) {
             if persist_failed {
-                if let Some(existing) = run.unpersisted_quarantine_fence.as_mut() {
-                    if opts.override_completed
-                        && existing.context.saga_started_at_millis == context.saga_started_at_millis
-                    {
-                        existing.escalate_completed = true;
-                    }
-                } else {
-                    run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
-                        context: context.clone(),
-                        reason: reason.into(),
-                        at_millis,
-                        escalate_completed: opts.override_completed,
-                    });
-                }
+                run.record_unpersisted_fence(
+                    context.clone(),
+                    reason.into(),
+                    at_millis,
+                    opts.override_completed,
+                );
             } else if (fetched.is_some()
                 || opts.loaded_entries.is_some()
                 || opts.loaded_analysis.is_some())
                 && (batch_non_empty || target_already_quarantined)
-                && run
-                    .unpersisted_quarantine_fence
-                    .as_ref()
-                    .is_some_and(|fence| {
-                        fence.context.saga_started_at_millis == context.saga_started_at_millis
-                    })
             {
-                run.unpersisted_quarantine_fence = None;
+                run.clear_persisted_fence(context.saga_started_at_millis, opts.loaded_analysis);
             }
         }
         Ok(false)
@@ -1969,6 +2099,17 @@ where
     ) -> bool {
         self.run_state(saga_type, saga_id)
             .is_some_and(|run| run.resolved_steps.contains(execution_id))
+    }
+
+    /// Returns `true` if compensation `execution_id` has been marked resolved for `(saga_type, saga_id)`.
+    pub(crate) fn has_resolved_workflow_compensation_for_type(
+        &self,
+        saga_type: &str,
+        saga_id: SagaId,
+        execution_id: &StepExecutionId,
+    ) -> bool {
+        self.run_state(saga_type, saga_id)
+            .is_some_and(|run| run.resolved_compensations.contains(execution_id))
     }
 
     /// Returns the total count of resolved step execution identifiers tracked in memory.
@@ -3682,6 +3823,426 @@ mod tests {
             support
                 .unpersisted_fence_admission(&r3, &analysis)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn round5_quarantine_support_run_promotes_secondary_on_completed_primary() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(9501);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9501,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9502,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        support
+            .store
+            .append_batch_for_run(
+                &r1,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "r1 done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        support.apply_volatile_quarantine("wf", sid, "r2 auth", 205, Some(200), None);
+        let run = support.ensure_run_state("wf", sid);
+        run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r1.clone(),
+            reason: "spec r1".into(),
+            at_millis: 102,
+            escalate_completed: false,
+        });
+        run.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r2.clone(),
+            reason: "r2 auth".into(),
+            at_millis: 205,
+            escalate_completed: true,
+        });
+
+        support
+            .quarantine_support_run(
+                &r1,
+                "spec r1 retry",
+                103,
+                QuarantinePersistOptions {
+                    loaded_entries: None,
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: None,
+                    strict_persistence: false,
+                    override_completed: false,
+                    log_event_prefix: "round5_promote",
+                },
+            )
+            .unwrap();
+
+        let run = support.run_state("wf", sid).expect("run exists");
+        assert_eq!(
+            run.unpersisted_quarantine_fence
+                .as_ref()
+                .map(|f| f.context.saga_started_at_millis),
+            Some(200),
+            "clearing speculative primary must promote secondary into primary"
+        );
+        assert!(
+            run.pending_newer_quarantine_fence.is_none(),
+            "secondary slot must be empty after promotion"
+        );
+        assert!(run.quarantined);
+    }
+
+    #[test]
+    fn round5_quarantine_support_run_clears_secondary_when_persisting_primary() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(9502);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9503,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9504,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        support
+            .store
+            .append_batch_for_run(
+                &r1,
+                vec![
+                    crate::ParticipantEvent::ParticipantRunRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        recorded_at_millis: 100,
+                    },
+                    crate::ParticipantEvent::ParticipantTerminalRecorded {
+                        saga_type: r1.saga_type.clone(),
+                        saga_started_at_millis: 100,
+                        outcome: crate::ParticipantTerminalKind::Completed,
+                        reason: "r1 done".into(),
+                        recorded_at_millis: 101,
+                    },
+                ],
+            )
+            .unwrap();
+        support.apply_volatile_quarantine("wf", sid, "r2 auth", 205, Some(200), None);
+        let run = support.ensure_run_state("wf", sid);
+        run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r1.clone(),
+            reason: "spec r1".into(),
+            at_millis: 102,
+            escalate_completed: false,
+        });
+        run.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r2,
+            reason: "r2 auth".into(),
+            at_millis: 205,
+            escalate_completed: true,
+        });
+
+        support
+            .quarantine_support_run(
+                &r1,
+                "override r1",
+                104,
+                QuarantinePersistOptions {
+                    loaded_entries: None,
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: None,
+                    strict_persistence: false,
+                    override_completed: true,
+                    log_event_prefix: "round5_clear_both",
+                },
+            )
+            .unwrap();
+
+        let run = support.run_state("wf", sid).expect("run exists");
+        assert!(run.unpersisted_quarantine_fence.is_none());
+        assert!(
+            run.pending_newer_quarantine_fence.is_none(),
+            "persisting primary quarantine must also clear secondary"
+        );
+    }
+
+    #[test]
+    fn round5_quarantine_support_run_persist_failed_records_newer_run_behind_speculative_primary() {
+        struct FailWriteStore(InMemoryParticipantStore);
+        impl ParticipantStore for FailWriteStore {
+            fn append_for_run(
+                &self,
+                _: &SagaContext,
+                _: crate::ParticipantEvent,
+            ) -> Result<u64, JournalError> {
+                Err(JournalError::Storage("write outage".into()))
+            }
+            fn append_batch_for_run(
+                &self,
+                _: &SagaContext,
+                _: Vec<crate::ParticipantEvent>,
+            ) -> Result<Vec<u64>, JournalError> {
+                Err(JournalError::Storage("write outage".into()))
+            }
+            fn append_batch_for_run_if_unchanged(
+                &self,
+                _: &SagaContext,
+                _: Option<u64>,
+                _: Vec<crate::ParticipantEvent>,
+            ) -> Result<Option<Vec<u64>>, JournalError> {
+                Err(JournalError::Storage("write outage".into()))
+            }
+            fn read_for_saga_type(
+                &self,
+                t: &str,
+                id: SagaId,
+            ) -> Result<Vec<JournalEntry>, JournalError> {
+                self.0.read_for_saga_type(t, id)
+            }
+            fn prune_for_saga_type(&self, t: &str, id: SagaId) -> Result<(), JournalError> {
+                self.0.prune_for_saga_type(t, id)
+            }
+            fn check_and_mark_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<bool, JournalError> {
+                self.0.check_and_mark_for_run(c, k)
+            }
+            fn is_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<bool, JournalError> {
+                self.0.is_processed_for_run(c, k)
+            }
+            fn mark_processed_for_run(&self, c: &SagaContext, k: &str) -> Result<(), JournalError> {
+                self.0.mark_processed_for_run(c, k)
+            }
+            fn remove_processed_for_run(
+                &self,
+                c: &SagaContext,
+                k: &str,
+            ) -> Result<(), JournalError> {
+                self.0.remove_processed_for_run(c, k)
+            }
+            fn list_sagas(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.0.list_sagas()
+            }
+            fn admit_and_record_intent(
+                &self,
+                c: &SagaContext,
+                k: &str,
+                t: &str,
+            ) -> Result<crate::StoreAdmission, JournalError> {
+                self.0.admit_and_record_intent(c, k, t)
+            }
+            fn unresolved_saga_ids(&self) -> Result<Vec<SagaId>, JournalError> {
+                self.0.unresolved_saga_ids()
+            }
+            fn compact_terminal_detail(&self, l: usize) -> Result<usize, JournalError> {
+                self.0.compact_terminal_detail(l)
+            }
+            fn prune_resolved_before(&self, c: u64, l: usize) -> Result<usize, JournalError> {
+                self.0.prune_resolved_before(c, l)
+            }
+            fn max_run_start_millis(&self) -> Result<u64, JournalError> {
+                self.0.max_run_start_millis()
+            }
+        }
+        let mut support =
+            SagaParticipantSupport::new(FailWriteStore(InMemoryParticipantStore::new()));
+        let sid = SagaId::new(9503);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9505,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9506,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        support
+            .ensure_run_state("wf", sid)
+            .unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r1,
+            reason: "spec r1".into(),
+            at_millis: 102,
+            escalate_completed: false,
+        });
+
+        support
+            .quarantine_support_run(
+                &r2,
+                "r2 auth outage",
+                205,
+                QuarantinePersistOptions {
+                    loaded_entries: None,
+                    loaded_analysis: None,
+                    include_terminal_tombstone: true,
+                    resolved_execution_id: None,
+                    strict_persistence: false,
+                    override_completed: true,
+                    log_event_prefix: "round5_outage_r2",
+                },
+            )
+            .unwrap();
+
+        let run = support.run_state("wf", sid).expect("run exists");
+        let secondary = run
+            .pending_newer_quarantine_fence
+            .as_ref()
+            .expect("newer run quarantine behind speculative primary must not be dropped");
+        assert_eq!(secondary.context.saga_started_at_millis, 200);
+        assert!(secondary.escalate_completed);
+    }
+
+    #[test]
+    fn round5_unpersisted_fence_admission_filters_speculative_completed_secondary() {
+        let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+        let sid = SagaId::new(9504);
+        let r1 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9507,
+            1,
+            1,
+            0,
+            0,
+            PeerId::default(),
+            100,
+            100,
+        );
+        let r2 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9508,
+            2,
+            2,
+            0,
+            0,
+            PeerId::default(),
+            200,
+            200,
+        );
+        let r3 = SagaContext::from_parts_unchecked(
+            sid,
+            "wf",
+            "step",
+            9509,
+            3,
+            3,
+            0,
+            0,
+            PeerId::default(),
+            300,
+            300,
+        );
+        for (ctx, ts) in [(&r1, 100), (&r2, 200)] {
+            support
+                .store
+                .append_batch_for_run(
+                    ctx,
+                    vec![
+                        crate::ParticipantEvent::ParticipantRunRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            recorded_at_millis: ts,
+                        },
+                        crate::ParticipantEvent::ParticipantTerminalRecorded {
+                            saga_type: ctx.saga_type.clone(),
+                            saga_started_at_millis: ts,
+                            outcome: crate::ParticipantTerminalKind::Completed,
+                            reason: "done".into(),
+                            recorded_at_millis: ts + 1,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        let run = support.ensure_run_state("wf", sid);
+        run.unpersisted_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r1,
+            reason: "spec r1".into(),
+            at_millis: 102,
+            escalate_completed: false,
+        });
+        run.pending_newer_quarantine_fence = Some(UnpersistedQuarantineFence {
+            context: r2,
+            reason: "spec r2".into(),
+            at_millis: 202,
+            escalate_completed: false,
+        });
+
+        let entries = support.store.read_for_saga_type("wf", sid).unwrap();
+        let analysis = crate::state_ext::analyze_entries(&entries, Some(&r3));
+        assert!(
+            support
+                .unpersisted_fence_admission(&r3, &analysis)
+                .is_none(),
+            "speculative secondary fence on durably Completed R2 must be filtered"
         );
     }
 }

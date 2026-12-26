@@ -178,12 +178,8 @@ fn phase(event: &SagaChoreographyEvent) -> u8 {
 fn keep_effect(entry: &TerminalResolverJournalEntry, summary: &RunSummary) -> bool {
     summary.phase == 2
         && match entry.event {
-            SagaChoreographyEvent::StepCompleted {
-                compensation_available,
-                has_declared_effect,
-                ..
-            } => compensation_available || has_declared_effect,
-            SagaChoreographyEvent::StepAccepted { .. }
+            SagaChoreographyEvent::StepCompleted { .. }
+            | SagaChoreographyEvent::StepAccepted { .. }
             | SagaChoreographyEvent::CompensationRequested { .. }
             | SagaChoreographyEvent::CompensationCompleted { .. } => true,
             SagaChoreographyEvent::StepFailed {
@@ -873,12 +869,8 @@ pub mod lmdb {
             }
             let keep = summary.phase == 2
                 && match &archived.event {
-                    crate::events::ArchivedSagaChoreographyEvent::StepCompleted {
-                        compensation_available,
-                        has_declared_effect,
-                        ..
-                    } => *compensation_available || *has_declared_effect,
-                    crate::events::ArchivedSagaChoreographyEvent::StepAccepted { .. }
+                    crate::events::ArchivedSagaChoreographyEvent::StepCompleted { .. }
+                    | crate::events::ArchivedSagaChoreographyEvent::StepAccepted { .. }
                     | crate::events::ArchivedSagaChoreographyEvent::CompensationRequested {
                         ..
                     }
@@ -2208,5 +2200,62 @@ mod wave1c_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_ctx").unwrap();
         rejects_invalid_saga_context_without_poisoning_high_water(&journal, "wf_ctx");
+    }
+
+    fn failed_run_compaction_retains_non_effect_step_completed(
+        journal: &impl TerminalResolverJournal,
+    ) {
+        let s = start_typed("wf_fail_nc", 44, 100);
+        let ctx = s.context().clone();
+        let mut step_a = ctx.clone();
+        step_a.step_name = "a".into();
+        journal
+            .append_batch(&[
+                s,
+                SagaChoreographyEvent::StepCompleted {
+                    context: step_a,
+                    output: vec![],
+                    saga_input: vec![],
+                    compensation_available: false,
+                    has_declared_effect: false,
+                },
+                SagaChoreographyEvent::SagaFailed {
+                    context: ctx.next_step_unchecked(crate::TERMINAL_RESOLVER_STEP),
+                    reason: "failed".into(),
+                    failure: None,
+                },
+            ])
+            .unwrap();
+        assert_eq!(journal.compact_terminal_detail(16).unwrap(), 1);
+        let retained = journal
+            .read_saga_for_type_bounded("wf_fail_nc", SagaId::new(44), usize::MAX)
+            .unwrap();
+        assert!(
+            retained.iter().any(|e| matches!(
+                e.event,
+                SagaChoreographyEvent::StepCompleted {
+                    compensation_available: false,
+                    has_declared_effect: false,
+                    ..
+                }
+            )),
+            "StepCompleted(false, false) must survive failed-run compaction"
+        );
+    }
+
+    #[test]
+    fn memory_failed_run_compaction_retains_non_effect_step_completed() {
+        failed_run_compaction_retains_non_effect_step_completed(
+            &InMemoryTerminalResolverJournal::default(),
+        );
+    }
+
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_failed_run_compaction_retains_non_effect_step_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        failed_run_compaction_retains_non_effect_step_completed(
+            &lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_fail_nc").unwrap(),
+        );
     }
 }

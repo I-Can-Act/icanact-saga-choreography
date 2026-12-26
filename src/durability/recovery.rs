@@ -947,6 +947,19 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
         };
     }
     if let Some(accepted) = &snap.accepted_step {
+        if snap.uncertainty().is_some() {
+            return RecoveryDecision::QuarantineStale;
+        }
+        if snap.unstarted_comp_request_targets_step(&accepted.context.step_name) {
+            return if !accepted.compensation_data.is_empty() {
+                RecoveryDecision::Continue
+            } else {
+                RecoveryDecision::QuarantineStale
+            };
+        }
+        if snap.accepted_step_failure_req_comp.is_some() {
+            return RecoveryDecision::Continue;
+        }
         return if now_ms <= accepted.deadline_at_millis
             && now_ms <= accepted.hard_deadline_at_millis
         {

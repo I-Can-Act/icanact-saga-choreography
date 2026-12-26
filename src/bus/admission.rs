@@ -561,6 +561,11 @@ impl AdmissionIndex {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     pub(super) fn active_runs(&self) -> usize {
         self.active_runs
     }
@@ -939,7 +944,12 @@ impl AdmissionIndex {
             SagaChoreographyEvent::StepCompleted {
                 compensation_available: false,
                 ..
-            } if run.phase == RunPhase::Active && !run.had_rollback => {
+            } if run.phase == RunPhase::Active
+                && !run.had_rollback
+                && !run
+                    .completed_compensable
+                    .contains(context.step_name.as_ref()) =>
+            {
                 run.rollback_owned_steps.remove(context.step_name.as_ref());
             }
             SagaChoreographyEvent::CompensationRequested {
@@ -980,6 +990,7 @@ impl AdmissionIndex {
                 requires_compensation: false,
                 ..
             } if run.phase == RunPhase::Active
+                && run.accepted.contains_key(context.step_name.as_ref())
                 && !run
                     .rollback_requested_steps
                     .contains(context.step_name.as_ref())
@@ -1286,10 +1297,10 @@ impl AdmissionIndex {
             }
             if !matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
                 && self.ids.get(&context.saga_id).is_some_and(|entry| {
-                    entry
-                        .runs
-                        .iter()
-                        .any(|run| run.started_at_millis > context.saga_started_at_millis)
+                    entry.runs.iter().any(|run| {
+                        run.started_at_millis > context.saga_started_at_millis
+                            || run.phase == RunPhase::Active
+                    })
                 })
             {
                 return Fence::Drop;
@@ -1678,6 +1689,28 @@ impl ResolverGate {
         let _ = self.sync_watchdog_work(&index);
     }
 
+    /// Raises an already-persisted quarantine in memory, mirrors it for
+    /// lock-decoupled checks, and marks it durable without queuing a retry fence
+    /// or latching `overflowed`.
+    pub(super) fn raise_durable_quarantine(&self, context: &SagaContext) {
+        let mut index = self.index();
+        let _ = index.raise(
+            context.saga_id,
+            context.saga_started_at_millis,
+            RunPhase::Quarantined,
+        );
+        index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
+        index.mark_quarantine_durable(context);
+        let key = (context.saga_id, context.saga_started_at_millis);
+        if index.pending_fence_keys.remove(&key) {
+            index.pending_queue_dirty = true;
+        }
+        if index.unqueued_pending_fence_set.remove(&key) {
+            index.sync_has_unqueued_pending_fence();
+        }
+        let _ = self.sync_watchdog_work(&index);
+    }
+
     pub(super) fn evict_reconciled_quarantine(
         &self,
         saga_id: SagaId,
@@ -1800,17 +1833,6 @@ impl ResolverGate {
 
     pub(super) fn has_successor(&self, context: &SagaContext) -> bool {
         self.index().has_successor(context)
-    }
-
-    /// True when `context` has no resident run entry while another run of the
-    /// same `saga_id` is still `Active`.
-    pub(super) fn is_untracked_behind_active(&self, context: &SagaContext) -> bool {
-        let index = self.index();
-        index.run(context).is_none()
-            && index
-                .ids
-                .get(&context.saga_id)
-                .is_some_and(|entry| entry.runs.iter().any(|run| run.phase == RunPhase::Active))
     }
 
     pub(super) fn successor_starts(&self, context: &SagaContext) -> Vec<u64> {

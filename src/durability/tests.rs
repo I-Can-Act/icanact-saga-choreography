@@ -6390,3 +6390,375 @@ fn round4_check_bus_attached_contains_on_invalid_panic() {
         "run must be durably quarantined even when on_invalid panics"
     );
 }
+
+#[test]
+fn round5_accepted_compensation_reusing_forward_execution_id_completes_and_times_out() {
+    use crate::{
+        AcceptedCompensationCompletion, AcceptedStepCompletion, AcceptedStepError,
+        AcceptedStepPolicy, AcceptedStepTimeoutOutcome, CompensationError, CompensationOutput,
+        DependencySpec, ParticipantEvent, SagaChoreographyEvent, SagaContext, SagaParticipant,
+        SagaStateExt, StepError, StepExecutionId, StepOutput,
+    };
+    use std::time::Duration;
+    struct ReuseExecIdParticipant {
+        saga: SagaParticipantSupport<InMemoryParticipantStore>,
+    }
+    impl HasSagaParticipantSupport for ReuseExecIdParticipant {
+        type Store = InMemoryParticipantStore;
+        fn saga_support(&self) -> &SagaParticipantSupport<Self::Store> {
+            &self.saga
+        }
+        fn saga_support_mut(&mut self) -> &mut SagaParticipantSupport<Self::Store> {
+            &mut self.saga
+        }
+    }
+    impl SagaParticipant for ReuseExecIdParticipant {
+        fn participant_id(&self) -> &'static str {
+            "reuse_exec_p"
+        }
+        fn step_name(&self) -> &'static str {
+            "alpha_step"
+        }
+        fn saga_types(&self) -> &'static [&'static str] {
+            &["alpha_workflow"]
+        }
+        fn depends_on(&self) -> DependencySpec {
+            DependencySpec::OnSagaStart
+        }
+        fn execute_step(&mut self, _: &SagaContext, _: &[u8]) -> Result<StepOutput, StepError> {
+            Ok(StepOutput::Completed {
+                output: vec![1],
+                compensation_data: vec![2],
+            })
+        }
+        fn compensate_step(
+            &mut self,
+            _: &SagaContext,
+            _: &[u8],
+        ) -> Result<CompensationOutput, CompensationError> {
+            Ok(CompensationOutput::Completed)
+        }
+    }
+
+    let make_policy = || AcceptedStepPolicy {
+        idle_timeout: Duration::from_secs(10),
+        hard_timeout: Duration::from_secs(60),
+        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+    };
+    let setup = |id: u64| {
+        let mut actor = ReuseExecIdParticipant {
+            saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
+        };
+        let ctx = DeterministicContextBuilder::default()
+            .with_saga_id(id)
+            .with_saga_type("alpha_workflow")
+            .with_step_name("alpha_step")
+            .with_started_at_millis(1_000)
+            .build();
+        let exec = StepExecutionId::new("order-42");
+        actor
+            .accept_step(
+                ctx.clone(),
+                "reuse_exec_p".into(),
+                exec.clone(),
+                make_policy(),
+                vec![1],
+                vec![9],
+                1_000,
+            )
+            .unwrap();
+        let _ = actor
+            .accepted_step("alpha_workflow", ctx.saga_id, exec.clone())
+            .complete(AcceptedStepCompletion {
+                completed_at_millis: 1_100,
+                output: vec![2],
+                compensation_data: vec![9],
+            })
+            .unwrap();
+        actor
+            .record_event_for_run_strict(
+                &ctx,
+                ParticipantEvent::CompensationRequestRecorded {
+                    context: ctx.clone(),
+                    failed_step: "downstream".into(),
+                    reason: "boom".into(),
+                    failure: crate::SagaFailureDetails::new(
+                        "downstream",
+                        "downstream",
+                        None,
+                        "boom",
+                        1_200,
+                    ),
+                    steps_to_compensate: vec!["alpha_step".into()],
+                    requested_at_millis: 1_200,
+                },
+            )
+            .unwrap();
+        actor
+            .record_event_for_run_strict(
+                &ctx,
+                ParticipantEvent::CompensationStarted {
+                    attempt: 1,
+                    started_at_millis: 1_201,
+                },
+            )
+            .unwrap();
+        let _ = super::accepted::accept_started_workflow_compensation(
+            &mut actor,
+            ctx.clone(),
+            "reuse_exec_p".into(),
+            exec.clone(),
+            make_policy(),
+            vec![1],
+            vec![9],
+        )
+        .unwrap();
+        (actor, ctx, exec)
+    };
+
+    // (A) complete_participant succeeds & duplicate returns AlreadyResolved.
+    let (mut actor_a, ctx_a, exec_a) = setup(9950);
+    let ev = actor_a
+        .accepted_compensation("alpha_workflow", ctx_a.saga_id, exec_a.clone())
+        .complete_participant(AcceptedCompensationCompletion {
+            completed_at_millis: 1_300,
+        })
+        .expect("reused execution_id must NOT be blocked by forward resolved_steps");
+    assert!(matches!(
+        ev,
+        SagaChoreographyEvent::CompensationCompleted { .. }
+    ));
+    let dup = actor_a
+        .accepted_compensation("alpha_workflow", ctx_a.saga_id, exec_a)
+        .complete_participant(AcceptedCompensationCompletion {
+            completed_at_millis: 1_301,
+        });
+    assert!(matches!(
+        dup,
+        Err(AcceptedStepError::AlreadyResolved { .. })
+    ));
+
+    // (B) poll_accepted_compensation_timeouts quarantines and clears pending compensation.
+    let (mut actor_b, ctx_b, _exec_b) = setup(9951);
+    let events = actor_b.poll_accepted_compensation_timeouts(
+        actor_b
+            .saga
+            .accepted_compensation_for_type("alpha_workflow", ctx_b.saga_id)
+            .unwrap()
+            .hard_deadline_at_millis
+            + 1,
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "expected [SagaQuarantined], got {events:?}"
+    );
+    assert!(matches!(
+        events[0],
+        SagaChoreographyEvent::SagaQuarantined { .. }
+    ));
+    assert_eq!(actor_b.saga.accepted_workflow_compensation_count(), 0);
+    assert!(
+        actor_b
+            .saga
+            .is_terminal_latched_for_type("alpha_workflow", ctx_b.saga_id)
+    );
+}
+
+#[test]
+fn round5_accept_step_validates_saga_context_before_admission() {
+    use crate::{
+        AcceptedStepError, AcceptedStepPolicy, AcceptedStepTimeoutOutcome, ParticipantTerminalKind,
+        SagaStateExt, StepExecutionId,
+    };
+    use std::time::Duration;
+    let mut actor = WorkflowTestActor::default();
+    let r1 = DeterministicContextBuilder::default()
+        .with_saga_id(9952)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    assert!(
+        actor
+            .admit_participant_event_strict(&r1)
+            .unwrap()
+            .is_admitted()
+    );
+    actor
+        .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "r1 done")
+        .unwrap();
+
+    let invalid_r2 = crate::SagaContext::from_parts_unchecked(
+        r1.saga_id,
+        "alpha_workflow",
+        "",
+        9952,
+        2,
+        2,
+        0,
+        0,
+        crate::PeerId::default(),
+        2_000,
+        2_000,
+    );
+    let policy = AcceptedStepPolicy {
+        idle_timeout: Duration::from_secs(10),
+        hard_timeout: Duration::from_secs(60),
+        timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+    };
+    let err = actor
+        .accept_step(
+            invalid_r2,
+            "p".into(),
+            StepExecutionId::new("bad_ctx"),
+            policy.clone(),
+            vec![1],
+            vec![],
+            2_000,
+        )
+        .unwrap_err();
+    assert!(matches!(err, AcceptedStepError::Durability { .. }));
+    assert!(
+        !actor
+            .saga
+            .has_unpersisted_quarantine_for_type("alpha_workflow", r1.saga_id),
+        "invalid context must fail before mutating volatile state or fencing"
+    );
+    let run = actor.saga.run_state("alpha_workflow", r1.saga_id).unwrap();
+    assert!(!run.quarantined && run.terminal_completed);
+
+    let valid_r2 = DeterministicContextBuilder::default()
+        .with_saga_id(9952)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(2_000)
+        .build();
+    assert!(
+        actor
+            .accept_step(
+                valid_r2,
+                "p".into(),
+                StepExecutionId::new("good_ctx"),
+                policy,
+                vec![1],
+                vec![],
+                2_000,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn round5_classify_recovery_preserves_failed_and_rollback_pending_expired_accepted_step() {
+    use crate::{AcceptedStepTimeoutOutcome, JournalEntry, ParticipantEvent, StepExecutionId};
+    let ctx = DeterministicContextBuilder::default()
+        .with_saga_id(9953)
+        .with_saga_type("alpha_workflow")
+        .with_step_name("alpha_step")
+        .with_started_at_millis(1_000)
+        .build();
+    let base = |comp_data: Vec<u8>| {
+        vec![
+            JournalEntry {
+                sequence: 1,
+                recorded_at_millis: 1_000,
+                event: ParticipantEvent::ParticipantRunRecorded {
+                    saga_type: ctx.saga_type.clone(),
+                    saga_started_at_millis: 1_000,
+                    recorded_at_millis: 1_000,
+                },
+            },
+            JournalEntry {
+                sequence: 2,
+                recorded_at_millis: 1_001,
+                event: ParticipantEvent::AcceptedStepRecorded {
+                    context: ctx.clone(),
+                    participant_id: "p".into(),
+                    execution_id: StepExecutionId::new("exec_9953"),
+                    idle_timeout_millis: 1_000,
+                    hard_timeout_millis: 5_000,
+                    timeout_outcome: AcceptedStepTimeoutOutcome::QuarantineSaga,
+                    saga_input: vec![1],
+                    compensation_data: comp_data,
+                    accepted_at_millis: 1_001,
+                    deadline_at_millis: 2_001,
+                    hard_deadline_at_millis: 6_001,
+                },
+            },
+        ]
+    };
+
+    // 1. Expired accepted step with StepExecutionFailed(requires_compensation: true) -> Continue.
+    let mut failed_req_comp = base(vec![9]);
+    failed_req_comp.push(JournalEntry {
+        sequence: 3,
+        recorded_at_millis: 1_500,
+        event: ParticipantEvent::StepExecutionFailed {
+            error: "needs undo".into(),
+            requires_compensation: true,
+            failed_at_millis: 1_500,
+        },
+    });
+    assert_eq!(
+        super::classify_recovery(&failed_req_comp, 10_000),
+        super::RecoveryDecision::Continue
+    );
+
+    // 2. Expired accepted step with CompensationRequestRecorded + non-empty compensation_data -> Continue.
+    let mut comp_req_non_empty = base(vec![9]);
+    comp_req_non_empty.push(JournalEntry {
+        sequence: 3,
+        recorded_at_millis: 1_500,
+        event: ParticipantEvent::CompensationRequestRecorded {
+            context: ctx.clone(),
+            failed_step: "downstream".into(),
+            reason: "boom".into(),
+            failure: crate::SagaFailureDetails::new(
+                "downstream",
+                "downstream",
+                None,
+                "boom",
+                1_500,
+            ),
+            steps_to_compensate: vec!["alpha_step".into()],
+            requested_at_millis: 1_500,
+        },
+    });
+    assert_eq!(
+        super::classify_recovery(&comp_req_non_empty, 10_000),
+        super::RecoveryDecision::Continue
+    );
+
+    // 3. Expired accepted step with CompensationRequestRecorded + empty compensation_data -> QuarantineStale.
+    let mut comp_req_empty = base(vec![]);
+    comp_req_empty.push(JournalEntry {
+        sequence: 3,
+        recorded_at_millis: 1_500,
+        event: ParticipantEvent::CompensationRequestRecorded {
+            context: ctx.clone(),
+            failed_step: "downstream".into(),
+            reason: "boom".into(),
+            failure: crate::SagaFailureDetails::new(
+                "downstream",
+                "downstream",
+                None,
+                "boom",
+                1_500,
+            ),
+            steps_to_compensate: vec!["alpha_step".into()],
+            requested_at_millis: 1_500,
+        },
+    });
+    assert_eq!(
+        super::classify_recovery(&comp_req_empty, 10_000),
+        super::RecoveryDecision::QuarantineStale
+    );
+
+    // 4. Unresolved expired accepted step -> QuarantineStale.
+    let unresolved = base(vec![9]);
+    assert_eq!(
+        super::classify_recovery(&unresolved, 10_000),
+        super::RecoveryDecision::QuarantineStale
+    );
+}
