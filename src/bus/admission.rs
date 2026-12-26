@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -16,7 +16,7 @@ use crate::{
     TerminalResolverJournal,
 };
 
-type QuarantineMirror = Arc<Mutex<HashMap<SagaId, BTreeSet<u64>>>>;
+type QuarantineMirror = Arc<Mutex<HashMap<SagaId, BTreeMap<u64, bool>>>>;
 
 /// Admission state shared between a resolver runtime and the bus.
 ///
@@ -422,7 +422,38 @@ impl AdmissionIndex {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&saga_id)
-            .is_some_and(|starts| starts.contains(&started_at_millis))
+            .is_some_and(|starts| starts.contains_key(&started_at_millis))
+    }
+
+    fn is_mirrored_durable(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&saga_id)
+            .and_then(|starts| starts.get(&started_at_millis).copied())
+            .unwrap_or(false)
+    }
+
+    fn has_mirrored_quarantine_for_id(&self, saga_id: SagaId) -> bool {
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&saga_id)
+            .is_some_and(|starts| !starts.is_empty())
+    }
+
+    fn has_unresident_mirrored_quarantine(&self, saga_id: SagaId, runs: &[RunEntry]) -> bool {
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&saga_id)
+            .is_some_and(|starts| {
+                starts.keys().any(|&started| {
+                    !runs.iter().any(|run| {
+                        run.started_at_millis == started && run.phase == RunPhase::Quarantined
+                    })
+                })
+            })
     }
 
     fn mirror_quarantine(&self, saga_id: SagaId, started_at_millis: u64) {
@@ -431,7 +462,17 @@ impl AdmissionIndex {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(saga_id)
             .or_default()
-            .insert(started_at_millis);
+            .entry(started_at_millis)
+            .or_insert(false);
+    }
+
+    fn mirror_quarantine_durable(&self, saga_id: SagaId, started_at_millis: u64) {
+        self.quarantine_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(saga_id)
+            .or_default()
+            .insert(started_at_millis, true);
     }
 
     fn mirror_quarantines_for_entry(&self, saga_id: SagaId, entry: &IdEntry) {
@@ -446,7 +487,9 @@ impl AdmissionIndex {
                     })
                     .entry(saga_id)
                     .or_default()
-                    .insert(run.started_at_millis);
+                    .entry(run.started_at_millis)
+                    .and_modify(|durable| *durable |= run.quarantine_durable)
+                    .or_insert(run.quarantine_durable);
             }
         }
     }
@@ -462,15 +505,17 @@ impl AdmissionIndex {
                     mirror
                         .entry(saga_id)
                         .or_default()
-                        .insert(run.started_at_millis);
+                        .entry(run.started_at_millis)
+                        .and_modify(|durable| *durable |= run.quarantine_durable)
+                        .or_insert(run.quarantine_durable);
                 }
             }
         }
         for (&saga_id, starts) in &self.pending_fence_keys.by_id {
-            mirror
-                .entry(saga_id)
-                .or_default()
-                .extend(starts.iter().copied());
+            let mirrored = mirror.entry(saga_id).or_default();
+            for &started in starts {
+                mirrored.entry(started).or_insert(false);
+            }
         }
     }
 
@@ -494,7 +539,7 @@ impl AdmissionIndex {
         let Some(starts) = mirror.get_mut(&saga_id) else {
             return false;
         };
-        let removed = starts.remove(&started_at_millis);
+        let removed = starts.remove(&started_at_millis).is_some();
         if starts.is_empty() {
             mirror.remove(&saga_id);
         }
@@ -606,15 +651,24 @@ impl AdmissionIndex {
         self.run_mut_by_key(context.saga_id, context.saga_started_at_millis)
     }
 
+    pub(super) fn is_run_known(&self, context: &SagaContext) -> bool {
+        let key = (context.saga_id, context.saga_started_at_millis);
+        self.phase(context).is_some()
+            || self.pending_fence_keys.contains(&key)
+            || self.is_mirrored_exact(key.0, key.1)
+    }
+
     /// Only a validated journal row or a successful append counts as durable.
     fn mark_quarantine_durable(&mut self, context: &SagaContext) {
         if let Some(run) = self.run_mut(context) {
             run.quarantine_durable = true;
         }
+        self.mirror_quarantine_durable(context.saga_id, context.saga_started_at_millis);
     }
 
     pub(super) fn quarantine_durable(&self, context: &SagaContext) -> bool {
         self.run(context).is_some_and(|run| run.quarantine_durable)
+            || self.is_mirrored_durable(context.saga_id, context.saga_started_at_millis)
     }
 
     pub(super) fn exceeds_capacity(&self) -> bool {
@@ -1086,10 +1140,10 @@ impl AdmissionIndex {
     /// `has_unqueued_pending_fence` so watchdog retries refill it once slots
     /// free; if the run is not resident, latches `overflowed = true`.
     pub(super) fn queue_pending_fence_or_overflow(&mut self, context: &SagaContext) {
-        let key = (context.saga_id, context.saga_started_at_millis);
-        if self.phase(context) == Some(RunPhase::Quarantined) && self.quarantine_durable(context) {
+        if self.quarantine_durable(context) {
             return;
         }
+        let key = (context.saga_id, context.saga_started_at_millis);
         if self.pending_fence_keys.contains(&key) {
             return;
         }
@@ -1236,7 +1290,9 @@ impl AdmissionIndex {
 
     /// Replay, quarantine and active-ownership rules for a new start.
     fn start_refusal(&self, start: &SagaContext) -> Option<String> {
-        if self.has_pending_fence_for_id(start.saga_id) {
+        if self.has_pending_fence_for_id(start.saga_id)
+            || self.has_mirrored_quarantine_for_id(start.saga_id)
+        {
             return Some(format!(
                 "saga id is quarantined and unresolved; saga_id={}",
                 start.saga_id.get()
@@ -1534,7 +1590,9 @@ impl ResolverGate {
         }
         staged.loading = false;
         let Some(mut new_entry) = staged.ids.remove(&saga_id) else {
-            if !index.has_pending_fence_for_id(saga_id) {
+            if !index.has_pending_fence_for_id(saga_id)
+                && !index.has_mirrored_quarantine_for_id(saga_id)
+            {
                 index.clear_incomplete(saga_id);
             }
             return Ok(());
@@ -1560,7 +1618,8 @@ impl ResolverGate {
             )
             .into());
         }
-        new_entry.incomplete = index.has_pending_fence_for_id(saga_id);
+        new_entry.incomplete = index.has_pending_fence_for_id(saga_id)
+            || index.has_unresident_mirrored_quarantine(saga_id, &new_entry.runs);
         new_entry.queued_for_eviction = existing_queued;
         if !index.ephemeral && !new_entry.queued_for_eviction && new_entry.evictable() {
             new_entry.queued_for_eviction = true;
@@ -1736,7 +1795,7 @@ impl ResolverGate {
         {
             entry.incomplete = true;
         }
-        index.mirror_quarantine(context.saga_id, context.saga_started_at_millis);
+        index.mirror_quarantine_durable(context.saga_id, context.saga_started_at_millis);
         index.mark_quarantine_durable(context);
         let key = (context.saga_id, context.saga_started_at_millis);
         if index.pending_fence_keys.remove(&key) {
@@ -1877,13 +1936,13 @@ impl ResolverGate {
         let mut woke = false;
         let known = {
             let mut index = self.index();
-            if index.phase(context).is_some() {
+            if index.is_run_known(context) {
                 KnownRun::Known
             } else if let Err(reason) = self.ensure_resident(&mut index, context.saga_id, &mut woke)
             {
                 tracing::error!(target: "core::saga", event = "terminal_resolver_known_run_lookup_failed", reason = %reason);
                 KnownRun::LookupFailed
-            } else if index.phase(context).is_some() {
+            } else if index.is_run_known(context) {
                 KnownRun::Known
             } else {
                 KnownRun::Unknown
@@ -1973,7 +2032,8 @@ impl ResolverGate {
         let woke = {
             let mut index = self.index();
             let key = (context.saga_id, context.saga_started_at_millis);
-            if (index.phase(context) == Some(RunPhase::Quarantined)
+            if ((index.phase(context) == Some(RunPhase::Quarantined)
+                || index.is_mirrored_exact(key.0, key.1))
                 && !index.quarantine_durable(context))
                 || index.pending_fence_keys.contains(&key)
             {
@@ -2003,7 +2063,7 @@ impl ResolverGate {
         self.admission
             .lock()
             .ok()
-            .is_some_and(|index| index.phase(context).is_some())
+            .is_some_and(|index| index.is_run_known(context))
     }
 
     fn check_start_preconditions(&self, context: &SagaContext) -> Result<(), Refusal> {
@@ -2066,13 +2126,13 @@ impl ResolverGate {
         if let Err(reason) = self.ensure_resident(index, context.saga_id, woke) {
             return Err(Refusal {
                 reason,
-                reject_run_waiter: index.phase(context).is_none(),
+                reject_run_waiter: !index.is_run_known(context),
             });
         }
         if let Some(reason) = index.start_refusal(context) {
             return Err(Refusal {
                 reason: reason.into(),
-                reject_run_waiter: index.phase(context).is_none(),
+                reject_run_waiter: !index.is_run_known(context),
             });
         }
         if !index.has_capacity_for(context) {
@@ -2085,7 +2145,7 @@ impl ResolverGate {
                     index.fingerprint_count()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !index.is_run_known(context),
             });
         }
         let backlog = self.backlog.load(Ordering::Acquire);
@@ -2104,7 +2164,7 @@ impl ResolverGate {
                     context.saga_id.get()
                 )
                 .into(),
-                reject_run_waiter: true,
+                reject_run_waiter: !index.is_run_known(context),
             });
         }
         Ok(())
@@ -2135,7 +2195,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: index.phase(context).is_none(),
+                    reject_run_waiter: !index.is_run_known(context),
                 });
             }
             self.check_index_admissible(&mut index, context, step_count, &mut woke)
@@ -2170,7 +2230,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: index.phase(context).is_none(),
+                    reject_run_waiter: !index.is_run_known(context),
                 });
             }
             if !self.is_alive() {
@@ -2181,7 +2241,7 @@ impl ResolverGate {
                         context.saga_id.get()
                     )
                     .into(),
-                    reject_run_waiter: index.phase(context).is_none(),
+                    reject_run_waiter: !index.is_run_known(context),
                 });
             }
             match self.check_index_admissible(&mut index, context, step_count, &mut woke) {
