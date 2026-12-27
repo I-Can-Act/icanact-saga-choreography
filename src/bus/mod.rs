@@ -2592,7 +2592,18 @@ impl SagaChoreographyBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(_barrier);
         let unsubscribed = self.inner.bus.unsubscribe(subscription);
+        *gate
+            .detach_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detach_guard);
         shutdown_resolver_handle(&handle);
+        // Called from the resolver's own thread, shutdown returns while the actor
+        // is still running; the actor then releases the guard when it drops.
+        let detach_guard = if gate.is_alive() {
+            None
+        } else {
+            gate.take_detach_guard()
+        };
         drop(resolver_ref);
         drop(handle);
         drop(gate);
@@ -2833,6 +2844,7 @@ impl SagaChoreographyBus {
             quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
+            detach_guard: Mutex::new(None),
         });
         let mut resolver_actor = TerminalResolverActor {
             resolver,

@@ -397,6 +397,7 @@ impl TerminalResolverActor {
                 );
             }
         }
+        drop(self.gate.take_detach_guard());
     }
 
     pub(super) fn publish_terminal_events(&mut self, terminal_events: Vec<SagaChoreographyEvent>) {

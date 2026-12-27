@@ -749,6 +749,12 @@ test binaries into 5 domain suites:
   `retain_terminal_event_strict` drop the active state of ordinary runs but keep
   resolved steps for dedup; quarantined runs keep their state
   (`src/state_ext.rs::retain_terminal_saga_strict_clears_ordinary_run_tracking_and_keeps_quarantined`).
+- **Evicting one run keeps the rest honest:** `evict_reconciled_quarantine` on an ID with other
+  resident runs marks it incomplete, so late evidence and new starts are judged from the journal
+  (`src/bus/tests.rs::round19_b1_evict_reconciled_quarantine_multi_run_marks_incomplete`).
+- **No reattach beside a running resolver:** a detach made on the resolver's own thread keeps the
+  type and journal reserved until the old actor exits
+  (`src/bus/tests.rs::round19_b2_reentrant_detach_blocks_reattach_until_actor_drops`).
 - **Invalid macro contracts return `Err`:** `define_saga_workflow_contract!` no longer panics on a
   cyclic graph, zero timeout or bad quorum
   (`src/workflow_contract.rs::invalid_macro_contracts_return_err_instead_of_panicking`).
