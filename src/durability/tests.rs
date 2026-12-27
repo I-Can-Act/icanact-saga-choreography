@@ -1842,7 +1842,7 @@ fn mid_dispatch_drop_does_not_compensate_on_live_compensation_requested() {
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     {
-        let mut fut = Box::pin(
+        let mut fut = std::pin::pin!(
             super::SagaIngress::async_participant(
                 &mut actor,
                 crate::SagaChoreographyEvent::SagaStarted {
@@ -1869,7 +1869,7 @@ fn mid_dispatch_drop_does_not_compensate_on_live_compensation_requested() {
         vec!["charge".into()],
     );
     {
-        let mut fut = Box::pin(
+        let mut fut = std::pin::pin!(
             super::SagaIngress::async_participant(&mut actor, comp_req)
                 .detached()
                 .apply(),
@@ -2880,7 +2880,7 @@ fn pb08_1_dropped_async_phase_marks_active_slot_cancelled() {
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     {
-        let mut fut = Box::pin(super::run_async_phase_quarantined(
+        let mut fut = std::pin::pin!(super::run_async_phase_quarantined(
             &mut actor,
             &ctx,
             super::ActiveSagaExecutionPhase::StepExecution,
