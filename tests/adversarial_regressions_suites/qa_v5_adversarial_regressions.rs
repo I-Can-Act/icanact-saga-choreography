@@ -1645,7 +1645,7 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
     );
 
     // Publish via bus on Restart 2 during pre-activation recovery on a durable resolver,
-    // then activate; Restart 3 must emit 0 events.
+    // then activate. Collection still exposes the unresolved local quarantine.
     let bus = SagaChoreographyBus::new();
     let rj = Arc::new(InMemoryTerminalResolverJournal::default());
     rj.append(SagaChoreographyEvent::SagaStarted {
@@ -1656,7 +1656,7 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
     let setup = bus
         .workflow::<Qa5Pb09Contract>()
         .unwrap()
-        .attach_durable_resolver("qa5-pb09-res", rj)
+        .attach_durable_resolver("qa5-pb09-res", Arc::clone(&rj))
         .unwrap();
     let _step = bus
         .subscribe_workflow_step_fn(Qa5Pb09Contract::saga_type(), "pb09_step", |_| true)
@@ -1669,10 +1669,42 @@ fn qa5_pb09_pb10_recovery_publish_atomicity_restart2_comp_timeout_and_volatile_q
 
     let mut r3 = SagaParticipantSupport::new(store);
     let ev3 = recover_participants_startup(&mut r3, &[("pb09_step", "qa5_pb09")]).unwrap();
-    assert!(
-        ev3.is_empty(),
-        "Restart 3 after publishing quarantine must emit empty, got {ev3:?}"
+    assert!(matches!(
+        ev3.last(),
+        Some(SagaChoreographyEvent::SagaQuarantined { .. })
+    ));
+    assert_eq!(
+        bus.read_durable_run_events(&ctx)
+            .unwrap()
+            .iter()
+            .filter(|row| matches!(row.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+            .count(),
+        1
     );
+
+    // A proven quarantine suppresses its entire recovery bundle. Repeating
+    // the request and acceptance would grow the journal on every restart.
+    let before = rj.read_all().unwrap().len();
+    let released = bus.release_waiter();
+    drop(r2);
+    drop(bus);
+    assert!(released.wait_timeout(Duration::from_secs(3)));
+    let reopened = SagaChoreographyBus::new();
+    let setup = reopened
+        .workflow::<Qa5Pb09Contract>()
+        .unwrap()
+        .attach_durable_resolver("qa5-pb09-res", Arc::clone(&rj))
+        .unwrap();
+    reopened
+        .subscribe_workflow_step_fn(Qa5Pb09Contract::saga_type(), "pb09_step", |_| true)
+        .unwrap();
+    let replayed = icanact_saga_choreography::durability::publish_recovered_participant_events(
+        &mut r3, &reopened, ev3,
+    )
+    .unwrap();
+    setup.activate().unwrap();
+    assert_eq!(replayed, 0);
+    assert_eq!(rj.read_all().unwrap().len(), before);
 
     // Part B: Unpersisted volatile quarantine during store failure blocks newer (saga_id, t2 > t1) even after store recovers.
     let fail_q = Arc::new(AtomicBool::new(true));
@@ -1841,12 +1873,19 @@ fn qa5_pb11_pb12_api_workflow_setup_quarantine_eviction_and_bounded_run_query() 
         let ctx =
             SagaContext::try_new_root(SagaId::new(id), Qa5Pb11Contract::saga_type(), "step_a")
                 .unwrap();
-        let w = spawn_terminal_waiter(&bus, &ctx);
         bus.publish_strict(SagaChoreographyEvent::SagaStarted {
             context: ctx.clone(),
             payload: vec![],
         })
         .unwrap();
+        // Wait for the live participant to finish before introducing late undo evidence.
+        assert!(wait_until(Duration::from_secs(3), || {
+            matches!(
+                bus.take_terminal_outcome_for_run(&ctx),
+                Some(SagaTerminalOutcome::Completed { .. })
+            )
+        }));
+        let w = spawn_terminal_waiter(&bus, &ctx);
         bus.publish_strict(SagaChoreographyEvent::CompensationFailed {
             context: ctx.next_step_unchecked("step_a"),
             participant_id: "p-a".into(),

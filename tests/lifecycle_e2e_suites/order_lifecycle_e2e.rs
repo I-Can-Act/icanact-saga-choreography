@@ -432,6 +432,26 @@ fn new_e2e_bus() -> SagaChoreographyBus {
     bus
 }
 
+// Replay the admitted start before injecting dependency results. No start
+// fanout is needed here because the test controls the upstream actors.
+fn restore_start(bus: &SagaChoreographyBus, context: &SagaContext) {
+    use icanact_saga_choreography::{InMemoryTerminalResolverJournal, TerminalResolverJournal};
+    let journal = InMemoryTerminalResolverJournal::default();
+    journal
+        .append(SagaChoreographyEvent::SagaStarted {
+            context: context.clone(),
+            payload: vec![42],
+        })
+        .unwrap();
+    bus.attach_durable_terminal_resolver(
+        test_policy(),
+        "e2e-resolver",
+        std::sync::Arc::new(journal),
+    )
+    .unwrap();
+    bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+}
+
 /// Mailbox capacity large enough for synchronous re-entrant bus dispatch cascades.
 /// Each bus.publish dispatches to all subscribers, which may trigger nested publishes.
 /// With N subscribers, a single publish can generate O(N^2) messages per actor.
@@ -1340,6 +1360,7 @@ fn order_does_not_fire_on_partial_dependency() {
     );
 
     let ctx = context_for(13);
+    restore_start(&bus, &ctx);
 
     // Only one StepCompleted
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
@@ -1593,6 +1614,7 @@ fn duplicate_position_approval_before_balance_keeps_order_exactly_once() {
     );
 
     let ctx = context_for(17);
+    restore_start(&bus, &ctx);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
         ctx.try_next_step(STEP_POSITION).unwrap(),
         vec![],
@@ -1665,6 +1687,7 @@ fn duplicate_balance_approval_before_position_keeps_order_exactly_once() {
     );
 
     let ctx = context_for(18);
+    restore_start(&bus, &ctx);
     let _ = bus.publish_best_effort(SagaChoreographyEvent::step_completed(
         ctx.try_next_step(STEP_BALANCE).unwrap(),
         vec![],
@@ -1778,4 +1801,294 @@ fn duplicate_both_approvals_still_produce_single_order_execution() {
     b_h.shutdown();
     o_h.shutdown();
     terminal_h.shutdown();
+}
+
+#[cfg(feature = "lmdb")]
+mod publication_admission {
+    use super::*;
+    use icanact_saga_choreography::{
+        LmdbTerminalResolverJournal, SagaBusPublishError, SagaReplyToHandle, SagaTerminalOutcome,
+    };
+    use std::sync::{Arc, mpsc};
+
+    fn attach(bus: &SagaChoreographyBus, path: &std::path::Path) {
+        let journal = LmdbTerminalResolverJournal::open(path, SAGA_TYPE).unwrap();
+        bus.attach_durable_terminal_resolver(test_policy(), "e2e-resolver", Arc::new(journal))
+            .unwrap();
+    }
+
+    fn started(context: &SagaContext) -> SagaChoreographyEvent {
+        SagaChoreographyEvent::SagaStarted {
+            context: context.clone(),
+            payload: vec![42],
+        }
+    }
+
+    fn completed(context: &SagaContext, step: &str) -> SagaChoreographyEvent {
+        SagaChoreographyEvent::step_completed(
+            context.try_next_step(step).unwrap(),
+            vec![],
+            vec![42],
+            false,
+        )
+    }
+
+    #[test]
+    fn unadmitted_publications_do_not_trigger_participants() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = TestWorld::new();
+        let bus = new_e2e_bus();
+        attach(&bus, dir.path());
+        let inbox = manual_step_inbox(&bus, STEP_POSITION);
+        manual_step_inbox(&bus, STEP_BALANCE);
+        let (order, _handle) = spawn_and_subscribe(
+            &world,
+            &bus,
+            ConfigurableParticipant::new(
+                STEP_ORDER,
+                DependencySpec::AllOf(&[STEP_POSITION, STEP_BALANCE]),
+            ),
+        );
+        bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+
+        let unknown = context_for(9201);
+        let admitted = context_for(9202);
+        let same_id_other_start = context_for(9202);
+        bus.publish_strict(started(&admitted)).unwrap();
+        inbox.lock().unwrap().clear();
+        for context in [unknown, same_id_other_start] {
+            let strict = bus.publish_strict(completed(&context, STEP_POSITION));
+            let best_effort = bus.publish_best_effort(completed(&context, STEP_BALANCE));
+            assert!(matches!(
+                strict,
+                Err(SagaBusPublishError::AdmissionRejected { .. })
+            ));
+            assert_eq!((best_effort.attempted, best_effort.delivered), (0, 0));
+            assert!(inbox.lock().unwrap().is_empty());
+            assert!(bus.read_durable_run_events(&context).unwrap().is_empty());
+            assert!(bus.take_terminal_outcome_for_run(&context).is_none());
+        }
+        assert!(bus.detach_terminal_resolver(SAGA_TYPE));
+        assert!(matches!(
+            bus.publish_strict(completed(&admitted, STEP_POSITION)),
+            Err(SagaBusPublishError::AdmissionRejected { .. })
+        ));
+        let best_effort = bus.publish_best_effort(completed(&admitted, STEP_BALANCE));
+        assert_eq!((best_effort.attempted, best_effort.delivered), (0, 0));
+        assert!(inbox.lock().unwrap().is_empty());
+        assert!(bus.take_terminal_outcome_for_run(&admitted).is_none());
+        assert_eq!(query_state(&order).executed_count, 0);
+    }
+
+    #[test]
+    fn delayed_start_cannot_execute_after_the_run_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_e2e_bus();
+        attach(&bus, dir.path());
+        let inbox = manual_step_inbox(&bus, STEP_POSITION);
+        manual_step_inbox(&bus, STEP_BALANCE);
+        manual_step_inbox(&bus, STEP_ORDER);
+        bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+        let ctx = context_for(9206);
+        bus.publish_strict(started(&ctx)).unwrap();
+        let delayed = inbox.lock().unwrap().remove(0);
+        bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
+            context: ctx.try_next_step(STEP_BALANCE).unwrap(),
+            reason: "balance outcome unknown".into(),
+            step: STEP_BALANCE.into(),
+            participant_id: "balance".into(),
+        })
+        .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            matches!(
+                bus.take_terminal_outcome_for_run(&ctx),
+                Some(SagaTerminalOutcome::Quarantined { .. })
+            )
+        });
+        let mut position = ConfigurableParticipant::new(STEP_POSITION, DependencySpec::OnSagaStart);
+        position.attach_bus(bus);
+        SagaIngress::sync_participant(&mut position, delayed).apply();
+        assert_eq!(position.executed_count, 0);
+    }
+
+    #[test]
+    fn late_effects_after_failure_reach_the_resolver_without_triggering_participants() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = TestWorld::new();
+        let bus = new_e2e_bus();
+        attach(&bus, dir.path());
+        let inbox = manual_step_inbox(&bus, STEP_POSITION);
+        manual_step_inbox(&bus, STEP_BALANCE);
+        let (order, _handle) = spawn_and_subscribe(
+            &world,
+            &bus,
+            ConfigurableParticipant::new(
+                STEP_ORDER,
+                DependencySpec::AllOf(&[STEP_POSITION, STEP_BALANCE]),
+            ),
+        );
+        bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+
+        let context = context_for(9205);
+        bus.publish_strict(started(&context)).unwrap();
+        // Settle both expected on-start branches before injecting late evidence.
+        for step in [STEP_POSITION, STEP_BALANCE] {
+            bus.publish_strict(SagaChoreographyEvent::step_failed_default(
+                context.try_next_step(step).unwrap(),
+                "rejected".into(),
+                false,
+            ))
+            .unwrap();
+        }
+        wait_until(Duration::from_secs(3), || {
+            matches!(
+                bus.take_terminal_outcome_for_run(&context),
+                Some(SagaTerminalOutcome::Failed { .. })
+            )
+        });
+        inbox.lock().unwrap().clear();
+
+        let late = |step| {
+            SagaChoreographyEvent::step_completed(
+                context.try_next_step(step).unwrap(),
+                vec![],
+                vec![42],
+                true,
+            )
+        };
+        let strict = bus.publish_strict(late(STEP_POSITION)).unwrap();
+        let best_effort = bus.publish_best_effort(late(STEP_BALANCE));
+        assert_eq!((strict.attempted, strict.delivered), (1, 1));
+        assert_eq!((best_effort.attempted, best_effort.delivered), (1, 1));
+        wait_until(Duration::from_secs(3), || {
+            matches!(
+                bus.take_terminal_outcome_for_run(&context),
+                Some(SagaTerminalOutcome::Quarantined { .. })
+            )
+        });
+        let history = bus.read_durable_run_events(&context).unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|entry| matches!(entry.event, SagaChoreographyEvent::StepCompleted { .. }))
+        );
+        assert!(
+            history
+                .iter()
+                .any(|entry| matches!(entry.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+        );
+        assert!(
+            inbox
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| !matches!(event, SagaChoreographyEvent::StepCompleted { .. }))
+        );
+        assert_eq!(query_state(&order).executed_count, 0);
+    }
+
+    #[test]
+    fn pre_attach_terminal_cannot_satisfy_a_waiter_or_replace_durable_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_e2e_bus();
+        let context = context_for(9203);
+        let (registered, registration) = mpsc::channel();
+        let waiter_bus = bus.clone();
+        let waiter_context = context.clone();
+        let (probe, _handle) = local_sync::mpsc::spawn(8, move |reply: SagaReplyToHandle| {
+            registered
+                .send(waiter_bus.register_terminal_reply_for_run(&waiter_context, reply))
+                .unwrap();
+        });
+        let pending = probe.ask_delegated(|reply| reply).unwrap();
+        registration
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        let strict = bus.publish_strict(SagaChoreographyEvent::saga_failed_default(
+            context.clone(),
+            "early".into(),
+        ));
+        let best_effort = bus.publish_best_effort(SagaChoreographyEvent::saga_failed_default(
+            context.clone(),
+            "early best effort".into(),
+        ));
+
+        attach(&bus, dir.path());
+        for step in [STEP_POSITION, STEP_BALANCE, STEP_ORDER] {
+            manual_step_inbox(&bus, step);
+        }
+        bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+        bus.publish_strict(started(&context)).unwrap();
+        for step in [STEP_POSITION, STEP_BALANCE, STEP_ORDER] {
+            bus.publish_strict(completed(&context, step)).unwrap();
+        }
+
+        assert!(matches!(
+            pending
+                .wait_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .outcome,
+            SagaTerminalOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            bus.take_terminal_outcome_for_run(&context),
+            Some(SagaTerminalOutcome::Completed { .. })
+        ));
+        assert!(
+            bus.read_durable_run_events(&context)
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(entry.event, SagaChoreographyEvent::SagaCompleted { .. }))
+        );
+        assert!(matches!(
+            strict,
+            Err(SagaBusPublishError::AdmissionRejected { .. })
+        ));
+        assert_eq!((best_effort.attempted, best_effort.delivered), (0, 0));
+    }
+
+    #[test]
+    fn admitted_start_can_publish_reentrant_completions_during_fanout() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_e2e_bus();
+        attach(&bus, dir.path());
+        for step in [STEP_POSITION, STEP_BALANCE, STEP_ORDER] {
+            manual_step_inbox(&bus, step);
+        }
+        bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
+        let callback_bus = bus.clone();
+        let sub = bus
+            .subscribe_checked_fn(SAGA_TYPE, move |event| {
+                if let SagaChoreographyEvent::SagaStarted { context, .. } = event {
+                    for step in [STEP_POSITION, STEP_BALANCE, STEP_ORDER] {
+                        callback_bus
+                            .publish_strict(completed(context, step))
+                            .unwrap();
+                    }
+                }
+                true
+            })
+            .unwrap();
+        let context = context_for(9204);
+        bus.publish_strict(started(&context)).unwrap();
+        assert!(bus.unsubscribe(sub));
+        wait_until(Duration::from_secs(3), || {
+            matches!(
+                bus.take_terminal_outcome_for_run(&context),
+                Some(SagaTerminalOutcome::Completed { .. })
+            )
+        });
+        let history = bus.read_durable_run_events(&context).unwrap();
+        assert!(matches!(
+            history.first().unwrap().event,
+            SagaChoreographyEvent::SagaStarted { .. }
+        ));
+        assert!(matches!(
+            history.last().unwrap().event,
+            SagaChoreographyEvent::SagaCompleted { .. }
+        ));
+    }
 }

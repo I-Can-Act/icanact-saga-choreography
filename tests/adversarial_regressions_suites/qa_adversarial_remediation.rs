@@ -2389,7 +2389,7 @@ fn wave2_terminal_policy_with_owned_workflow_steps_attaches_without_leak() {
     }];
     let policy = TerminalPolicy::try_new(
         "wave2_owned".into(),
-        "owned-policy".into(),
+        OwnedBusContract::terminal_policy().policy_id().into(),
         FailureAuthority::AnyParticipant,
         SuccessCriteria::AllOf(std::collections::HashSet::from([Box::<str>::from(
             "dyn_step",

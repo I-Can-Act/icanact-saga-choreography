@@ -37,6 +37,14 @@ impl TerminalResolverJournal for SlowJournal {
         }
         self.0.append(event)
     }
+    fn append_batch(&self, events: &[SagaChoreographyEvent]) -> JournalResult<Vec<u64>> {
+        for event in events {
+            if !matches!(event, SagaChoreographyEvent::SagaStarted { .. }) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.0.append_batch(events)
+    }
     fn read_all(&self) -> JournalResult<Rows> {
         self.0.read_all()
     }

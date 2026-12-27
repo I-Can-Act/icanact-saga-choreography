@@ -1,6 +1,5 @@
 #![cfg(feature = "test-harness")]
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use icanact_core::local_async::{self, AsyncActor};
@@ -9,11 +8,10 @@ use icanact_saga_choreography::contracts::define_saga_workflow_contract;
 use icanact_saga_choreography::durability::SagaIngress;
 use icanact_saga_choreography::testkit::{DeterministicContextBuilder, SagaTestWorld};
 use icanact_saga_choreography::{
-    AsyncSagaParticipant, CompensationError, DependencySpec, FailureAuthority,
-    HasSagaParticipantSupport, HasSagaWorkflowParticipants, InMemoryParticipantStore,
-    ParticipantStore, SagaChoreographyEvent, SagaId, SagaParticipant, SagaParticipantChannel,
-    SagaParticipantSupport, SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract,
-    SagaWorkflowParticipant, StepError, StepOutput, SuccessCriteria, TerminalPolicy,
+    AsyncSagaParticipant, CompensationError, DependencySpec, HasSagaParticipantSupport,
+    HasSagaWorkflowParticipants, InMemoryParticipantStore, ParticipantStore, SagaChoreographyEvent,
+    SagaId, SagaParticipant, SagaParticipantChannel, SagaParticipantSupport, SagaStateExt,
+    SagaTerminalOutcome, SagaWorkflowParticipant, StepError, StepOutput,
 };
 
 #[derive(Clone, Debug)]
@@ -294,36 +292,6 @@ impl AsyncActor for AsyncParticipant {
             SagaParticipantChannel::Business(()) => {}
         }
     }
-}
-
-fn test_terminal_policy() -> TerminalPolicy {
-    let mut required = HashSet::new();
-    required.insert("step_b".into());
-    TerminalPolicy::try_new(
-        "order_lifecycle".into(),
-        "order_lifecycle/test".into(),
-        FailureAuthority::AnyParticipant,
-        SuccessCriteria::AllOf(required),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        &[],
-    )
-    .unwrap()
-}
-
-fn workflow_terminal_policy() -> TerminalPolicy {
-    let mut required = HashSet::new();
-    required.insert("beta_step".into());
-    TerminalPolicy::try_new(
-        "workflow_beta".into(),
-        "workflow_beta/test".into(),
-        FailureAuthority::AnyParticipant,
-        SuccessCriteria::AllOf(required),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        WorkflowBetaTestContract::steps(),
-    )
-    .unwrap()
 }
 
 define_saga_workflow_contract! {
@@ -755,7 +723,7 @@ fn sync_world_runs_real_saga_workflow_and_exposes_actor_state() {
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
     world
-        .attach_terminal_resolver(test_terminal_policy(), "testkit")
+        .attach_terminal_resolver_for_contract::<OrderLifecycleSyncTestContract>("testkit")
         .expect("terminal resolver should attach");
 
     let step_a = world.spawn_sync_channel_participant(
@@ -828,7 +796,7 @@ fn sync_world_runs_real_workflow_participant_path() {
     let world = SagaTestWorld::new();
     register_workflow_beta_contract(&world);
     world
-        .attach_terminal_resolver(workflow_terminal_policy(), "testkit")
+        .attach_terminal_resolver_for_contract::<WorkflowBetaTestContract>("testkit")
         .expect("terminal resolver should attach");
 
     let actor = world.spawn_sync_workflow_channel_participant::<WorkflowActor, ()>(
@@ -900,7 +868,7 @@ fn sync_world_spawn_args_runs_real_saga_workflow() {
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
     world
-        .attach_terminal_resolver(test_terminal_policy(), "testkit")
+        .attach_terminal_resolver_for_contract::<OrderLifecycleSyncTestContract>("testkit")
         .expect("terminal resolver should attach");
 
     let step_a = world.spawn_sync_channel_participant(
@@ -936,7 +904,7 @@ fn sync_world_drives_compensation_flow_without_changing_actor_contracts() {
     let world = SagaTestWorld::new();
     register_sync_order_lifecycle_contract(&world);
     world
-        .attach_terminal_resolver(test_terminal_policy(), "testkit")
+        .attach_terminal_resolver_for_contract::<OrderLifecycleSyncTestContract>("testkit")
         .expect("terminal resolver should attach");
 
     let step_a = world.spawn_sync_channel_participant(

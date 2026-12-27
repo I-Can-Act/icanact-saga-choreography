@@ -10,9 +10,10 @@ load, Linux/Windows or external-service certification.
 1. Drive the typestate coordinator `let setup = bus.workflow::<Contract>()?.attach_durable_resolver("resolver", journal)?;`
    (or low-level `register_workflow_contract_provider` +
    `attach_durable_terminal_resolver_for_contract`) with a persistent
-   `TerminalResolverJournal` per saga type. Attaching the same journal instance that
-   another saga type on this bus already uses is refused; when sharing one `shared-lmdb` v4
-   directory across multiple workflows, open a per-type handle with
+   `TerminalResolverJournal` per saga type. The resolver claims the journal before reading history
+   and holds it until teardown. Other buses in this process cannot attach the same
+   journal instance or physical namespace concurrently. Coordinate a single writer
+   across processes at deployment. When sharing one `shared-lmdb` v4 directory across multiple workflows, open a per-type handle with
    `LmdbTerminalResolverJournal::open(path, saga_type)` (or
    `open_with_options(path, saga_type, options)`), which isolates every workflow under
    `"rt:{hex(saga_type)}:"` exclusively.
@@ -28,8 +29,9 @@ load, Linux/Windows or external-service certification.
    `Err(SagaBindError::DuplicateParticipantNamespace { env_id, namespace })` on
    `attach_bus` / `attach_saga_bus` / `spawn_*`.
    With `LmdbParticipantStore` (feature `lmdb`) or a custom store, call the single-pass
-   `durability::recover_participant_startup_for_saga_type` (or
-   `durability::recover_participants_startup` for multiple registrations sharing a store)
+   `durability::recover_participant_startup_for_saga_type(&mut support, step_name, saga_type)`
+   (or `durability::recover_participants_startup(&mut support, registrations)` with
+   `(step_name, saga_type)` registrations for participants sharing a store)
    to atomically persist expired `StepExecutionFailed(false)` rejections and recovery
    quarantines, hydrate accepted work, confirmed completed projections, recorded unstarted
    undo requests and current-run fences, and collect the recovered choreography events
@@ -52,21 +54,28 @@ load, Linux/Windows or external-service certification.
    forwarders auto-reconnect once on `Closed` across supervised actor restarts; channel capacity
    `0` is rejected with `SagaBindError::InvalidChannelCapacity`, and `bind_observer(saga_types)`
    subscribes topic-only observers).
-   Publish any collected startup events from step 2 to the bus via
-   `bus.publish_strict(event)` — do **not** feed them back into `SagaIngress`, which
-   ignores outbound choreography transitions. Alternatively, once the bus is attached and
-   participants are bound, call `setup.recover_and_publish_participant(&mut support, registrations)`
-   / `durability::recover_and_publish_participant_startup`,
-   which continues past individual publish errors across runs and marks
-   `PANIC_QUARANTINE_PUBLISH_KEY` only when quarantine replay is actually delivered.
+   Publish collected startup events through the authenticated recovery path using
+   `durability::publish_recovered_participant_events(&mut support, &bus, events)`.
+   With support attached to this bus and participants bound, you can combine collection
+   and publication with `setup.recover_and_publish_step(&mut support, step_name)` or,
+   for a shared store, `durability::recover_and_publish_participant_startup(&mut support, registrations)`.
+   Publication attempts every event and returns the first error. The count includes
+   events accepted into an ordered buffer and excludes ignored events. Managed recovery
+   skips an unresolved quarantine only when the exact resolver journal proves it
+   durable. The participant delivery marker alone can survive an interrupted send.
+   If reading that proof fails, keep the workflow inactive and rerun recovery after
+   restoring journal access. Standalone subscribers retain delivery-marker deduplication.
    The unactivated resolver journals published startup events and holds derived outputs
    (produced by ingestion **and** the watchdog) and known-run quarantine waiter replies
    until step 4, resolving them at activation without republishing the ingress event or
    appending it again just to notify a waiter.
-4. Call `setup.activate()?` (low-level `activate_terminal_resolver_recovery_for_contract`)
-   only after binding is live.
-   Activation queues retained output; it is not an acknowledgement that remote work
-   has finished. Only then admit new `SagaStarted` events.
+4. Check the recovery result. Call `setup.activate()?` (low-level
+   `activate_terminal_resolver_recovery_for_contract`) only after binding is live
+   and recovery has succeeded.
+   Activation evaluates held outcomes and deadlines before releasing eligible
+   dependency triggers. A delivery count during recovery does not guarantee that
+   any business work will be triggered. Keep all required subscribers bound
+   through activation and monitor shortfalls and quarantine outcomes. Only then admit new `SagaStarted` events.
 
 Unreadable durable history blocks resolver attachment; starts before recovery activation
 are rejected before fanout. Admission indexes retained history once, then strictly records
@@ -77,6 +86,48 @@ and participant-support publication errors; do not treat best-effort publish sta
 as a delivery guarantee. Shut down application actor handles before releasing stores.
 Dropping the last public bus initiates shutdown of its resolver runtimes. Observe actual
 bus-owned resource release with the completion waiter described below before closing stores.
+
+### Admission and delivery
+
+A bound step has one owner per saga type. Extra listeners should use observer
+subscriptions. For a managed workflow, publish progress with the exact admitted
+run context. Strict publication reports an admission error for an unknown run
+or a failed lookup. A stale replay can return zero deliveries. A delayed `StepStarted` for a fenced
+run returns an admission error so managed ingress stops before execution. Evidence that
+changes the assessment of a closed run goes to the resolver without triggering
+participant work. Missing start detail is expected for compacted closed runs.
+An unresolved run with no retained start is isolated and quarantined at activation.
+
+Rollback and accepted quarantine stop new forward work immediately. A queued
+quarantine blocks both the affected run and later runs of the same ID before
+the journal confirms it or a waiter receives a reply. Late forward results still reach the resolver so it can track any
+additional compensation. Already executing external operations still require
+idempotency and reconciliation.
+
+Managed ingress claims a step for its exact run before writing intent and
+checks its permission again after `StepStarted` callbacks. When another
+branch has already settled an AnyOf or quorum run, a delayed branch skips
+execution. If settlement races the local intent, the participant records
+non-execution and the terminal together. Ambiguous storage or delivery
+failures still require quarantine.
+
+For a replacement, stop new traffic and drain the old actor, then unsubscribe
+and release its store. Reopen the same environment and `participant_key`,
+recover participant state, bind the replacement and publish recovery events
+before resuming traffic. A fresh store cannot prove the old owner's work.
+A repeated managed trigger with a resolver claim but no matching participant
+proof quarantines the run for reconciliation. Keep the same external
+idempotency keys across the handoff.
+
+`RequiredPathDeliveryShortfall` counts only workflow owners at the end of
+participant fanout. The terminal reason and strict error share this snapshot.
+Neither observers nor subsequent resolver delivery change it. Successful
+`PublishStats` still include other deliveries. Read the criteria, missing
+receipts and workflow dependencies together.
+
+Run eviction and activation from outside resolver callbacks. A call that would
+wait on a resolver returns `BlockingResolverOperation` before enqueue. Finished
+activation remains idempotent.
 
 ## Detaching a resolver
 
@@ -132,7 +183,9 @@ require reconciliation rather than concurrent execution of their remaining entri
 
 A step failure does not decide the saga while other forward work can still settle. The
 resolver waits for steps that started, were accepted without undo data, or received their
-last missing trigger. It then undoes every effect and publishes `SagaFailed` with the
+last missing trigger before the decisive failure. Their later completions provide
+evidence for rollback and cannot trigger new dependent steps. The resolver then
+undoes every effect and publishes `SagaFailed` with the
 **first** authorized failure. No later success can complete the saga. The wait is bounded
 by the existing step, stalled and overall timeouts: at expiry, known effects are undone
 first and a step that still has no result quarantines. An accepted step that already has
@@ -340,7 +393,8 @@ application's responsibility.
   not fresh outputs from gapped detail. Failed runs keep known compensable-completion/
   acceptance fingerprints, distinguishing harmless replay from new uncertainty after
   compaction/reopen. Foreground compaction fails closed on corrupt rows; custom journals
-  must implement `append_batch` (default delegates to `append`), compaction, and pruning.
+  must implement atomic `append_batch`, compaction and pruning. A failed batch must
+  leave rows, sequence allocation and the run high water unchanged.
 - In-process admission caches (runs, completions, accepted fingerprints) are bounded and
   miss to bounded durable point/range lookups instead of scanning all history. An
   ephemeral resolver cannot forget replay fences, so at capacity it **refuses new
@@ -435,12 +489,9 @@ preserving `#[source] Option<JournalError>`. Publish the returned event, not onl
 its original run without contaminating a successor. Result-write errors retain evidence
 and quarantine where storage permits; they do not authorize another external execution.
 Use `register_terminal_reply_for_run` and `take_terminal_outcome_for_run` with the full
-context. Saga-ID-only compatibility waiters registered after admission bind to the unique known
-active run; ambiguous multi-type ownership is not guessed. Participant-originated and
-required-delivery-shortfall quarantine of an owned run resolve its exact-run and correctly
-bound legacy waiters, while ordinary terminals still require resolver authority. Unknown,
-foreign and different-run waiters are not inferred from the quarantine. They are not an
-unambiguous way to wait for concurrent saga types sharing an ID.
+context. A quarantine for an owned run resolves its exact-run waiter. Only
+the resolver can issue ordinary completion or failure. Waiters for another
+type or start time remain independent, even when the saga ID matches.
 
 ## Upgrading from the baseline
 

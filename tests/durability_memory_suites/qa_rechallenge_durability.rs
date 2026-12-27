@@ -471,15 +471,15 @@ fn count_rows(journal: &Journal, saga_type: &str, kind: &str) -> usize {
         .count()
 }
 
-fn recording_bus(saga_type: &str, refuse_started: bool) -> (SagaChoreographyBus, Seen) {
+fn recording_bus(saga_type: &str, fail_step_start_delivery: bool) -> (SagaChoreographyBus, Seen) {
     let bus = SagaChoreographyBus::new();
-    if refuse_started {
+    if fail_step_start_delivery {
         bus.register_workflow_contract_provider::<SlowContract>()
             .unwrap();
-        bus.subscribe_workflow_step_fn(saga_type, "slow", |event| {
-            !matches!(event, SagaChoreographyEvent::StepStarted { .. })
-        })
-        .unwrap();
+        bus.subscribe_workflow_step_fn(saga_type, "slow", |_| true)
+            .unwrap();
+        bus.attach_terminal_resolver_for_contract::<SlowContract>("rechallenge-resolver")
+            .unwrap();
     }
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
@@ -487,7 +487,13 @@ fn recording_bus(saga_type: &str, refuse_started: bool) -> (SagaChoreographyBus,
     let _ = bus
         .subscribe_checked_fn(saga_type, move |event| {
             sink.lock().unwrap().push(event.clone());
-            !(refuse_started && matches!(event, SagaChoreographyEvent::StepStarted { .. }))
+            // Interrupt fanout even when the resolver is available for StepStarted.
+            assert!(
+                !(fail_step_start_delivery
+                    && matches!(event, SagaChoreographyEvent::StepStarted { .. })),
+                "injected StepStarted delivery failure"
+            );
+            true
         })
         .unwrap();
     (bus, seen)
@@ -532,13 +538,20 @@ fn managed_start_is_visible_on_the_bus_while_business_work_runs() {
 #[test]
 fn failed_start_publication_prevents_the_effect_and_quarantines() {
     let journal = stores();
-    let (bus, _seen) = recording_bus("wf_slow", true);
+    let (bus, seen) = recording_bus("wf_slow", true);
+    let c = ctx("wf_slow", "slow", SagaContext::now_millis());
+    bus.publish_strict(started(&c)).expect("start admitted");
     let mut actor = Actor::new(&journal);
     actor.saga.attach_bus(bus).unwrap();
-    let c = ctx("wf_slow", "slow", 100);
 
     let out = deliver(&mut actor, started(&c));
 
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, SagaChoreographyEvent::StepStarted { .. }))
+    );
     assert_eq!(
         actor.calls, 0,
         "no business effect without a published start"

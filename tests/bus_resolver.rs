@@ -3,6 +3,9 @@
 #[path = "bus_resolver_suites/bus_drop_deadlock.rs"]
 mod bus_drop_deadlock;
 
+#[path = "bus_resolver_suites/contract_ownership.rs"]
+mod contract_ownership;
+
 #[path = "bus_resolver_suites/start_backpressure.rs"]
 mod start_backpressure;
 

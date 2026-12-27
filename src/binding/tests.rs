@@ -364,8 +364,9 @@ fn lazy_workflow_binding_defers_channel_and_reports_delivery_failure() {
     assert!(matches!(
         err,
         crate::SagaBusPublishError::RequiredPathDeliveryShortfall {
-            delivered: 1,
-            required_min_delivered: 2,
+            attempted: 1,
+            delivered: 0,
+            required_min_delivered: 1,
             ..
         }
     ));
@@ -468,8 +469,9 @@ fn workflow_tell_and_channel_variants_report_truthful_delivery() {
         assert!(matches!(
             err,
             crate::SagaBusPublishError::RequiredPathDeliveryShortfall {
-                delivered: 1,
-                required_min_delivered: 2,
+                attempted: 1,
+                delivered: 0,
+                required_min_delivered: 1,
                 ..
             }
         ));
@@ -577,6 +579,8 @@ async fn ask_only_async_actor_binds_channel_without_supports_tell() {
 async fn async_tell_and_channel_bindings_report_delivery_after_shutdown() {
     for variant in 0..3 {
         let bus = bus_with_contract();
+        bus.attach_terminal_resolver_for_contract::<BindingWorkflowContract>("receipts")
+            .unwrap();
         let actor = AsyncTestActor::default();
         let received = actor.received.clone();
         let (actor_ref, handle) = local_async::spawn(actor).await;
@@ -596,10 +600,13 @@ async fn async_tell_and_channel_bindings_report_delivery_after_shutdown() {
                 .bind_participant("gate_step", DependencySpec::OnSagaStart, &["binding_test"]),
         }
         .unwrap();
-        let event = SagaChoreographyEvent::SagaCompleted {
-            context: context("gate_step", 7200 + variant),
-        };
-        assert_eq!(bus.publish_best_effort(event.clone()).delivered, 1);
+        let stats = bus
+            .publish_strict(SagaChoreographyEvent::SagaStarted {
+                context: context("gate_step", 7200 + variant * 2),
+                payload: vec![],
+            })
+            .expect("live participant supplies required role receipt");
+        assert_eq!(stats.delivered, 2);
         tokio::time::timeout(Duration::from_secs(2), async {
             while received.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -608,7 +615,21 @@ async fn async_tell_and_channel_bindings_report_delivery_after_shutdown() {
         .await
         .expect("actor received event");
         handle.shutdown().await;
-        assert_eq!(bus.publish_best_effort(event).delivered, 0);
+        let error = bus
+            .publish_strict(SagaChoreographyEvent::SagaStarted {
+                context: context("gate_step", 7201 + variant * 2),
+                payload: vec![],
+            })
+            .expect_err("stopped participant must return false");
+        assert!(matches!(
+            error,
+            crate::SagaBusPublishError::RequiredPathDeliveryShortfall {
+                attempted: 1,
+                delivered: 0,
+                required_min_delivered: 1,
+                ..
+            }
+        ));
         for sub in subs {
             bus.unsubscribe(sub);
         }
@@ -755,6 +776,8 @@ fn invalid_topic_and_empty_step_return_errors_without_panicking() {
 #[tokio::test]
 async fn async_and_sync_spawn_helpers_and_prevalidation_work() {
     let bus = bus_with_contract();
+    bus.attach_terminal_resolver_for_contract::<BindingWorkflowContract>("receipts")
+        .unwrap();
 
     let sync_actor = SyncTestActor::default();
     let sync_received = sync_actor.received.clone();
@@ -768,11 +791,13 @@ async fn async_and_sync_spawn_helpers_and_prevalidation_work() {
     assert!(sync_ref.ask(true).expect("bus should be attached"));
     assert_eq!(sync_subs.len(), 1);
     assert_eq!(
-        bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
+        bus.publish_strict(SagaChoreographyEvent::SagaStarted {
             context: context("gate_step", 7402),
+            payload: vec![],
         })
+        .unwrap()
         .delivered,
-        1
+        2
     );
     wait_for_atomic(&sync_received);
     for sub in sync_subs {
@@ -792,11 +817,13 @@ async fn async_and_sync_spawn_helpers_and_prevalidation_work() {
     assert!(async_ref.ask(true).await.expect("bus should be attached"));
     assert_eq!(async_subs.len(), 1);
     assert_eq!(
-        bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted {
+        bus.publish_strict(SagaChoreographyEvent::SagaStarted {
             context: context("gate_step", 7401),
+            payload: vec![],
         })
+        .unwrap()
         .delivered,
-        1
+        2
     );
     tokio::time::timeout(Duration::from_secs(2), async {
         while async_received.load(Ordering::SeqCst) == 0 {
@@ -950,6 +977,9 @@ fn pb03_channel_forwarder_reconnects_after_closed_and_not_when_full() {
 fn wave4a_bound_participant_drop_unsubscribes_and_verify_bus_attached_checks_identity() {
     let bus_a = bus_with_contract();
     let bus_b = bus_with_contract();
+    bus_a
+        .attach_terminal_resolver_for_contract::<BindingWorkflowContract>("receipts")
+        .unwrap();
     let actor = SyncTestActor::default();
     let received = actor.received.clone();
     let bound = bus_a
@@ -962,15 +992,17 @@ fn wave4a_bound_participant_drop_unsubscribes_and_verify_bus_attached_checks_ide
     assert!(actor_ref.ask(true).expect("bus should be attached"));
     drop(bound);
 
-    // Dropping SagaBoundParticipant unsubscribed the participant from bus_a.
-    assert_eq!(
-        bus_a
-            .publish_best_effort(SagaChoreographyEvent::SagaCompleted {
-                context: context("gate_step", 9901),
-            })
-            .delivered,
-        0
-    );
+    let error = bus_a
+        .publish_strict(SagaChoreographyEvent::SagaStarted {
+            context: context("gate_step", 9901),
+            payload: vec![],
+        })
+        .expect_err("dropping the participant removes step coverage");
+    assert!(matches!(
+        error,
+        crate::SagaBusPublishError::AdmissionRejected { reason, .. }
+            if reason.contains("missing_steps=gate_step")
+    ));
     assert_eq!(received.load(Ordering::SeqCst), 0);
 
     let mut unattached = SyncTestActor::default();

@@ -19,7 +19,7 @@ pub const TERMINAL_RESOLVER_STEP: &str = "terminal_resolver";
 const DEFAULT_TERMINAL_LATCH_RETENTION: usize = 4096;
 
 /// Controls which workflow steps may authorize saga rollback on failure.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FailureAuthority {
     /// Any participant step may authorize failure.
     AnyParticipant,
@@ -40,7 +40,7 @@ impl FailureAuthority {
 }
 
 /// Condition determining when a saga's forward work has succeeded.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuccessCriteria {
     /// Every listed step must complete.
     AllOf(HashSet<Box<str>>),
@@ -110,7 +110,7 @@ impl SuccessCriteria {
 }
 
 /// Policy governing success, failure authority, and timeouts for a saga type.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalPolicy {
     pub(crate) saga_type: Box<str>,
     pub(crate) policy_id: Box<str>,
@@ -988,6 +988,38 @@ impl TerminalResolver {
         })
     }
 
+    /// A decisive failure limits new claims to work triggered before the failure.
+    /// Replay-only expectations keep hydration open for evidence without granting
+    /// permission to run the step.
+    pub(crate) fn held_forward_steps_for_run(
+        &self,
+        saga_id: SagaId,
+        started_at: u64,
+    ) -> Option<impl Iterator<Item = &str>> {
+        let state = self.states.get(&saga_id)?;
+        if state.run_started_at_millis != started_at
+            || !matches!(
+                state.phase,
+                ResolutionPhase::Forward {
+                    held_failure: Some(_),
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        Some(state.step_flags.iter().filter_map(|(step, flags)| {
+            (flags.contains(StepFlags::EXPECTED)
+                && !flags.contains(StepFlags::COMPLETED)
+                && !flags.contains(StepFlags::FAILED)
+                && state
+                    .restored_live_expected
+                    .as_ref()
+                    .is_none_or(|expected| expected.contains(step)))
+            .then_some(step.as_ref())
+        }))
+    }
+
     /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
     /// recorded `COMP_COMPLETED` for `step`.
     pub(crate) fn is_comp_completed_for_run(
@@ -1134,6 +1166,22 @@ impl TerminalResolver {
             evaluate_timeouts,
             delivered_steps,
         )
+    }
+
+    /// The evidence was already ingested. Only the actual delivery at activation
+    /// can make a newly ready dependent count as in-flight work.
+    pub(crate) fn record_recovered_delivery(
+        &mut self,
+        event: &SagaChoreographyEvent,
+        steps: &HashSet<std::sync::Arc<str>>,
+    ) {
+        let ctx = event.context();
+        if let Some(state) = self.states.get_mut(&ctx.saga_id)
+            && state.run_started_at_millis == ctx.saga_started_at_millis
+        {
+            let delivered = steps.iter().map(|step| Box::from(step.as_ref())).collect();
+            expect_ready_steps(&self.policy, state, event, &delivered, true);
+        }
     }
 
     /// Evaluates elapsed deadlines at the current wall-clock time and returns any emitted events.
@@ -3332,6 +3380,16 @@ fn expect_ready_steps(
     delivered_steps: &HashSet<Box<str>>,
     record_live_expected: bool,
 ) {
+    // Older histories can include work triggered during a held failure. Replay
+    // can wait for its recorded disposition, but speculative expectations are
+    // cleared at activation and never authorize a fresh claim.
+    match state.phase {
+        ResolutionPhase::Forward {
+            held_failure: None, ..
+        } => {}
+        ResolutionPhase::Forward { .. } if !record_live_expected => {}
+        _ => return,
+    }
     let trigger = match event {
         SagaChoreographyEvent::SagaStarted { .. } => None,
         SagaChoreographyEvent::StepCompleted { context, .. } => Some(context.step_name.as_ref()),

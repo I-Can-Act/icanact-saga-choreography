@@ -1589,6 +1589,116 @@ fn settle_restored_unstarted_steps_releases_held_failure_after_hydration() {
 }
 
 #[test]
+fn decisive_failure_waits_for_prior_work_without_expecting_new_dependents() {
+    static STEPS: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "balance",
+            participant_id: "balance",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "position",
+            participant_id: "position",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "order",
+            participant_id: "order",
+            depends_on: DependencySpec::After("position"),
+        },
+    ];
+    let roots = HashSet::from(["balance".into(), "position".into()]);
+    let order = HashSet::from(["order".into()]);
+    let now = SagaContext::now_millis();
+    let base = ctx_at("balance", 307, now, now);
+    let started = SagaChoreographyEvent::SagaStarted {
+        context: base.clone(),
+        payload: Vec::new(),
+    };
+    let failure = safe_rejection(&base, "balance");
+    let position_complete = completed_effect(&base, "position");
+
+    for (restore, authorized, required) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+        (false, false, false),
+    ] {
+        let criteria = if required {
+            SuccessCriteria::AllOf(HashSet::from(["balance".into(), "order".into()]))
+        } else {
+            SuccessCriteria::AllOf(order.clone())
+        };
+        let authority = if authorized {
+            FailureAuthority::AnyParticipant
+        } else {
+            FailureAuthority::OnlySteps(order.clone())
+        };
+        let policy = TerminalPolicy::try_new(
+            "order_lifecycle".into(),
+            "order/held-failure".into(),
+            authority,
+            criteria,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            STEPS,
+        )
+        .unwrap();
+        let mut resolver = TerminalResolver::new(policy);
+        if restore {
+            assert!(
+                resolver
+                    .restore_for_recovery(&[started.clone(), failure.clone()])
+                    .is_empty()
+            );
+        } else {
+            assert!(
+                resolver
+                    .ingest_delivered_with_timeouts(&started, &roots, true)
+                    .is_empty()
+            );
+            assert!(resolver.ingest(&failure).is_empty());
+        }
+
+        let eligible = resolver
+            .held_forward_steps_for_run(base.saga_id, base.saga_started_at_millis)
+            .map(|steps| steps.collect::<Vec<_>>());
+        if restore {
+            assert_eq!(eligible, Some(Vec::new()));
+        } else if authorized || required {
+            assert_eq!(eligible, Some(vec!["position"]));
+        } else {
+            assert!(eligible.is_none());
+        }
+
+        let out = resolver.ingest_delivered_with_timeouts(&position_complete, &order, !restore);
+        if authorized || required {
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [SagaChoreographyEvent::CompensationRequested { failure, steps_to_compensate, .. }]
+                        if failure.step_name.as_ref() == "balance"
+                            && steps_to_compensate.as_slice() == [Box::<str>::from("position")]
+                ),
+                "restore={restore}, authorized={authorized}, required={required}: {out:?}"
+            );
+        } else {
+            assert!(out.is_empty());
+            assert!(resolver.states[&base.saga_id].has_flag("order", super::StepFlags::EXPECTED));
+            assert!(
+                matches!(
+                    resolver
+                        .ingest(&completed_effect(&base, "order"))
+                        .as_slice(),
+                    [SagaChoreographyEvent::SagaCompleted { .. }]
+                ),
+                "a nonfatal branch failure preserves the remaining path to success"
+            );
+        }
+    }
+}
+
+#[test]
 fn settle_restored_unstarted_steps_retains_accepted_steps_and_latches_failed() {
     let now = SagaContext::now_millis();
     let events = vec![

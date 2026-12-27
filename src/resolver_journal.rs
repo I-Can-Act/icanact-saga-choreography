@@ -39,17 +39,15 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
     fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError>;
     /// Appends a single choreography event and returns its assigned sequence number.
     fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError>;
-    /// Appends a batch of choreography events and returns their assigned sequence numbers.
+    /// Atomically appends the events and returns consecutive sequence numbers in input order.
+    ///
+    /// An empty batch returns an empty vector without changing the journal. An error
+    /// leaves the journal unchanged, including its sequence counter and run high water.
+    /// Implementations must use a single transaction or an equivalent atomic operation.
     fn append_batch(
         &self,
         events: &[SagaChoreographyEvent],
-    ) -> Result<Vec<u64>, TerminalResolverJournalError> {
-        let mut sequences = Vec::with_capacity(events.len());
-        for event in events {
-            sequences.push(self.append(event.clone())?);
-        }
-        Ok(sequences)
-    }
+    ) -> Result<Vec<u64>, TerminalResolverJournalError>;
     /// Reads all retained journal entries in sequence order.
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError>;
     /// Every retained row of one `(saga_type, saga_id)` in sequence order. More
@@ -100,10 +98,16 @@ pub trait TerminalResolverJournal: Send + Sync + 'static {
     ) -> Result<usize, TerminalResolverJournalError>;
     /// Physical storage environment and namespace identity, when backed by a
     /// shared directory/environment, so [`crate::SagaChoreographyBus`] can refuse
-    /// distinct handles targeting the same durable namespace across saga types.
+    /// distinct resolver attachments targeting the same durable namespace.
     #[doc(hidden)]
     fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
         None
+    }
+
+    /// Instance identity for journals without a shared storage namespace.
+    #[doc(hidden)]
+    fn instance_identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
     }
 }
 
@@ -164,6 +168,9 @@ impl<T: TerminalResolverJournal + ?Sized> TerminalResolverJournal for std::sync:
     }
     fn storage_namespace_id(&self) -> Option<(Box<str>, Box<str>)> {
         (**self).storage_namespace_id()
+    }
+    fn instance_identity(&self) -> usize {
+        (**self).instance_identity()
     }
 }
 
@@ -1141,6 +1148,41 @@ mod tests {
         let result = journal.append(event(2));
         assert!(result.is_err(), "existing key must not be overwritten");
         assert_eq!(before, journal.raw_rows_for_test());
+    }
+
+    #[test]
+    fn lmdb_append_batch_rolls_back_write_failures_at_every_row() {
+        use crate::lmdb_owner::{LmdbEnvOwner, run_key};
+
+        let batch = [1, 2, 3].map(event);
+        for failed_row in &batch {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = LmdbTerminalResolverJournal::open(dir.path(), TEST_TYPE).unwrap();
+            let (_, namespace) = journal.storage_namespace_id().unwrap();
+            let key = run_key(&namespace, &super::context_key(failed_row.context())).unwrap();
+            {
+                let mut owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+                let runs = owner.ensure_schema_tables().unwrap().resolver_runs;
+                let mut txn = owner.env().write_txn().unwrap();
+                // Loading this summary fails after earlier rows have been staged in LMDB.
+                runs.put(&mut txn, &key, b"").unwrap();
+                txn.commit().unwrap();
+            }
+            assert!(journal.append_batch(&batch).is_err());
+            drop(journal);
+
+            let journal = LmdbTerminalResolverJournal::open(dir.path(), TEST_TYPE).unwrap();
+            assert!(journal.read_all().unwrap().is_empty());
+            assert_eq!(journal.max_run_start_millis().unwrap(), 0);
+            {
+                let mut owner = LmdbEnvOwner::acquire_schema(dir.path()).unwrap();
+                let runs = owner.ensure_schema_tables().unwrap().resolver_runs;
+                let mut txn = owner.env().write_txn().unwrap();
+                assert!(runs.delete(&mut txn, &key).unwrap());
+                txn.commit().unwrap();
+            }
+            assert_eq!(journal.append_batch(&batch).unwrap(), vec![1, 2, 3]);
+        }
     }
 }
 

@@ -4,14 +4,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use icanact_core::local_sync;
 
-use super::WatchdogControl;
-use super::ingress::{IngressOrder, ResolverIngress};
+use super::ingress::{IngressKind, IngressOrder, ResolverIngress};
 use super::quarantine::QuarantineLedger;
 use super::resolver_actor::{TerminalResolverActor, TerminalResolverTell};
 use super::{
     DURABLE_RESOLVER_START_BACKLOG_LIMIT, DetachGuard, RESOLVER_START_BACKLOG_LIMIT, ReleaseGuard,
     wake_watchdog_control,
 };
+use super::{ForwardCheck, ForwardStatus, WatchdogControl};
 use crate::{
     ParticipantTerminalKind, SagaChoreographyEvent, SagaContext, SagaId, TERMINAL_RESOLVER_STEP,
     TerminalResolverJournal,
@@ -46,7 +46,8 @@ pub(super) struct ResolverGate {
     /// Keeps the detaching reservation alive until the actor drops when detach
     /// is called reentrantly from the resolver's own thread.
     pub(super) detach_guard: Mutex<Option<DetachGuard>>,
-    // Last: journal and all other gate-owned fields are released first.
+    // Drop the exclusive claim after the journal, before notifying release waiters.
+    pub(super) journal_lease: Option<super::JournalLease>,
     pub(super) _release: ReleaseGuard,
 }
 
@@ -141,6 +142,22 @@ pub(super) enum KnownRun {
     LookupFailed,
 }
 
+/// How an external non-start event may reach a managed workflow.
+pub(super) enum PublicationAdmission {
+    Fanout,
+    ResolverOnly(IngressKind),
+    Ignore,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunStart {
+    Absent,
+    Reserved,
+    Ready,
+    // New work is stopped immediately while ordered evidence is still in flight.
+    Stopped,
+}
+
 /// Whether `AdmissionIndex` can represent an incoming event before mutating
 /// resolver state or committing to the durable journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +178,12 @@ pub(super) struct Refusal {
 pub(super) struct RunEntry {
     started_at_millis: u64,
     phase: RunPhase,
+    start: RunStart,
+    /// Managed steps claimed for this run, independent of the current subscriber.
+    /// Rebuilt from retained forward events and released on closure.
+    forward_steps: HashSet<Box<str>>,
+    /// Steps that received their last trigger before a decisive failure.
+    held_forward_steps: Option<HashSet<Box<str>>>,
     /// The start's admission intent is already journaled; the resolver must not
     /// append it a second time when the fanned-out event reaches it.
     prejournaled: bool,
@@ -190,6 +213,9 @@ impl RunEntry {
         Self {
             started_at_millis,
             phase: RunPhase::Active,
+            start: RunStart::Absent,
+            forward_steps: HashSet::new(),
+            held_forward_steps: None,
             prejournaled: false,
             had_rollback: false,
             completed_compensable: HashSet::new(),
@@ -202,6 +228,10 @@ impl RunEntry {
             accepted: HashMap::new(),
             fingerprint_count: 0,
         }
+    }
+
+    fn forward_stopped(&self) -> bool {
+        self.phase != RunPhase::Active || self.start == RunStart::Stopped || self.had_rollback
     }
 
     fn has_accepted_fingerprint(&self, step: &str, execution_id: &crate::StepExecutionId) -> bool {
@@ -269,6 +299,7 @@ impl RunEntry {
     }
 
     fn clear_quarantine_tracking(&mut self) -> usize {
+        self.held_forward_steps = None;
         self.rollback_owned_steps.clear();
         self.rollback_requested_steps.clear();
         let cleared = self.clear_fingerprints();
@@ -456,6 +487,30 @@ impl AdmissionIndex {
 
     pub(super) fn phase(&self, context: &SagaContext) -> Option<RunPhase> {
         self.run(context).map(|run| run.phase)
+    }
+
+    pub(super) fn has_admitted_start(&self, context: &SagaContext) -> bool {
+        self.run(context)
+            .is_some_and(|run| run.start == RunStart::Ready)
+    }
+
+    pub(super) fn stop_forward(&mut self, context: &SagaContext) {
+        if let Some(run) = self.run_mut(context) {
+            run.start = RunStart::Stopped;
+            run.held_forward_steps = None;
+        }
+    }
+
+    pub(super) fn hold_forward<'a>(
+        &mut self,
+        context: &SagaContext,
+        expected_steps: impl Iterator<Item = &'a str>,
+    ) {
+        if let Some(run) = self.run_mut(context)
+            && !run.forward_stopped()
+        {
+            run.held_forward_steps = Some(expected_steps.map(Box::from).collect());
+        }
     }
 
     fn run_mut(&mut self, context: &SagaContext) -> Option<&mut RunEntry> {
@@ -669,6 +724,8 @@ impl AdmissionIndex {
         run.phase = run.phase.merge(phase);
         if was_active && run.phase != RunPhase::Active {
             self.active_runs = self.active_runs.saturating_sub(1);
+            run.forward_steps = HashSet::new();
+            run.held_forward_steps = None;
             run.rollback_owned_steps.clear();
             run.rollback_requested_steps.clear();
         }
@@ -805,6 +862,23 @@ impl AdmissionIndex {
         let Some(run) = self.run_mut(context) else {
             return false;
         };
+        if matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+            && run.start == RunStart::Absent
+        {
+            run.start = RunStart::Ready;
+        }
+        if run.phase == RunPhase::Active
+            && matches!(
+                event,
+                SagaChoreographyEvent::StepStarted { .. }
+                    | SagaChoreographyEvent::StepAccepted { .. }
+                    | SagaChoreographyEvent::StepCompleted { .. }
+                    | SagaChoreographyEvent::StepFailed { .. }
+            )
+            && !run.forward_steps.contains(context.step_name.as_ref())
+        {
+            run.forward_steps.insert(context.step_name.clone());
+        }
         // Record rollback/compensation progress before terminal early return so
         // `had_rollback` and `compensated_steps` stay aligned with TerminalResolver.
         match event {
@@ -1172,6 +1246,13 @@ impl ResolverGate {
         self.detached.load(Ordering::Acquire)
     }
 
+    pub(super) fn mark_detached(&self) {
+        if let Some(lease) = &self.journal_lease {
+            lease.mark_detaching();
+        }
+        self.detached.store(true, Ordering::Release);
+    }
+
     pub(super) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
@@ -1243,12 +1324,18 @@ impl ResolverGate {
                     .iter_mut()
                     .find(|run| run.started_at_millis == existing_run.started_at_millis)
                 {
+                    if existing_run.start != RunStart::Absent
+                        && staged_run.start != RunStart::Stopped
+                    {
+                        staged_run.start = existing_run.start;
+                    }
                     staged_run.prejournaled |= existing_run.prejournaled;
                     staged_run.had_rollback |= existing_run.had_rollback;
                     let old_phase = staged_run.phase;
                     staged_run.phase = staged_run.phase.merge(existing_run.phase);
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
+                        staged_run.forward_steps = HashSet::new();
                         staged_run.rollback_owned_steps.clear();
                         staged_run.rollback_requested_steps.clear();
                     }
@@ -1274,6 +1361,10 @@ impl ResolverGate {
                             staged_run.compensated_steps.insert(step.clone());
                         }
                         if staged_run.phase == RunPhase::Active {
+                            staged_run.held_forward_steps = existing_run.held_forward_steps.clone();
+                            staged_run
+                                .forward_steps
+                                .extend(existing_run.forward_steps.iter().cloned());
                             for step in &existing_run.rollback_owned_steps {
                                 staged_run.rollback_owned_steps.insert(step.clone());
                             }
@@ -1608,6 +1699,10 @@ impl ResolverGate {
         removed
     }
 
+    pub(super) fn needs_fence(&self, context: &SagaContext) -> bool {
+        self.ledger().needs_fence(context)
+    }
+
     /// Resident or unrepresented quarantined run whose durable quarantine row is not yet proven.
     pub(super) fn quarantine_pending(&self, context: &SagaContext) -> bool {
         let ledger = self.ledger();
@@ -1667,6 +1762,171 @@ impl ResolverGate {
         };
         self.notify_watchdog_if_needed(woke);
         known
+    }
+
+    /// Claim before writing intent and confirm after StepStarted callbacks.
+    /// A replay cannot obtain a second claim through a fresh participant store.
+    pub(super) fn check_forward(
+        &self,
+        context: &SagaContext,
+        check: ForwardCheck,
+    ) -> Result<ForwardStatus, Box<str>> {
+        let mut woke = false;
+        let result = (|| {
+            let mut index = self.index();
+            self.ensure_resident(&mut index, context.saga_id, &mut woke)?;
+            if self.is_detached() || !self.is_alive() {
+                return Err("terminal resolver is unavailable".into());
+            }
+            if self.is_quarantined(context) {
+                return Ok(ForwardStatus::Stopped);
+            }
+            let Some(run) = index.run_mut(context) else {
+                return Err("step requires an admitted saga run".into());
+            };
+            if run.phase == RunPhase::Completed {
+                return Ok(ForwardStatus::Settled(ParticipantTerminalKind::Completed));
+            }
+            if run.phase == RunPhase::Failed {
+                return Ok(ForwardStatus::Settled(ParticipantTerminalKind::Failed));
+            }
+            if !self.activated.load(Ordering::Acquire)
+                || run.forward_stopped()
+                || run
+                    .held_forward_steps
+                    .as_ref()
+                    .is_some_and(|steps| !steps.contains(context.step_name.as_ref()))
+            {
+                return Ok(ForwardStatus::Stopped);
+            }
+            if run.start != RunStart::Ready {
+                return Err("step requires an admitted saga start".into());
+            }
+            match check {
+                ForwardCheck::Claim if !run.forward_steps.insert(context.step_name.clone()) => {
+                    Err("forward step already claimed but participant proof is missing; reconciliation required".into())
+                }
+                ForwardCheck::Confirm if !run.forward_steps.contains(context.step_name.as_ref()) => {
+                    Err("forward execution claim lost; reconciliation required".into())
+                }
+                _ => Ok(ForwardStatus::Allowed),
+            }
+        })();
+        self.notify_watchdog_if_needed(woke);
+        result
+    }
+
+    pub(super) fn admit_non_start(
+        &self,
+        event: &SagaChoreographyEvent,
+        undeclared_effect: bool,
+    ) -> Result<PublicationAdmission, Box<str>> {
+        let context = event.context();
+        let mut woke = false;
+        let result = (|| {
+            let mut index = self
+                .admission
+                .lock()
+                .map_err(|_| Box::<str>::from("terminal resolver admission index unavailable"))?;
+            if self.is_detached() {
+                return Err("terminal resolver is detached".into());
+            }
+
+            if undeclared_effect || matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                // A resident run can receive quarantine even if an incomplete
+                // history cannot be reloaded. The actor owns persistence and reply.
+                if !index.is_run_known(context) {
+                    self.ensure_resident(&mut index, context.saga_id, &mut woke)?;
+                }
+                if !index.is_run_known(context) {
+                    return Err("external quarantine rejected for unknown saga run".into());
+                }
+                if self.is_detached() || !self.is_alive() {
+                    return Err("terminal resolver is unavailable".into());
+                }
+                // Ordered ingress may sit behind an earlier subscriber. Fence
+                // this run and its successors before fanout. The actor owns the
+                // journal append and queues any retry after an append failure.
+                let first = index.ledger().queue(context);
+                return Ok(if undeclared_effect {
+                    // Only the first ticket creates the quarantine. Retain later
+                    // evidence under that same fence without notifying twice.
+                    PublicationAdmission::ResolverOnly(if first {
+                        IngressKind::UndeclaredEffect
+                    } else {
+                        IngressKind::Progress
+                    })
+                } else {
+                    PublicationAdmission::Fanout
+                });
+            }
+
+            self.ensure_resident(&mut index, context.saga_id, &mut woke)?;
+            if self.is_detached() || !self.is_alive() {
+                return Err("terminal resolver is unavailable".into());
+            }
+            if !index.is_run_known(context) {
+                return Err("event rejected for unknown saga run".into());
+            }
+            if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
+                index.stop_forward(context);
+            }
+            match index.fence_with_journal_synced(event, true) {
+                Fence::Pass if index.run(context).is_some_and(RunEntry::forward_stopped) => {
+                    match event {
+                        SagaChoreographyEvent::StepStarted { .. } => {
+                            Err("step start refused after forward work stopped".into())
+                        }
+                        SagaChoreographyEvent::StepCompleted { .. }
+                        | SagaChoreographyEvent::StepAccepted { .. }
+                        | SagaChoreographyEvent::StepFailed { .. } => {
+                            Ok(PublicationAdmission::ResolverOnly(IngressKind::Progress))
+                        }
+                        _ => Ok(PublicationAdmission::Fanout),
+                    }
+                }
+                Fence::Pass
+                    if matches!(event, SagaChoreographyEvent::StepCompleted { .. })
+                        && index
+                            .run(context)
+                            .is_some_and(|run| run.held_forward_steps.is_some()) =>
+                {
+                    Ok(PublicationAdmission::ResolverOnly(IngressKind::Progress))
+                }
+                Fence::Pass if index.has_admitted_start(context) => {
+                    if matches!(event, SagaChoreographyEvent::StepCompleted { .. })
+                        && !self.activated.load(Ordering::Acquire)
+                    {
+                        Ok(PublicationAdmission::ResolverOnly(
+                            IngressKind::DeferredCompletion,
+                        ))
+                    } else {
+                        Ok(PublicationAdmission::Fanout)
+                    }
+                }
+                Fence::Pass => Err("event requires an admitted saga start".into()),
+                // Managed ingress runs business code on a successful StepStarted
+                // publication. A delayed trigger must stop at a closed run.
+                _ if matches!(event, SagaChoreographyEvent::StepStarted { .. }) => {
+                    Err("step start refused for a fenced saga run".into())
+                }
+                Fence::Drop => Ok(PublicationAdmission::Ignore),
+                Fence::RetainOnly | Fence::Escalate => {
+                    Ok(PublicationAdmission::ResolverOnly(IngressKind::Progress))
+                }
+            }
+        })();
+        self.notify_watchdog_if_needed(woke);
+        result
+    }
+
+    /// Allow reentrant publications only after the start owns the first ingress ticket.
+    pub(super) fn mark_start_fanout(&self, context: &SagaContext) {
+        if let Some(run) = self.index().run_mut(context)
+            && run.start == RunStart::Reserved
+        {
+            run.start = RunStart::Ready;
+        }
     }
 
     /// Raises the run phase, waking the watchdog outside `admission.lock()` if
@@ -1948,6 +2208,9 @@ impl ResolverGate {
                             context.saga_started_at_millis,
                             RunPhase::Active,
                         );
+                        if let Some(run) = index.run_mut(context) {
+                            run.start = RunStart::Reserved;
+                        }
                         if self.journal.is_some() {
                             index.mark_prejournaled(context);
                         }

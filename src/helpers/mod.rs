@@ -21,6 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::bus::{ForwardCheck, ForwardStatus};
 use crate::state_ext::{
     BorrowedRunEvidence, JournalAnalysis, analyze_entries, check_high_water_healthy,
     retain_terminal_event_from_analysis_strict,
@@ -408,6 +409,19 @@ where
     if !relevant {
         return Prepared::Ignore;
     }
+    // A queued trigger can survive participant replacement. Do not consume
+    // the dependency latch before activation releases the recovered completion.
+    if matches!(
+        event,
+        SagaChoreographyEvent::StepCompleted { .. } | SagaChoreographyEvent::SagaStarted { .. }
+    ) && actor
+        .saga_support()
+        .bus
+        .as_ref()
+        .is_some_and(|bus| bus.recovery_in_progress(event.context().saga_type()))
+    {
+        return Prepared::Ignore;
+    }
     match admit_event(
         actor,
         event,
@@ -461,7 +475,7 @@ where
                     ..
                 } => {
                     if !dependency_ready(actor, analysis, &context, dependencies)
-                        || forward_already_confirmed_from_evidence(&analysis.evidence)
+                        || analysis.evidence.confirmed_forward().is_some()
                     {
                         return Prepared::Ignore;
                     }
@@ -1632,13 +1646,6 @@ where
     }
 }
 
-fn forward_already_confirmed_from_evidence(evidence: &BorrowedRunEvidence<'_>) -> bool {
-    evidence.forward_outcome.is_some()
-        && !evidence.undo_intent_open
-        && !evidence.needs_reconciliation
-        && !evidence.quarantined
-}
-
 /// Decides whether this completed dependency completes the participant's trigger.
 fn dependency_ready<A>(
     actor: &mut A,
@@ -1736,22 +1743,12 @@ where
     F: FnMut(SagaChoreographyEvent),
     S: FnMut(&mut A, SagaChoreographyEvent) -> Result<(), Box<str>>,
 {
-    let clean_rejection = analysis.evidence.forward_failed_cleanly
-        && !analysis.evidence.forward_intent_open
-        && !analysis.evidence.accepted_forward_pending
-        && !analysis.evidence.forward_result_recorded
-        && analysis.evidence.forward_outcome.is_none()
-        && !analysis.evidence.needs_reconciliation
-        && !analysis.evidence.quarantined;
-    let clean_undo_completed = analysis.evidence.undo_completed
-        && !analysis.evidence.undo_intent_open
+    let clean_undo_completed = analysis.evidence.confirmed_undo()
         && !analysis.evidence.forward_intent_open
         && !analysis.evidence.accepted_forward_pending
         && !(analysis.evidence.forward_result_recorded
-            && analysis.evidence.forward_outcome.is_none())
-        && !analysis.evidence.needs_reconciliation
-        && !analysis.evidence.quarantined;
-    if forward_already_confirmed_from_evidence(&analysis.evidence)
+            && analysis.evidence.forward_outcome.is_none());
+    if analysis.evidence.confirmed_forward().is_some()
         || (analysis.evidence.accepted_forward_pending
             && !analysis.evidence.undo_intent_open
             && !analysis.evidence.needs_reconciliation
@@ -1759,39 +1756,40 @@ where
         || (analysis.evidence.accepted_compensation_pending
             && !analysis.evidence.needs_reconciliation
             && !analysis.evidence.quarantined)
-        || clean_rejection
+        || analysis.evidence.clean_forward_rejection()
         || clean_undo_completed
     {
         return BeginStepOutcome::Ignored;
     }
-    if analysis.target_forward_execution_recorded {
-        let reason: Box<str> =
-            "forward execution already has durable intent/evidence; reconciliation required".into();
-        if quarantine_run(
-            actor,
-            who,
-            exec_context,
-            Some(entries),
-            Some(analysis),
-            reason.clone(),
-            now,
-            emit,
-        ) {
-            return BeginStepOutcome::Quarantined(reason);
-        }
-        return BeginStepOutcome::Ignored;
-    }
-    match actor
-        .saga_store()
-        .admit_and_record_intent(context, "forward", trigger)
-    {
+    let bus = actor.saga_support().bus.clone();
+    let check = |stage| {
+        bus.as_ref().map_or(Ok(ForwardStatus::Allowed), |bus| {
+            bus.check_forward_step(exec_context, stage)
+        })
+    };
+    let admission = if analysis.target_forward_execution_recorded {
+        Err("forward execution already has durable intent/evidence; reconciliation required".into())
+    } else {
+        check(ForwardCheck::Claim)
+    };
+    let intent = match admission {
+        Ok(ForwardStatus::Allowed) => actor
+            .saga_store()
+            .admit_and_record_intent(context, "forward", trigger)
+            .map_err(|error| {
+                Box::<str>::from(format!(
+                    "step intent persistence failed; effect not run: {error}"
+                ))
+            }),
+        Ok(ForwardStatus::Stopped | ForwardStatus::Settled(_)) => return BeginStepOutcome::Ignored,
+        Err(reason) => Err(reason),
+    };
+    match intent {
         Ok(StoreAdmission::Admitted) => {}
         Ok(StoreAdmission::Duplicate | StoreAdmission::Rejected(_)) => {
             return BeginStepOutcome::Ignored;
         }
-        Err(error) => {
-            let reason: Box<str> =
-                format!("step intent persistence failed; effect not run: {error}").into();
+        Err(reason) => {
             if quarantine_run(
                 actor,
                 who,
@@ -1826,7 +1824,29 @@ where
     let started = SagaChoreographyEvent::StepStarted {
         context: exec_context.clone(),
     };
-    if let Err(reason) = start(actor, started.clone()) {
+    let publication = start(actor, started.clone());
+    // A subscriber may close the run inside StepStarted fanout. No business
+    // code has run yet, so close the intent without inventing an effect.
+    let result = match check(ForwardCheck::Confirm) {
+        Ok(ForwardStatus::Settled(outcome)) => {
+            match close_unused_intent(actor, exec_context, outcome, now) {
+                Ok(()) => return BeginStepOutcome::Ignored,
+                Err(error) => Err(format!("could not close unused step intent: {error}").into()),
+            }
+        }
+        Ok(ForwardStatus::Stopped) if publication.is_ok() => {
+            let error = StepError::Terminal {
+                reason: "forward work stopped before execution".into(),
+            };
+            return match fail_step(actor, who, exec_context, error, now, emit) {
+                Notification::Quarantined(reason) => BeginStepOutcome::Quarantined(reason),
+                _ => BeginStepOutcome::Ignored,
+            };
+        }
+        Ok(_) => publication,
+        Err(reason) => Err(reason),
+    };
+    if let Err(reason) = result {
         if quarantine_run(
             actor,
             who,
@@ -1843,6 +1863,43 @@ where
     }
     emit(started);
     BeginStepOutcome::Started
+}
+
+/// Settlement raced the local intent. Record the non-execution and terminal
+/// together so a restart cannot recover an open intent or replay a step failure.
+fn close_unused_intent<A: SagaStateExt>(
+    actor: &mut A,
+    context: &SagaContext,
+    outcome: ParticipantTerminalKind,
+    now: u64,
+) -> Result<(), crate::state_ext::SagaStateStoreError> {
+    let reason = "run settled before step execution";
+    actor.record_batch_for_run_strict(
+        context,
+        vec![
+            ParticipantEvent::StepExecutionFailed {
+                error: reason.into(),
+                requires_compensation: false,
+                failed_at_millis: now,
+            },
+            ParticipantEvent::ParticipantTerminalRecorded {
+                saga_type: context.saga_type.clone(),
+                saga_started_at_millis: context.saga_started_at_millis,
+                outcome,
+                reason: reason.into(),
+                recorded_at_millis: now,
+            },
+        ],
+    )?;
+    actor.saga_support_mut().finalize_volatile_terminal(
+        &context.saga_type,
+        context.saga_id,
+        context.saga_started_at_millis,
+        outcome,
+        reason,
+        now,
+    );
+    Ok(())
 }
 
 fn split_output(output: StepOutput) -> Result<StepResult, AcceptedOutput> {
@@ -2505,7 +2562,7 @@ enum CompensationStart {
     Quarantined(Box<str>),
 }
 
-/// Unified durable undo classifier shared by live compensation and cold recovery.
+/// Live compensation decision using the durable evidence for the exact run.
 enum UndoClassification<'a> {
     Quarantined,
     AlreadyUndone,
@@ -2519,10 +2576,10 @@ fn classify_undo_evidence<'a>(evidence: &BorrowedRunEvidence<'a>) -> UndoClassif
     if evidence.quarantined {
         return UndoClassification::Quarantined;
     }
-    if evidence.undo_completed && !evidence.needs_reconciliation && !evidence.undo_intent_open {
+    if evidence.confirmed_undo() {
         return UndoClassification::AlreadyUndone;
     }
-    if crate::durability::no_effect_rejection_proven_borrowed(evidence) {
+    if evidence.rejected_without_effect() {
         return UndoClassification::NoEffect;
     }
     if evidence.needs_reconciliation {

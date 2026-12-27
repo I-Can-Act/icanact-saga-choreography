@@ -5,16 +5,24 @@ use crate::{SagaContext, SagaId};
 
 type QuarantineKey = (SagaId, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceState {
+    /// The real quarantine owns an ordered ticket. Earlier tickets must not
+    /// manufacture a substitute while that ticket is still draining.
+    Queued,
+    Unpersisted,
+    Durable,
+}
+
 /// Single source of truth for quarantined runs, their journal durability, and
 /// pending retry entries.
 ///
 /// Accessed as a leaf lock shared between `ResolverGate` and `AdmissionIndex`:
 /// never perform journal I/O or acquire `admission` or `BusState` while held.
-/// Invariant: every key in `pending` exists in `runs` with value `false`.
+/// Invariant: every key in `pending` exists in `runs` with state `Unpersisted`.
 #[derive(Default)]
 pub(super) struct QuarantineLedger {
-    /// Every quarantined run -> whether its `SagaQuarantined` row is proven in the journal.
-    runs: BTreeMap<QuarantineKey, bool>,
+    runs: BTreeMap<QuarantineKey, FenceState>,
     /// Unproven runs awaiting a journal retry, with the context the fence row needs.
     pending: BTreeMap<QuarantineKey, SagaContext>,
     /// Last retried key: retries rotate so one poison entry cannot starve others.
@@ -22,25 +30,45 @@ pub(super) struct QuarantineLedger {
 }
 
 impl QuarantineLedger {
-    /// Records a run as quarantined without downgrading an already-durable entry.
-    pub(super) fn record(&mut self, saga_id: SagaId, started_at_millis: u64) {
+    /// Returns true for the ticket responsible for establishing the fence.
+    pub(super) fn queue(&mut self, context: &SagaContext) -> bool {
+        let key = (context.saga_id, context.saga_started_at_millis);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.runs.entry(key) {
+            entry.insert(FenceState::Queued);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn needs_fence(&self, context: &SagaContext) -> bool {
         self.runs
+            .get(&(context.saga_id, context.saga_started_at_millis))
+            == Some(&FenceState::Unpersisted)
+    }
+
+    /// A local fence or failed ticket now requires a writer, unless one already succeeded.
+    pub(super) fn record(&mut self, saga_id: SagaId, started_at_millis: u64) {
+        let state = self
+            .runs
             .entry((saga_id, started_at_millis))
-            .or_insert(false);
+            .or_insert(FenceState::Unpersisted);
+        if *state == FenceState::Queued {
+            *state = FenceState::Unpersisted;
+        }
     }
 
     /// Marks a run's quarantine row as proven durable and drops any pending retry.
     pub(super) fn mark_durable(&mut self, saga_id: SagaId, started_at_millis: u64) {
         let key = (saga_id, started_at_millis);
-        self.runs.insert(key, true);
+        self.runs.insert(key, FenceState::Durable);
         self.pending.remove(&key);
     }
 
     /// Records a run and queues a retry context unless its quarantine is already durable.
     pub(super) fn track_pending(&mut self, context: &SagaContext) {
         let key = (context.saga_id, context.saga_started_at_millis);
-        let durable = self.runs.entry(key).or_insert(false);
-        if !*durable {
+        self.record(key.0, key.1);
+        if !self.is_durable(key.0, key.1) {
             self.pending.entry(key).or_insert_with(|| context.clone());
         }
     }
@@ -57,10 +85,7 @@ impl QuarantineLedger {
     }
 
     pub(super) fn is_durable(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
-        self.runs
-            .get(&(saga_id, started_at_millis))
-            .copied()
-            .unwrap_or(false)
+        self.runs.get(&(saga_id, started_at_millis)) == Some(&FenceState::Durable)
     }
 
     pub(super) fn is_pending(&self, saga_id: SagaId, started_at_millis: u64) -> bool {

@@ -7,7 +7,7 @@ Choreography-based saga coordination for `icanact-core` actors.
 - Saga event model (`SagaChoreographyEvent`, `SagaTerminalReply` / `SagaReplyTo` alias, `SagaFailureDetails::new`, `SagaReplyError`, `SagaContext::{try_new_root, try_from_parts, try_next_run_start_millis, try_with_step_name, try_next_step}`)
 - Participant traits (`SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant`)
 - Embedded participant-local saga state (`SagaParticipantSupport<S>` including `accepted_workflow_steps`, `accepted_workflow_compensations`, and `evict_reconciled_quarantine`) and scoped accepted handles (`SagaStateExt`, `AcceptedStepPolicy::try_new`, `AcceptedStepError::Durability` preserving `#[source] Option<JournalError>`)
-- Typestate startup coordinator (`bus.workflow::<C>()?.attach_durable_resolver(...)` -> `spawn_sync` / `spawn_async` / `recover_and_publish_participant` -> `.activate()?`), fluent managed ingress (`SagaIngress` with `IntoSagaIngressEvent`), fluent spawning/binding builders (`bus.spawn_*` returning `#[must_use] SagaBoundParticipant`, `bus.bind_*` with contract-validated `bind_participant`, `bind_participant_with_id`, and topic-only `bind_observer`), capability-authenticated tell ingress (`SagaTellEnvelope`), supervised channel auto-reconnect across restarts (`Closed` detection and re-registration), and authenticated terminal resolver (`PublishOrigin::Resolver`)
+- Typestate startup coordinator (`bus.workflow::<C>()?.attach_durable_resolver(...)` -> `spawn_sync` / `spawn_async` / `recover_and_publish_step` -> `.activate()?`), fluent managed ingress (`SagaIngress` with `IntoSagaIngressEvent`), fluent spawning/binding builders (`bus.spawn_*` returning `#[must_use] SagaBoundParticipant`, `bus.bind_*` with contract-validated `bind_participant`, `bind_participant_with_id`, and topic-only `bind_observer`), capability-authenticated tell ingress (`SagaTellEnvelope`), supervised channel auto-reconnect across restarts (`Closed` detection and re-registration), and authenticated terminal resolver (`PublishOrigin::Resolver`)
 - Run-scoped durable queries and quarantine eviction (`bus.read_durable_run_events(&ctx) -> Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`, `bus.evict_reconciled_quarantine(&ctx)`)
 - `shared-lmdb` (`heed 0.22 WithoutTls`) backing via `LmdbMultiDbStore` co-location with dynamic `MDB_MAP_FULL` auto-growth (16 GiB default cap; `.with_max_map_size_bytes(...)`, `.with_durability(DurabilityMode)`, and typed `LmdbConfigError` from `LmdbOpenOptions::from_env()`), BLAKE3 long dedupe hashing, zero-write-txn idle maintenance probe, and fail-closed duplicate `participant_key` enforcement (`SagaBindError::DuplicateParticipantNamespace`)
 - Public submodules (`binding`, `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, `prelude`) and curated crate-root exports (including `AcceptedStepPolicyError`, `LmdbConfigError`, and `SagaSupportPublishError`)
@@ -15,14 +15,14 @@ Choreography-based saga coordination for `icanact-core` actors.
 
 ## Startup Contract Gate (Required)
 
-Before publishing `SagaStarted`, register all of the following on the saga bus (enforced in
-compile-time order by `bus.workflow::<C>()?` returning `WorkflowSetup`, or via the low-level
-registration methods):
+Before publishing `SagaStarted`, complete these steps with `bus.workflow::<C>()?`
+and `WorkflowSetup` or the low-level methods.
 
 1. workflow contract (`bus.workflow::<C>()?`, or low-level `register_workflow_contract_provider`)
 2. durable terminal resolver/policy (`setup.attach_durable_resolver(...)`, or low-level `attach_durable_terminal_resolver_for_contract` in production; returns `Result<_, SagaBusSetupError>`)
 3. participant step bindings (`setup.spawn_sync` / `setup.spawn_async` returning `#[must_use] SagaBoundParticipant`, or `bus.bind_sync` / `bus.bind_async`, or `subscribe_workflow_step_fn`)
-4. resolver recovery activation (`setup.activate()?`, or low-level `activate_terminal_resolver_recovery_for_contract`)
+4. participant startup recovery and publication
+5. resolver recovery activation (`setup.activate()?`, or low-level `activate_terminal_resolver_recovery_for_contract`)
 
 Registering a workflow contract alone is not enough; `attach_terminal_resolver*` must succeed.
 Pre-fanout startup wiring violations (`missing_steps`, missing policy, missing contract,
@@ -72,11 +72,12 @@ let setup = bus
     .attach_durable_resolver("resolver", journal)?;
 
 // In real applications, spawn and recover participants through `setup` before activating:
-// - `let risk = setup.spawn_sync(risk_actor).channel::<C>("saga", 32).bind_workflow()?;`
+// - `let risk = setup.spawn_sync(risk_actor).channel::<OpenPositionContract>("saga", 32).bind_workflow()?;`
 //   (returns `#[must_use] SagaBoundParticipant`; dropping it unsubscribes the participant,
 //   or call `.into_parts()` to detach ownership. `.tell(MyCmd::SagaEvent)` receives a
 //   capability-authenticated `SagaTellEnvelope` accepted by `SagaIngress` via `IntoSagaIngressEvent`.)
-// - `setup.recover_and_publish_participant(&mut support, &[("open_position", "risk_check")])?;`
+// - With the bound participant's `support` attached to this bus, run
+//   `setup.recover_and_publish_step(&mut support, "risk_check")?;`
 // - For pre-spawned actors that ALREADY called `actor.attach_saga_bus(bus.clone())?`,
 //   use `setup.bus().bind_sync(&actor_ref).channel::<C>("saga", 32).bind_workflow()?`
 //   (`.bind_participant(...)` / `.bind_participant_with_id(...)` validate against the contract;
@@ -103,7 +104,7 @@ path: it stops the resolver and its watchdog, guards concurrent reattachment dur
 teardown, does not resolve waiters, and new starts for the saga type fail closed until
 a replacement is attached (and, for durable resolvers, recovery is activated).
 
-Startup order is enforced by `bus.workflow::<C>()?` (`WorkflowSetup`): (1) attach durable
+With `bus.workflow::<C>()?` (`WorkflowSetup`), (1) attach the durable
 resolver (`setup.attach_durable_resolver("resolver", journal)?`, holding recovery output) ->
 (2) open participant stores (each distinct participant actor sharing a `shared-lmdb` v4
 directory **must** pass a unique `participant_key` to
@@ -111,17 +112,20 @@ directory **must** pass a unique `participant_key` to
 `"{hex(participant_key)}:"`; attaching two live `SagaParticipantSupport` instances with the same
 durable namespace fails closed with `Err(SagaBindError::DuplicateParticipantNamespace { .. })` on
 `attach_bus` / `attach_saga_bus` / `spawn_*`) and run
-`durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup`
+`durability::recover_participant_startup_for_saga_type(&mut support, step_name, saga_type)`
+or `durability::recover_participants_startup(&mut support, registrations)` with
+`(step_name, saga_type)` registrations
 to atomically persist expired rejections/recovery quarantines, hydrate volatile state, and collect
 emitted choreography events -> (3) bind all required participants (`setup.spawn_*` returning
 `SagaBoundParticipant`, or `bus.bind_*`) and publish collected startup events via
-`durability::publish_recovered_participant_events(&mut support, &bus, events)` (or, after binding, call
-`setup.recover_and_publish_participant(&mut support, registrations)` /
-`durability::recover_and_publish_participant_startup`, which uses the authenticated recovery
-publication path, continues past individual publish
-errors, and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) call
-`setup.activate()?` (low-level `activate_terminal_resolver_recovery_for_contract`), then admit
-new `SagaStarted` events.
+`durability::publish_recovered_participant_events(&mut support, &bus, events)`. To combine
+collection and authenticated publication after binding, call
+`setup.recover_and_publish_step(&mut support, step_name)` for this contract or
+`durability::recover_and_publish_participant_startup(&mut support, registrations)` for a shared store.
+Publication attempts all events and counts those with positive delivery. Managed recovery
+checks the exact run in the resolver journal before skipping a quarantine. Forward
+dependency triggers wait for activation. (4) Check the recovery result and call `setup.activate()?` (low-level
+`activate_terminal_resolver_recovery_for_contract`) before admitting new `SagaStarted` events.
 Shared LMDB schema v4 (backed by `shared-lmdb` / `heed 0.22 WithoutTls` and `LmdbMultiDbStore`
 co-location, with dynamic `MDB_MAP_FULL` auto-growth up to 16 GiB by default, opt-in pinned sizing
 via `LmdbOpenOptions::new(cap)`, `.with_max_map_size_bytes(...)`, `.with_durability(DurabilityMode)`,

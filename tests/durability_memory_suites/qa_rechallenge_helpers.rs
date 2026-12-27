@@ -371,31 +371,26 @@ fn is_step_started(event: &SagaChoreographyEvent) -> bool {
     matches!(event, SagaChoreographyEvent::StepStarted { .. })
 }
 
-/// Real bus with the contract bound, filler subscribers (so the required path is
-/// deliverable) and a capturing subscriber. `reject_step_started` makes one
-/// subscriber refuse `StepStarted`, i.e. a genuine partial-delivery failure.
-fn real_bus(reject_step_started: bool) -> (SagaChoreographyBus, Seen) {
+/// Real bus with the resolver and required step bound. The capturing subscriber
+/// can interrupt `StepStarted` fanout to simulate a delivery failure.
+fn real_bus(fail_step_start_delivery: bool) -> (SagaChoreographyBus, Seen) {
     let bus = SagaChoreographyBus::new();
     bus.register_workflow_contract_provider::<RcContract>()
         .unwrap();
-    bus.subscribe_workflow_step_fn(TYPE, "a", move |event| {
-        !(reject_step_started && is_step_started(event))
-    })
-    .unwrap();
+    bus.subscribe_workflow_step_fn(TYPE, "a", |_| true).unwrap();
+    bus.attach_terminal_resolver_for_contract::<RcContract>("rc-resolver")
+        .unwrap();
     let seen: Seen = Arc::default();
     let sink = Arc::clone(&seen);
     bus.subscribe_checked_fn(TYPE, move |event| {
         sink.lock().unwrap().push(event.clone());
+        assert!(
+            !(fail_step_start_delivery && is_step_started(event)),
+            "injected StepStarted delivery failure"
+        );
         true
     })
     .unwrap();
-    if reject_step_started {
-        bus.subscribe_checked_fn(TYPE, |event| !is_step_started(event))
-            .unwrap();
-    }
-    for _ in 0..2 {
-        bus.subscribe_checked_fn(TYPE, |_| true).unwrap();
-    }
     (bus, seen)
 }
 
@@ -405,8 +400,6 @@ fn real_bus(reject_step_started: bool) -> (SagaChoreographyBus, Seen) {
 fn start_is_visible_on_the_real_bus_while_business_work_outlives_resolver_deadlines() {
     for (mode, id) in [(Mode::Sync, 9_101), (Mode::Async, 9_102)] {
         let (bus, seen) = real_bus(false);
-        bus.attach_terminal_resolver_for_contract::<RcContract>("rc-resolver")
-            .unwrap();
         let run = context_at(id, "a", SagaContext::now_millis());
         bus.publish_strict(start_of(&run)).unwrap();
 
@@ -462,6 +455,8 @@ fn start_is_visible_on_the_real_bus_while_business_work_outlives_resolver_deadli
 fn start_is_published_after_durable_intent_and_before_the_effect() {
     for mode in MODES {
         let (bus, seen) = real_bus(false);
+        let run = context_at(7, "a", SagaContext::now_millis());
+        bus.publish_strict(start_of(&run)).expect("start admitted");
         let world = World::new();
         let mut actor = world.actor();
         actor.saga.attach_bus(bus).unwrap();
@@ -476,7 +471,7 @@ fn start_is_published_after_durable_intent_and_before_the_effect() {
                 *probe_observed.lock().unwrap() = Some((published, kinds(&rows_of(&journal))));
             }
         }));
-        drive(mode, &mut actor, start());
+        drive(mode, &mut actor, start_of(&run));
         let (published, rows) = observed.lock().unwrap().clone().expect("effect ran");
         assert!(
             published,
@@ -493,11 +488,14 @@ fn start_is_published_after_durable_intent_and_before_the_effect() {
 #[test]
 fn failed_start_publication_prevents_the_effect_and_quarantines_visibly() {
     for mode in MODES {
-        let (bus, _seen) = real_bus(true);
+        let (bus, seen) = real_bus(true);
+        let run = context_at(7, "a", SagaContext::now_millis());
+        bus.publish_strict(start_of(&run)).expect("start admitted");
         let world = World::new();
         let mut actor = world.actor();
         actor.saga.attach_bus(bus).unwrap();
-        let out = drive(mode, &mut actor, start());
+        let out = drive(mode, &mut actor, start_of(&run));
+        assert_eq!(count_seen(&seen, is_step_started), 1, "{mode:?}");
         assert_eq!(
             world.effects(),
             0,
@@ -514,7 +512,7 @@ fn failed_start_publication_prevents_the_effect_and_quarantines_visibly() {
             "{mode:?}: intent and quarantine evidence retained: {rows:?}"
         );
         let mut cold = world.actor();
-        drive(mode, &mut cold, start());
+        drive(mode, &mut cold, start_of(&run));
         assert_eq!(world.effects(), 0, "{mode:?}: restart must not execute");
     }
 }

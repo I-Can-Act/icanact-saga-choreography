@@ -310,6 +310,12 @@ impl TerminalResolverJournal for ReadFailJournal {
     fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
         self.inner.append(event)
     }
+    fn append_batch(
+        &self,
+        events: &[SagaChoreographyEvent],
+    ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+        self.inner.append_batch(events)
+    }
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_all()
     }
@@ -608,13 +614,22 @@ fn partially_delivered_compensation_retains_reconciliation_evidence() {
 #[test]
 fn ingress_driven_recovery_output_is_held_until_activation_too() {
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-    let (bus, seen) = durable_bus(Arc::clone(&journal));
     let ctx = context(601, "a");
-    bus.publish_strict(completed(&ctx, "b")).unwrap();
+    journal.append(started(&ctx)).unwrap();
+    let (bus, seen) = durable_bus(Arc::clone(&journal));
+    let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+    support.attach_bus(bus.clone()).unwrap();
     // A later FIFO marker proves the resolver has finished handling completion.
-    bus.publish_strict(SagaChoreographyEvent::StepStarted {
-        context: ctx.try_next_step("b").expect("valid step"),
-    })
+    durability::publish_recovered_participant_events(
+        &mut support,
+        &bus,
+        vec![
+            completed(&ctx, "b"),
+            SagaChoreographyEvent::StepStarted {
+                context: ctx.try_next_step("b").expect("valid step"),
+            },
+        ],
+    )
     .unwrap();
     assert!(wait_until(Duration::from_secs(1), || journal
         .read_all()
