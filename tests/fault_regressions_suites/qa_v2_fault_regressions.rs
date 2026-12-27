@@ -1,4 +1,4 @@
-//! Adversarial QA v2 end-to-end regression suite proving remediation of
+//! QA v2 end-to-end regression suite proving remediation of
 //! verified production blockers PB-01 through PB-09 and new API/config
 //! invariants through the public crate surface.
 
@@ -1140,11 +1140,11 @@ fn pb05_async_pre_future_panic_and_mid_dispatch_cancellation_fail_closed() {
 }
 
 // ============================================================================
-// 6. PB-06: Unwinnable DAG, contradictory completion, spoofed SagaCompleted
+// 6. PB-06: Unwinnable DAG, contradictory completion, non-resolver SagaCompleted
 // ============================================================================
 
 #[test]
-fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradictory_or_spoofed_completions()
+fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradictory_or_non_resolver_completions()
  {
     const DIAMOND_STEPS: [SagaWorkflowStepContract; 4] = [
         SagaWorkflowStepContract {
@@ -1271,7 +1271,7 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
         "late contradictory StepCompleted after StepFailed must quarantine instead of completing: {late_out:?}"
     );
 
-    // --- (c) Non-resolver SagaCompleted cannot spoof outcome or suppress authoritative SagaFailed ---
+    // --- (c) Non-resolver SagaCompleted cannot set outcome or suppress authoritative SagaFailed ---
     let bus = SagaChoreographyBus::new();
     let seen = setup_chain_bus::<InMemoryTerminalResolverJournal>(&bus, None);
     let base_c = new_ctx(ChainContract::saga_type(), 6003, "a");
@@ -1280,11 +1280,11 @@ fn pb06_unwinnable_dag_fails_immediately_preserving_details_and_rejects_contradi
         payload: vec![1],
     })
     .unwrap();
-    let spoofed = SagaChoreographyEvent::SagaCompleted {
+    let external = SagaChoreographyEvent::SagaCompleted {
         context: base_c.next_step_unchecked("a"),
     };
     let err = bus
-        .publish_strict(spoofed)
+        .publish_strict(external)
         .expect_err("non-resolver SagaCompleted must be rejected");
     assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
     assert!(bus.take_terminal_outcome_for_run(&base_c).is_none());

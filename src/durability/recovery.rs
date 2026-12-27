@@ -1414,7 +1414,7 @@ pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
 }
 
 /// Publishes previously collected startup recovery events to `bus` through the
-/// authenticated recovery publication path, consuming `PANIC_QUARANTINE_PUBLISH_KEY`
+/// internal recovery publication path, consuming `PANIC_QUARANTINE_PUBLISH_KEY`
 /// only *after* delivery is confirmed (`stats.delivered > 0`).
 ///
 /// Use this when separating [`recover_participants_startup`] (before actor spawn/bind)
@@ -1509,7 +1509,7 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
 }
 
 /// Recovers all registered participants, hydrates volatile state, and strictly publishes
-/// recovered events to the attached bus through the authenticated recovery path,
+/// recovered events to the attached bus through the internal recovery path,
 /// consuming `PANIC_QUARANTINE_PUBLISH_KEY` only *after* delivery is confirmed
 /// (`stats.delivered > 0`).
 ///

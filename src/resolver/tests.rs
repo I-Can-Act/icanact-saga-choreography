@@ -2467,7 +2467,7 @@ fn contradictory_step_completed_after_step_failed_quarantines_instead_of_complet
 }
 
 #[test]
-fn spoofed_non_resolver_ordinary_terminals_are_ignored() {
+fn non_resolver_ordinary_terminals_are_ignored() {
     let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
     let base = ctx_at("risk_check", 250, 1_000, 1_000);
     assert!(
@@ -2485,7 +2485,7 @@ fn spoofed_non_resolver_ordinary_terminals_are_ignored() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaCompleted {
-                    context: base.next_step_unchecked("rogue_participant"),
+                    context: base.next_step_unchecked("undeclared_participant"),
                 },
                 1_001,
             )
@@ -2495,8 +2495,8 @@ fn spoofed_non_resolver_ordinary_terminals_are_ignored() {
         resolver
             .ingest_at(
                 &SagaChoreographyEvent::SagaFailed {
-                    context: base.next_step_unchecked("rogue_participant"),
-                    reason: "spoofed".into(),
+                    context: base.next_step_unchecked("undeclared_participant"),
+                    reason: "external".into(),
                     failure: None,
                 },
                 1_002,
@@ -2734,7 +2734,7 @@ fn duplicate_progress_events_and_out_of_order_renewals_are_hygienic() {
                 &SagaChoreographyEvent::CompensationAccepted {
                     context: base.next_step_unchecked("risk_check"),
                     participant_id: "account-balance".into(),
-                    execution_id: StepExecutionId::new("undo-rogue"),
+                    execution_id: StepExecutionId::new("undo-unmatched"),
                     deadline_at_millis: 9_000,
                     hard_deadline_at_millis: 10_000,
                 },
@@ -4958,7 +4958,7 @@ fn non_resolver_ordinary_terminal_for_newer_run_does_not_evict_existing_terminal
         [SagaChoreographyEvent::SagaFailed { .. }]
     ));
 
-    // A spoofed non-resolver-authored SagaCompleted for a newer run must be rejected
+    // A non-resolver-authored SagaCompleted for a newer run must be rejected
     // without evicting run1's terminal state.
     let run2 = ctx_at("not_resolver", 3106, 2_000, 2_000);
     assert!(

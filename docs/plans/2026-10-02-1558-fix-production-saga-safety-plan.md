@@ -62,7 +62,7 @@ Passing observation probes establish defects; they are not remediation acceptanc
 
 - R6. Rollback is absorbing for forward success; late effects join the remaining rollback obligations or force evidence-preserving quarantine.
 - R7. Forward overall/stalled timeouts initiate rollback when effects exist; expiry during unresolved rollback quarantines instead of reporting ordinary failure.
-- R8. Required-delivery and actor-forwarding failures never manufacture an ordinary terminal failure that bypasses unresolved effects.
+- R8. Required-delivery and actor-forwarding failures never manufacture an ordinary terminal failure that skips unresolved effects.
 - R9. Recovered watchdog output and new start admission respect the attach, bind, then activate boundary.
 - R10. The resolver issues compensation sequentially in reverse completion order and waits for authoritative resolution before advancing.
 

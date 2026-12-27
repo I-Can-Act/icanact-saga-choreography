@@ -58,7 +58,7 @@ fn quarantined(saga_id: u64, saga_type: &str, started_at: u64) -> SagaChoreograp
     }
 }
 
-fn tamper_rows(
+fn edit_rows(
     path: &Path,
     map_size: usize,
     edit: impl FnOnce(&heed::Database<Str, Bytes>, &mut heed::RwTxn<'_>),
@@ -118,7 +118,7 @@ fn corrupted_rows_remain_errors() {
         journal.append(started(2, "a", 1, 4)).unwrap();
         journal.append(completed(2, "a", 1)).unwrap();
         drop(journal);
-        tamper_rows(dir.path(), 1024 * 1024 * 1024, |rows, wtxn| {
+        edit_rows(dir.path(), 1024 * 1024 * 1024, |rows, wtxn| {
             let key = rows
                 .iter(wtxn)
                 .unwrap()

@@ -52,7 +52,7 @@ tests below, which are in this repository, assert safe behavior instead.
     also closes the late-after-terminal boundary.
 11. `qa_confirms_anyof_sibling_completion_succeeds_during_pending_rollback`:
     resolver `anyof_success_cannot_complete_while_rollback_is_pending` and
-    `non_compensating_failure_during_rollback_does_not_bypass_obligations`.
+    `non_compensating_failure_during_rollback_keeps_obligations`.
 12. `qa_confirms_compensation_list_order_is_not_enforced_by_participants`:
     resolver `undo_is_singleton_reverse_order_and_ignores_duplicates` and the accepted-undo
     successor barrier; helpers' legacy-head tests run both sync and async; workflow
@@ -371,11 +371,11 @@ primitives and external idempotency. This change does not establish Linux/Window
 production load, real external-service or current dependency-advisory certification;
 `README.md` examples are compiled as `ReadmeDoctests` under `--features lmdb`.
 
-## Adversarial QA & 0.2.0 Remediation Coverage
+## QA & 0.2.0 Remediation Coverage
 
 The `0.2.0` remediation addresses findings `PB-01`..`PB-08` across storage, bus safety,
 async workflows, encapsulation, and error ergonomics. Primary regression coverage lives
-in `tests/qa_adversarial_remediation.rs` alongside the unit suites in `src/bus.rs`,
+in `tests/qa_fault_remediation.rs` alongside the unit suites in `src/bus.rs`,
 `src/binding.rs`, `src/durability.rs`, `src/journal.rs`, `src/lmdb_owner.rs`,
 `src/resolver.rs`, `src/resolver_journal.rs`, and `src/support.rs`:
 
@@ -412,11 +412,11 @@ in `tests/qa_adversarial_remediation.rs` alongside the unit suites in `src/bus.r
   `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
   `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.
 
-## Adversarial QA v2 remediation coverage
+## QA v2 remediation coverage
 
 The follow-up QA v2 pass addresses `PB-01`..`PB-09`, `PERF-01`..`PERF-02`,
 `SIMP-01`..`SIMP-03`, and `API-01`..`API-02`. Dedicated cross-subsystem regressions are
-tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit suites in
+tracked in `tests/qa_v2_fault_regressions.rs` alongside the subsystem unit suites in
 `src/lmdb_owner.rs`, `src/journal.rs`, `src/resolver_journal.rs`, `src/resolver/tests.rs`,
 `src/bus/tests.rs`, `src/binding.rs`, `src/durability/tests.rs`, `src/support.rs`,
 `src/context.rs`, and `src/workflow_contract.rs`:
@@ -424,48 +424,48 @@ tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit
 - **PB-01 (LMDB v4 open safety & split-brain protection):** `LmdbOpenOptions` with OS
   page-size map validation, `max_readers >= 8`, `env.clear_stale_readers()` on open,
   and `"r:"` vs `"rt:"` split-brain refusal (`src/lmdb_owner.rs`,
-  `src/resolver_journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  `src/resolver_journal.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-02 (dedupe key bounds & compaction safety):** hex encoding for short markers and
   disjoint `"h:"` + SHA-256 base64url hashing up to `MAX_DEDUPE_KEY_BYTES` (4 KiB),
   atomic map-full rollback, and sequence-exhaustion checks (`src/lmdb_owner.rs`,
-  `src/journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  `src/journal.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-03 (bus concurrency, ingress ordering & fail-closed unattached ingress):** per-run
   ticketed ingress order, `SagaBusConfig`, watchdog/detach hygiene, and fail-closed
   4-argument managed ingress when no bus is attached (`src/bus/tests.rs`,
-  `src/durability/tests.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  `src/durability/tests.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-04 (irreversible declared effects):** `StepCompleted.has_declared_effect: bool`,
   resolver tracking of irreversible declared effects, undoing compensable peers first,
   and emitting `SagaQuarantined` instead of `SagaFailed` (`src/resolver/tests.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 - **PB-05 (atomic startup recovery & accepted-step/compensation lifecycle):** single-pass
   `recover_participant_startup_for_saga_type` / `recover_participants_startup` /
   `recover_and_publish_participant_startup` writing expired rejections before hydration,
   plus `poll_accepted_compensation_timeouts` (`src/durability/tests.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 - **PB-06 (DAG soundness, `workflow_satisfiable` & `depends_on` verification):** start
   gating via `workflow_satisfiable`, bidirectional participant `depends_on()` verification
   against `SagaWorkflowContract`, and recovery separation (`src/resolver/tests.rs`,
-  `src/workflow_contract.rs`, `src/binding.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  `src/workflow_contract.rs`, `src/binding.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-07 (waiter isolation & non-poisoning admission):** run-scoped waiters only (ID-only
   waiter APIs removed), non-poisoning duplicate-start refusal, and typed error matching
-  (`src/bus/tests.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  (`src/bus/tests.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-08 (async workflow safety & compensation completion):**
   `complete_accepted_async_workflow_compensation[_and_publish]`, `*_and_publish` variants,
   cancellation reconciliation, and `AsyncSagaWorkflowParticipant::dispatch_effect`
-  (`src/durability/tests.rs`, `src/support.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  (`src/durability/tests.rs`, `src/support.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-09 (`SagaContext` encapsulation & `#[non_exhaustive]` events):** `pub(crate)`
   fields behind getters + `new_root`/`from_parts`/`with_*`, `#[non_exhaustive]` on
   `SagaChoreographyEvent` / `StepAccepted` / `CompensationAccepted`, and removal of
   `global_saga_choreography_bus` (`src/context.rs`, `src/bus/tests.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 - **PERF-01 (O(active) resolver polling & bounded LMDB maintenance):** O(active) watchdog
   timeout polling in `src/resolver/mod.rs` and `LmdbMaintenanceConfig` background
   compaction batches (`src/resolver/tests.rs`, `src/lmdb_owner.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 - **PERF-02 (single-pass `StateExt` & startup recovery):** single-pass run evidence
   scanning in `src/state_ext.rs` and single unresolved-index scan across multiple
   registrations in `recover_participants_startup` (`src/durability/tests.rs`,
-  `src/journal.rs`, `tests/qa_v2_adversarial_regressions.rs`).
+  `src/journal.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **SIMP-01 (modularized bus, durability, and resolver):** split `src/bus/`,
   `src/durability/`, and `src/resolver/` into focused submodules and deduplicated helper
   protocol core (`src/bus/tests.rs`, `src/durability/tests.rs`, `src/resolver/tests.rs`).
@@ -473,7 +473,7 @@ tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit
   `global_saga_choreography_bus`, panicking `subscribe_fn`/`subscribe_saga_type_fn`,
   `WorkflowDependencySpec`, unchecked `workflow_saga_types`, legacy LMDB aliases, and
   split startup recovery (`src/binding.rs`, `src/durability/tests.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 - **SIMP-03 (clean workflow contract macro):** bare `on_start` and bare `any` syntax in
   `define_saga_workflow_contract!` (`src/workflow_contract.rs`, `ReadmeDoctests`).
 - **API-01 (typed configs & `ChannelMode` binding ergonomics):** `SagaBusConfig`,
@@ -482,32 +482,32 @@ tracked in `tests/qa_v2_adversarial_regressions.rs` alongside the subsystem unit
 - **API-02 (async workflow parity & scoped `*_and_publish` ergonomics):**
   `checked_*_workflow_saga_types`, `complete_accepted_*_and_publish`, and
   `recover_and_publish_participant_startup` (`src/binding.rs`, `src/durability/tests.rs`,
-  `tests/qa_v2_adversarial_regressions.rs`).
+  `tests/qa_v2_fault_regressions.rs`).
 
-## Adversarial QA v3 remediation coverage
+## QA v3 remediation coverage
 
 The QA v3 remediation and zero-legacy consolidation pass addresses `PB-01`..`PB-12`,
 `PERF-01`..`PERF-04`, `SIMP-01`..`SIMP-04`, and `API-01`..`API-04`. Dedicated
-cross-subsystem regressions live in `tests/qa_v3_adversarial_regressions.rs` alongside
+cross-subsystem regressions live in `tests/qa_v3_fault_regressions.rs` alongside
 the subsystem unit suites in `src/bus/tests.rs`, `src/binding.rs`,
 `src/durability/tests.rs`, `src/helpers.rs`, `src/journal.rs`, `src/lmdb_owner.rs`,
 `src/resolver/tests.rs`, `src/resolver_journal.rs`, `src/context.rs`, `src/events.rs`,
 and `src/workflow_contract.rs`:
 
-- **PB-01 (authenticated resolver origin):** internal `PublishOrigin::Resolver` prevents
-  external callers from forging `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or
-  bypass pre-activation/known-run quarantine checks
-  (`src/bus/tests.rs::pb01_spoofed_terminal_resolver_step_external_publish_is_rejected`,
-  `tests/qa_v3_adversarial_regressions.rs`).
+- **PB-01 (resolver origin check):** internal `PublishOrigin::Resolver` prevents
+  external callers from using `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or
+  skip pre-activation/known-run quarantine checks
+  (`src/bus/tests.rs::pb01_external_publish_of_terminal_resolver_step_is_rejected`,
+  `tests/qa_v3_fault_regressions.rs`).
 - **PB-02 (run-token ceiling & typed reply errors):** `SagaContext::{try_new_root, try_from_parts}`
   with `MAX_OBSERVABLE_RUN_START_MILLIS` ceiling and `SagaContextError`, plus typed
   `SagaReplyError` (`SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>`)
-  (`src/context.rs`, `src/events.rs`, `tests/qa_v3_adversarial_regressions.rs`).
+  (`src/context.rs`, `src/events.rs`, `tests/qa_v3_fault_regressions.rs`).
 - **PB-03 (recovery panic replay & expired quarantine persistence):** tombstoned
   quarantine replay preserving `participant_id`, duplicate recovery registration refusal,
   and durable quarantine writes for expired `QuarantineSaga` accepted steps and
   compensations (`src/durability/tests.rs::pb03_*`,
-  `tests/qa_v3_adversarial_regressions.rs`).
+  `tests/qa_v3_fault_regressions.rs`).
 - **PB-04 (cross-run quarantine fencing & escalation parity):** older-run quarantine
   fencing, post-failure escalation parity, directional cross-run quarantine, coherent
   volatile fencing, and dropping untouched admission markers
@@ -569,13 +569,13 @@ and `src/workflow_contract.rs`:
   `SagaBusConfig` fields with `resolver_mailbox_capacity` / `waiter_capacity`, and
   resolution of the five verified documentation contradictions across `README.md`,
   `docs/architecture.md`, `docs/integration_guide.md`, and `docs/operations.md`
-  (`ReadmeDoctests`, `tests/qa_v3_adversarial_regressions.rs`).
+  (`ReadmeDoctests`, `tests/qa_v3_fault_regressions.rs`).
 
-## Adversarial QA v4 remediation coverage
+## QA v4 remediation coverage
 
 The QA v4 remediation pass covers `PB-01`..`PB-10`, `PERF-01`..`PERF-04`,
 `SIMP-01`..`SIMP-04`, and `API-01`..`API-04`. Dedicated cross-subsystem regressions are
-tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit suites in
+tracked in `tests/qa_v4_fault_regressions.rs` alongside the subsystem unit suites in
 `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src/journal.rs`,
 `src/durability/tests.rs`, `src/helpers.rs`, `src/support.rs`, `src/binding.rs`,
 `src/context.rs`, and `src/errors.rs`:
@@ -584,26 +584,26 @@ tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
   runs is rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout,
   resolver ingress, or durable journaling
   (`src/bus/tests.rs::pb01_external_quarantine_unknown_detached_lookup_failed_and_context_invariants`,
-  `tests/qa_v4_adversarial_regressions.rs`).
+  `tests/qa_v4_fault_regressions.rs`).
 - **PB-02 (pre-fanout startup refusal without split-brain):** incomplete startup wiring
   (`missing_steps`, missing policy, missing contract, `first_step` mismatch) rejects waiters
   with `Err(SagaReplyError::StartRejected)` and returns `Err(SagaBusPublishError::AdmissionRejected)`
   without latching `BusState.terminals` or broadcasting a synthetic `SagaFailed`, keeping
   retries with the same `SagaContext` clean
   (`src/bus/tests.rs::pb02_rejected_start_for_missing_step_does_not_poison_retry_with_same_context`,
-  `tests/qa_v4_adversarial_regressions.rs`).
+  `tests/qa_v4_fault_regressions.rs`).
 - **PB-03 (resolver capacity & quarantine append failure fencing):** capacity lets completing
   steps proceed while blocking intermediate work before journaling, and append failure on
   incoming quarantine still fences successors (`src/bus/tests.rs::pb03_*`,
-  `tests/qa_v4_adversarial_regressions.rs`).
+  `tests/qa_v4_fault_regressions.rs`).
 - **PB-04 (resolver/DAG/clock soundness):** idempotent primary failure upgrade during
   rollback, unseen `StepAccepted` quarantine handling, late unauthorized upstream failure
   handling, backward clock-jump anchor clamping, and malformed/cyclic policy validation
-  (`src/resolver/tests.rs::pb04a_*`..`pb04e_*`, `tests/qa_v4_adversarial_regressions.rs`).
+  (`src/resolver/tests.rs::pb04a_*`..`pb04e_*`, `tests/qa_v4_fault_regressions.rs`).
 - **PB-05 (accepted lifecycle & timeout polling):** ordinary terminal latch clears accepted
   work/`active_accepted`, structured timeout matching dequeues compensation-required polling,
   and accepted-compensation guards (`src/support.rs`,
-  `src/durability/tests.rs::wave2a_pb05_*`, `tests/qa_v4_adversarial_regressions.rs`).
+  `src/durability/tests.rs::wave2a_pb05_*`, `tests/qa_v4_fault_regressions.rs`).
 - **PB-06 (unconfirmed result quarantine persistence):** persists quarantine and publishes
   without aborting (`src/durability/tests.rs::wave2a_pb06_*`).
 - **PB-07 (nested async drop guards):** independent cancellation flags preserve healthy
@@ -623,7 +623,7 @@ tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
   eviction), orphan tracking on `unlatch_terminal_scope`, and fail-closed compaction on
   corrupted terminal fences (`src/support.rs`,
   `src/lmdb_owner.rs::corrupted_terminal_fence_fails_closed_in_compaction`,
-  `tests/qa_v4_adversarial_regressions.rs`).
+  `tests/qa_v4_fault_regressions.rs`).
 - **PERF-01 (per-job LMDB maintenance & cursor-based `PoisonRunTracker`):** independent
   `next_due` scheduling, owner config restoration, stale poison-entry cleanup, cursor-based
   skip-set avoiding FIFO starvation, and `bytecheck` terminal-fence validation
@@ -662,7 +662,7 @@ tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
   `PB-01`/`PB-02`/`PB-10`/`API-01..03` prose alignment, and `ReadmeDoctests` + rustdoc
   `-D warnings` verification across `README.md`, `docs/*.md`, and `spec/PLAN.md`.
 
-## Adversarial QA v5 remediation coverage
+## QA v5 remediation coverage
 
 The QA v5 pass hardens `shared-lmdb` storage, bus/resolver/detach/activation invariants,
 participant/binding safety, zero-legacy `0.2.0` APIs, and consolidates the 39 integration
@@ -743,7 +743,7 @@ test binaries into 5 domain suites:
   `ParticipantStore::{append_batch_for_run_if_unchanged, is_processed_for_run}`,
   `SagaTerminalReply` (`SagaReplyTo` alias), and `#[non_exhaustive]` outcome/output types.
 
-### Adversarial QA round 19
+### QA round 19
 
 - **Settled runs leave active tracking:** `retain_terminal_saga_strict` /
   `retain_terminal_event_strict` drop the active state of ordinary runs but keep
@@ -761,7 +761,7 @@ test binaries into 5 domain suites:
 - **One eviction queue per participant run:** a completed run no longer also counts in the orphan
   queue (`src/support.rs::track_completed_candidate_clears_orphan_queue_membership`).
 
-### Adversarial QA round 20
+### QA round 20
 
 - **Eviction persists the quarantine first:** on a durable resolver `evict_reconciled_quarantine`
   journals a quarantine that is not durable yet before forgetting the run, and returns an error
@@ -788,5 +788,5 @@ citations to `tests/<name>.rs` now live under `tests/<suite>_suites/<name>.rs`):
 | `lifecycle_e2e` | `tests/lifecycle_e2e_suites/` | `async_participant_integration`, `async_workflow_lifecycle_e2e` (`test-harness`), `fixtures_selftest`, `order_lifecycle_e2e`, `parallel_failure`, `saga_testkit_smoke` (`test-harness`) |
 | `bus_resolver` | `tests/bus_resolver_suites/` | `bus_drop_deadlock`, `start_backpressure`, `resolver_journal_ownership`, `r29_journal_sequence` (`lmdb`), `qa_review_bus`, `qa_remediation_bus`, `qa_rechallenge_bus`, `qa_review4_bus`, `qa_review5_bus`, `qa_review_resolver`, `qa_remediation_resolver`, `qa_remediation_resolver_journal` |
 | `durability_memory` | `tests/durability_memory_suites/` | `durability_in_memory`, `durability_integration`, `qa_review_durability`, `qa_rechallenge_durability`, `qa_review_state`, `qa_remediation_state`, `qa_rechallenge_state`, `qa_review4_state`, `qa_review_helpers`, `qa_remediation_helpers`, `qa_rechallenge_helpers`, `qa_review5_helpers`, `qa_review4_participants`, `qa_remediation_workflows`, `qa_remediation_integration` |
-| `durability_lmdb` | `tests/durability_lmdb_suites/` | `durability_lmdb_integration`, `qa_shared_lmdb_adversarial` |
-| `adversarial_regressions` | `tests/adversarial_regressions_suites/` | `qa_adversarial_remediation`, `qa_v2_adversarial_regressions` (`lmdb,test-harness`), `qa_v3_adversarial_regressions` (`lmdb,test-harness`), `qa_v4_adversarial_regressions` (`lmdb,test-harness`) |
+| `durability_lmdb` | `tests/durability_lmdb_suites/` | `durability_lmdb_integration`, `qa_shared_lmdb_edge_cases` |
+| `fault_regressions` | `tests/fault_regressions_suites/` | `qa_fault_remediation`, `qa_v2_fault_regressions` (`lmdb,test-harness`), `qa_v3_fault_regressions` (`lmdb,test-harness`), `qa_v4_fault_regressions` (`lmdb,test-harness`) |

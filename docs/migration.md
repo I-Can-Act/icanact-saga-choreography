@@ -58,7 +58,7 @@ operation.
    `SagaContext` (preserving type, ID, and start). Internal reply completion/rejection
    (`complete_terminal_reply_for_run` / `reject_terminal_reply_for_run`) is `pub(crate)`
    and driven only by the resolver and bus admission paths. Legacy ID-only waiter APIs
-   were removed in v0.2 (see the Adversarial QA v2 section below).
+   were removed in v0.2 (see the QA v2 section below).
 8. **Pruning is destructive.** Permanent fences and unresolved evidence are not routine
    cleanup targets. Resolver compaction preserves fences and all quarantined/unresolved
    history. `prune_saga_strict` and backend pruning remove replay protection.
@@ -171,7 +171,7 @@ operation.
    `apply_async_workflow_participant_saga_ingress*`, `spawn_and_bind_*`,
    `SagaParticipantSupport::try_new`, and `SagaContext::new_root`.
 
-## 0.2.0 adversarial QA v2 cleanup
+## 0.2.0 QA v2 cleanup
 
 The follow-up QA v2 pass tightens encapsulation, removes legacy/unscoped/panicking APIs,
 and aligns storage, resolver, and ingress semantics:
@@ -241,7 +241,7 @@ and aligns storage, resolver, and ingress semantics:
    (See the QA v3 section below for the current zero-legacy API surface that supersedes
    earlier v0.2 / QA v2 helper names listed here for historical traceability.)
 
-## Adversarial QA v3 Remediation & Zero-Legacy API Consolidation
+## QA v3 Remediation & Zero-Legacy API Consolidation
 
 The QA v3 pass resolves `PB-01`..`PB-12`, `PERF-01`..`PERF-04`, `SIMP-01`..`SIMP-04`,
 and `API-01`..`API-04`, and removes every remaining legacy alias so the crate exposes
@@ -288,8 +288,8 @@ a single canonical API surface:
      `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, and
      `prelude` with a slim crate root.
 2. **Hardened bus, context, event, and resolver semantics:**
-   - **`PB-01`:** internal `PublishOrigin::Resolver` authenticates ordinary terminal
-     events; external callers cannot forge `TERMINAL_RESOLVER_STEP` or bypass
+   - **`PB-01`:** internal `PublishOrigin::Resolver` identifies ordinary terminal
+     events; external callers cannot use `TERMINAL_RESOLVER_STEP` or skip
      pre-activation/known-run quarantine checks.
    - **`PB-02` / `API-02`:** typed `SagaReplyError`
      (`SagaReplyToResult = Result<SagaReplyTo, SagaReplyError>`), validated
@@ -319,14 +319,14 @@ a single canonical API surface:
    - **`API-01`..`API-04`:** fluent spawn/bind builders, scoped accepted handles,
      zero-legacy API removals, and documentation contradiction fixes across `README.md`,
      `docs/architecture.md`, `docs/integration_guide.md`, and `docs/operations.md`.
-   Cross-subsystem regressions are tracked in `tests/qa_v3_adversarial_regressions.rs`.
+   Cross-subsystem regressions are tracked in `tests/qa_v3_fault_regressions.rs`.
 
-## Adversarial QA v4 Remediation Coverage
+## QA v4 Remediation Coverage
 
 The QA v4 remediation pass closes `PB-01`..`PB-10`, `PERF-01`..`PERF-04`, `SIMP-01`..`SIMP-04`,
 and `API-01`..`API-04` across bus admission, resolver soundness, LMDB maintenance,
 participant durability, bindings, and public API ergonomics. Primary cross-subsystem
-regressions live in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
+regressions live in `tests/qa_v4_fault_regressions.rs` alongside the subsystem unit
 suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src/journal.rs`,
 `src/durability/tests.rs`, `src/helpers.rs`, `src/support.rs`, `src/binding.rs`,
 `src/context.rs`, and `src/errors.rs`:
@@ -388,7 +388,7 @@ suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src
      participant `evict_reconciled_quarantine` docs, and `ReadmeDoctests` / rustdoc
      `-D warnings` verification.
 
-## Adversarial QA v5 (`0.2.0`) — Finalized Zero-Legacy Cleanups
+## QA v5 (`0.2.0`) — Finalized Zero-Legacy Cleanups
 
 The QA v5 pass finalizes the `0.2.0` API surface with zero legacy shims, hardens
 `shared-lmdb` storage and supervised restarts, and consolidates the integration test
@@ -418,7 +418,7 @@ matrix:
      `(env_id, namespace)` fails closed with
      `Err(SagaBindError::DuplicateParticipantNamespace { env_id, namespace })` instead
      of emitting the previous `duplicate_participant_store_namespace_attached` warning.
-5. **Capability-authenticated tell ingress & RAII binding guards:**
+5. **Capability-checked tell ingress & RAII binding guards:**
    - `.tell(...)` bindings now pass `SagaTellEnvelope` (unforgeable in production
      builds; `SagaTellEnvelope::for_testing` is gated on `test-harness`). `SagaIngress`
      accepts `impl IntoSagaIngressEvent` (sealed to `SagaChoreographyEvent` and
@@ -462,7 +462,7 @@ matrix:
 9. **Consolidated 5-binary integration test architecture:**
    - Consolidated 39 integration test binaries into 5 domain suites:
      `tests/lifecycle_e2e.rs`, `tests/bus_resolver.rs`, `tests/durability_memory.rs`,
-     `tests/durability_lmdb.rs`, and `tests/adversarial_regressions.rs`.
+     `tests/durability_lmdb.rs`, and `tests/fault_regressions.rs`.
 
 ## Drain before upgrading from baseline
 
@@ -472,7 +472,7 @@ ordinary completion or compensated failure in resolver/application records, with
 unresolved participant execution/undo history. Baseline participants may already have
 pruned terminal detail, so an empty store alone is not proof of ordinary resolution.
 Only then upgrade. Stores that already contain unidentified execution or unconfirmed
-results remain blocked; keep them intact. Do not prune, forge identity or hand-edit them, and do not
+results remain blocked; keep them intact. Do not prune, invent identity or hand-edit them, and do not
 expect a built-in safe-clear.
 
 ## Behavioral policies
