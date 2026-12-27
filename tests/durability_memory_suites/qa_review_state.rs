@@ -124,7 +124,7 @@ fn resolved_undo_and_idle_run_can_retain_ordinary_failure() {
     }
 }
 #[test]
-fn earlier_kept_effect_does_not_poison_a_later_idle_run() {
+fn earlier_kept_effect_does_not_affect_a_later_idle_run() {
     let mut actor = actor();
     let old = ctx(100);
     started(&actor, &old);

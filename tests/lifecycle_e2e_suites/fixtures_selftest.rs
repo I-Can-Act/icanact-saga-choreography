@@ -43,7 +43,7 @@ fn naive_two_appends(j: &impl ParticipantStore) -> Result<(), JournalError> {
 }
 
 #[test]
-fn fault_store_detects_injected_append_failure() {
+fn fault_store_detects_simulated_append_failure() {
     let ctx = context();
     // Control: nothing armed, scenario succeeds and both events are stored.
     let control = FaultStore::new(InMemoryParticipantStore::new());
@@ -55,7 +55,7 @@ fn fault_store_detects_injected_append_failure() {
     armed.fail_once(JournalOp::Append, FaultTrigger::NthCall(2));
     assert!(
         naive_two_appends(&armed).is_err(),
-        "injected append failure must surface"
+        "simulated append failure must surface"
     );
     assert_eq!(armed.call_count(JournalOp::Append), 2);
     assert_eq!(
@@ -196,7 +196,7 @@ fn every_store_operation_has_an_independent_shared_one_shot_fault() {
         assert!(
             error
                 .to_string()
-                .contains(&format!("injected {op:?} failure")),
+                .contains(&format!("simulated {op:?} failure")),
             "{error}"
         );
         assert_eq!(store.call_count(op), 1, "clone shares {op:?} counter");
@@ -237,7 +237,7 @@ fn batch_event_kind_fault_matches_every_position_without_partial_writes() {
                 .append_batch_for_run(&ctx, batch.clone())
                 .unwrap_err()
                 .to_string()
-                .contains("injected AppendBatch")
+                .contains("simulated AppendBatch")
         );
         assert!(
             store

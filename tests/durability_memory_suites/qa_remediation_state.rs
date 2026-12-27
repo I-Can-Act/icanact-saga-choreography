@@ -145,7 +145,7 @@ fn later_ordinary_run_is_admitted_and_older_events_become_stale() {
             latest_started_at_millis: 200
         }
     );
-    // The new run is not poisoned by the old tombstone.
+    // The new run is not affected by the old tombstone.
     assert!(
         restarted
             .admit_participant_event_strict(&new)

@@ -115,7 +115,7 @@ fn event_kind(event: &ParticipantEvent) -> &'static str {
     }
 }
 
-/// Unified participant-store wrapper injecting failures. Cloning shares the inner store, rules
+/// Unified participant-store wrapper simulating failures. Cloning shares the inner store, rules
 /// and counters, so a "reopened" actor can be given a clone.
 pub struct FaultStore<S: ParticipantStore> {
     inner: Arc<S>,
@@ -197,7 +197,7 @@ impl<S: ParticipantStore> FaultStore<S> {
             if hit {
                 rule.fired = true;
                 return Err(JournalError::Storage(
-                    format!("injected {op:?} failure (call {n})").into(),
+                    format!("simulated {op:?} failure (call {n})").into(),
                 ));
             }
         }

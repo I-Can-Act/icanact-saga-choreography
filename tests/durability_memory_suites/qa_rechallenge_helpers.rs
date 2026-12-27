@@ -386,7 +386,7 @@ fn real_bus(fail_step_start_delivery: bool) -> (SagaChoreographyBus, Seen) {
         sink.lock().unwrap().push(event.clone());
         assert!(
             !(fail_step_start_delivery && is_step_started(event)),
-            "injected StepStarted delivery failure"
+            "simulated StepStarted delivery failure"
         );
         true
     })

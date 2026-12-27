@@ -556,7 +556,7 @@ fn foreground_prune_fails_closed_when_age_index_disagrees_with_summary() {
 }
 
 #[test]
-fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
+fn background_maintenance_isolates_unreadable_run_and_compacts_healthy_runs() {
     use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
     use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
     let dir = tempfile::tempdir().unwrap();
@@ -591,7 +591,7 @@ fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
             .map(|r| r.unwrap().0.to_owned())
             .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
             .unwrap();
-        rows.put(&mut txn, &key, b"corrupt-poison-pill").unwrap();
+        rows.put(&mut txn, &key, b"corrupt-row").unwrap();
         txn.commit().unwrap();
         key
     };
@@ -625,7 +625,7 @@ fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
             .unwrap()
             .len(),
         1,
-        "healthy run behind poison pill must still be compacted"
+        "healthy run behind unreadable run must still be compacted"
     );
     let rtxn = owner.env().read_txn().unwrap();
     let rows = owner
@@ -635,8 +635,8 @@ fn background_maintenance_isolates_poison_pill_and_compacts_healthy_runs() {
         .unwrap();
     assert_eq!(
         rows.get(&rtxn, &bad_key).unwrap(),
-        Some(b"corrupt-poison-pill".as_slice()),
-        "poison-pill row must stay untouched"
+        Some(b"corrupt-row".as_slice()),
+        "unreadable row must stay untouched"
     );
 }
 
@@ -854,7 +854,7 @@ fn maintenance_per_job_deadlines_and_owner_config_restoration() {
 }
 
 #[test]
-fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
+fn unreadable_run_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
     use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
     use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
 
@@ -864,7 +864,7 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
     let tables = owner.ensure_schema_tables().unwrap();
     let namespace = format!("{}:", hex("worker"));
 
-    // 1. Stale poison entries (pruned, quarantined, or already compacted) are removed on retry.
+    // 1. Stale unreadable entries (pruned, quarantined, or already compacted) are removed on retry.
     let pruned_c = DeterministicContextBuilder::default()
         .with_saga_id(1)
         .build();
@@ -980,12 +980,12 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
         .unwrap();
         txn.commit().unwrap();
     }
-    let mut tracker = PoisonRunTracker::new();
+    let mut tracker = UnreadableRunTracker::new();
     for stale in [&pruned_run, &quarantined_run, &compacted_run] {
         tracker.record_failure(stale.clone());
     }
     for _ in 0..3 {
-        tracker.idle_ticks = POISON_RETRY_IDLE_TICKS - 1;
+        tracker.idle_ticks = UNREADABLE_RETRY_IDLE_TICKS - 1;
         let changed = maintain_with_tables(
             owner.shared_env(),
             tables.participant_events,
@@ -1003,15 +1003,15 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
     }
     assert!(
         tracker.order.is_empty(),
-        "stale poison runs must be evicted on retry instead of looping forever"
+        "stale unreadable runs must be evicted on retry instead of looping forever"
     );
 
-    // 2. Healthy run behind > MAX_POISON_SKIP_SET (1,024) poison runs must still be compacted
+    // 2. Healthy run behind > MAX_UNREADABLE_SKIP_SET (1,024) unreadable runs must still be compacted
     // via the scan cursor without FIFO eviction trapping the scanner at the front.
-    let poison_count = MAX_POISON_SKIP_SET + 16;
+    let unreadable_count = MAX_UNREADABLE_SKIP_SET + 16;
     {
         let mut txn = owner.env().write_txn().unwrap();
-        for id in 100..100 + poison_count as u64 {
+        for id in 100..100 + unreadable_count as u64 {
             let run = run_key(&namespace, &(id, "wf".into(), 1000)).unwrap();
             let summary = RunSummary {
                 phase: 1,
@@ -1037,7 +1037,7 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
         txn.commit().unwrap();
     }
     let healthy = DeterministicContextBuilder::default()
-        .with_saga_id(100 + poison_count as u64 + 10)
+        .with_saga_id(100 + unreadable_count as u64 + 10)
         .build();
     store.admit_and_record_intent(&healthy, "d", "t").unwrap();
     store
@@ -1052,7 +1052,7 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
             },
         )
         .unwrap();
-    let mut cursor_tracker = PoisonRunTracker::new();
+    let mut cursor_tracker = UnreadableRunTracker::new();
     // Run background maintenance batches until healthy run is compacted (well under 20 ticks).
     let mut compacted_healthy = false;
     for _ in 0..20 {
@@ -1087,7 +1087,7 @@ fn poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation() {
     }
     assert!(
         compacted_healthy,
-        "scan cursor must reach and compact healthy run behind >1024 poison runs"
+        "scan cursor must reach and compact healthy run behind >1024 unreadable runs"
     );
 }
 
@@ -1295,7 +1295,8 @@ fn shared_lmdb_colocated_tables_accepted_alongside_v4_schema() {
 }
 
 #[test]
-fn corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_compaction() {
+fn corrupt_detail_index_entry_skipped_by_unreadable_run_tracker_without_halting_healthy_compaction()
+{
     use crate::journal::{ParticipantStore, lmdb::LmdbParticipantStore};
     use crate::{DeterministicContextBuilder, ParticipantEvent, ParticipantTerminalKind};
 
@@ -1305,7 +1306,7 @@ fn corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_
     let tables = owner.ensure_schema_tables().unwrap();
     let namespace = format!("{}:", hex("worker"));
 
-    // Inject invalid UTF-8 and foreign namespace ~detail: entries before a healthy run.
+    // Write invalid UTF-8 and foreign namespace ~detail: entries before a healthy run.
     {
         let mut txn = owner.env().write_txn().unwrap();
         tables
@@ -1344,7 +1345,7 @@ fn corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_
         )
         .unwrap();
 
-    let mut tracker = PoisonRunTracker::new();
+    let mut tracker = UnreadableRunTracker::new();
     let changed = maintain_with_tables(
         owner.shared_env(),
         tables.participant_events,
@@ -1377,7 +1378,7 @@ fn idle_maintenance_tick_performs_zero_write_txns() {
     let tables = owner.ensure_schema_tables().unwrap();
     let namespace = format!("{}:", hex("idle_worker"));
     let before = owner.shared_env().write_txn_count();
-    let mut tracker = PoisonRunTracker::new();
+    let mut tracker = UnreadableRunTracker::new();
     let changed = maintain_with_tables(
         owner.shared_env(),
         tables.participant_events,

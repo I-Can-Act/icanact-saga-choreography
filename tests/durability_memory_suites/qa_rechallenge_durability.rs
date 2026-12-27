@@ -491,7 +491,7 @@ fn recording_bus(saga_type: &str, fail_step_start_delivery: bool) -> (SagaChoreo
             assert!(
                 !(fail_step_start_delivery
                     && matches!(event, SagaChoreographyEvent::StepStarted { .. })),
-                "injected StepStarted delivery failure"
+                "simulated StepStarted delivery failure"
             );
             true
         })

@@ -554,7 +554,7 @@ impl ParticipantStore for FaultyProofStore {
                 ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
             )
         {
-            return Err(JournalError::Storage("injected tag-15 failure".into()));
+            return Err(JournalError::Storage("simulated tag-15 failure".into()));
         }
         self.inner.append_for_run(context, event)
     }
@@ -579,7 +579,7 @@ impl ParticipantStore for FaultyProofStore {
                 )
             })
         {
-            return Err(JournalError::Storage("injected tag-15 failure".into()));
+            return Err(JournalError::Storage("simulated tag-15 failure".into()));
         }
         self.inner
             .append_batch_for_run_if_unchanged(context, expected_last_seq, events)
@@ -1546,7 +1546,7 @@ fn fix10_completed_with_effect_retains_tag17_effect_name_on_dispatch_error() {
 }
 
 #[derive(Clone, Copy)]
-enum PostRequestInjection {
+enum PostRequestFault {
     UndoCompleted,
     Quarantined,
     NeedsReconciliation,
@@ -1554,32 +1554,32 @@ enum PostRequestInjection {
 
 struct PostRequestFlipStore {
     inner: InMemoryParticipantStore,
-    inject_on_comp_request: std::sync::Mutex<Option<(SagaContext, PostRequestInjection)>>,
+    simulate_on_comp_request: std::sync::Mutex<Option<(SagaContext, PostRequestFault)>>,
 }
 
 impl PostRequestFlipStore {
-    fn new(ctx: SagaContext, kind: PostRequestInjection) -> Self {
+    fn new(ctx: SagaContext, kind: PostRequestFault) -> Self {
         Self {
             inner: InMemoryParticipantStore::new(),
-            inject_on_comp_request: std::sync::Mutex::new(Some((ctx, kind))),
+            simulate_on_comp_request: std::sync::Mutex::new(Some((ctx, kind))),
         }
     }
-    fn maybe_inject(&self, event: &ParticipantEvent) {
+    fn maybe_simulate(&self, event: &ParticipantEvent) {
         if !matches!(event, ParticipantEvent::CompensationRequestRecorded { .. }) {
             return;
         }
-        let Some((ctx, kind)) = self.inject_on_comp_request.lock().unwrap().take() else {
+        let Some((ctx, kind)) = self.simulate_on_comp_request.lock().unwrap().take() else {
             return;
         };
         let extra = match kind {
-            PostRequestInjection::UndoCompleted => ParticipantEvent::CompensationCompleted {
+            PostRequestFault::UndoCompleted => ParticipantEvent::CompensationCompleted {
                 completed_at_millis: ctx.saga_started_at_millis() + 50,
             },
-            PostRequestInjection::Quarantined => ParticipantEvent::Quarantined {
+            PostRequestFault::Quarantined => ParticipantEvent::Quarantined {
                 reason: "concurrent quarantine".into(),
                 quarantined_at_millis: ctx.saga_started_at_millis() + 50,
             },
-            PostRequestInjection::NeedsReconciliation => {
+            PostRequestFault::NeedsReconciliation => {
                 ParticipantEvent::ParticipantReconciliationEvidence {
                     context: ctx.clone(),
                     output: b"out".to_vec(),
@@ -1603,7 +1603,7 @@ impl ParticipantStore for PostRequestFlipStore {
         event: ParticipantEvent,
     ) -> Result<u64, JournalError> {
         let seq = self.inner.append_for_run(context, event.clone())?;
-        self.maybe_inject(&event);
+        self.maybe_simulate(&event);
         Ok(seq)
     }
     fn append_batch_for_run(
@@ -1619,7 +1619,7 @@ impl ParticipantStore for PostRequestFlipStore {
         expected_last_seq: Option<u64>,
         events: Vec<ParticipantEvent>,
     ) -> Result<Option<Vec<u64>>, JournalError> {
-        if self.inject_on_comp_request.lock().unwrap().is_some()
+        if self.simulate_on_comp_request.lock().unwrap().is_some()
             && events
                 .iter()
                 .any(|e| matches!(e, ParticipantEvent::CompensationRequestRecorded { .. }))
@@ -1730,9 +1730,9 @@ impl SagaParticipant for FlipActor {
 #[test]
 fn fix11_start_compensation_rechecks_durable_state_before_volatile_cache() {
     for (idx, kind) in [
-        PostRequestInjection::UndoCompleted,
-        PostRequestInjection::Quarantined,
-        PostRequestInjection::NeedsReconciliation,
+        PostRequestFault::UndoCompleted,
+        PostRequestFault::Quarantined,
+        PostRequestFault::NeedsReconciliation,
     ]
     .into_iter()
     .enumerate()
@@ -1773,12 +1773,12 @@ fn fix11_start_compensation_rechecks_durable_state_before_volatile_cache() {
             "must never re-run compensate_step from stale volatile cache"
         );
         match kind {
-            PostRequestInjection::UndoCompleted => assert!(matches!(
+            PostRequestFault::UndoCompleted => assert!(matches!(
                 emitted.as_slice(),
                 [SagaChoreographyEvent::CompensationCompleted { .. }]
             )),
-            PostRequestInjection::Quarantined => assert!(emitted.is_empty()),
-            PostRequestInjection::NeedsReconciliation => assert!(
+            PostRequestFault::Quarantined => assert!(emitted.is_empty()),
+            PostRequestFault::NeedsReconciliation => assert!(
                 emitted
                     .iter()
                     .any(|e| matches!(e, SagaChoreographyEvent::SagaQuarantined { .. }))
@@ -1888,7 +1888,7 @@ fn fix12_resolver_retains_compensation_for_secondary_step_failed_and_accepted_ti
         context: root.clone(),
         payload: vec![],
     });
-    // Produce a genuine StepAccepted event for UNAUTHORIZED branch_c with FailStep(requires_compensation: true).
+    // Produce a genuine StepAccepted event for NON-AUTHORITATIVE branch_c with FailStep(requires_compensation: true).
     let mut branch_c_actor = AcceptBranchCParticipant {
         saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()),
     };
@@ -1997,7 +1997,7 @@ fn fix12_resolver_retains_compensation_for_secondary_step_failed_and_accepted_ti
     );
     assert!(
         compensated.iter().any(|s| s.as_ref() == "branch_c"),
-        "unauthorized accepted-step timeout FailStep(requires_compensation=true) must be compensated: {compensated:?}"
+        "non-authoritative accepted-step timeout FailStep(requires_compensation=true) must be compensated: {compensated:?}"
     );
 }
 

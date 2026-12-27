@@ -144,7 +144,7 @@ sequenceDiagram
 - The intended end-to-end path is `SagaTestWorld` with real actor refs and a real `SagaChoreographyBus`.
 - `SagaTestWorld` owns the bus wiring, transcript capture, and terminal waiting so tests can execute the same workflow code production actors use.
 - Assertions should prefer:
-  terminal outcomes, transcript inspection, actor `ask` snapshots, and shared journal/dedupe stores when the test injects them.
+  terminal outcomes, transcript inspection, actor `ask` snapshots, and shared journal/dedupe stores when the test supplies them.
 - The harness should not require a test-only alternate workflow implementation.
 
 ## Storage and Idempotency
@@ -176,7 +176,7 @@ sequenceDiagram
   sizes are validated against OS page size (`>= max(8192, page_size)` and a multiple of page
   size), and `env.clear_stale_readers()` runs on environment open. `LmdbMaintenanceConfig`
   background maintenance uses per-job `next_due` scheduling, a zero-write-txn idle maintenance
-  probe (`read_txn` before acquiring `write_txn`), cursor-based `PoisonRunTracker` index
+  probe (`read_txn` before acquiring `write_txn`), cursor-based `UnreadableRunTracker` index
   isolation, and terminal fence `bytecheck` validation.
 - In this repository, in-memory implementations are available for tests/examples.
 - For production, use the provided `shared-lmdb` backend (`LmdbParticipantStore`, feature

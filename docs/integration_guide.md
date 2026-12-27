@@ -52,7 +52,7 @@ Pre-fanout startup wiring violations (`missing_steps`, missing policy, missing c
 from `publish_strict`, **without** latching `BusState.terminals` or broadcasting a synthetic
 `SagaFailed` to half-wired participants (matching pre-activation, detached, and overload
 refusals so retries with the same `SagaContext` after wiring completes never split-brain).
-A refused start must not poison an existing owner; a live delivery shortfall quarantines possible
+A refused start must not affect an existing owner; a live delivery shortfall quarantines possible
 delivered work. `register_workflow_contract_provider` does not implicitly attach a resolver;
 resolver attachment must succeed explicitly. Common actor imports are bundled in
 `icanact_saga_choreography::prelude::*` (including `AcceptedStepPolicyError` and

@@ -326,7 +326,7 @@ fn qa5_pb02_corrupt_maintenance_index_isolated_without_halting_background_compac
     let healthy_ctx = SagaContext::try_new_root(SagaId::new(201), "qa5_pb02", "work").unwrap();
     let healthy_ctx_2 = SagaContext::try_new_root(SagaId::new(202), "qa5_pb02", "work").unwrap();
 
-    // Seed two healthy completed runs with heavy detail rows, then close store to inject corrupt index rows.
+    // Seed two healthy completed runs with heavy detail rows, then close store to write corrupt index rows.
     {
         let store = LmdbParticipantStore::open(dir.path(), worker).unwrap();
         for (idx, ctx) in [&healthy_ctx, &healthy_ctx_2].iter().enumerate() {
@@ -365,12 +365,12 @@ fn qa5_pb02_corrupt_maintenance_index_isolated_without_halting_background_compac
         );
     }
 
-    // Inject malformed ~detail: rows (invalid UTF-8 and foreign namespace target).
+    // Write malformed ~detail: rows (invalid UTF-8 and foreign namespace target).
     {
         let mut cfg = MultiDbStoreConfig::new(["meta", "participant_runs"]);
         cfg.map_size_bytes = 1024 * 1024;
         cfg.max_dbs = 16;
-        let raw_store = LmdbMultiDbStore::open(dir.path(), cfg, "qa5-pb02-inject").unwrap();
+        let raw_store = LmdbMultiDbStore::open(dir.path(), cfg, "qa5-pb02-simulate").unwrap();
         let mut txn = raw_store.env().write_txn().unwrap();
         let runs = raw_store
             .env()
@@ -1463,7 +1463,7 @@ impl ParticipantStore for FlakyQuarantineStore {
             && matches!(event, ParticipantEvent::Quarantined { .. })
         {
             return Err(JournalError::Storage(
-                "injected quarantine write error".into(),
+                "simulated quarantine write error".into(),
             ));
         }
         self.inner.append_for_run(context, event)
@@ -1479,7 +1479,7 @@ impl ParticipantStore for FlakyQuarantineStore {
                 .any(|e| matches!(e, ParticipantEvent::Quarantined { .. }))
         {
             return Err(JournalError::Storage(
-                "injected quarantine batch error".into(),
+                "simulated quarantine batch error".into(),
             ));
         }
         self.inner.append_batch_for_run(context, events)
@@ -1496,7 +1496,7 @@ impl ParticipantStore for FlakyQuarantineStore {
                 .any(|e| matches!(e, ParticipantEvent::Quarantined { .. }))
         {
             return Err(JournalError::Storage(
-                "injected quarantine cas error".into(),
+                "simulated quarantine cas error".into(),
             ));
         }
         self.inner

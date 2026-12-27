@@ -362,7 +362,7 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
     drop(j_alpha2);
     drop(j_beta2);
 
-    // Poison directory with legacy "resolver:r:next_sequence" metadata.
+    // Seed directory with legacy "resolver:r:next_sequence" metadata.
     {
         let env = unsafe {
             shared_lmdb::heed::EnvOpenOptions::new()
@@ -390,7 +390,7 @@ fn pb02_lmdb_resolver_journal_unifies_on_rt_and_refuses_legacy_r_without_lockout
         "legacy r: metadata must prevent opening scoped rt: resolver journal"
     );
 
-    // Remove the poisoned legacy key and confirm existing rt: state was NOT corrupted.
+    // Remove the seeded legacy key and confirm existing rt: state was NOT corrupted.
     {
         let env = unsafe {
             shared_lmdb::heed::EnvOpenOptions::new()
@@ -1100,7 +1100,7 @@ fn pb05_concurrent_detach_and_reattach_serializes_single_writer_journal_ownershi
 
 #[test]
 fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
-    // --- (a) Unauthorized step timeout FailStep(false) immediately fails unwinnable DAG ---
+    // --- (a) Non-authoritative step timeout FailStep(false) immediately fails unwinnable DAG ---
     static AUTH_STEPS: [SagaWorkflowStepContract; 2] = [
         SagaWorkflowStepContract {
             step_name: "create_order",
@@ -1215,10 +1215,10 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
                 ..
             } if details.step_name.as_ref() == "risk_check"
         )),
-        "unauthorized risk_check accepted timeout must immediately fail unwinnable DAG preserving failure details: {timeout_events:?}"
+        "non-authoritative risk_check accepted timeout must immediately fail unwinnable DAG preserving failure details: {timeout_events:?}"
     );
 
-    // --- (b) AnyOf with unauthorized StepFailed(requires_compensation: true) must NOT strand uncompensated effects on SagaCompleted ---
+    // --- (b) AnyOf with non-authoritative StepFailed(requires_compensation: true) must NOT strand uncompensated effects on SagaCompleted ---
     static ANY_STEPS: [SagaWorkflowStepContract; 2] = [
         SagaWorkflowStepContract {
             step_name: "fast_ok",
@@ -1267,7 +1267,7 @@ fn pb06_resolver_accepted_timeout_unwinnable_dag_and_rollback_invariants() {
         !complete_out
             .iter()
             .any(|ev| matches!(ev, SagaChoreographyEvent::SagaCompleted { .. })),
-        "AnyOf must not emit SagaCompleted while unauthorized branch has uncompensated effect: {complete_out:?}"
+        "AnyOf must not emit SagaCompleted while non-authoritative branch has uncompensated effect: {complete_out:?}"
     );
     assert!(
         complete_out.iter().any(|ev| matches!(
@@ -1654,11 +1654,11 @@ fn pb08_async_cancellation_clears_active_panic_slot_and_evicts_orphans_and_unwin
 }
 
 // ============================================================================
-// PB-09 / PB-10 / PB-11: PublishFailed returns committed event & LMDB maintenance isolates poison run
+// PB-09 / PB-10 / PB-11: PublishFailed returns committed event & LMDB maintenance isolates unreadable run
 // ============================================================================
 
 #[test]
-fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_maintenance_skips_poison_run()
+fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_maintenance_skips_unreadable_run()
  {
     // --- Part A: PublishFailed preserves committed StepCompleted event ---
     struct AccActor {
@@ -1760,14 +1760,14 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
         other => panic!("expected AcceptedStepError::PublishFailed, got {other:?}"),
     }
 
-    // --- Part B: LMDB background maintenance isolates poison run while foreground fails closed ---
+    // --- Part B: LMDB background maintenance isolates unreadable run while foreground fails closed ---
     let tmp = tempdir().unwrap();
     let bad_ctx = ctx_at("qa_v3_pb11", 1, "s", 100, 100);
     let good_ctx = ctx_at("qa_v3_pb11", 2, "s", 100, 100);
     {
         let seed_store = LmdbParticipantStore::open_with_options(
             tmp.path(),
-            "poison-worker",
+            "maintenance-worker",
             LmdbOpenOptions::new(16 * 1024 * 1024),
         )
         .unwrap();
@@ -1801,7 +1801,7 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
             .map(|r| r.unwrap().0.to_owned())
             .find(|k| k.contains(":00000000000000000001:") && k.ends_with("00000000000000000001"))
             .expect("low SagaId row must exist");
-        rows.put(&mut wtxn, &key, b"corrupt-poison-pill").unwrap();
+        rows.put(&mut wtxn, &key, b"corrupt-row").unwrap();
         wtxn.commit().unwrap();
         env.prepare_for_closing().wait();
         key
@@ -1809,7 +1809,7 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
 
     let store = LmdbParticipantStore::open_with_options(
         tmp.path(),
-        "poison-worker",
+        "maintenance-worker",
         LmdbOpenOptions::new(16 * 1024 * 1024)
             .with_maintenance(LmdbMaintenanceConfig::new(Duration::from_millis(20), 16)),
     )
@@ -1838,9 +1838,9 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
                 .len()
                 == 1
         }),
-        "background maintenance must skip poison run and still compact healthy runs behind it"
+        "background maintenance must skip unreadable run and still compact healthy runs behind it"
     );
-    // Foreground compact_terminal_detail must fail closed on the poison row.
+    // Foreground compact_terminal_detail must fail closed on the unreadable row.
     assert!(
         store.compact_terminal_detail(16).is_err(),
         "foreground compact_terminal_detail must fail closed on corrupted row"
@@ -1865,8 +1865,8 @@ fn pb09_pb10_pb11_accepted_publish_failed_recovers_committed_event_and_lmdb_main
         .unwrap();
     assert_eq!(
         rows.get(&rtxn, &bad_key).unwrap(),
-        Some(b"corrupt-poison-pill".as_slice()),
-        "corrupted poison row must remain untouched"
+        Some(b"corrupt-row".as_slice()),
+        "corrupted row must remain untouched"
     );
 }
 

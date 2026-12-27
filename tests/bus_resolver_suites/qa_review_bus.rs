@@ -433,7 +433,7 @@ fn start_published_from_a_subscriber_during_fanout_does_not_deadlock() {
 // ------------------------------------------------------------ P2-3 waiters
 
 #[test]
-fn refused_start_does_not_resolve_or_poison_the_active_owners_waiter() {
+fn refused_start_does_not_resolve_or_affect_the_active_owners_waiter() {
     let journal = Arc::new(ProbeJournal::default());
     let (bus, _seen) = durable_bus(journal);
     let base = SagaContext::now_millis();

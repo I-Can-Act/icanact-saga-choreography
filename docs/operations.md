@@ -424,9 +424,9 @@ application's responsibility.
   `next_due` deadlines, runs a zero-write-txn idle maintenance probe (opening a cheap
   `read_txn` before acquiring LMDB's exclusive `write_txn`), compacts resolved detail in
   bounded batches, validates terminal fences with rkyv `bytecheck`, and isolates
-  corrupt/unreadable **poison-pill runs** and corrupt `~detail:` index entries in a
-  bounded cursor-based `PoisonRunTracker` (1,024-run skip set; logging once at `warn`,
-  leaving the poison row untouched, continuing to compact healthy runs behind it without
+  corrupt or **unreadable runs** and corrupt `~detail:` index entries in a
+  bounded cursor-based `UnreadableRunTracker` (1,024-run skip set; logging once at `warn`,
+  leaving the unreadable row untouched, continuing to compact healthy runs behind it without
   FIFO starvation, and retrying after 16 idle ticks at `debug`). By
   contrast, foreground `ParticipantStore::compact_terminal_detail(batch_limit)` and
   `TerminalResolverJournal::compact_terminal_detail(batch_limit)` are **fail-closed**

@@ -432,7 +432,7 @@ impl ParticipantStore for FaultStore {
     ) -> Result<u64, crate::JournalError> {
         if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::JournalError::Storage(
-                "injected append failure".into(),
+                "simulated append failure".into(),
             ));
         }
         self.commits
@@ -446,7 +446,7 @@ impl ParticipantStore for FaultStore {
     ) -> Result<Vec<u64>, crate::JournalError> {
         if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::JournalError::Storage(
-                "injected batch failure".into(),
+                "simulated batch failure".into(),
             ));
         }
         self.commits
@@ -494,7 +494,7 @@ impl ParticipantStore for FaultStore {
     ) -> Result<crate::StoreAdmission, crate::JournalError> {
         if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::JournalError::Storage(
-                "injected admission failure".into(),
+                "simulated admission failure".into(),
             ));
         }
         let result = self.inner.admit_and_record_intent(c, key, trigger)?;
@@ -534,7 +534,7 @@ impl ParticipantStore for FaultStore {
     ) -> Result<Option<Vec<u64>>, crate::JournalError> {
         if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::JournalError::Storage(
-                "injected atomic batch failure".into(),
+                "simulated atomic batch failure".into(),
             ));
         }
         let res =
@@ -2099,7 +2099,7 @@ fn anyof_open_work_escalates_saga_completed_and_untouched_skips_tombstone() {
 }
 
 #[test]
-fn pre_admission_quarantine_run_does_not_poison_completed_run_one_or_trip_legacy() {
+fn pre_admission_quarantine_run_does_not_affect_completed_run_one_or_trip_legacy() {
     use crate::SagaStateExt;
 
     let mut actor = WorkflowTestActor::default();
@@ -4162,7 +4162,7 @@ fn pb10a_unpersisted_volatile_quarantine_survives_newer_run_after_recovery() {
         .with_started_at_millis(2_000)
         .build();
 
-    // Inject append failure so quarantine fails durable persistence.
+    // Simulate append failure so quarantine fails durable persistence.
     actor
         .saga
         .store
@@ -7238,7 +7238,7 @@ impl ParticipantStore for Round10FaultStore {
             && matches!(event, crate::ParticipantEvent::AcceptedStepRecorded { .. })
         {
             return Err(crate::JournalError::Storage(
-                "injected accepted metadata append failure".into(),
+                "simulated accepted metadata append failure".into(),
             ));
         }
         self.inner.append_for_run(context, event)
@@ -7260,7 +7260,7 @@ impl ParticipantStore for Round10FaultStore {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             return Err(crate::JournalError::Storage(
-                "injected transient read failure".into(),
+                "simulated transient read failure".into(),
             ));
         }
         self.inner.read_for_saga_type(saga_type, saga_id)
@@ -7803,7 +7803,7 @@ fn round11_retain_failed_accepted_result_write_outage_records_authoritative_fenc
     )
     .unwrap();
 
-    // Inject write-only outage during completion.
+    // Simulate write-only outage during completion.
     actor.saga.store.fail_writes.store(true, Ordering::Relaxed);
     let err = super::AcceptedStepHandle::new(&mut actor, "alpha_workflow", ctx.saga_id, exec)
         .complete(crate::AcceptedStepCompletion {
@@ -8077,7 +8077,7 @@ fn round12_p1_3_retain_late_accepted_completion_write_outage_records_authoritati
         )
         .unwrap();
 
-    // Inject write outage so retain_late_accepted_completion fails to persist batch.
+    // Simulate write outage so retain_late_accepted_completion fails to persist batch.
     actor.0.store.fail_writes.store(true, Ordering::Relaxed);
     let err = actor
         .accepted_step(&ctx.saga_type, ctx.saga_id, exec)

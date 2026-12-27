@@ -67,7 +67,7 @@ These changes preserve the LMDB schema and archive tags. Retain existing journal
    permission to repeat a remote effect. Keep execution IDs stable within, and distinct
    across, runs; ambiguous callback identity requires application reconciliation.
 7. **Admission and replies are run-scoped.** Starts are reserved before fanout; durable
-   starts are journaled strictly. A refused start must not poison the existing owner.
+   starts are journaled strictly. A refused start must not affect the existing owner.
    Use `register_terminal_reply_for_run`, `cancel_terminal_reply_for_run`,
    `take_terminal_reply_for_run`, and `take_terminal_outcome_for_run` with the full
    `SagaContext` (preserving type, ID, and start). Internal reply completion/rejection
@@ -321,8 +321,8 @@ a single canonical API surface:
      tracking, transactional `complete_resident`, coalesced `poll_pending`, and ingress
      overflow abandonment (`PB-09`); `AcceptedStepError::PublishFailed { saga_id, execution_id, event, source }`
      carrying the committed event (`PB-10`); `ParticipantStore` event-key and empty
-     `saga_type` validation (`PB-11`); background LMDB poison-pill run isolation via
-     `PoisonRunTracker` and fail-closed foreground maintenance (`PB-12`).
+     `saga_type` validation (`PB-11`); background LMDB unreadable-run isolation via
+     `UnreadableRunTracker` and fail-closed foreground maintenance (`PB-12`).
    - **`PERF-01`..`PERF-04`:** atomic live-compensation fast path (`PERF-01`), resolver
      `append_batch` committing derived terminals in one transaction (`PERF-02`), terminal
      step-tracking release + `TerminalResolver::evict_reconciled_quarantine` (`PERF-03`),
@@ -359,7 +359,7 @@ suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src
      work before journaling, and append failures on incoming quarantines still fence
      successors.
    - `PB-04`: idempotent primary failure upgrade during rollback, unseen `StepAccepted`
-     quarantine handling, late unauthorized upstream failure ignoring, backward clock-jump
+     quarantine handling, late non-authoritative upstream failure ignoring, backward clock-jump
      anchor clamping, and malformed/cyclic workflow-step rejection in `TerminalPolicy::try_new`.
    - `PB-05`: ordinary terminal latch clears accepted work/`active_accepted`, structured
      timeout matching and compensation-required poll dequeue, and accepted-compensation guards.
@@ -375,7 +375,7 @@ suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src
      `TerminalResolver::evict_reconciled_quarantine(saga_id)` qualified as standalone-resolver
      volatile eviction), and orphan-candidate tracking on `unlatch_terminal_scope`.
 3. **Performance & maintenance (`PERF-01`..`PERF-04`):** per-job `next_due` scheduling,
-   cursor-based `PoisonRunTracker` (avoiding FIFO starvation), and terminal fence
+   cursor-based `UnreadableRunTracker` (avoiding FIFO starvation), and terminal fence
    `bytecheck` validation in `LmdbMaintenanceConfig` (`PERF-01`); zero-copy compaction and
    reverse-lookup `append_batch_for_run_if_unchanged` (`PERF-02`); unqueued pending-fence
    refill without scanning IDs (`PERF-03`); earliest-expired accepted-compensation timeout
@@ -473,7 +473,9 @@ matrix:
      of SHA-256 (superseding the SHA-256 note in the QA v2 section above).
    - Background LMDB maintenance performs a fast read-only idle probe before acquiring
      any `write_txn` (zero write transactions on idle ticks) and isolates corrupt
-     `~detail:` index entries via `PoisonRunTracker`.
+     `~detail:` index entries via `UnreadableRunTracker`. The skipped-run warning event is
+     now `lmdb_background_maintenance_skipped_unreadable_run`; update any log filter that
+     matches the previous event name.
 9. **Consolidated 5-binary integration test architecture:**
    - Consolidated 39 integration test binaries into 5 domain suites:
      `tests/lifecycle_e2e.rs`, `tests/bus_resolver.rs`, `tests/durability_memory.rs`,
@@ -544,5 +546,5 @@ operational validation; these notes are not an implementation of such tooling.
 No exactly-once guarantee, durable message transport, production-load certification,
 current dependency-advisory certification or Linux/Windows runtime verification is
 established by this change set. External handoff/local-confirmation crash windows and
-operator reconciliation remain application-owned. Versioning and publication are separate,
-unauthorized work.
+operator reconciliation remain application-owned. Versioning and publication are separate
+and are not covered by this change set.

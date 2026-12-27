@@ -446,8 +446,8 @@ tracked in `tests/qa_v2_fault_regressions.rs` alongside the subsystem unit suite
   gating via `workflow_satisfiable`, bidirectional participant `depends_on()` verification
   against `SagaWorkflowContract`, and recovery separation (`src/resolver/tests.rs`,
   `src/workflow_contract.rs`, `src/binding.rs`, `tests/qa_v2_fault_regressions.rs`).
-- **PB-07 (waiter isolation & non-poisoning admission):** run-scoped waiters only (ID-only
-  waiter APIs removed), non-poisoning duplicate-start refusal, and typed error matching
+- **PB-07 (waiter isolation & non-interfering admission):** run-scoped waiters only (ID-only
+  waiter APIs removed), non-interfering duplicate-start refusal, and typed error matching
   (`src/bus/tests.rs`, `tests/qa_v2_fault_regressions.rs`).
 - **PB-08 (async workflow safety & compensation completion):**
   `complete_accepted_async_workflow_compensation[_and_publish]`, `*_and_publish` variants,
@@ -516,7 +516,7 @@ and `src/workflow_contract.rs`:
 - **PB-05 (detach guard & attach high-water check):** `DetachGuard` blocks concurrent
   reattachment/policy wiring during teardown and validates durable high-water marks on
   attach (`src/bus/tests.rs::pb05_detach_guard_blocks_reattach_and_policy_wiring_and_high_water`).
-- **PB-06 (DAG, rollback, renewal & timeout soundness):** accepted unauthorized timeout
+- **PB-06 (DAG, rollback, renewal & timeout soundness):** accepted non-authoritative timeout
   unwinnable-DAG detection, external `CompensationRequested` queue cleanup and anchor
   renewal, post-terminal `StepFailed`/`CompensationFailed` and premature
   `CompensationCompleted`, `AnyOf`/`Quorum` guard against uncompensated failed siblings,
@@ -541,8 +541,8 @@ and `src/workflow_contract.rs`:
 - **PB-11 (scoped `ParticipantStore` identity validation):** event-key run-identity
   matching, empty `saga_type` rejection, and scoped-only store traits
   (`src/journal.rs::wave1c_tests::exercise_pb11_1_event_key_and_empty_saga_type_validation`).
-- **PB-12 (LMDB maintenance & poison-pill isolation):** `LmdbMaintenanceConfig`
-  background compaction with `PoisonRunTracker` skip-set isolation (logging once at
+- **PB-12 (LMDB maintenance & unreadable-run isolation):** `LmdbMaintenanceConfig`
+  background compaction with `UnreadableRunTracker` skip-set isolation (logging once at
   `warn`, retrying after 16 idle ticks at `debug`), fail-closed foreground compaction and
   pruning, run-header holdback across multi-batch compaction, and aligned rkyv scratch
   helpers (`src/lmdb_owner.rs`, `src/journal.rs`, `src/resolver_journal.rs`).
@@ -590,14 +590,14 @@ tracked in `tests/qa_v4_fault_regressions.rs` alongside the subsystem unit suite
   with `Err(SagaReplyError::StartRejected)` and returns `Err(SagaBusPublishError::AdmissionRejected)`
   without latching `BusState.terminals` or broadcasting a synthetic `SagaFailed`, keeping
   retries with the same `SagaContext` clean
-  (`src/bus/tests.rs::pb02_rejected_start_for_missing_step_does_not_poison_retry_with_same_context`,
+  (`src/bus/tests.rs::pb02_rejected_start_for_missing_step_does_not_affect_retry_with_same_context`,
   `tests/qa_v4_fault_regressions.rs`).
 - **PB-03 (resolver capacity & quarantine append failure fencing):** capacity lets completing
   steps proceed while blocking intermediate work before journaling, and append failure on
   incoming quarantine still fences successors (`src/bus/tests.rs::pb03_*`,
   `tests/qa_v4_fault_regressions.rs`).
 - **PB-04 (resolver/DAG/clock soundness):** idempotent primary failure upgrade during
-  rollback, unseen `StepAccepted` quarantine handling, late unauthorized upstream failure
+  rollback, unseen `StepAccepted` quarantine handling, late non-authoritative upstream failure
   handling, backward clock-jump anchor clamping, and malformed/cyclic policy validation
   (`src/resolver/tests.rs::pb04a_*`..`pb04e_*`, `tests/qa_v4_fault_regressions.rs`).
 - **PB-05 (accepted lifecycle & timeout polling):** ordinary terminal latch clears accepted
@@ -624,11 +624,11 @@ tracked in `tests/qa_v4_fault_regressions.rs` alongside the subsystem unit suite
   corrupted terminal fences (`src/support.rs`,
   `src/lmdb_owner.rs::corrupted_terminal_fence_fails_closed_in_compaction`,
   `tests/qa_v4_fault_regressions.rs`).
-- **PERF-01 (per-job LMDB maintenance & cursor-based `PoisonRunTracker`):** independent
-  `next_due` scheduling, owner config restoration, stale poison-entry cleanup, cursor-based
+- **PERF-01 (per-job LMDB maintenance & cursor-based `UnreadableRunTracker`):** independent
+  `next_due` scheduling, owner config restoration, stale unreadable-entry cleanup, cursor-based
   skip-set avoiding FIFO starvation, and `bytecheck` terminal-fence validation
   (`src/lmdb_owner.rs::maintenance_per_job_deadlines_and_owner_config_restoration`,
-  `src/lmdb_owner.rs::poison_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation`).
+  `src/lmdb_owner.rs::unreadable_run_tracker_cleans_stale_entries_and_cursor_avoids_fifo_starvation`).
 - **PERF-02 (reverse-lookup & zero-copy compaction):** LMDB
   `append_batch_for_run_if_unchanged` reverse lookup and zero-copy compaction
   (`src/journal.rs::lmdb_append_if_unchanged_rev_lookup_and_zero_copy_compaction`).
@@ -731,7 +731,7 @@ test binaries into 5 domain suites:
   (`src/lmdb_owner/tests.rs::blake3_dedupe_key_stays_within_lmdb_limit_and_matches_known_vector`),
   zero-write-txn idle maintenance probe (`src/lmdb_owner/tests.rs::idle_maintenance_tick_performs_zero_write_txns`),
   and corrupt `~detail:` index isolation
-  (`src/lmdb_owner/tests.rs::corrupt_detail_index_entry_skipped_by_poison_tracker_without_halting_healthy_compaction`).
+  (`src/lmdb_owner/tests.rs::corrupt_detail_index_entry_skipped_by_unreadable_run_tracker_without_halting_healthy_compaction`).
 - **Run-scoped queries & `PERF-03`:** `bus.read_durable_run_events(&ctx)` returns typed
   `SagaBusQueryError` variants (`src/bus/tests.rs::wave4a_read_durable_run_events_returns_typed_query_errors`),
   and `make_room_for_fps` skips zero-fingerprint completed runs

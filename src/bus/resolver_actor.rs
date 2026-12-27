@@ -775,7 +775,7 @@ impl TerminalResolverActor {
     /// Bounded retry of pending quarantine fences from the watchdog tick, so a
     /// recovered journal receives them without any later evidence event.
     /// Rotates past failing entries up to `PENDING_FENCE_RETRIES_PER_TICK` so
-    /// one poison entry cannot block healthy entries behind it.
+    /// one failing entry cannot block healthy entries behind it.
     pub(super) fn retry_pending_fences(&mut self) {
         if !self.activated {
             return;

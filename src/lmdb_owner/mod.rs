@@ -350,11 +350,7 @@ pub(crate) struct MaintenanceHandle {
 impl Drop for MaintenanceHandle {
     fn drop(&mut self) {
         {
-            let mut state = self
-                .shared
-                .0
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.shared.0.lock().unwrap_or_else(|err| err.into_inner());
             let _ = self.alive.take();
             state.retain_live();
         }
@@ -362,17 +358,17 @@ impl Drop for MaintenanceHandle {
     }
 }
 
-const MAX_POISON_SKIP_SET: usize = 1024;
-const POISON_RETRY_IDLE_TICKS: u32 = 16;
+const MAX_UNREADABLE_SKIP_SET: usize = 1024;
+const UNREADABLE_RETRY_IDLE_TICKS: u32 = 16;
 
-struct PoisonRunTracker {
+struct UnreadableRunTracker {
     skipped: HashSet<String>,
     order: VecDeque<String>,
     idle_ticks: u32,
     last_scanned_detail_key: Option<String>,
 }
 
-impl PoisonRunTracker {
+impl UnreadableRunTracker {
     fn new() -> Self {
         Self {
             skipped: HashSet::new(),
@@ -393,7 +389,7 @@ impl PoisonRunTracker {
         if self.skipped.contains(&run) {
             return false;
         }
-        if self.order.len() >= MAX_POISON_SKIP_SET
+        if self.order.len() >= MAX_UNREADABLE_SKIP_SET
             && let Some(evicted) = self.order.pop_front()
         {
             self.skipped.remove(&evicted);
@@ -415,7 +411,7 @@ impl PoisonRunTracker {
             return None;
         }
         self.idle_ticks = self.idle_ticks.saturating_add(1);
-        if self.idle_ticks < POISON_RETRY_IDLE_TICKS {
+        if self.idle_ticks < UNREADABLE_RETRY_IDLE_TICKS {
             return None;
         }
         self.idle_ticks = 0;
@@ -433,7 +429,7 @@ fn maintenance_loop(weak_env: Weak<SharedEnv>, shared: Arc<(Mutex<MaintenanceSta
     let (lock, cvar) = &*shared;
     loop {
         let due_tasks: Vec<(String, usize, MaintenanceTask)> = {
-            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
             loop {
                 if state.stop {
                     return;
@@ -441,9 +437,7 @@ fn maintenance_loop(weak_env: Weak<SharedEnv>, shared: Arc<(Mutex<MaintenanceSta
                 state.retain_live();
                 let Some(earliest_due) = state.earliest_due() else {
                     // Zero-CPU idle sleep when no live maintenance jobs remain.
-                    state = cvar
-                        .wait(state)
-                        .unwrap_or_else(|poison| poison.into_inner());
+                    state = cvar.wait(state).unwrap_or_else(|err| err.into_inner());
                     continue;
                 };
                 let now = Instant::now();
@@ -453,7 +447,7 @@ fn maintenance_loop(weak_env: Weak<SharedEnv>, shared: Arc<(Mutex<MaintenanceSta
                 let wait_duration = earliest_due.saturating_duration_since(now);
                 let (next_state, _wait_result) = cvar
                     .wait_timeout(state, wait_duration)
-                    .unwrap_or_else(|poison| poison.into_inner());
+                    .unwrap_or_else(|err| err.into_inner());
                 state = next_state;
                 if state.stop {
                     return;
@@ -494,7 +488,7 @@ fn maintenance_loop(weak_env: Weak<SharedEnv>, shared: Arc<(Mutex<MaintenanceSta
                 );
             }
             let finished_at = Instant::now();
-            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(job) = state.jobs.iter_mut().find(|j| j.namespace == namespace) {
                 job.last_run = finished_at;
                 job.next_due = add_interval(finished_at, job.interval);
@@ -781,7 +775,7 @@ impl Drop for SharedEnv {
         if let Some(env) = self.raw_env.take() {
             close_env_safely(env);
         }
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut owners = OWNERS.lock().unwrap_or_else(|err| err.into_inner());
         if matches!(owners.get(&self.id), Some(EnvSlot::Closing)) {
             owners.remove(&self.id);
             OWNERS_CVAR.notify_all();
@@ -818,7 +812,7 @@ struct OpeningGuard {
 impl Drop for OpeningGuard {
     fn drop(&mut self) {
         if self.armed {
-            let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut owners = OWNERS.lock().unwrap_or_else(|err| err.into_inner());
             if matches!(owners.get(&self.id), Some(EnvSlot::Opening)) {
                 owners.remove(&self.id);
                 OWNERS_CVAR.notify_all();
@@ -1103,13 +1097,13 @@ impl LmdbEnvOwner {
 
         // Only serialize conflicting opens/closes for the same canonical path;
         // different paths execute opens and schema initialization in parallel.
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut owners = OWNERS.lock().unwrap_or_else(|err| err.into_inner());
         loop {
             match owners.get_mut(&id) {
                 Some(EnvSlot::Opening | EnvSlot::Closing) => {
                     owners = OWNERS_CVAR
                         .wait(owners)
-                        .unwrap_or_else(|poison| poison.into_inner());
+                        .unwrap_or_else(|err| err.into_inner());
                 }
                 Some(EnvSlot::Active(active)) => {
                     #[cfg(unix)]
@@ -1300,7 +1294,7 @@ impl LmdbEnvOwner {
         });
         let tables_cell = Arc::new(Mutex::new(tables));
         let maintenance_cell = Arc::new(Mutex::new(None));
-        let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut owners = OWNERS.lock().unwrap_or_else(|err| err.into_inner());
         guard.armed = false;
         owners.insert(
             id.clone(),
@@ -1357,7 +1351,7 @@ impl LmdbEnvOwner {
         let mut guard = self
             .tables_cell
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(|err| err.into_inner());
         if guard.is_none() {
             *guard = Some(initialize_schema_tables(self.env())?);
         }
@@ -1377,14 +1371,10 @@ impl LmdbEnvOwner {
         let mut maint_guard = self
             .maintenance_cell
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
         let shared = if let Some(maint) = &mut *maint_guard {
-            let mut state = maint
-                .shared
-                .0
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = maint.shared.0.lock().unwrap_or_else(|err| err.into_inner());
             state.retain_live();
             if let Some(existing) = state.jobs.iter_mut().find(|job| job.namespace == namespace) {
                 existing.owners.push((alive, config.clone()));
@@ -1432,7 +1422,7 @@ impl Drop for LmdbEnvOwner {
     fn drop(&mut self) {
         let shared = self.shared.take();
         let (is_last, maintenance_cell) = {
-            let mut owners = OWNERS.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut owners = OWNERS.lock().unwrap_or_else(|err| err.into_inner());
             match owners.get_mut(&self.id) {
                 Some(EnvSlot::Active(active)) if active.count > 1 => {
                     active.count -= 1;
@@ -1455,18 +1445,11 @@ impl Drop for LmdbEnvOwner {
             drop(shared);
             return;
         }
-        let maintenance = maintenance_cell.and_then(|cell| {
-            cell.lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-        });
+        let maintenance = maintenance_cell
+            .and_then(|cell| cell.lock().unwrap_or_else(|err| err.into_inner()).take());
         if let Some(mut maint) = maintenance {
             {
-                let mut state = maint
-                    .shared
-                    .0
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut state = maint.shared.0.lock().unwrap_or_else(|err| err.into_inner());
                 state.stop = true;
             }
             maint.shared.1.notify_all();
@@ -2180,10 +2163,10 @@ impl IndexedStore {
             .strip_suffix("next_sequence")
             .unwrap_or(&self.namespace)
             .to_owned();
-        let tracker = Mutex::new(PoisonRunTracker::new());
+        let tracker = Mutex::new(UnreadableRunTracker::new());
         let task: MaintenanceTask =
             Arc::new(move |shared_env: &SharedEnv, runs_per_batch: usize| {
-                let mut poison = tracker.lock().unwrap_or_else(|p| p.into_inner());
+                let mut unreadable = tracker.lock().unwrap_or_else(|p| p.into_inner());
                 if let Err(err) = maintain_with_tables(
                     shared_env,
                     rows,
@@ -2194,7 +2177,7 @@ impl IndexedStore {
                     runs_per_batch,
                     &keep,
                     None,
-                    Some(&mut poison),
+                    Some(&mut unreadable),
                 ) {
                     tracing::error!(
                         target: "core::saga",
@@ -2557,7 +2540,7 @@ fn put_summary_indexes(
 }
 
 enum RunFailure {
-    Poison(String),
+    Unreadable(String),
     Fatal(String),
 }
 
@@ -2582,7 +2565,7 @@ fn parse_maintenance_index_target<'a>(
 }
 
 fn record_corrupt_index(
-    tracker: &mut PoisonRunTracker,
+    tracker: &mut UnreadableRunTracker,
     use_cursor: bool,
     namespace: &str,
     idx_key: &str,
@@ -2620,7 +2603,7 @@ fn collect_maintenance_candidates(
     cutoff: Option<u64>,
     max_candidates: usize,
     use_cursor: bool,
-    mut background: Option<&mut PoisonRunTracker>,
+    mut background: Option<&mut UnreadableRunTracker>,
 ) -> Result<Vec<(Option<String>, String)>, LmdbTxError> {
     let mut candidates = Vec::new();
     let start_cursor = if cutoff.is_none() {
@@ -2712,7 +2695,7 @@ fn maintain_with_tables(
         &mut rkyv::util::AlignedVec<16>,
     ) -> Result<RowDisposition, String>,
     dedupe: Option<Database<Str, Bytes>>,
-    mut background: Option<&mut PoisonRunTracker>,
+    mut background: Option<&mut UnreadableRunTracker>,
 ) -> Result<usize, String> {
     if limit == 0 {
         return Ok(0);
@@ -2755,7 +2738,7 @@ fn maintain_with_tables(
     }
 
     shared_env.with_write_txn(|txn| {
-        let (candidates, retrying_poison) = if let Some(ref retry) = retry_candidate {
+        let (candidates, retrying_unreadable) = if let Some(ref retry) = retry_candidate {
             (vec![(None, retry.clone())], true)
         } else {
             let candidates = collect_maintenance_candidates(
@@ -2777,7 +2760,7 @@ fn maintain_with_tables(
             if budget == 0 {
                 break;
             }
-            if retrying_poison {
+            if retrying_unreadable {
                 if run.starts_with("~detail:") || run.starts_with("~age:") {
                     match runs.get(txn, &run).map_err(LmdbTxError::Heed)? {
                         None => {
@@ -2832,7 +2815,7 @@ fn maintain_with_tables(
                 let original = runs
                     .get(txn, &run)
                     .map_err(|e| RunFailure::Fatal(e.to_string()))?
-                    .map(|bytes| decode_summary(bytes).map_err(RunFailure::Poison))
+                    .map(|bytes| decode_summary(bytes).map_err(RunFailure::Unreadable))
                     .transpose()?
                     .unwrap_or_default();
                 if !original.ordinary()
@@ -2841,33 +2824,33 @@ fn maintain_with_tables(
                         .map_err(|e| RunFailure::Fatal(e.to_string()))?
                         .is_some()
                 {
-                    return Err(RunFailure::Poison(
+                    return Err(RunFailure::Unreadable(
                         "maintenance index references protected run".into(),
                     ));
                 }
                 if cutoff.is_some_and(|c| original.fence_at >= c) {
-                    return Err(RunFailure::Poison(
+                    return Err(RunFailure::Unreadable(
                         "maintenance age index fence_at disagrees with run summary".into(),
                     ));
                 }
                 let summary = original.clone();
                 let fence_key = format!(
                     "{run}{:020}",
-                    summary
-                        .fence
-                        .ok_or_else(|| RunFailure::Poison("ordinary run missing fence".into()))?
+                    summary.fence.ok_or_else(|| RunFailure::Unreadable(
+                        "ordinary run missing fence".into()
+                    ))?
                 );
                 let fence_bytes = rows
                     .get(txn, &fence_key)
                     .map_err(|e| RunFailure::Fatal(e.to_string()))?
                     .ok_or_else(|| {
-                        RunFailure::Poison("ordinary run terminal fence is missing".into())
+                        RunFailure::Unreadable("ordinary run terminal fence is missing".into())
                     })?;
                 if !is_prune {
                     let fence_disp = keep(&fence_key, fence_bytes, &summary, &mut scratch)
-                        .map_err(RunFailure::Poison)?;
+                        .map_err(RunFailure::Unreadable)?;
                     if fence_disp != RowDisposition::Delete {
-                        return Err(RunFailure::Poison(
+                        return Err(RunFailure::Unreadable(
                             "ordinary run terminal fence row has unexpected disposition".into(),
                         ));
                     }
@@ -2889,7 +2872,7 @@ fn maintain_with_tables(
                         }
                         keep(key, bytes, &summary, &mut scratch)
                             .map(Some)
-                            .map_err(RunFailure::Poison)
+                            .map_err(RunFailure::Unreadable)
                     },
                     |marker_budget| {
                         let mut markers = Vec::new();
@@ -2926,7 +2909,7 @@ fn maintain_with_tables(
             let (original, mut summary, fence_key, plan) = match plan_result {
                 Ok(planned) => planned,
                 Err(RunFailure::Fatal(err)) => return Err(LmdbTxError::Other(err)),
-                Err(RunFailure::Poison(err)) => {
+                Err(RunFailure::Unreadable(err)) => {
                     if let Some(tracker) = background.as_deref_mut() {
                         if let Some(cursor_key) = idx_key {
                             tracker.last_scanned_detail_key = Some(cursor_key);
@@ -2935,7 +2918,7 @@ fn maintain_with_tables(
                         if first_seen {
                             tracing::warn!(
                                 target: "core::saga",
-                                event = "lmdb_background_maintenance_skipped_poison_run",
+                                event = "lmdb_background_maintenance_skipped_unreadable_run",
                                 namespace = %namespace,
                                 run = %run,
                                 reason = %err,
@@ -2961,7 +2944,7 @@ fn maintain_with_tables(
                 {
                     tracker.last_scanned_detail_key = Some(cursor_key);
                 }
-                if retrying_poison && !plan.remaining {
+                if retrying_unreadable && !plan.remaining {
                     tracker.remove(&run);
                 }
             }

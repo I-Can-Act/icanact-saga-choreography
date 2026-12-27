@@ -120,7 +120,7 @@ impl TerminalResolverJournal for FaultyResolverJournal {
         if self.fail_append.load(Ordering::SeqCst) {
             self.fail_count.fetch_add(1, Ordering::SeqCst);
             return Err(TerminalResolverJournalError::Storage(
-                "injected transient append fault".into(),
+                "simulated transient append fault".into(),
             ));
         }
         self.inner.append(event)
@@ -132,7 +132,7 @@ impl TerminalResolverJournal for FaultyResolverJournal {
         if !events.is_empty() && self.fail_append.load(Ordering::SeqCst) {
             self.fail_count.fetch_add(1, Ordering::SeqCst);
             return Err(TerminalResolverJournalError::Storage(
-                "injected transient append fault".into(),
+                "simulated transient append fault".into(),
             ));
         }
         self.inner.append_batch(events)

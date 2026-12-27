@@ -558,7 +558,7 @@ fn resolver_and_participant_namespaces_share_one_schema_four_environment() {
     assert_eq!(participant.append_for_run(&run, event.clone()).unwrap(), 1);
     assert_eq!(other.append_for_run(&run, event).unwrap(), 1);
     assert_eq!(resolver.append(started(1, "a", 10, 1)).unwrap(), 1);
-    // Closing one owner must not poison the other live owners of this base.
+    // Closing one owner must not affect the other live owners of this base.
     drop(participant);
     assert_eq!(resolver.append(step(1, "a", 10)).unwrap(), 2);
     assert_eq!(

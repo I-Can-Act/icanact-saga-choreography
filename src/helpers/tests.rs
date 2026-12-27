@@ -632,7 +632,7 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
         inner: InMemoryParticipantStore,
         reads: AtomicUsize,
         atomic_batches: AtomicUsize,
-        inject_concurrent_rejection_once: AtomicUsize,
+        simulate_concurrent_rejection_once: AtomicUsize,
     }
     impl ParticipantStore for CountingStore {
         fn read_for_saga_type(
@@ -692,7 +692,7 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
         ) -> Result<Option<Vec<u64>>, crate::JournalError> {
             self.atomic_batches.fetch_add(1, Ordering::Relaxed);
             if self
-                .inject_concurrent_rejection_once
+                .simulate_concurrent_rejection_once
                 .swap(0, Ordering::Relaxed)
                 == 1
             {
@@ -770,7 +770,7 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
         inner: InMemoryParticipantStore::new(),
         reads: AtomicUsize::new(0),
         atomic_batches: AtomicUsize::new(0),
-        inject_concurrent_rejection_once: AtomicUsize::new(0),
+        simulate_concurrent_rejection_once: AtomicUsize::new(0),
     });
     let mut p = CountingParticipant {
         saga: SagaParticipantSupport::new(Arc::clone(&store)),
@@ -823,7 +823,7 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
     .unwrap();
     let _ = accepted_ev;
     store
-        .inject_concurrent_rejection_once
+        .simulate_concurrent_rejection_once
         .store(1, Ordering::Relaxed);
     let comp2 = SagaChoreographyEvent::CompensationRequested {
         context: ctx2,
