@@ -530,7 +530,7 @@ and `src/workflow_contract.rs`:
   (`src/durability/tests.rs::pb08_1_*`, `src/bus/tests.rs::pb08_*`,
   `src/helpers.rs::pb04_2_and_pb08_2_*`).
 - **PB-09 (watchdog, pending-fence & ingress slot hygiene):** watchdog wake outside
-  admission lock, unqueued pending-fence flag, transactional `complete_resident`,
+  admission lock, resident fences kept pending beyond `max_ids`, transactional `complete_resident`,
   coalesced `poll_pending` tells, ingress slot abandonment at inflight limit, and
   `fill_ready` returning `Enqueued` when a subsequent buffered slot fails
   (`src/bus/tests.rs::pb09_*`).
@@ -553,8 +553,8 @@ and `src/workflow_contract.rs`:
 - **PERF-03 (terminal step-tracking release & explicit eviction):** frees step-tracking
   sets at terminal and adds `TerminalResolver::evict_reconciled_quarantine`
   (`src/resolver/tests.rs::perf03a_*`).
-- **PERF-04 (lock-free quarantine mirror & `BTreeSet` deadline index):** quarantine
-  mirror avoids blocking on admission lock, and deadline index polls only due runs while
+- **PERF-04 (leaf-locked `QuarantineLedger` & `BTreeSet` deadline index):** the quarantine
+  ledger avoids blocking on admission lock, and deadline index polls only due runs while
   skipping stale latch generations (`src/bus/tests.rs::perf04_*`,
   `src/resolver/tests.rs::perf04b_*`).
 - **SIMP-01..SIMP-04 (unified primitives & modular layout):** unified run analyzer and
@@ -632,8 +632,9 @@ tracked in `tests/qa_v4_adversarial_regressions.rs` alongside the subsystem unit
 - **PERF-02 (reverse-lookup & zero-copy compaction):** LMDB
   `append_batch_for_run_if_unchanged` reverse lookup and zero-copy compaction
   (`src/journal.rs::lmdb_append_if_unchanged_rev_lookup_and_zero_copy_compaction`).
-- **PERF-03 (unqueued pending-fence refill):** refills pending fences without scanning all
-  IDs (`src/bus/tests.rs::perf03_unqueued_pending_fences_refill_without_scanning_ids`).
+- **PERF-03 (pending-fence rotation):** `QuarantineLedger` retries pending fences in rotating
+  key order without scanning all IDs
+  (`src/bus/quarantine.rs::rotation_visits_all_entries_past_failing_one`).
 - **PERF-04 (earliest-expired compensation timeout):** selects earliest expired accepted
   compensation entry (`src/resolver/tests.rs::perf04_accepted_compensation_timeout_selects_earliest_expired_entry`).
 - **SIMP-01..SIMP-04 (collapsed builders & modularity):** collapsed binding builders and
@@ -673,7 +674,7 @@ test binaries into 5 domain suites:
   regressions (`src/bus/tests.rs::pb01_*`, `pb02_*`, `pb03_*`).
 - **PB-04 (panicking subscribers, unactivated watchdog, stale pending fences):**
   panicking subscribers do not kill the resolver actor or fanout, unactivated durable
-  resolvers do not tick the watchdog, and `retry_pending_fences` skips stale entries
+  resolvers do not tick the watchdog, and `retry_pending_fences` skips proven entries
   without consuming the per-tick budget
   (`src/bus/tests.rs::wave2_pb04_panicking_subscriber_does_not_kill_resolver_actor_or_fanout`,
   `wave2_pb04_unactivated_durable_resolver_does_not_tick_watchdog`,

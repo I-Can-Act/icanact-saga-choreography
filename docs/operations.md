@@ -386,9 +386,10 @@ application's responsibility.
 - A resolver write failure latches live quarantine before publication/loopback; restored
   storage cannot downgrade it to success. Exact-run fences are tracked as pending versus
   proven durable (successful append or validated journal row). After activation, each
-  watchdog tick retries up to eight resident pending fences, stopping at an append error,
+  watchdog tick retries up to eight pending fences, rotating past append errors,
   independently of ordinary/accepted deadline expiry and without another evidence event.
-  The queue deduplicates full runs and stays within resident admission capacity;
+  The ledger holds each run once: every resident unproven fence stays pending, non-resident
+  ones only up to `max_ids`, beyond which admission latches overflow;
   unrepresented/sticky uncertainty is not invented into a retryable owner. Before later
   evidence, a pending fence is persisted first. A proven durable fence, including one
   restored from history, is not synthetically re-appended per late event or tick.
@@ -464,8 +465,8 @@ exact run, returning `Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryErro
 every possibly-run operation; reconcile forward/undo outcomes out of band and record an
 audited application resolution. After out-of-band reconciliation:
 - On a live bus, `bus.evict_reconciled_quarantine(&ctx)` evicts the reconciled quarantine
-  for that exact run from the attached `TerminalResolver`, `AdmissionIndex`, quarantine
-  mirror, and `BusState.terminals` so operator-reconciled runs do not permanently consume
+  for that exact run from the attached `TerminalResolver`, `AdmissionIndex`,
+  `QuarantineLedger`, and `BusState.terminals` so operator-reconciled runs do not permanently consume
   `max_ids`.
 - On a **standalone** `TerminalResolver`, `evict_reconciled_quarantine(saga_id)` removes
   only the volatile reconciled quarantined entry while leaving active and ordinary-terminal
