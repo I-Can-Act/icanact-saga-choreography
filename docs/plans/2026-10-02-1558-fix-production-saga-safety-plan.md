@@ -189,7 +189,7 @@ flowchart TB
 - **Files:** `src/events.rs`, `src/state_ext.rs`, `src/support.rs`, `src/traits.rs`, `src/errors.rs`, `src/journal.rs`, `src/dedupe.rs`, `src/lib.rs`, `src/state.rs`, `tests/support/faults.rs`, `tests/qa_remediation_state.rs`. Minimal exhaustive-match compatibility edits in `src/durability.rs` are permitted before U6 starts.
 - **Approach:** Add shared admission and terminal-record helpers, retain replay authority in journals, and supply default effect-dispatch hooks. Preserve existing strict helper signatures. Make a committed, compiling protocol before dependent writers start.
 - **Execution note:** Start with failing restart/replay and failed-storage tests. Characterize legacy recovery before introducing appended archive variants.
-- **Patterns to follow:** `check_dedupe_strict`, `record_event_strict`, embedded `SagaParticipantSupport`, and fault-injected journal tests.
+- **Patterns to follow:** `check_dedupe_strict`, `record_event_strict`, embedded `SagaParticipantSupport`, and journal tests with simulated failures.
 - **Test scenarios:** Same terminal run after reconstructed support is rejected; a later ordinary run is admitted; stale events and quarantined reuse are rejected; journal reads/writes fail closed; existing archive variants remain readable; run histories remain separated.
 - **Verification:** Shared contract tests pass and all-feature library compilation succeeds; record exact downstream method names in the handoff.
 

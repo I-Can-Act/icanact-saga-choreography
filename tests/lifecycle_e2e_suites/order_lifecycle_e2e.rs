@@ -432,7 +432,7 @@ fn new_e2e_bus() -> SagaChoreographyBus {
     bus
 }
 
-// Replay the admitted start before injecting dependency results. No start
+// Replay the admitted start before publishing dependency results. No start
 // fanout is needed here because the test controls the upstream actors.
 fn restore_start(bus: &SagaChoreographyBus, context: &SagaContext) {
     use icanact_saga_choreography::{InMemoryTerminalResolverJournal, TerminalResolverJournal};
@@ -1931,7 +1931,7 @@ mod publication_admission {
 
         let context = context_for(9205);
         bus.publish_strict(started(&context)).unwrap();
-        // Settle both expected on-start branches before injecting late evidence.
+        // Settle both expected on-start branches before publishing late evidence.
         for step in [STEP_POSITION, STEP_BALANCE] {
             bus.publish_strict(SagaChoreographyEvent::step_failed_default(
                 context.try_next_step(step).unwrap(),

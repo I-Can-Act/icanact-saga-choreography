@@ -1430,7 +1430,7 @@ pub(crate) fn analyze_entries<'a>(
             }
             ParticipantEvent::Quarantined { reason, .. } => {
                 // Respect active_closed so a Quarantined event written after Run 1 closed
-                // never poisons Run 1 from Completed to Quarantined.
+                // never moves Run 1 from Completed to Quarantined.
                 if !active_closed && let Some(idx) = active_idx.filter(|&idx| idx < runs.len()) {
                     runs[idx].quarantined_event.get_or_insert(reason);
                 }
@@ -1786,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_after_closed_run_does_not_poison_run_one() {
+    fn quarantine_after_closed_run_does_not_affect_run_one() {
         let r1 = DeterministicContextBuilder::default()
             .with_saga_type("wf")
             .with_saga_id(21)

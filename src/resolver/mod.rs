@@ -467,7 +467,7 @@ enum ResolutionPhase {
     Forward {
         /// An authorized (or DAG-fatal) failure waiting for in-flight forward work to settle.
         held_failure: Option<HeldFailure>,
-        /// First unauthorized failure that demanded compensation, preserved in case
+        /// First non-authoritative failure that demanded compensation, preserved in case
         /// an AnyOf/Quorum sibling later satisfies `success_criteria` before rollback.
         pending_failed_compensation: Option<SagaFailureDetails>,
     },

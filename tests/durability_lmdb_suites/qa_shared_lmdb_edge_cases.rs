@@ -323,7 +323,7 @@ fn slmdb02_legacy_untyped_row_coexisting_with_typed_run_fails_closed() {
         .unwrap();
     }
 
-    // Inject a legacy untyped execution row (`saga_type == ""`) at sequence 1 and clear the
+    // Write a legacy untyped execution row (`saga_type == ""`) at sequence 1 and clear the
     // cached flag so reopening discovers it and fails closed alongside the later typed run.
     {
         let env = unsafe {

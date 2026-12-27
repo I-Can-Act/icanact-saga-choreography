@@ -18,7 +18,7 @@ T1–T8 are implemented in the working tree. The findings and original reproduct
 
 **Final verification on Linux x86-64** passed 964 default and 1,213 all-feature tests including doctests, with zero failures and zero ignored tests. The suites overlap. Strict Clippy, the all-feature library check, formatting and whitespace checks passed.
 
-The gate enforces exclusive resolver ownership within one process. Deployments must separately coordinate writers across processes. Fault injection and journal reopen exercise recovery without certifying power-loss behavior, long-running load or external services.
+The gate enforces exclusive resolver ownership within one process. Deployments must separately coordinate writers across processes. Fault simulation and journal reopen exercise recovery without certifying power-loss behavior, long-running load or external services.
 
 ## Original QA decision
 

@@ -279,7 +279,7 @@ fn emit_genuine_compensation_accepted(
 }
 
 // ============================================================================
-// PB-01: External unknown and detached quarantine rejected without poisoning
+// PB-01: External unknown and detached quarantine rejected without affecting
 // ============================================================================
 
 define_saga_workflow_contract! {
@@ -297,7 +297,7 @@ define_saga_workflow_contract! {
 }
 
 #[test]
-fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_journal_or_admission() {
+fn pb01_external_unknown_and_detached_quarantine_rejected_without_affecting_journal_or_admission() {
     let dir = tempdir().unwrap();
     let journal =
         Arc::new(LmdbTerminalResolverJournal::open(dir.path(), Pb01Contract::saga_type()).unwrap());
@@ -393,7 +393,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
         context: target_ctx.clone(),
         payload: b"go".to_vec(),
     })
-    .expect("real SagaStarted for unpoisoned SagaId must be admitted");
+    .expect("real SagaStarted for unaffected SagaId must be admitted");
     bus.publish_strict(SagaChoreographyEvent::step_completed(
         target_ctx.clone().try_with_step_name("step_a").unwrap(),
         b"ok".to_vec(),
@@ -422,7 +422,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
 }
 
 // ============================================================================
-// PB-02: Pre-admission contract violation does not split-brain or poison retry
+// PB-02: Pre-admission contract violation does not split-brain or affect retry
 // ============================================================================
 
 define_saga_workflow_contract! {
@@ -517,7 +517,7 @@ impl SyncActor for RealLmdbChannelStepActor {
 }
 
 #[test]
-fn pb02_pre_admission_contract_violation_does_not_split_brain_half_bound_participants_or_poison_retry()
+fn pb02_pre_admission_contract_violation_does_not_split_brain_half_bound_participants_or_affect_retry()
  {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
@@ -1068,7 +1068,7 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
         );
     }
 
-    // 4c: Completed intermediate step b in a -> b -> c prevents late unauthorized StepFailed(a) from falsely declaring DAG unwinnable.
+    // 4c: Completed intermediate step b in a -> b -> c prevents late non-authoritative StepFailed(a) from falsely declaring DAG unwinnable.
     {
         static CHAIN: &[SagaWorkflowStepContract] = &[
             SagaWorkflowStepContract {
@@ -1110,7 +1110,7 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
             vec![],
             false,
         ));
-        // Late unauthorized StepFailed(a) must NOT abort the run!
+        // Late non-authoritative StepFailed(a) must NOT abort the run!
         let late_a = resolver.ingest(&SagaChoreographyEvent::step_failed_for_participant(
             c.clone().try_with_step_name("a").unwrap(),
             "a".into(),
@@ -1124,7 +1124,7 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
                 SagaChoreographyEvent::SagaFailed { .. }
                     | SagaChoreographyEvent::SagaQuarantined { .. }
             )),
-            "late unauthorized StepFailed(a) must not abort after b completed, got {late_a:?}"
+            "late non-authoritative StepFailed(a) must not abort after b completed, got {late_a:?}"
         );
         // Step c completes and the saga finishes cleanly.
         let done = resolver.ingest(&SagaChoreographyEvent::step_completed(
@@ -1136,7 +1136,7 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
         assert!(
             done.iter()
                 .any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. })),
-            "saga must still complete after late unauthorized failure on a"
+            "saga must still complete after late non-authoritative failure on a"
         );
     }
 

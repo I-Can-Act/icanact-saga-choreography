@@ -425,7 +425,7 @@ fn step_failed_without_compensation_is_terminal() {
 }
 
 #[test]
-fn unauthorized_step_failure_is_ignored() {
+fn non_authoritative_step_failure_is_ignored() {
     let mut only_steps = HashSet::new();
     only_steps.insert("allowed".into());
     let policy = TerminalPolicy {
@@ -639,7 +639,7 @@ fn accepted_step_quarantine_timeout_ignores_failure_authority() {
 }
 
 #[test]
-fn unauthorized_accepted_timeout_does_not_swallow_sibling_timeout_events() {
+fn non_authoritative_accepted_timeout_does_not_swallow_sibling_timeout_events() {
     let mut authorized = HashSet::new();
     authorized.insert("create_order".into());
     let mut required = HashSet::new();
@@ -732,7 +732,7 @@ fn unauthorized_accepted_timeout_does_not_swallow_sibling_timeout_events() {
 #[test]
 fn rejected_accepted_sibling_has_no_undo_obligation_without_saga_failure_authority() {
     for timeout in [false, true] {
-        // Leave workflow_steps empty so the unauthorized sibling does not make
+        // Leave workflow_steps empty so the non-authoritative sibling does not make
         // the workflow DAG unwinnable before create_order fails.
         let mut policy =
             open_position_policy(Duration::from_secs(5)).with_workflow_steps_unchecked(&[]);
@@ -1931,7 +1931,7 @@ fn stale_non_compensable_completion_after_failure_does_not_satisfy_success() {
 }
 
 #[test]
-fn unauthorized_step_failure_requiring_compensation_is_retained_for_rollback() {
+fn non_authoritative_step_failure_requiring_compensation_is_retained_for_rollback() {
     let mut policy =
         open_position_policy(Duration::from_secs(60)).with_workflow_steps_unchecked(&[]);
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
@@ -1946,7 +1946,7 @@ fn unauthorized_step_failure_requiring_compensation_is_retained_for_rollback() {
     let out = resolver.ingest_at(&safe_rejection(&base, "create_order"), 1_002);
     assert!(
         singleton_request("risk_check")(&out),
-        "unauthorized step's self-declared compensation obligation must be undone: {out:?}"
+        "non-authoritative step's self-declared compensation obligation must be undone: {out:?}"
     );
 }
 
@@ -2483,7 +2483,7 @@ fn late_unseen_non_compensable_step_accepted_after_failed_quarantines() {
 // --- PB-06: DAG soundness, authority, recovery separation & progress hygiene ---
 
 #[test]
-fn unwinnable_dag_fails_immediately_on_unauthorized_step_failed_preserving_details() {
+fn unwinnable_dag_fails_immediately_on_non_authoritative_step_failed_preserving_details() {
     let mut policy = open_position_policy(Duration::from_secs(60));
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy);
@@ -2513,7 +2513,7 @@ fn unwinnable_dag_fails_immediately_on_unauthorized_step_failed_preserving_detai
         "unwinnable DAG must fail immediately with preserved failure details: {out:?}"
     );
 
-    // Same when unauthorized failing ancestor requires compensation.
+    // Same when non-authoritative failing ancestor requires compensation.
     let mut policy2 = open_position_policy(Duration::from_secs(60));
     policy2.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver2 = TerminalResolver::new(policy2);
@@ -2538,7 +2538,7 @@ fn contradictory_step_completed_after_step_failed_quarantines_instead_of_complet
     let mut resolver = TerminalResolver::new(policy);
     let base = ctx_at("create_order", 240, 1_000, 1_000);
 
-    // Unauthorized failure on create_order.
+    // Non-authoritative failure on create_order.
     assert!(
         resolver
             .ingest_at(&safe_rejection(&base, "create_order"), 1_001)
@@ -3088,7 +3088,7 @@ fn step_failed_after_step_completed_distinguishes_effect_and_no_effect() {
 }
 
 #[test]
-fn pb06_1_accepted_unauthorized_step_timeout_detects_unwinnable_dag_immediately() {
+fn pb06_1_accepted_non_authoritative_step_timeout_detects_unwinnable_dag_immediately() {
     let mut policy = open_position_policy(Duration::from_secs(60));
     policy.failure_authority = FailureAuthority::OnlySteps(HashSet::from(["create_order".into()]));
     let mut resolver = TerminalResolver::new(policy);
@@ -3128,7 +3128,7 @@ fn pb06_1_accepted_unauthorized_step_timeout_detects_unwinnable_dag_immediately(
                 && failure.step_name.as_ref() == "risk_check"
                 && failure.error_code.as_deref() == Some("idle")
         ),
-        "unauthorized accepted timeout on unwinnable DAG must fail immediately with StepFailed root cause: {out:?}"
+        "non-authoritative accepted timeout on unwinnable DAG must fail immediately with StepFailed root cause: {out:?}"
     );
 }
 
@@ -3380,7 +3380,7 @@ fn pb06_3_anyof_and_quorum_do_not_complete_with_uncompensated_failed_sibling() {
         );
         let mut resolver = TerminalResolver::new(policy);
         let base = ctx_at("a", 1010, 1_000, 1_000);
-        // Unauthorized sibling `a` fails with requires_compensation=true.
+        // Non-authoritative sibling `a` fails with requires_compensation=true.
         assert!(
             resolver
                 .ingest_at(&compensating_failure(&base, "a"), 1_001)
@@ -4358,7 +4358,7 @@ fn pb04b_unseen_step_accepted_execution_quarantines_rollback_owned_and_settled_s
 }
 
 #[test]
-fn pb04c_late_unauthorized_failure_upstream_of_completed_step_does_not_abort() {
+fn pb04c_late_non_authoritative_failure_upstream_of_completed_step_does_not_abort() {
     static CHAIN: &[SagaWorkflowStepContract] = &[
         SagaWorkflowStepContract {
             step_name: "a",
@@ -4389,7 +4389,7 @@ fn pb04c_late_unauthorized_failure_upstream_of_completed_step_does_not_abort() {
             .ingest_at(&completed_effect(&base, "mid"), 1_001)
             .is_empty()
     );
-    // Late unauthorized failure of upstream `a` must not declare the saga unwinnable.
+    // Late non-authoritative failure of upstream `a` must not declare the saga unwinnable.
     assert!(
         resolver
             .ingest_at(&safe_rejection(&base, "a"), 1_002)
@@ -5024,7 +5024,7 @@ fn step_completed_with_uncompensated_failed_step_waits_for_unsettled_sibling() {
             )
             .is_empty()
     );
-    // Unauthorized step `a` fails with requires_compensation=true (not authorized, so held in pending_failed_compensation).
+    // Non-authoritative step `a` fails with requires_compensation=true (not authorized, so held in pending_failed_compensation).
     assert!(
         resolver
             .ingest_at(
@@ -5336,7 +5336,7 @@ fn round2_accepted_step_timeout_updates_last_context_and_progress() {
         1_000,
     );
 
-    // At t=1_250, risk_check times out with an unauthorized non-terminal StepFailed.
+    // At t=1_250, risk_check times out with a non-authoritative non-terminal StepFailed.
     // This must update last_progress_at_millis to 1_250 and last_context.step_name to "risk_check".
     let emitted = resolver.poll_timeouts_at(1_250);
     assert!(
@@ -5344,7 +5344,7 @@ fn round2_accepted_step_timeout_updates_last_context_and_progress() {
             e,
             SagaChoreographyEvent::StepFailed { context, .. } if context.step_name.as_ref() == "risk_check"
         )),
-        "expected unauthorized StepFailed for timed-out risk_check, got {emitted:?}"
+        "expected non-authoritative StepFailed for timed-out risk_check, got {emitted:?}"
     );
     let state = resolver
         .states

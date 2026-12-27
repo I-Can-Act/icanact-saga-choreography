@@ -87,7 +87,7 @@ Severity reflects consequence and preconditions. A–G have executable reproduct
 4. **Tighten contract checks, E and F, then correct G.** Reuse the registered contract and actual stored owner evidence. Document stricter errors and changed count semantics in the migration guide. Keep standalone resolver behavior scoped separately.
 5. **Reduce duplication, H.** Preserve characterization tests before removing flags. In [bus publication](../../src/bus/mod.rs#L1888), isolate the existing admission decision from ticket delivery and receipt accounting. Keep one ticket per event and the existing lock order. Avoid a broad module rewrite during the safety fixes.
 
-**Release gate.** Move the cases into the maintained LMDB suite as each fix lands. Adapt callback-based fault injection if the new routing defers fanout. Require all safety assertions and controls to pass, both standard suites and strict lint to stay green, and an upgrade test with markers written by the affected version. Verify pending compensation survives restart and a healthy run still completes. Before rollout, rehearse recovery with the deployment's actual effect adapter and single-writer configuration.
+**Release gate.** Move the cases into the maintained LMDB suite as each fix lands. Adapt callback-based fault simulation if the new routing defers fanout. Require all safety assertions and controls to pass, both standard suites and strict lint to stay green, and an upgrade test with markers written by the affected version. Verify pending compensation survives restart and a healthy run still completes. Before rollout, rehearse recovery with the deployment's actual effect adapter and single-writer configuration.
 
 ## Verification and reproduction
 

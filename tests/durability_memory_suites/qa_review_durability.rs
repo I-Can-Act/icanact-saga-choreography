@@ -1,7 +1,7 @@
 //! Review remediation for durable participant recovery and ingress: no repeated or
 //! forgotten effects, no ordinary terminal while local obligations remain, and no
 //! quarantine of healthy idle work. Everything here is driven through the public
-//! ingress/recovery surface over real journals (fault-injecting in-memory stores).
+//! ingress/recovery surface over real journals (fault-simulating in-memory stores).
 
 // Each test crate uses only a subset of the shared fixture re-exports.
 #[allow(unused_imports)]
@@ -1713,7 +1713,7 @@ fn completed_workflow_undo_after_cold_restart_resends_only_its_acknowledgement()
 }
 
 #[test]
-fn recognized_foreign_workflow_refusal_does_not_emit_owner_poisoning_quarantine() {
+fn recognized_foreign_workflow_refusal_does_not_emit_owner_blocking_quarantine() {
     let journal = stores();
     let owner = ctx("wf_pay", "pay", 100);
     let foreign = ctx("wf_pay", "pay", 200);

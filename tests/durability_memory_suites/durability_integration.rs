@@ -1397,7 +1397,7 @@ fn failed_terminal_tombstone_persistence_suppresses_terminal_side_effects() {
                 .failed_appends
                 .load(Ordering::SeqCst)
                 > before_attempts,
-            "test must actually inject terminal persistence failure"
+            "test must actually simulate terminal persistence failure"
         );
         assert!(
             participant

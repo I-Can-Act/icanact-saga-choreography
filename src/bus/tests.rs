@@ -443,7 +443,7 @@ mod tests {
             _event: SagaChoreographyEvent,
         ) -> Result<u64, TerminalResolverJournalError> {
             Err(TerminalResolverJournalError::Storage(
-                "injected resolver journal failure".into(),
+                "simulated resolver journal failure".into(),
             ))
         }
         fn append_batch(
@@ -454,7 +454,7 @@ mod tests {
                 return Ok(Vec::new());
             }
             Err(TerminalResolverJournalError::Storage(
-                "injected resolver journal failure".into(),
+                "simulated resolver journal failure".into(),
             ))
         }
         delegate_journal!(0: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn saga_started_without_terminal_policy_is_rejected_without_poisoning_terminals() {
+    fn saga_started_without_terminal_policy_is_rejected_without_affecting_terminals() {
         let bus = SagaChoreographyBus::new();
         let ctx = context("create_order", 9001);
         let waiter = register_run_waiter(&bus, &ctx);
@@ -1649,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn external_terminal_before_workflow_registration_cannot_poison_cache() {
+    fn external_terminal_before_workflow_registration_cannot_affect_cache() {
         let bus = SagaChoreographyBus::new();
         let ctx = context("create_order", 90123);
         let failure = SagaChoreographyEvent::saga_failed_default(ctx.clone(), "early".into());
@@ -4001,18 +4001,18 @@ mod admission_tests {
     }
 
     #[test]
-    fn poison_pending_fence_does_not_block_healthy_entries() {
+    fn failing_pending_fence_does_not_block_healthy_entries() {
         struct SelectiveJournal {
             inner: InMemoryTerminalResolverJournal,
-            poison_id: SagaId,
+            failing_id: SagaId,
         }
         impl TerminalResolverJournal for SelectiveJournal {
             fn append(
                 &self,
                 event: SagaChoreographyEvent,
             ) -> Result<u64, TerminalResolverJournalError> {
-                if event.context().saga_id == self.poison_id {
-                    return Err(TerminalResolverJournalError::Storage("poison row".into()));
+                if event.context().saga_id == self.failing_id {
+                    return Err(TerminalResolverJournalError::Storage("failing row".into()));
                 }
                 self.inner.append(event)
             }
@@ -4022,9 +4022,9 @@ mod admission_tests {
             ) -> Result<Vec<u64>, TerminalResolverJournalError> {
                 if events
                     .iter()
-                    .any(|event| event.context().saga_id == self.poison_id)
+                    .any(|event| event.context().saga_id == self.failing_id)
                 {
-                    return Err(TerminalResolverJournalError::Storage("poison row".into()));
+                    return Err(TerminalResolverJournalError::Storage("failing row".into()));
                 }
                 self.inner.append_batch(events)
             }
@@ -4032,7 +4032,7 @@ mod admission_tests {
         }
         let journal = Arc::new(SelectiveJournal {
             inner: InMemoryTerminalResolverJournal::default(),
-            poison_id: SagaId::new(9400),
+            failing_id: SagaId::new(9400),
         });
         let bus = SagaChoreographyBus::new();
         let adm = AdmissionIndex::durable(limits(16, 64));
@@ -4070,12 +4070,12 @@ mod admission_tests {
             _release: bus.inner.release.guard(),
         };
         let base = SagaContext::now_millis();
-        let poison = ctx("adm_chain", 9400, "a", base);
+        let failing = ctx("adm_chain", 9400, "a", base);
         let healthy = ctx("adm_chain", 9401, "a", base);
-        actor.fence_live(&poison);
+        actor.fence_live(&failing);
         actor.fence_live(&healthy);
         actor.retry_pending_fences();
-        assert!(gate.is_fence_pending(&poison));
+        assert!(gate.is_fence_pending(&failing));
         assert!(!gate.is_fence_pending(&healthy));
         assert!(gate.index().quarantine_durable(&healthy));
     }
@@ -4606,7 +4606,7 @@ mod wave1b_tests {
                 _: SagaChoreographyEvent,
             ) -> Result<u64, crate::TerminalResolverJournalError> {
                 Err(crate::TerminalResolverJournalError::Storage(
-                    "injected".into(),
+                    "simulated".into(),
                 ))
             }
             fn append_batch(
@@ -4617,7 +4617,7 @@ mod wave1b_tests {
                     return Ok(Vec::new());
                 }
                 Err(crate::TerminalResolverJournalError::Storage(
-                    "injected".into(),
+                    "simulated".into(),
                 ))
             }
             delegate_journal!(0: max_run_start_millis, read_all, read_saga_for_type_bounded, visit_unresolved_runs_for_saga_type, maintenance);
@@ -5217,7 +5217,7 @@ mod streaming_attach_tests {
                 ) -> Result<(), TerminalResolverJournalError>,
             ) -> Result<(), TerminalResolverJournalError> {
                 Err(TerminalResolverJournalError::Storage(
-                    "injected streaming failure".into(),
+                    "simulated streaming failure".into(),
                 ))
             }
             delegate_journal!(0: append_batch, max_run_start_millis, append, read_saga_for_type_bounded, maintenance);
@@ -5231,7 +5231,7 @@ mod streaming_attach_tests {
             )
             .unwrap_err();
         assert!(
-            err.to_string().contains("injected streaming failure"),
+            err.to_string().contains("simulated streaming failure"),
             "{err}"
         );
         assert!(bus.read_state().runtimes.is_empty());
@@ -6112,7 +6112,7 @@ mod wave3_tests {
     }
 
     #[test]
-    fn pb02_rejected_start_for_missing_step_does_not_poison_retry_with_same_context() {
+    fn pb02_rejected_start_for_missing_step_does_not_affect_retry_with_same_context() {
         let bus = SagaChoreographyBus::new();
         bus.register_workflow_contract_provider::<W3Chain>()
             .unwrap();
@@ -7845,7 +7845,7 @@ mod wave3_tests {
             Fence::Drop
         );
 
-        // (b) Stray forward CompensationStarted/CompensationCompleted must not poison Completed or Failed runs.
+        // (b) Stray forward CompensationStarted/CompensationCompleted must not affect Completed or Failed runs.
         let rc = ctx(9705, "a", 2_000);
         let mut idx_completed = AdmissionIndex::durable(AdmissionLimits::with_capacity(16));
         assert!(idx_completed.observe(&started(&rc)));
@@ -8835,7 +8835,7 @@ mod wave3_tests {
             ) -> Result<u64, TerminalResolverJournalError> {
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected outage".into(),
+                        "simulated outage".into(),
                     ));
                 }
                 self.inner.append(event)
@@ -8846,7 +8846,7 @@ mod wave3_tests {
             ) -> Result<Vec<u64>, TerminalResolverJournalError> {
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected outage".into(),
+                        "simulated outage".into(),
                     ));
                 }
                 self.inner.append_batch(events)
@@ -8857,7 +8857,7 @@ mod wave3_tests {
             {
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected outage".into(),
+                        "simulated outage".into(),
                     ));
                 }
                 self.inner.read_all()
@@ -8871,7 +8871,7 @@ mod wave3_tests {
             {
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected outage".into(),
+                        "simulated outage".into(),
                     ));
                 }
                 self.inner
@@ -8887,7 +8887,7 @@ mod wave3_tests {
             ) -> Result<(), TerminalResolverJournalError> {
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected outage".into(),
+                        "simulated outage".into(),
                     ));
                 }
                 self.inner
@@ -8948,7 +8948,7 @@ mod wave3_tests {
         }));
         bus.publish_strict(started(&r2)).unwrap();
 
-        // Inject evidence at resolver ingress to make id 1 incomplete at
+        // Publish evidence at resolver ingress to make id 1 incomplete at
         // capacity, then evict the reconciled quarantine for (1, t0 + 100).
         let overflow = completed(&r1_overflow, "a", 3, true);
         assert_unknown_run(&bus, overflow.clone());
@@ -8973,7 +8973,7 @@ mod wave3_tests {
         // Consume the cached Completed outcome so the waiter blocks for the
         // resolver-confirmed Quarantine reply during outage.
         let _ = bus.take_terminal_outcome_for_run(&r1_old);
-        // Register waiter for (1, t0) and inject read+write outage.
+        // Register waiter for (1, t0) and simulate read+write outage.
         let waiter_rx = register_run_waiter(&bus, &r1_old);
         journal.offline.store(true, Ordering::SeqCst);
 
@@ -9312,13 +9312,13 @@ mod wave3_tests {
                 true
             })
             .unwrap();
-        let injected = Arc::new(AtomicBool::new(false));
-        let injected_flag = Arc::clone(&injected);
-        let inject_bus = bus.clone();
+        let simulated = Arc::new(AtomicBool::new(false));
+        let simulated_flag = Arc::clone(&simulated);
+        let newer_run_bus = bus.clone();
         let _racer = bus
             .subscribe_workflow_step_fn(R5SingleStep::saga_type(), "a", move |e| {
                 if let SagaChoreographyEvent::SagaStarted { context, .. } = e
-                    && !injected_flag.swap(true, Ordering::SeqCst)
+                    && !simulated_flag.swap(true, Ordering::SeqCst)
                 {
                     let newer = r5_ctx(
                         R5SingleStep::saga_type(),
@@ -9327,10 +9327,10 @@ mod wave3_tests {
                         context.saga_started_at_millis + 100,
                     );
                     if context.saga_id.get() == 1 {
-                        assert_unknown_run(&inject_bus, completed(&newer, "a", 1, true));
+                        assert_unknown_run(&newer_run_bus, completed(&newer, "a", 1, true));
                     } else {
                         assert_unknown_run(
-                            &inject_bus,
+                            &newer_run_bus,
                             SagaChoreographyEvent::StepStarted { context: newer },
                         );
                     }
@@ -9356,7 +9356,7 @@ mod wave3_tests {
         // Variant 1: StepCompleted(1, t0 + 100, "a") during SagaStarted(1, t0) fanout.
         let run1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", now);
         bus.publish_strict(started(&run1)).unwrap();
-        assert!(injected.load(Ordering::SeqCst));
+        assert!(simulated.load(Ordering::SeqCst));
         let newer1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", now + 100);
         assert_eq!(
             gate.index().fence(&completed(&newer1, "a", 1, true)),
@@ -9364,10 +9364,10 @@ mod wave3_tests {
         );
 
         // Variant 2: StepStarted(2, t0 + 100, "a") during SagaStarted(2, t0) fanout.
-        injected.store(false, Ordering::SeqCst);
+        simulated.store(false, Ordering::SeqCst);
         let run2 = r5_ctx(R5SingleStep::saga_type(), 2, "a", now);
         bus.publish_strict(started(&run2)).unwrap();
-        assert!(injected.load(Ordering::SeqCst));
+        assert!(simulated.load(Ordering::SeqCst));
         let newer2 = r5_ctx(R5SingleStep::saga_type(), 2, "a", now + 100);
         assert_eq!(
             gate.index()
@@ -9820,7 +9820,7 @@ mod wave3_tests {
             ) -> Result<u64, TerminalResolverJournalError> {
                 if self.fail_append.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected append failure".into(),
+                        "simulated append failure".into(),
                     ));
                 }
                 self.inner.append(event)
@@ -9831,7 +9831,7 @@ mod wave3_tests {
             ) -> Result<Vec<u64>, TerminalResolverJournalError> {
                 if self.fail_append.load(Ordering::SeqCst) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected append_batch failure".into(),
+                        "simulated append_batch failure".into(),
                     ));
                 }
                 self.inner.append_batch(events)
@@ -12020,7 +12020,7 @@ mod wave3_tests {
             {
                 if self.fail_reads.load(Ordering::Acquire) {
                     return Err(TerminalResolverJournalError::Storage(
-                        "injected read failure".into(),
+                        "simulated read failure".into(),
                     ));
                 }
                 self.inner
@@ -12178,7 +12178,7 @@ mod wave3_tests {
         {
             if self.fail_reads.load(Ordering::Acquire) {
                 return Err(TerminalResolverJournalError::Storage(
-                    "injected read failure after append_batch".into(),
+                    "simulated read failure after append_batch".into(),
                 ));
             }
             self.inner
@@ -12593,7 +12593,7 @@ mod wave3_tests {
         ) -> Result<u64, TerminalResolverJournalError> {
             if self.fail_appends.load(Ordering::SeqCst) {
                 return Err(TerminalResolverJournalError::Storage(
-                    "injected append failure".into(),
+                    "simulated append failure".into(),
                 ));
             }
             self.inner.append(event)
@@ -12605,7 +12605,7 @@ mod wave3_tests {
         ) -> Result<Vec<u64>, TerminalResolverJournalError> {
             if self.fail_appends.load(Ordering::SeqCst) {
                 return Err(TerminalResolverJournalError::Storage(
-                    "injected append_batch failure".into(),
+                    "simulated append_batch failure".into(),
                 ));
             }
             self.inner.append_batch(events)
@@ -12927,7 +12927,7 @@ mod wave3_tests {
         {
             if self.fail_reads.load(Ordering::SeqCst) {
                 return Err(TerminalResolverJournalError::Storage(
-                    "injected read_saga_for_type_bounded failure".into(),
+                    "simulated read_saga_for_type_bounded failure".into(),
                 ));
             }
             self.inner

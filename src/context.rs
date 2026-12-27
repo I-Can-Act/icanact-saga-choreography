@@ -228,7 +228,7 @@ impl SagaContext {
     /// Retained identities must precede all subsequently allocated run tokens.
     ///
     /// Values exceeding [`MAX_OBSERVABLE_RUN_START_MILLIS`] are ignored rather than
-    /// poisoning the process-global allocator.
+    /// affecting the process-global allocator.
     pub(crate) fn observe_run_start_millis(retained: u64) {
         if let Err(error) = Self::observe_durable_high_water_millis(retained) {
             tracing::error!(
@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn from_parts_and_high_water_rejection_never_poison_run_tokens() {
+    fn from_parts_and_high_water_rejection_never_affect_run_tokens() {
         let before = SagaContext::current_run_start_millis();
         let ctx_near_max = SagaContext::from_parts_unchecked(
             SagaId::new(1),

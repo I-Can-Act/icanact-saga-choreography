@@ -1969,7 +1969,7 @@ where
         if let Some(ns_id) = self.store.storage_namespace_id() {
             let mut guard = attached_namespace_registry()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|err| err.into_inner());
             guard.retain(|_, weak| weak.strong_count() > 0);
             let existing = guard.get(&ns_id).and_then(Weak::upgrade);
             let same_instance = match (existing.as_ref(), self.namespace_lease.as_ref()) {

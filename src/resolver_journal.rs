@@ -2170,7 +2170,7 @@ mod wave1c_tests {
         );
     }
 
-    fn rejects_invalid_saga_context_without_poisoning_high_water(
+    fn rejects_invalid_saga_context_without_affecting_high_water(
         journal: &impl TerminalResolverJournal,
         saga_type: &str,
     ) {
@@ -2265,12 +2265,12 @@ mod wave1c_tests {
     }
 
     #[test]
-    fn memory_rejects_invalid_saga_context_without_poisoning_high_water() {
-        rejects_invalid_saga_context_without_poisoning_high_water(
+    fn memory_rejects_invalid_saga_context_without_affecting_high_water() {
+        rejects_invalid_saga_context_without_affecting_high_water(
             &InMemoryTerminalResolverJournal::default(),
             "wf_ctx",
         );
-        rejects_invalid_saga_context_without_poisoning_high_water(
+        rejects_invalid_saga_context_without_affecting_high_water(
             &InMemoryTerminalResolverJournal::for_saga_type("wf_ctx").unwrap(),
             "wf_ctx",
         );
@@ -2278,10 +2278,10 @@ mod wave1c_tests {
 
     #[cfg(feature = "lmdb")]
     #[test]
-    fn lmdb_rejects_invalid_saga_context_without_poisoning_high_water() {
+    fn lmdb_rejects_invalid_saga_context_without_affecting_high_water() {
         let dir = tempfile::tempdir().unwrap();
         let journal = lmdb::LmdbTerminalResolverJournal::open(dir.path(), "wf_ctx").unwrap();
-        rejects_invalid_saga_context_without_poisoning_high_water(&journal, "wf_ctx");
+        rejects_invalid_saga_context_without_affecting_high_water(&journal, "wf_ctx");
     }
 
     fn failed_run_compaction_retains_non_effect_step_completed(

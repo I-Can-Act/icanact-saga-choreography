@@ -159,7 +159,7 @@ struct FailOnAppendJournal {
 }
 
 impl FailOnAppendJournal {
-    // Reserve a whole operation before mutation: an injected failure must never
+    // Reserve a whole operation before mutation: a simulated failure must never
     // leave a partial batch or a dedupe marker without its execution intent.
     fn check_appends(&self, count: usize) -> Result<(), JournalError> {
         let fail_on_append = self.fail_on_append.load(Ordering::SeqCst);

@@ -153,7 +153,7 @@ managed terminal ingress side effects (managed ingress fences stale or replayed 
 side-effect hooks; arbitrary application hooks must still be idempotent); rollback is serialized in
 reverse order; effect dispatch is explicit and fails closed by default; terminal retention needs
 capacity/compaction maintenance (`LmdbMaintenanceConfig` background compaction with per-job
-`next_due` scheduling, zero-write-txn idle maintenance probe, cursor-based `PoisonRunTracker`
+`next_due` scheduling, zero-write-txn idle maintenance probe, cursor-based `UnreadableRunTracker`
 index isolation, BLAKE3 long dedupe hashing, and terminal fence `bytecheck` validation, or
 fail-closed foreground `compact_terminal_detail(batch_limit)`; quarantines are never
 auto-pruned). The library does not promise exactly-once effects: use stable external idempotency

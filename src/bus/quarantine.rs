@@ -25,7 +25,7 @@ pub(super) struct QuarantineLedger {
     runs: BTreeMap<QuarantineKey, FenceState>,
     /// Unproven runs awaiting a journal retry, with the context the fence row needs.
     pending: BTreeMap<QuarantineKey, SagaContext>,
-    /// Last retried key: retries rotate so one poison entry cannot starve others.
+    /// Last retried key: retries rotate so one failing entry cannot starve others.
     cursor: Option<QuarantineKey>,
 }
 
