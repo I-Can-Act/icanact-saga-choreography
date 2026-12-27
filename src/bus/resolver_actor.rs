@@ -921,6 +921,15 @@ impl TerminalResolverActor {
         reason: &'static str,
     ) {
         let context = event.context();
+        // A reserved start carries no effect evidence. The older ticket
+        // already stops execution and will fence this successor in order.
+        // Never settle its waiter ahead of the original quarantine row.
+        if already_journaled
+            && matches!(event, SagaChoreographyEvent::SagaStarted { .. })
+            && self.gate.ledger().older_quarantine_queued(context)
+        {
+            return;
+        }
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
             context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             reason: reason.into(),

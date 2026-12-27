@@ -15186,7 +15186,33 @@ mod wave3_tests {
         assert!(wait_until(Duration::from_secs(2), || {
             bus.gate(saga_type).unwrap().phase(&old) == Some(RunPhase::Completed)
         }));
-        bus.publish_strict(started(&successor)).unwrap();
+        // Hold the already journaled successor start in fanout until the
+        // original run's quarantine has been accepted. The start must not
+        // manufacture an earlier quarantine from a queued ancestor.
+        let (start_entered, start_paused) = mpsc::channel();
+        let (resume_start, start_resumed) = mpsc::channel();
+        let start_resumed = Mutex::new(start_resumed);
+        let target = successor.clone();
+        let _start_sub = bus
+            .subscribe_checked_fn(saga_type, move |event| {
+                if let SagaChoreographyEvent::SagaStarted { context, .. } = event
+                    && context.saga_id == target.saga_id
+                    && context.saga_started_at_millis == target.saga_started_at_millis
+                {
+                    start_entered.send(()).unwrap();
+                    start_resumed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                true
+            })
+            .unwrap();
+        let starter = bus.clone();
+        let start = started(&successor);
+        let published_start = thread::spawn(move || starter.publish_strict(start));
+        start_paused.recv_timeout(Duration::from_secs(2)).unwrap();
         let waiter = register_run_waiter(&bus, &successor);
         let gate = bus.gate(saga_type).unwrap();
         assert!(matches!(
@@ -15217,6 +15243,10 @@ mod wave3_tests {
         let publish = thread::spawn(move || publisher.publish_strict(quarantine));
         pause.recv_timeout(Duration::from_secs(2)).unwrap();
 
+        resume_start.send(()).unwrap();
+        published_start.join().unwrap().unwrap();
+        // Drain the start without releasing the original quarantine.
+        assert!(!bus.evict_reconciled_quarantine(&other).unwrap());
         let pending = gate.quarantine_pending(&old);
         let durable_during_fanout = gate.quarantine_durable(&old);
         let confirm = gate.check_forward(&successor, ForwardCheck::Confirm);
