@@ -25,14 +25,10 @@ These words have specific meanings in this codebase:
 | Poison | A poisoned Rust lock, or a stored row that repeatedly fails to process |
 | Injection | Simulating a storage or delivery failure in a test |
 
-Older tests and docs say "adversarial", "forged" or "spoofed". They mean edge-case tests and
-events published by a component that does not own that outcome.
-
 ## Writing findings, tests and subagent tasks
 
 - Describe findings as correctness bugs: the event sequence, expected result and actual result.
-- Name the actual condition. Prefer `non_resolver_terminal_is_rejected` to
-  `spoofed_terminal_cannot_bypass_authority`, and `undeclared_step` to `rogue_step`.
+- Name the actual condition, as in `non_resolver_terminal_is_rejected` or `undeclared_step`.
 - Use "edge case" or "fault regression" for new test suites, and "reproduction" for code that
   demonstrates a bug.
 - Give subagents names and briefs that describe the behavior under test, such as
