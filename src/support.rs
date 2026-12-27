@@ -1463,6 +1463,8 @@ where
                 run.run_started_at_millis = Some(started_at_millis);
                 if !run.quarantined {
                     run.terminal_completed = outcome == crate::ParticipantTerminalKind::Completed;
+                    // A settled run is no longer active; its resolved steps stay for dedup.
+                    run.state = None;
                 }
             }
             self.latch_terminal_scope(saga_type, saga_id, false);

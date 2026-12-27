@@ -775,7 +775,7 @@ macro_rules! define_saga_workflow_contract {
             }
 
             fn terminal_policy() -> $crate::TerminalPolicy {
-                $crate::TerminalPolicy::try_new(
+                $crate::TerminalPolicy::__new_unvalidated(
                     Self::saga_type().into(),
                     ::std::format!("{}/default", Self::saga_type()).into(),
                     $crate::define_saga_workflow_contract!(@auth $failure_authority $( [ $($fa_brackets)* ] )?),
@@ -790,7 +790,6 @@ macro_rules! define_saga_workflow_contract {
                     },
                     Self::steps(),
                 )
-                .expect("define_saga_workflow_contract! produced an invalid terminal policy")
             }
         }
     };
@@ -1529,5 +1528,97 @@ mod tests {
             err.as_str().contains("participant_id") && err.as_str().contains("reserved"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn invalid_macro_contracts_return_err_instead_of_panicking() {
+        use super::SagaWorkflowContract;
+
+        crate::define_saga_workflow_contract! {
+            struct CyclicContract {
+                saga_type: "wf_cyclic",
+                first_step: entry,
+                failure_authority: any,
+                success_criteria: all_of [entry, a, b],
+                overall_timeout_ms: 10_000,
+                stalled_timeout_ms: 5_000,
+                steps: {
+                    entry => { participant: "pe", depends_on: on_start },
+                    a => { participant: "pa", depends_on: after [b] },
+                    b => { participant: "pb", depends_on: after [a] },
+                }
+            }
+        }
+        crate::define_saga_workflow_contract! {
+            struct ZeroOverallTimeoutContract {
+                saga_type: "wf_zero_overall",
+                first_step: a,
+                failure_authority: any,
+                success_criteria: all_of [a],
+                overall_timeout_ms: 0,
+                stalled_timeout_ms: 5_000,
+                steps: {
+                    a => { participant: "pa", depends_on: on_start },
+                }
+            }
+        }
+        crate::define_saga_workflow_contract! {
+            struct ZeroStalledTimeoutContract {
+                saga_type: "wf_zero_stalled",
+                first_step: a,
+                failure_authority: any,
+                success_criteria: all_of [a],
+                overall_timeout_ms: 10_000,
+                stalled_timeout_ms: 0,
+                steps: {
+                    a => { participant: "pa", depends_on: on_start },
+                }
+            }
+        }
+        crate::define_saga_workflow_contract! {
+            struct ZeroQuorumContract {
+                saga_type: "wf_zero_quorum",
+                first_step: a,
+                failure_authority: any,
+                success_criteria: quorum (0, [a, b]),
+                overall_timeout_ms: 10_000,
+                stalled_timeout_ms: 5_000,
+                steps: {
+                    a => { participant: "pa", depends_on: on_start },
+                    b => { participant: "pb", depends_on: on_start },
+                }
+            }
+        }
+        crate::define_saga_workflow_contract! {
+            struct OversizedQuorumContract {
+                saga_type: "wf_oversized_quorum",
+                first_step: a,
+                failure_authority: any,
+                success_criteria: quorum (3, [a, b]),
+                overall_timeout_ms: 10_000,
+                stalled_timeout_ms: 5_000,
+                steps: {
+                    a => { participant: "pa", depends_on: on_start },
+                    b => { participant: "pb", depends_on: on_start },
+                }
+            }
+        }
+
+        let bus = crate::SagaChoreographyBus::new();
+
+        assert!(CyclicContract::validate().is_err());
+        assert!(bus.workflow::<CyclicContract>().is_err());
+
+        assert!(ZeroOverallTimeoutContract::validate().is_err());
+        assert!(bus.workflow::<ZeroOverallTimeoutContract>().is_err());
+
+        assert!(ZeroStalledTimeoutContract::validate().is_err());
+        assert!(bus.workflow::<ZeroStalledTimeoutContract>().is_err());
+
+        assert!(ZeroQuorumContract::validate().is_err());
+        assert!(bus.workflow::<ZeroQuorumContract>().is_err());
+
+        assert!(OversizedQuorumContract::validate().is_err());
+        assert!(bus.workflow::<OversizedQuorumContract>().is_err());
     }
 }
