@@ -3431,9 +3431,11 @@ fn wave2a_pb05_accepted_compensation_guards_and_pb08c_ambiguous_returns_quaranti
     // Guard returns AlreadyTerminal when terminal latched.
     let (mut actor2, ctx2, _) = accepted_actor();
     let exec2 = crate::StepExecutionId::new("comp_term");
-    actor2
-        .saga_support_mut()
-        .latch_terminal_scope(&ctx2.saga_type, ctx2.saga_id, false);
+    actor2.saga_support_mut().latch_terminal_scope(
+        &ctx2.saga_type,
+        ctx2.saga_id,
+        crate::ParticipantTerminalKind::Failed,
+    );
     let now2 = actor2.now_millis();
     let err2 = actor2
         .accepted_compensation(&ctx2.saga_type, ctx2.saga_id, exec2)
@@ -4207,7 +4209,7 @@ fn pb10b_post_commit_panic_during_read_error_does_not_quarantine_completed_run()
     assert!(
         !support
             .run_state(&ctx.saga_type, ctx.saga_id)
-            .is_some_and(|r| r.quarantined),
+            .is_some_and(|r| r.is_quarantined()),
         "must NOT falsely latch volatile quarantine over an already-completed run on transient read error"
     );
     assert!(
@@ -6626,7 +6628,10 @@ fn round5_accept_step_validates_saga_context_before_admission() {
         "invalid context must fail before mutating volatile state or fencing"
     );
     let run = actor.saga.run_state("alpha_workflow", r1.saga_id).unwrap();
-    assert!(!run.quarantined && run.terminal_completed);
+    assert_eq!(
+        run.terminal_latch,
+        Some(crate::ParticipantTerminalKind::Completed)
+    );
 
     let valid_r2 = DeterministicContextBuilder::default()
         .with_saga_id(9952)
@@ -7038,13 +7043,10 @@ fn round9_recovery_completed_and_failed_runs_with_reconciliation_emit_and_hydrat
         let run = support
             .run_state("alpha_workflow", ctx.saga_id)
             .expect("recovered run must be hydrated");
-        assert!(
-            run.quarantined,
+        assert_eq!(
+            run.terminal_latch,
+            Some(crate::ParticipantTerminalKind::Quarantined),
             "outcome={outcome:?}: hydrated volatile run must be quarantined"
-        );
-        assert!(
-            !run.terminal_completed,
-            "outcome={outcome:?}: hydrated volatile run must not remain terminal_completed"
         );
     }
 }
@@ -7343,12 +7345,9 @@ fn round10_accepted_metadata_failure_healthy_completed_empty_comp_data_does_not_
         .saga
         .run_state("alpha_workflow", ctx.saga_id)
         .expect("run state should be converged to Completed");
-    assert!(
-        !run.quarantined,
-        "healthy Completed run with empty compensation_data must not latch volatile quarantine"
-    );
-    assert!(
-        run.terminal_completed,
+    assert_eq!(
+        run.terminal_latch,
+        Some(ParticipantTerminalKind::Completed),
         "healthy Completed run with empty compensation_data should converge volatile state to Completed"
     );
 }
@@ -7414,7 +7413,7 @@ fn round10_accepted_metadata_failure_healthy_completed_non_empty_comp_data_persi
         .saga
         .run_state("alpha_workflow", ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
 }
 
 #[test]
@@ -7468,15 +7467,18 @@ fn round10_hydrate_recovered_run_reconciled_completed_does_not_evict_unrelated_t
     let run1 = support
         .run_state("alpha_workflow", ctx1.saga_id)
         .expect("unrelated Completed terminal latch for Saga 1 must NOT be evicted by Saga 2");
-    assert!(run1.terminal_latched);
-    assert!(run1.terminal_completed);
-    assert!(!run1.quarantined);
+    assert_eq!(
+        run1.terminal_latch,
+        Some(ParticipantTerminalKind::Completed)
+    );
 
     let run2 = support
         .run_state("alpha_workflow", ctx2.saga_id)
         .expect("reconciled Saga 2 must be hydrated");
-    assert!(run2.quarantined);
-    assert!(!run2.terminal_completed);
+    assert_eq!(
+        run2.terminal_latch,
+        Some(ParticipantTerminalKind::Quarantined)
+    );
     let entries2 = support
         .store
         .read_for_saga_type("alpha_workflow", ctx2.saga_id)
@@ -7648,7 +7650,7 @@ fn round11_retain_failed_accepted_result_write_outage_records_authoritative_fenc
         .saga
         .run_state("alpha_workflow", ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
     assert!(
         run.earliest_unpersisted_fence()
             .is_some_and(
@@ -7759,8 +7761,9 @@ fn round11_recovery_ignores_implicit_quarantined_after_closed_completed_run() {
     let run = support
         .run_state("alpha_workflow", ctx.saga_id)
         .expect("run 100 must be hydrated");
-    assert!(
-        run.terminal_completed && !run.quarantined,
+    assert_eq!(
+        run.terminal_latch,
+        Some(ParticipantTerminalKind::Completed),
         "run 100 must hydrate as Completed and not quarantined"
     );
 }
@@ -7923,7 +7926,7 @@ fn round12_p1_3_retain_late_accepted_completion_write_outage_records_authoritati
         .0
         .run_state(&ctx.saga_type, ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
     assert!(
         run.earliest_unpersisted_fence()
             .is_some_and(
@@ -8375,7 +8378,7 @@ fn round13_p1_retain_late_accepted_completion_retry_escalates_concurrent_complet
     clean_actor
         .0
         .ensure_run_state(&clean_ctx.saga_type, clean_ctx.saga_id)
-        .terminal_latched = true;
+        .terminal_latch = Some(ParticipantTerminalKind::Completed);
     let err = clean_actor
         .accepted_step(&clean_ctx.saga_type, clean_ctx.saga_id, clean_exec)
         .complete(completion.clone())
@@ -8433,7 +8436,7 @@ fn round13_p1_retain_late_accepted_completion_retry_escalates_concurrent_complet
     let spec_run = spec_actor
         .0
         .ensure_run_state(&spec_ctx.saga_type, spec_ctx.saga_id);
-    spec_run.terminal_latched = true;
+    spec_run.terminal_latch = Some(ParticipantTerminalKind::Completed);
     spec_run.record_unpersisted_fence(spec_ctx.clone(), "speculative".into(), 1_500, false);
     let err = spec_actor
         .accepted_step(&spec_ctx.saga_type, spec_ctx.saga_id, spec_exec)

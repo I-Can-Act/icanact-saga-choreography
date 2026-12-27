@@ -758,6 +758,8 @@ test binaries into 5 domain suites:
 - **Invalid macro contracts return `Err`:** `define_saga_workflow_contract!` no longer panics on a
   cyclic graph, zero timeout or bad quorum
   (`src/workflow_contract.rs::invalid_macro_contracts_return_err_instead_of_panicking`).
+- **One eviction queue per participant run:** a completed run no longer also counts in the orphan
+  queue (`src/support.rs::track_completed_candidate_clears_orphan_queue_membership`).
 
 ### Consolidated 5-suite integration test mapping
 

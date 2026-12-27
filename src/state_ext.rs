@@ -1116,7 +1116,6 @@ impl<'a> EvidenceFold<'a> {
 pub(crate) struct RunRecord<'a> {
     pub(crate) saga_type: &'a str,
     pub(crate) started_at: u64,
-    pub(crate) has_run_record: bool,
     pub(crate) terminal_tombstone: Option<(ParticipantTerminalKind, &'a str)>,
     pub(crate) quarantined_event: Option<&'a str>,
 }
@@ -1243,7 +1242,6 @@ pub(crate) fn analyze_entries<'a>(
     let mut pre_run_implicit_indices: Vec<usize> = Vec::new();
     let mut completed_dependencies: HashSet<&'a str> = HashSet::new();
     let mut target_forward_execution_recorded = false;
-    let mut target_run_slice_active = false;
     let mut target_has_run_record = false;
     let mut target_last_seq: Option<u64> = None;
     let mut latest_target_comp_request_head: Option<&'a str> = None;
@@ -1274,7 +1272,6 @@ pub(crate) fn analyze_entries<'a>(
                 runs.push(RunRecord {
                     saga_type,
                     started_at,
-                    has_run_record: false,
                     terminal_tombstone: None,
                     quarantined_event: None,
                 });
@@ -1322,15 +1319,11 @@ pub(crate) fn analyze_entries<'a>(
                 segment_mixed_owners = false;
 
                 let idx = upsert_run(&mut runs, saga_type.as_ref(), *saga_started_at_millis);
-                runs[idx].has_run_record = true;
                 active_idx = Some(idx);
 
                 if matches_target_run((saga_type.as_ref(), *saga_started_at_millis)) {
                     target_has_run_record = true;
-                    target_run_slice_active = true;
                     record_target_seq(&mut target_last_seq, entry.sequence);
-                } else {
-                    target_run_slice_active = false;
                 }
             }
             ParticipantEvent::ParticipantTerminalRecorded {
@@ -1368,7 +1361,6 @@ pub(crate) fn analyze_entries<'a>(
                         runs.push(RunRecord {
                             saga_type,
                             started_at: *saga_started_at_millis,
-                            has_run_record: false,
                             terminal_tombstone: Some((*outcome, reason)),
                             quarantined_event: None,
                         });
@@ -1386,11 +1378,8 @@ pub(crate) fn analyze_entries<'a>(
                         active = Some((restored_type, restored_started));
                         active_idx = Some(restored_idx);
                         active_closed = false;
-                        target_run_slice_active =
-                            matches_target_run((restored_type, restored_started));
                     } else {
                         active_closed = true;
-                        target_run_slice_active = false;
                     }
                 }
                 segment_has_implicit = false;
@@ -1589,7 +1578,6 @@ pub(crate) fn analyze_entries<'a>(
         fold = merged;
     }
 
-    let _ = target_run_slice_active;
     JournalAnalysis {
         has_legacy,
         runs,
@@ -1654,7 +1642,11 @@ mod tests {
             actor
                 .saga_support_mut()
                 .record_saga_run_start_for_type(wf, id, 100);
-            actor.saga_support_mut().latch_terminal_scope(wf, id, false);
+            actor.saga_support_mut().latch_terminal_scope(
+                wf,
+                id,
+                crate::ParticipantTerminalKind::Failed,
+            );
             let run = actor.saga.ensure_run_state(wf, id);
             run.resolved_steps
                 .insert(crate::StepExecutionId::new("one"));
@@ -1692,13 +1684,17 @@ mod tests {
         let mut actor = DummyParticipant::new();
         let cap = actor.terminal_latch_retention_limit();
         let pinned_id = SagaId::new(999_999);
-        actor
-            .saga_support_mut()
-            .latch_terminal_scope("wf", pinned_id, true);
+        actor.saga_support_mut().latch_terminal_scope(
+            "wf",
+            pinned_id,
+            crate::ParticipantTerminalKind::Quarantined,
+        );
         for i in 0..(cap + 5) {
-            actor
-                .saga_support_mut()
-                .latch_terminal_scope("wf", SagaId::new(i as u64 + 1), false);
+            actor.saga_support_mut().latch_terminal_scope(
+                "wf",
+                SagaId::new(i as u64 + 1),
+                crate::ParticipantTerminalKind::Failed,
+            );
         }
         assert!(actor.is_terminal_saga_latched_for_type("wf", pinned_id));
         assert!(actor.saga.terminal_fifo.live_count <= cap);
@@ -2957,10 +2953,14 @@ mod tests {
             !run.has_unpersisted_fence(),
             "speculative fence on Completed R1 must clear when R2 completes"
         );
-        assert!(!run.quarantined, "sticky run.quarantined must be cleared");
         assert!(
-            run.terminal_completed,
-            "run.terminal_completed must be set for completed R2"
+            !run.is_quarantined(),
+            "sticky run.quarantined must be cleared"
+        );
+        assert_eq!(
+            run.terminal_latch,
+            Some(crate::ParticipantTerminalKind::Completed),
+            "run.terminal_latch must be Completed for completed R2"
         );
     }
 

@@ -4375,7 +4375,7 @@ fn round9_post_admission_fail_compensation_skipped_completed_returns_none_and_cl
             .saga_support()
             .run_state(&ctx.saga_type, ctx.saga_id)
             .expect("completed latch must remain");
-        assert!(run.terminal_latched && run.terminal_completed && !run.quarantined);
+        assert_eq!(run.terminal_latch, Some(ParticipantTerminalKind::Completed));
     }
 }
 
@@ -4518,7 +4518,7 @@ fn round11_accept_step_write_outage_completed_non_empty_comp_data_emits_quaranti
         .saga_support()
         .run_state(&ctx.saga_type, ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
     assert!(
         run.earliest_unpersisted_fence()
             .is_some_and(
@@ -4689,7 +4689,7 @@ fn round11_post_effect_persist_result_write_outage_overrides_completed() {
         .saga_support()
         .run_state(&ctx.saga_type, ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
     assert!(
         run.earliest_unpersisted_fence()
             .is_some_and(
@@ -4742,7 +4742,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
         .saga_support()
         .run_state(&ctx.saga_type, ctx.saga_id)
         .expect("run state must exist");
-    assert!(run.quarantined, "volatile state must be quarantined");
+    assert!(run.is_quarantined(), "volatile state must be quarantined");
     assert!(
         run.earliest_unpersisted_fence()
             .is_some_and(
@@ -4846,9 +4846,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
             .saga
             .ensure_run_state(&ctx_b.saga_type, ctx_b.saga_id);
         run.run_started_at_millis = Some(ctx_b.saga_started_at_millis);
-        run.terminal_latched = true;
-        run.terminal_completed = true;
-        run.quarantined = false;
+        run.terminal_latch = Some(ParticipantTerminalKind::Completed);
     }
     let mut emitted_b = Vec::new();
     let panic_res_b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4874,7 +4872,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
         .run_state(&ctx_b.saga_type, ctx_b.saga_id)
         .expect("run state must exist");
     assert!(
-        run_b.quarantined,
+        run_b.is_quarantined(),
         "volatile state must be quarantined even on read outage"
     );
     assert!(

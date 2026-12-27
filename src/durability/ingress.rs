@@ -661,28 +661,23 @@ pub(super) fn handle_workflow_resolution_failure<A>(
     if event.is_terminal() {
         return;
     }
-    let step: Box<str> = if event.context().step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-        match event {
-            SagaChoreographyEvent::CompensationRequested {
-                steps_to_compensate,
-                ..
-            } => steps_to_compensate
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "workflow_resolution".into()),
-            _ => "workflow_resolution".into(),
-        }
-    } else {
-        event.context().step_name.clone()
+    let fallback = match event {
+        SagaChoreographyEvent::CompensationRequested {
+            steps_to_compensate,
+            ..
+        } => steps_to_compensate
+            .first()
+            .map(Box::as_ref)
+            .unwrap_or("workflow_resolution"),
+        _ => "workflow_resolution",
     };
-    let mut quarantine_context = event.context().clone();
-    quarantine_context.step_name = step.clone();
-    let quarantine = SagaChoreographyEvent::SagaQuarantined {
-        context: quarantine_context,
-        reason: format!("workflow_participant_resolution_failed: {err}").into(),
-        step: step.clone(),
-        participant_id: step,
-    };
+    let quarantine = crate::support::normalized_quarantine_event(
+        event.context(),
+        &event.context().step_name,
+        "",
+        fallback,
+        format!("workflow_participant_resolution_failed: {err}").into(),
+    );
     invoke_event_hook_contained(on_invalid_transition, &quarantine, "on_invalid");
     if let Some(bus) = actor.saga_support().bus.as_ref() {
         let q_ctx = quarantine.context().clone();
@@ -1006,9 +1001,7 @@ where
     let volatile_completed_exact_run = saga
         .run_state(&context.saga_type, context.saga_id)
         .is_some_and(|run| {
-            run.terminal_latched
-                && run.terminal_completed
-                && !run.quarantined
+            run.terminal_latch == Some(crate::ParticipantTerminalKind::Completed)
                 && run.run_started_at_millis == Some(context.saga_started_at_millis)
         });
 
@@ -1065,32 +1058,13 @@ where
         return None;
     }
 
-    let normalized_step: Box<str> =
-        if !step_name.is_empty() && step_name != crate::TERMINAL_RESOLVER_STEP {
-            step_name.into()
-        } else {
-            "active_panic".into()
-        };
-    let mut q_ctx = context.clone();
-    if q_ctx.step_name.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-        q_ctx.step_name = normalized_step.clone();
-    }
-    let normalized_participant_id =
-        if participant_id.is_empty() || participant_id.as_ref() == crate::TERMINAL_RESOLVER_STEP {
-            if !q_ctx.step_name.is_empty() {
-                q_ctx.step_name.clone()
-            } else {
-                normalized_step.clone()
-            }
-        } else {
-            participant_id
-        };
-    let emitted = SagaChoreographyEvent::SagaQuarantined {
-        context: q_ctx,
+    let emitted = crate::support::normalized_quarantine_event(
+        context,
+        step_name,
+        &participant_id,
+        "active_panic",
         reason,
-        step: normalized_step,
-        participant_id: normalized_participant_id,
-    };
+    );
 
     if let Some(bus) = &saga.bus {
         match bus.publish_strict(emitted.clone()) {
