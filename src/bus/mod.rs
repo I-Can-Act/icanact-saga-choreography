@@ -548,7 +548,6 @@ struct BusState {
     next_terminal_gen: u64,
     terminal_order: VecDeque<(RunKey, u64)>,
     quarantined_order: VecDeque<(RunKey, u64)>,
-    terminal_policies_by_saga_type: HashMap<Box<str>, Box<str>>,
     workflow_contracts_by_saga_type: HashMap<Box<str>, Arc<WorkflowContractState>>,
     step_subscriptions: HashMap<FirehoseSubscription, BoundStepSpec>,
     step_subscription_counts: HashMap<Box<str>, HashMap<Box<str>, usize>>,
@@ -2557,7 +2556,6 @@ impl SagaChoreographyBus {
             .as_ref()
             .and_then(|j| j.storage_namespace_id());
         state.detached.insert(saga_type_owned.clone());
-        state.terminal_policies_by_saga_type.remove(saga_type);
         state.detaching_types.insert(saga_type_owned.clone());
         if let Some(addr) = journal_addr {
             state.detaching_journals.push(addr);
@@ -2592,7 +2590,18 @@ impl SagaChoreographyBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(_barrier);
         let unsubscribed = self.inner.bus.unsubscribe(subscription);
+        *gate
+            .detach_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detach_guard);
         shutdown_resolver_handle(&handle);
+        // Called from the resolver's own thread, shutdown returns while the actor
+        // is still running; the actor then releases the guard when it drops.
+        let detach_guard = if gate.is_alive() {
+            None
+        } else {
+            gate.take_detach_guard()
+        };
         drop(resolver_ref);
         drop(handle);
         drop(gate);
@@ -2833,12 +2842,12 @@ impl SagaChoreographyBus {
             quarantine_ledger,
             admission: Mutex::new(admission),
             ingress: IngressOrder::default(),
+            detach_guard: Mutex::new(None),
         });
         let mut resolver_actor = TerminalResolverActor {
             resolver,
             _release: self.inner.release.guard(),
-            recovery_events,
-            held_events: Vec::new(),
+            held_events: recovery_events,
             held_quarantine_replies: HashMap::new(),
             activated: !durable,
             gate: Arc::clone(&gate),
@@ -2903,9 +2912,6 @@ impl SagaChoreographyBus {
             {
                 Some((runtime, detaching, contract_mismatch, unshared))
             } else {
-                state
-                    .terminal_policies_by_saga_type
-                    .insert(saga_type_topic.clone(), policy.policy_id.clone());
                 state.detached.remove(saga_type_topic.as_ref());
                 let wake = runtime.gate.has_watchdog_work.load(Ordering::Acquire);
                 state.runtimes.insert(saga_type_topic.clone(), runtime);
@@ -3030,6 +3036,9 @@ impl SagaChoreographyBus {
     /// Explicitly evicts a reconciled quarantine for the exact run identified by `context`
     /// from the attached `TerminalResolver`, `AdmissionIndex`, `QuarantineLedger`, and
     /// `BusState.terminals` so operator-reconciled runs do not permanently consume `max_ids`.
+    ///
+    /// On a durable resolver the quarantine is persisted first if it is not yet in the
+    /// journal; if that append fails, nothing is evicted and an error is returned.
     pub fn evict_reconciled_quarantine(
         &self,
         context: &SagaContext,
@@ -3055,8 +3064,7 @@ impl SagaChoreographyBus {
         let signal = EvictionSignal::new();
         let ack = Arc::new(EvictionAck::new(Arc::clone(&signal)));
         if !resolver_ref.tell(TerminalResolverTell::EvictReconciledQuarantine {
-            saga_id,
-            started_at_millis: saga_started_at_millis,
+            context: context.clone(),
             ack,
         }) {
             return Err(SagaBusSetupError::ActivationFailed {
@@ -3068,7 +3076,7 @@ impl SagaChoreographyBus {
             .wait()
             .ok_or_else(|| SagaBusSetupError::ActivationFailed {
                 saga_type: saga_type.into(),
-                action: "eviction interrupted",
+                action: "eviction refused (quarantine could not be persisted) or interrupted",
             })?;
         let key = RunKey::new(saga_type, saga_id, saga_started_at_millis);
         let evicted_bus = self.write_state().evict_reconciled_quarantine(&key);
@@ -3383,7 +3391,7 @@ impl SagaChoreographyBus {
             .cloned();
         let detached = state.detached.contains(saga_type);
         let step_count = contract.as_ref().map_or(1, |contract| contract.steps.len());
-        let violation = if !state.terminal_policies_by_saga_type.contains_key(saga_type) {
+        let violation = if resolver.is_none() {
             Some(format!(
                 "terminal policy is required before saga start; saga_type={} saga_id={}",
                 context.saga_type,

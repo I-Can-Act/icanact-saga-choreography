@@ -749,9 +749,34 @@ test binaries into 5 domain suites:
   `retain_terminal_event_strict` drop the active state of ordinary runs but keep
   resolved steps for dedup; quarantined runs keep their state
   (`src/state_ext.rs::retain_terminal_saga_strict_clears_ordinary_run_tracking_and_keeps_quarantined`).
+- **Evicting one run keeps the rest honest:** `evict_reconciled_quarantine` on an ID with other
+  resident runs marks it incomplete, so late evidence and new starts are judged from the journal
+  (`src/bus/tests.rs::round19_b1_evict_reconciled_quarantine_multi_run_marks_incomplete`).
+- **No reattach beside a running resolver:** a detach made on the resolver's own thread keeps the
+  type and journal reserved until the old actor exits
+  (`src/bus/tests.rs::round19_b2_reentrant_detach_blocks_reattach_until_actor_drops`).
 - **Invalid macro contracts return `Err`:** `define_saga_workflow_contract!` no longer panics on a
   cyclic graph, zero timeout or bad quorum
   (`src/workflow_contract.rs::invalid_macro_contracts_return_err_instead_of_panicking`).
+- **One eviction queue per participant run:** a completed run no longer also counts in the orphan
+  queue (`src/support.rs::track_completed_candidate_clears_orphan_queue_membership`).
+
+### Adversarial QA round 20
+
+- **Eviction persists the quarantine first:** on a durable resolver `evict_reconciled_quarantine`
+  journals a quarantine that is not durable yet before forgetting the run, and returns an error
+  without evicting if that append fails. Quarantines derived before activation are fenced in
+  admission immediately
+  (`src/bus/tests.rs::round20_1a_evict_pre_activation_derived_quarantine_from_journal_does_not_complete`,
+  `round20_1b_evict_pre_activation_live_quarantine_fences_and_does_not_complete`,
+  `round20_1c_evict_pending_quarantine_fails_while_appends_fail_then_persists_on_recovery`).
+- **Settled participant runs stay bounded:** failed and compensated runs re-enter an eviction queue
+  even when their terminal broadcast is lost
+  (`src/helpers/tests.rs::round20_2a_compensated_runs_without_terminal_broadcast_are_bounded`,
+  `round20_2b_executing_runs_above_limit_then_failed_are_bounded`).
+- **Headerless rows stay with their run:** implicit rows closed by one run's terminal are not
+  evidence for its successor
+  (`src/state_ext.rs::round20_3_identified_pre_run_implicit_does_not_leak_into_successor_run`).
 
 ### Consolidated 5-suite integration test mapping
 

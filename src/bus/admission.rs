@@ -9,7 +9,7 @@ use super::ingress::{IngressOrder, ResolverIngress};
 use super::quarantine::QuarantineLedger;
 use super::resolver_actor::{TerminalResolverActor, TerminalResolverTell};
 use super::{
-    DURABLE_RESOLVER_START_BACKLOG_LIMIT, RESOLVER_START_BACKLOG_LIMIT, ReleaseGuard,
+    DURABLE_RESOLVER_START_BACKLOG_LIMIT, DetachGuard, RESOLVER_START_BACKLOG_LIMIT, ReleaseGuard,
     wake_watchdog_control,
 };
 use crate::{
@@ -43,6 +43,9 @@ pub(super) struct ResolverGate {
     pub(super) admission: Mutex<AdmissionIndex>,
     /// Orders resolver ingress by publication within each run.
     pub(super) ingress: IngressOrder,
+    /// Keeps the detaching reservation alive until the actor drops when detach
+    /// is called reentrantly from the resolver's own thread.
+    pub(super) detach_guard: Mutex<Option<DetachGuard>>,
     // Last: journal and all other gate-owned fields are released first.
     pub(super) _release: ReleaseGuard,
 }
@@ -387,9 +390,12 @@ impl AdmissionIndex {
             self.fingerprints = self.fingerprints.saturating_sub(run.fingerprint_count);
             if entry.runs.is_empty() {
                 self.ids.remove(&saga_id);
-            } else if !self.ephemeral && !entry.queued_for_eviction && entry.evictable() {
-                entry.queued_for_eviction = true;
-                self.evictable.push_back(saga_id);
+            } else if !self.ephemeral {
+                entry.incomplete = true;
+                if !entry.queued_for_eviction && entry.evictable() {
+                    entry.queued_for_eviction = true;
+                    self.evictable.push_back(saga_id);
+                }
             }
             removed = true;
         }
@@ -1140,6 +1146,14 @@ impl AdmissionIndex {
 }
 
 impl ResolverGate {
+    /// Returns the guard with the mutex already released: dropping it locks `BusState`.
+    pub(super) fn take_detach_guard(&self) -> Option<DetachGuard> {
+        self.detach_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     pub(super) fn ledger(&self) -> std::sync::MutexGuard<'_, QuarantineLedger> {
         self.quarantine_ledger
             .lock()

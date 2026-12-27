@@ -907,19 +907,6 @@ pub(crate) fn no_effect_rejection_proven_borrowed(
         && !evidence.quarantined
 }
 
-#[allow(dead_code)]
-pub(crate) fn no_effect_rejection_proven(evidence: &crate::state::ParticipantRunEvidence) -> bool {
-    evidence.forward_definitively_rejected
-        && !evidence.forward_intent_open
-        && !evidence.accepted_forward_pending
-        && !evidence.forward_result_recorded
-        && evidence.forward_outcome.is_none()
-        && !evidence.undo_intent_open
-        && !evidence.undo_completed
-        && !evidence.needs_reconciliation
-        && !evidence.quarantined
-}
-
 /// Classifies the latest run in `entries` at `now_ms` into a startup recovery decision.
 #[must_use]
 pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecision {
@@ -996,17 +983,7 @@ fn hydrate_run_fence<S: ParticipantStore>(
         .ensure_run_state(saga_type, saga_id)
         .run_started_at_millis = Some(started_at_millis);
     if let Some(outcome) = terminal {
-        support.latch_terminal_scope(
-            saga_type,
-            saga_id,
-            outcome == ParticipantTerminalKind::Quarantined,
-        );
-        if outcome == ParticipantTerminalKind::Completed
-            && let Some(run) = support.run_state_mut(saga_type, saga_id)
-            && !run.quarantined
-        {
-            run.terminal_completed = true;
-        }
+        support.latch_terminal_scope(saga_type, saga_id, outcome);
     }
 }
 
@@ -1047,7 +1024,7 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         return Ok(());
     }
     if run.terminal == Some(ParticipantTerminalKind::Quarantined) {
-        support.latch_terminal_scope(saga_type, saga_id, true);
+        support.latch_terminal_scope(saga_type, saga_id, ParticipantTerminalKind::Quarantined);
         return Ok(());
     }
     if snap.has_reconciliation || snap.has_quarantined {
