@@ -464,7 +464,7 @@ fn lmdb_multi_workflow_admission_and_run_scoping() {
 }
 
 #[test]
-fn memory_direct_terminal_append_bypasses_protected_capacity() {
+fn memory_direct_terminal_append_is_not_limited_by_protected_capacity() {
     let store = InMemoryParticipantStore::with_capacity(4, 1);
     admit(&store, &context(1));
     assert!(

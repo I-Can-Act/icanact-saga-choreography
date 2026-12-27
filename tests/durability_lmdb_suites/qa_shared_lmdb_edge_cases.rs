@@ -1,4 +1,4 @@
-//! Dedicated adversarial QA & stress regression suite for the shared-LMDB v4 subsystem.
+//! Dedicated edge-case QA & stress regression suite for the shared-LMDB v4 subsystem.
 #![cfg(feature = "lmdb")]
 
 use std::sync::{Arc, Barrier};

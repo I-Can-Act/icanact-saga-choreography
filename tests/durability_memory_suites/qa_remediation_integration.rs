@@ -202,7 +202,7 @@ fn late_quarantine_of_an_old_run_fences_an_already_active_successor() {
     );
     assert!(
         r.ingest(&effect(&new, "finish")).is_empty(),
-        "success must not escape the family quarantine"
+        "success must not be published during the family quarantine"
     );
 }
 

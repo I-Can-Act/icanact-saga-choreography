@@ -3295,7 +3295,7 @@ fn close_definitive_accepted_potential(
 
 /// Records the first authorized (or DAG-fatal) failure. It does not decide the
 /// saga yet: see [`release_settled_failure`]. A later failure never replaces it,
-/// and a failure during rollback cannot re-plan or bypass the undo obligations.
+/// and a failure during rollback cannot re-plan or skip the undo obligations.
 fn hold_step_failure(
     state: &mut SagaResolutionState,
     context: &SagaContext,

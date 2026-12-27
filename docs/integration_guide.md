@@ -194,7 +194,7 @@ fluent spawning and binding builders on `WorkflowSetup` / `SagaChoreographyBus`:
 
 - Spawn + auto-attach bus + pre-validate contract steps/`depends_on` + subscribe (returns `#[must_use] SagaBoundParticipant<H>` — dropping it unsubscribes all owned subscriptions; call `.into_parts()` to detach):
   - `let bound = setup.spawn_sync(actor).channel::<C>("saga", 32).bind_workflow()?;` (add `.lazy()` or `.mode(ChannelMode::Lazy)` for lazy channel registration, `.spawn_opts(opts)` for spawn options)
-  - `let bound = setup.spawn_sync(actor).tell(MyCmd::SagaEvent).bind_workflow()?;` (requires `impl AllowsSagaTellIngress for MyActor {}`; `MyCmd::SagaEvent` receives a capability-authenticated `SagaTellEnvelope` accepted directly by `SagaIngress` via `IntoSagaIngressEvent`)
+  - `let bound = setup.spawn_sync(actor).tell(MyCmd::SagaEvent).bind_workflow()?;` (requires `impl AllowsSagaTellIngress for MyActor {}`; `MyCmd::SagaEvent` receives a capability-checked `SagaTellEnvelope` accepted directly by `SagaIngress` via `IntoSagaIngressEvent`)
   - `let bound = setup.spawn_async(actor).channel::<C>("saga", 32).bind_workflow().await?;`
   - `let bound = setup.spawn_async(actor).tell(MyCmd::SagaEvent).bind_workflow().await?;`
   - (Each `spawn_*` builder also exposes `.bind_participant()` / `.bind_participant_with_id(...)` for single-participant actors, with full contract step/`depends_on` verification.)

@@ -351,7 +351,7 @@ impl SagaContext {
         }
     }
 
-    /// Construct an unvalidated `SagaContext` strictly for adversarial malformed-context testing.
+    /// Construct an unvalidated `SagaContext` strictly for malformed-context testing.
     ///
     /// Production callers must use [`Self::try_new_root`] or [`Self::try_from_parts`].
     #[cfg(any(test, feature = "test-harness"))]
@@ -563,7 +563,7 @@ impl SagaContext {
     }
 
     /// Creates an unvalidated next-step context strictly for internal resolver authority
-    /// and adversarial malformed-context testing.
+    /// and malformed-context testing.
     ///
     /// Production callers must use [`Self::try_next_step`].
     #[cfg(any(test, feature = "test-harness"))]

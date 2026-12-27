@@ -4752,7 +4752,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
         "dispatch panic write outage must retain authoritative escalate_completed fence"
     );
 
-    // Case B: volatile Completed exact run + read error must NOT bypass quarantine for dispatch panic.
+    // Case B: volatile Completed exact run + read error must NOT skip quarantine for dispatch panic.
     struct FailAllStore;
     impl ParticipantStore for FailAllStore {
         fn append_for_run(

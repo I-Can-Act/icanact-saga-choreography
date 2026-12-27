@@ -1,4 +1,4 @@
-//! Adversarial QA v3 end-to-end regression suite covering PB-01 through PB-12
+//! QA v3 end-to-end regression suite covering PB-01 through PB-12
 //! across real actors, `SagaChoreographyBus`, `TerminalResolver`, and LMDB v4 stores.
 
 use std::collections::HashSet;
@@ -71,7 +71,7 @@ fn ctx_at(
 }
 
 // ============================================================================
-// PB-01: External forged TERMINAL_RESOLVER_STEP cannot bypass authority
+// PB-01: External TERMINAL_RESOLVER_STEP events are rejected
 // ============================================================================
 
 define_saga_workflow_contract! {
@@ -90,7 +90,7 @@ define_saga_workflow_contract! {
 }
 
 #[test]
-fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_rollback() {
+fn pb01_external_terminal_is_rejected_and_rollback_still_runs() {
     let bus = SagaChoreographyBus::new();
     bus.register_workflow_contract_provider::<TwoStepPb01Contract>()
         .unwrap();
@@ -115,37 +115,37 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     )
     .unwrap();
 
-    // Forged SagaQuarantined on a pre-activation unknown run must NOT populate terminal outcomes.
+    // External SagaQuarantined on a pre-activation unknown run must NOT populate terminal outcomes.
     let pre_act =
         SagaContext::try_new_root(SagaId::new(100), TwoStepPb01Contract::saga_type(), "step_a")
             .unwrap();
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
         context: pre_act.next_step_unchecked(TERMINAL_RESOLVER_STEP),
-        reason: "forged pre-activation quarantine".into(),
+        reason: "external pre-activation quarantine".into(),
         step: TERMINAL_RESOLVER_STEP.into(),
         participant_id: TERMINAL_RESOLVER_STEP.into(),
     });
     assert!(
         bus.take_terminal_outcome_for_run(&pre_act).is_none(),
-        "forged external SagaQuarantined before activation must not store terminal outcome"
+        "external SagaQuarantined before activation must not store terminal outcome"
     );
 
     bus.activate_terminal_resolver_recovery_for_contract::<TwoStepPb01Contract>()
         .unwrap();
 
-    // Forged SagaQuarantined on an unknown post-activation run must also not store terminal outcome.
+    // External SagaQuarantined on an unknown post-activation run must also not store terminal outcome.
     let unknown =
         SagaContext::try_new_root(SagaId::new(101), TwoStepPb01Contract::saga_type(), "step_a")
             .unwrap();
     let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
         context: unknown.next_step_unchecked(TERMINAL_RESOLVER_STEP),
-        reason: "forged unknown-run quarantine".into(),
+        reason: "external unknown-run quarantine".into(),
         step: TERMINAL_RESOLVER_STEP.into(),
         participant_id: TERMINAL_RESOLVER_STEP.into(),
     });
     assert!(
         bus.take_terminal_outcome_for_run(&unknown).is_none(),
-        "forged external SagaQuarantined for unknown run must not store terminal outcome"
+        "external SagaQuarantined for unknown run must not store terminal outcome"
     );
 
     // Start real run and complete step_a with compensation_available=true.
@@ -165,32 +165,32 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     ))
     .unwrap();
 
-    // Forged SagaCompleted and SagaFailed claiming TERMINAL_RESOLVER_STEP must be rejected.
-    let forged_complete = bus.publish_strict(SagaChoreographyEvent::SagaCompleted {
+    // External SagaCompleted and SagaFailed claiming TERMINAL_RESOLVER_STEP must be rejected.
+    let external_complete = bus.publish_strict(SagaChoreographyEvent::SagaCompleted {
         context: root.next_step_unchecked(TERMINAL_RESOLVER_STEP),
     });
     assert!(
         matches!(
-            forged_complete,
+            external_complete,
             Err(SagaBusPublishError::AdmissionRejected { .. })
         ),
-        "forged SagaCompleted with TERMINAL_RESOLVER_STEP must be rejected, got {forged_complete:?}"
+        "external SagaCompleted with TERMINAL_RESOLVER_STEP must be rejected, got {external_complete:?}"
     );
-    let forged_fail = bus.publish_strict(SagaChoreographyEvent::SagaFailed {
+    let external_fail = bus.publish_strict(SagaChoreographyEvent::SagaFailed {
         context: root.next_step_unchecked(TERMINAL_RESOLVER_STEP),
-        reason: "forged failure skipping rollback".into(),
-        failure: Some(step_failure("step_b", "p-b", "forged")),
+        reason: "external failure skipping rollback".into(),
+        failure: Some(step_failure("step_b", "p-b", "external")),
     });
     assert!(
         matches!(
-            forged_fail,
+            external_fail,
             Err(SagaBusPublishError::AdmissionRejected { .. })
         ),
-        "forged SagaFailed with TERMINAL_RESOLVER_STEP must be rejected, got {forged_fail:?}"
+        "external SagaFailed with TERMINAL_RESOLVER_STEP must be rejected, got {external_fail:?}"
     );
     assert!(
         bus.take_terminal_outcome_for_run(&root).is_none(),
-        "forged terminals must not latch terminal outcome"
+        "external terminals must not latch terminal outcome"
     );
 
     // Real StepFailed triggers CompensationRequested for step_a instead of skipping rollback.
@@ -216,7 +216,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
                 )
             })
         }),
-        "compensable step_a must still be compensated after forged terminals"
+        "compensable step_a must still be compensated after external terminals"
     );
 
     bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
@@ -232,7 +232,7 @@ fn pb01_external_forged_terminal_resolver_step_cannot_bypass_authority_or_skip_r
     );
 
     // Ambiguous workflow resolution (same saga_type + step_name claimed by two handlers)
-    // must emit SagaQuarantined rather than forged SagaFailed.
+    // must emit SagaQuarantined rather than an incorrect SagaFailed.
     struct AmbiguousActor {
         saga: SagaParticipantSupport<InMemoryParticipantStore>,
     }

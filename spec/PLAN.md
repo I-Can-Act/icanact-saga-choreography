@@ -74,7 +74,7 @@ src/
 │   ├── ingress.rs         # ticketed per-run ingress ordering
 │   └── resolver_actor.rs  # hosted resolver actor, activation, watchdog ticks
 ├── binding/               # ChannelMode, #[must_use] SagaBoundParticipant,
-│   └── mod.rs             # capability-authenticated SagaTellEnvelope, supervised channel
+│   └── mod.rs             # capability-checked SagaTellEnvelope, supervised channel
 │                          # auto-reconnect, fluent Sync/Async Spawn & Bind builders
 ├── workflow_contract.rs   # SagaWorkflowContract, workflow_satisfiable,
 │                          # define_saga_workflow_contract! (on_start, any, success_criteria)
@@ -269,7 +269,7 @@ per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
   fence. Run-scoped queries use `bus.read_durable_run_events(&ctx)`
   (`Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`), and operator-reconciled
   quarantines are evicted via `bus.evict_reconciled_quarantine(&ctx)`. Ordinary terminals
-  are authenticated by internal `PublishOrigin::Resolver`; external `SagaQuarantined` for
+  are identified by internal `PublishOrigin::Resolver`; external `SagaQuarantined` for
   unknown or detached runs is rejected with `Err(SagaBusPublishError::AdmissionRejected)`
   before fanout, resolver ingress, or durable journaling.
 
@@ -286,7 +286,7 @@ application-owned keys.
 ## Testing
 
 Integration tests are consolidated into 5 domain binaries: `lifecycle_e2e`,
-`bus_resolver`, `durability_memory`, `durability_lmdb`, and `adversarial_regressions`
+`bus_resolver`, `durability_memory`, `durability_lmdb`, and `fault_regressions`
 (see [`docs/safety-regressions.md`](../docs/safety-regressions.md) for the full module
 mapping).
 
