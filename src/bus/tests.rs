@@ -2242,13 +2242,13 @@ mod admission_tests {
 
     /// Journal that counts history scans and per-saga lookups, and can fail them.
     #[derive(Default)]
-    struct LookupJournal {
+    pub(super) struct LookupJournal {
         inner: InMemoryTerminalResolverJournal,
         history_scans: AtomicUsize,
         lookups: AtomicUsize,
         fail_lookup: AtomicBool,
-        fail_append: AtomicBool,
-        append_failures: AtomicUsize,
+        pub(super) fail_append: AtomicBool,
+        pub(super) append_failures: AtomicUsize,
     }
 
     impl TerminalResolverJournal for LookupJournal {
@@ -14692,7 +14692,7 @@ mod wave3_tests {
 
     #[test]
     fn round20_1c_evict_pending_quarantine_fails_while_appends_fail_then_persists_on_recovery() {
-        let journal = Arc::new(LookupJournal::default());
+        let journal = Arc::new(super::admission_tests::LookupJournal::default());
         let r1 = r5_ctx(R5SingleStep::saga_type(), 1, "a", 100);
 
         let bus = SagaChoreographyBus::with_config(
