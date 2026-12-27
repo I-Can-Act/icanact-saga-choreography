@@ -2654,7 +2654,8 @@ mod admission_tests {
                 completed(&orphan, "a", 1, true),
                 started(&healthy),
                 completed(&orphan, "b", 2, true),
-                completed(&healthy, "b", 3, false),
+                completed(&healthy, "a", 3, false),
+                completed(&healthy, "b", 4, false),
             ])
             .unwrap();
 
@@ -7141,6 +7142,47 @@ mod wave3_tests {
         ));
     }
 
+    #[test]
+    fn only_released_rollback_head_can_begin_compensation() {
+        let (bus, _) = setup_bus::<InMemoryTerminalResolverJournal>(None);
+        let a = ctx(9502, "a", SagaContext::now_millis());
+        let b = a.next_step_unchecked("b");
+        bus.publish_strict(started(&a)).unwrap();
+        let gate = bus.gate(a.saga_type()).unwrap();
+        let request = |owner: &str| SagaChoreographyEvent::CompensationRequested {
+            context: a.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            failed_step: "b".into(),
+            reason: "rollback".into(),
+            failure: crate::SagaFailureDetails::new(
+                "b",
+                "pb",
+                None,
+                "rollback",
+                a.event_timestamp_millis,
+            ),
+            steps_to_compensate: vec![owner.into()],
+        };
+
+        let first = request("a");
+        assert!(gate.observe(&first));
+        assert!(bus.check_compensation_step(&a).is_err());
+        let _ = bus.publish_from_resolver(first.clone());
+        bus.check_compensation_step(&a).unwrap();
+        assert!(bus.check_compensation_step(&b).is_err());
+
+        assert!(gate.observe(&SagaChoreographyEvent::CompensationCompleted { context: a.clone() }));
+        assert!(bus.check_compensation_step(&a).is_err());
+        let next = request("b");
+        assert!(gate.observe(&next));
+        assert!(bus.check_compensation_step(&b).is_err());
+        let _ = bus.publish_from_resolver(next);
+        let _ = bus.publish_from_resolver(first);
+        bus.check_compensation_step(&b).unwrap();
+        assert!(bus.check_compensation_step(&a).is_err());
+        let other_run = ctx(a.saga_id.get(), "b", a.saga_started_at_millis + 1);
+        assert!(bus.check_compensation_step(&other_run).is_err());
+    }
+
     fn register_run_waiter(
         bus: &SagaChoreographyBus,
         context: &SagaContext,
@@ -7913,14 +7955,14 @@ mod wave3_tests {
     }
 
     #[test]
-    fn round2_participant_recovery_with_fanout_delivers_to_participant_and_resolver() {
+    fn participant_compensation_request_recovery_delivers_only_on_activation() {
         let bus = SagaChoreographyBus::new();
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-        let start = ctx(9707, "a", 1_000);
+        let start = ctx(9707, "a", SagaContext::now_millis());
         journal.append(started(&start)).unwrap();
         journal.append(completed(&start, "a", 1, true)).unwrap();
 
-        let _setup = bus
+        let setup = bus
             .workflow::<W3Chain>()
             .unwrap()
             .attach_durable_resolver("w3", Arc::clone(&journal))
@@ -7945,24 +7987,77 @@ mod wave3_tests {
             steps_to_compensate: vec!["a".into()],
         };
 
-        let stats_no_fanout = bus
-            .publish_participant_recovery_with_fanout(comp_req.clone(), false)
-            .expect("resolver-only pre-activation recovery should succeed");
-        assert_eq!(stats_no_fanout.delivered, 1);
-        assert!(
-            received_a.lock().unwrap().is_empty(),
-            "fanout_participants=false must not deliver to participant"
-        );
+        let stats = bus.publish_participant_recovery(comp_req.clone()).unwrap();
+        assert_eq!(stats.delivered, 1);
+        assert!(received_a.lock().unwrap().is_empty());
 
-        let stats_fanout = bus
-            .publish_participant_recovery_with_fanout(comp_req, true)
-            .expect("fanout pre-activation recovery should succeed");
-        assert_eq!(stats_fanout.delivered, 3);
+        setup.activate().unwrap();
+        bus.activate_terminal_resolver_recovery(W3Chain::saga_type())
+            .unwrap();
+        assert_eq!(*received_a.lock().unwrap(), vec![comp_req.clone()]);
         assert_eq!(
-            received_a.lock().unwrap().len(),
-            1,
-            "fanout_participants=true must deliver CompensationRequested to bound participant"
+            journal
+                .read_all()
+                .unwrap()
+                .iter()
+                .filter(|row| row.event == comp_req)
+                .count(),
+            1
         );
+    }
+
+    #[test]
+    fn recovery_of_a_completed_undo_keeps_one_proof_while_the_next_owner_is_pending() {
+        let bus = SagaChoreographyBus::new();
+        let journal = Arc::new(InMemoryTerminalResolverJournal::default());
+        let now = SagaContext::now_millis();
+        let start = ctx(9709, "a", now);
+        let proof = SagaChoreographyEvent::CompensationCompleted {
+            context: start.next_step_unchecked("a"),
+        };
+        let request = |steps_to_compensate| SagaChoreographyEvent::CompensationRequested {
+            context: start.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            failed_step: "b".into(),
+            reason: "rollback".into(),
+            failure: crate::SagaFailureDetails::new("b", "b", None, "rollback", now),
+            steps_to_compensate,
+        };
+        let next = request(vec!["b".into()]);
+        journal
+            .append_batch(&[
+                started(&start),
+                completed(&start, "a", 1, true),
+                request(vec!["a".into(), "b".into()]),
+                proof.clone(),
+                next.clone(),
+            ])
+            .unwrap();
+
+        let setup = bus
+            .workflow::<W3Chain>()
+            .unwrap()
+            .attach_durable_resolver("w3", Arc::clone(&journal))
+            .unwrap();
+        let _sa = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "a", |_| true)
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inbox = Arc::clone(&seen);
+        let _sb = bus
+            .subscribe_workflow_step_fn(W3Chain::saga_type(), "b", move |event| {
+                if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
+                    inbox.lock().unwrap().push(event.clone());
+                }
+                true
+            })
+            .unwrap();
+        bus.publish_participant_recovery(proof.clone()).unwrap();
+        setup.activate().unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec![next]);
+        let rows = journal.read_all().unwrap();
+        assert_eq!(rows.iter().filter(|row| row.event == proof).count(), 1);
+        assert_eq!(rows.len(), 5);
     }
 
     #[test]
@@ -8319,13 +8414,12 @@ mod wave3_tests {
     }
 
     #[test]
-    fn round3_pre_activation_buffers_prune_stale_compensation_requested() {
+    fn recovery_replaces_the_outstanding_request_when_undo_proof_arrives() {
         let (bus, _) = setup_bus::<InMemoryTerminalResolverJournal>(None);
         let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
         let delivered: HashSet<Arc<str>> = ["a", "b"].into_iter().map(Arc::from).collect();
 
-        // Case 1: 1-step rollback -> CompensationCompleted("a") emits SagaFailed.
-        // recovery_events has CompensationRequested(["a"]) and StepFailed("x").
+        // Completing the only outstanding undo settles the run.
         let base1 = ctx(9930, "a", 1_000);
         let mut actor1 = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
@@ -8347,7 +8441,7 @@ mod wave3_tests {
             error: "keep me".into(),
             requires_compensation: false,
         };
-        actor1.held_events = actor1.resolver.restore_for_recovery(&[
+        let _ = actor1.resolver.restore_for_recovery(&[
             started(&base1),
             completed(&base1, "a", 1, true),
             SagaChoreographyEvent::StepFailed {
@@ -8359,23 +8453,22 @@ mod wave3_tests {
             },
         ]);
         actor1.held_events.push(step_failed_x.clone());
-        assert!(actor1.held_events.iter().any(|e| matches!(
-            e,
-            SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
+        let (new, durable) = actor1.resolver.recovery_compensation_requests();
+        assert!(durable.is_empty());
+        assert!(matches!(
+            new.as_slice(),
+            [SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }]
                 if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
-        )));
+        ));
         actor1.ingest_event(
             &SagaChoreographyEvent::CompensationCompleted {
                 context: base1.next_step_unchecked("a"),
             },
             &delivered,
         );
-        assert!(
-            !actor1
-                .held_events
-                .iter()
-                .any(|e| matches!(e, SagaChoreographyEvent::CompensationRequested { .. })),
-            "1-step CompensationCompleted -> SagaFailed must prune stale CompensationRequested"
+        assert_eq!(
+            actor1.resolver.recovery_compensation_requests(),
+            (Vec::new(), Vec::new())
         );
         assert!(
             actor1
@@ -8392,7 +8485,7 @@ mod wave3_tests {
             "SagaFailed must be present in held_events"
         );
 
-        // Case 2: 2-step rollback -> CompensationCompleted("x1") emits CompensationRequested(["a"]).
+        // Completing the first undo of two leaves only the second owner.
         let base2 = ctx(9931, "a", 1_000);
         let mut actor2 = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
@@ -8407,7 +8500,7 @@ mod wave3_tests {
             suppressed_fence_errors: 0,
             _release: bus.inner.release.guard(),
         };
-        actor2.held_events = actor2.resolver.restore_for_recovery(&[
+        let _ = actor2.resolver.restore_for_recovery(&[
             started(&base2),
             completed(&base2, "a", 1, true),
             completed(&base2, "x1", 2, true),
@@ -8425,23 +8518,13 @@ mod wave3_tests {
             },
             &delivered,
         );
-        let all2: Vec<_> = actor2.held_events.iter().collect();
-        assert!(
-            !all2.iter().any(|e| matches!(
-                e,
-                SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
-                    if steps_to_compensate.iter().any(|s| s.as_ref() == "x1")
-            )),
-            "stale CompensationRequested([x1]) must be pruned, got {all2:?}"
-        );
-        assert!(
-            all2.iter().any(|e| matches!(
-                e,
-                SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
-                    if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
-            )),
-            "remaining CompensationRequested([a]) must be emitted, got {all2:?}"
-        );
+        let (new, durable) = actor2.resolver.recovery_compensation_requests();
+        assert!(durable.is_empty());
+        assert!(matches!(
+            new.as_slice(),
+            [SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }]
+                if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
+        ));
     }
 
     #[test]

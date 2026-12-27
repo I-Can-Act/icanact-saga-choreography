@@ -449,6 +449,8 @@ fn refused_start_does_not_resolve_or_affect_the_active_owners_waiter() {
     );
 
     // The owner still resolves normally.
+    bus.publish_strict(step_completed(&owner, "a", false))
+        .unwrap();
     bus.publish_strict(step_completed(&owner, "b", true))
         .unwrap();
     let resolved = rx
@@ -549,6 +551,8 @@ fn old_terminal_does_not_resolve_later_run_waiter_or_outcome() {
     let base = SagaContext::now_millis();
     let first = context_at(5_001, "a", base);
     bus.publish_strict(started(&first)).unwrap();
+    bus.publish_strict(step_completed(&first, "a", false))
+        .unwrap();
     bus.publish_strict(step_completed(&first, "b", true))
         .unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
@@ -576,6 +580,8 @@ fn old_terminal_does_not_resolve_later_run_waiter_or_outcome() {
     });
     assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
 
+    bus.publish_strict(step_completed(&second, "a", false))
+        .unwrap();
     bus.publish_strict(step_completed(&second, "b", true))
         .unwrap();
     let reply = rx
@@ -800,6 +806,8 @@ fn legacy_waiter_is_bound_by_type_id_and_start_not_just_start() {
         rx.recv_timeout(Duration::from_millis(300)).is_err(),
         "same timestamp in another saga type must not satisfy the owner"
     );
+    bus.publish_strict(step_completed(&owner, "a", false))
+        .unwrap();
     bus.publish_strict(step_completed(&owner, "b", false))
         .unwrap();
     assert!(
@@ -849,6 +857,7 @@ fn cached_terminal_outcomes_preserve_first_ordinary_result_and_quarantine_domina
         .unwrap();
     let c = context_at(6_006, "a", SagaContext::now_millis());
     bus.publish_strict(started(&c)).unwrap();
+    bus.publish_strict(step_completed(&c, "a", false)).unwrap();
     bus.publish_strict(step_completed(&c, "b", false)).unwrap();
     assert!(wait_until(Duration::from_secs(2), || count(
         &seen,
@@ -1018,6 +1027,8 @@ fn ephemeral_bus_fifo_evicts_ordinary_runs_but_pins_active_and_quarantined() {
         participant_id: "a".into(),
     })
     .unwrap();
+    bus.publish_strict(step_completed(completed, "a", false))
+        .unwrap();
     bus.publish_strict(step_completed(completed, "b", false))
         .unwrap();
     assert!(wait_until(Duration::from_secs(2), || matches!(

@@ -1696,7 +1696,7 @@ impl SagaChoreographyBus {
     /// admission or shortfall errors. Prefer [`Self::publish_strict`].
     #[must_use]
     pub fn publish_best_effort(&self, event: SagaChoreographyEvent) -> PublishStats {
-        self.publish_with_admission(event, PublishOrigin::External, false)
+        self.publish_with_admission(event, PublishOrigin::External)
             .0
     }
 
@@ -1715,7 +1715,6 @@ impl SagaChoreographyBus {
         &self,
         event: SagaChoreographyEvent,
         origin: PublishOrigin,
-        fanout_participants: bool,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
         if origin.is_external_like()
             && let Err(reason) = validate_external_event_context(&event, origin)
@@ -1788,14 +1787,7 @@ impl SagaChoreographyBus {
             start_snapshot = Some(snapshot);
         }
         let topic = event.context().saga_type.clone();
-        self.fanout_with_snapshot(
-            topic.as_ref(),
-            event,
-            true,
-            origin,
-            start_snapshot,
-            fanout_participants,
-        )
+        self.fanout_with_snapshot(topic.as_ref(), event, true, origin, start_snapshot)
     }
 
     /// Publishes `event` with admission enforcement and returns delivery statistics or an error
@@ -1805,7 +1797,7 @@ impl SagaChoreographyBus {
         &self,
         event: SagaChoreographyEvent,
     ) -> Result<PublishStats, SagaBusPublishError> {
-        let (stats, error) = self.publish_with_admission(event, PublishOrigin::External, false);
+        let (stats, error) = self.publish_with_admission(event, PublishOrigin::External);
         match error {
             Some(error) => Err(error),
             None => Ok(stats),
@@ -1816,24 +1808,11 @@ impl SagaChoreographyBus {
     /// recovery events, allowing pre-activation replay of persisted
     /// resolver-authored `CompensationRequested` events without relaxing
     /// external `publish_strict` authority checks.
-    #[cfg(test)]
     pub(crate) fn publish_participant_recovery(
         &self,
         event: SagaChoreographyEvent,
     ) -> Result<PublishStats, SagaBusPublishError> {
-        self.publish_participant_recovery_with_fanout(event, false)
-    }
-
-    pub(crate) fn publish_participant_recovery_with_fanout(
-        &self,
-        event: SagaChoreographyEvent,
-        fanout_participants: bool,
-    ) -> Result<PublishStats, SagaBusPublishError> {
-        let (stats, error) = self.publish_with_admission(
-            event,
-            PublishOrigin::ParticipantRecovery,
-            fanout_participants,
-        );
+        let (stats, error) = self.publish_with_admission(event, PublishOrigin::ParticipantRecovery);
         match error {
             Some(error) => Err(error),
             None => Ok(stats),
@@ -1867,18 +1846,34 @@ impl SagaChoreographyBus {
         context: &SagaContext,
         check: ForwardCheck,
     ) -> Result<ForwardStatus, Box<str>> {
-        let gate = {
-            let state = self.read_state();
-            let Some(runtime) = state.runtimes.get(context.saga_type()) else {
-                if state.detached.contains(context.saga_type()) {
-                    return Err("terminal resolver detached before execution".into());
-                }
-                // Standalone participant without a managed workflow.
-                return Ok(ForwardStatus::Allowed);
-            };
-            Arc::clone(&runtime.gate)
-        };
-        gate.check_forward(context, check)
+        self.execution_gate(context)?
+            .map_or(Ok(ForwardStatus::Allowed), |gate| {
+                gate.check_forward(context, check)
+            })
+    }
+
+    pub(crate) fn check_compensation_step(&self, context: &SagaContext) -> Result<(), Box<str>> {
+        self.execution_gate(context)?
+            .map_or(Ok(()), |gate| gate.check_compensation(context))
+    }
+
+    fn execution_gate(&self, context: &SagaContext) -> Result<Option<Arc<ResolverGate>>, Box<str>> {
+        let state = self.read_state();
+        let saga_type = context.saga_type();
+        if let Some(runtime) = state.runtimes.get(saga_type) {
+            return Ok(Some(Arc::clone(&runtime.gate)));
+        }
+        if state.detached.contains(saga_type) {
+            return Err("terminal resolver detached before execution".into());
+        }
+        if state
+            .workflow_contracts_by_saga_type
+            .contains_key(saga_type)
+            || state.step_owners.contains_key(saga_type)
+        {
+            return Err("workflow requires an attached terminal resolver".into());
+        }
+        Ok(None)
     }
 
     fn broadcast_without_resolver_ingress(&self, event: SagaChoreographyEvent) -> PublishStats {
@@ -1897,7 +1892,7 @@ impl SagaChoreographyBus {
         include_resolver: bool,
         origin: PublishOrigin,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
-        self.fanout_with_snapshot(topic, event, include_resolver, origin, None, false)
+        self.fanout_with_snapshot(topic, event, include_resolver, origin, None)
     }
 
     fn fanout_with_snapshot(
@@ -1907,7 +1902,6 @@ impl SagaChoreographyBus {
         include_resolver: bool,
         origin: PublishOrigin,
         start_snapshot: Option<StartConfiguration>,
-        fanout_participants: bool,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
         let context = event.context().clone();
         let is_start = matches!(&event, SagaChoreographyEvent::SagaStarted { .. });
@@ -1971,7 +1965,7 @@ impl SagaChoreographyBus {
         } else {
             false
         };
-        let admission = if origin.is_external_like()
+        let mut admission = if origin.is_external_like()
             && !is_start
             && let Some((_, gate)) = &resolver
         {
@@ -1987,7 +1981,7 @@ impl SagaChoreographyBus {
                 );
             }
             match gate.admit_non_start(&event, undeclared_effect) {
-                Ok(PublicationAdmission::Fanout) if recovered_request && !fanout_participants => {
+                Ok(PublicationAdmission::Fanout) if recovered_request => {
                     PublicationAdmission::ResolverOnly(IngressKind::Progress)
                 }
                 Ok(admission) => admission,
@@ -1999,6 +1993,16 @@ impl SagaChoreographyBus {
         if matches!(admission, PublicationAdmission::Ignore) {
             return (PublishStats::default(), None);
         }
+        if origin == PublishOrigin::Resolver
+            && let SagaChoreographyEvent::CompensationRequested {
+                steps_to_compensate,
+                ..
+            } = &event
+            && let Some(head) = steps_to_compensate.first()
+            && let Some(gate) = self.gate(context.saga_type())
+        {
+            gate.release_rollback_head(&context, head);
+        }
         // A managed quarantine is confirmed by resolver ingress. Whoever raised
         // it may notify participants, but only the resolver can settle its waiter.
         if origin == PublishOrigin::Resolver
@@ -2009,10 +2013,27 @@ impl SagaChoreographyBus {
         }
         let ticket = match resolver.as_ref() {
             Some((resolver, gate)) => {
-                match gate.open_ingress(Arc::downgrade(&self.inner), resolver, &context) {
+                match gate.reserve_ingress(
+                    Arc::downgrade(&self.inner),
+                    resolver,
+                    &context,
+                    !undeclared_effect && matches!(event, SagaChoreographyEvent::StepFailed { .. }),
+                ) {
                     Ok(ticket) => {
                         if is_start {
                             gate.mark_start_fanout(&context);
+                        }
+                        // Decide in ticket order, including a failure whose fanout
+                        // has started but whose resolver message is still buffered.
+                        if matches!(admission, PublicationAdmission::Fanout)
+                            && matches!(event, SagaChoreographyEvent::StepCompleted { .. })
+                            && let Some(contract) = &contract
+                        {
+                            admission = gate.route_completion(
+                                &context,
+                                contract.steps,
+                                ticket.follows_failure,
+                            );
                         }
                         Some(ticket)
                     }
@@ -2958,11 +2979,14 @@ impl SagaChoreographyBus {
                         admission.hold_forward(context, steps);
                     }
                 }
-                for output in &recovery_events {
+                recovery_events.retain(|output| {
                     if matches!(output, SagaChoreographyEvent::CompensationRequested { .. }) {
                         admission.stop_forward(output.context());
+                        false
+                    } else {
+                        true
                     }
-                }
+                });
                 (resolver, recovery_events, admission, events)
             }
             None => (

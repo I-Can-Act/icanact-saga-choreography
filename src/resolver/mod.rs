@@ -121,12 +121,25 @@ pub struct TerminalPolicy {
     /// Progress watchdog budget measured since last observed progress event.
     /// This window resets on each non-terminal participant progress event.
     pub(crate) stalled_timeout: Duration,
-    /// Declared workflow graph used to diagnose stalled required paths and
-    /// detect unwinnable DAG states on step failure.
+    /// Declared workflow graph used to verify success, diagnose stalled paths,
+    /// and detect unwinnable DAG states on step failure.
     pub(crate) workflow_steps: Cow<'static, [SagaWorkflowStepContract]>,
 }
 
 impl TerminalPolicy {
+    fn is_success_satisfied_with(&self, is_completed: impl Fn(&str) -> bool) -> bool {
+        if self.workflow_steps.is_empty() {
+            self.success_criteria.is_satisfied_with(is_completed)
+        } else {
+            // Each completion proves its own step. Ancestors need their own evidence.
+            crate::workflow_contract::workflow_satisfiable_with(
+                &self.workflow_steps,
+                &self.success_criteria,
+                is_completed,
+            )
+        }
+    }
+
     fn new_raw(
         saga_type: Box<str>,
         policy_id: Box<str>,
@@ -537,6 +550,9 @@ impl StepFlags {
 struct SagaResolutionState {
     saga_started_seen: bool,
     step_flags: HashMap<Box<str>, StepFlags>,
+    /// At most one undelivered payload per declared step whose result arrived
+    /// before its prerequisites. Hand it off once the full path is proved.
+    waiting_triggers: Vec<SagaChoreographyEvent>,
     compensable_steps: Vec<Box<str>>,
     /// Participants that reported acceptance, kept as quarantine evidence.
     accepted_participants: HashMap<Box<str>, Box<str>>,
@@ -576,8 +592,8 @@ struct HeldFailure {
 struct RollbackPlan {
     /// Undo obligations not yet requested, next-to-request first.
     queue: VecDeque<Box<str>>,
-    /// Undo requests issued and awaiting authoritative resolution.
-    requested: Vec<Box<str>>,
+    /// The issued undo awaiting authoritative resolution.
+    requested: Option<OutstandingCompensation>,
     reason: Box<str>,
     /// Set when a forward timeout started the rollback.
     timeout_reason: Option<Box<str>>,
@@ -585,12 +601,35 @@ struct RollbackPlan {
 
 impl RollbackPlan {
     fn owns(&self, step: &str) -> bool {
-        self.queue.iter().any(|s| s.as_ref() == step)
-            || self.requested.iter().any(|s| s.as_ref() == step)
+        self.queue.iter().any(|s| s.as_ref() == step) || self.is_requested(step)
     }
 
     fn is_requested(&self, step: &str) -> bool {
-        self.requested.iter().any(|s| s.as_ref() == step)
+        self.requested
+            .as_ref()
+            .is_some_and(|request| request.owner() == step)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OutstandingCompensation {
+    event: Box<SagaChoreographyEvent>,
+    durable: bool,
+}
+
+impl OutstandingCompensation {
+    fn owner(&self) -> &str {
+        compensation_request_owner(&self.event).expect("outstanding request has an owner")
+    }
+}
+
+fn compensation_request_owner(event: &SagaChoreographyEvent) -> Option<&str> {
+    match event {
+        SagaChoreographyEvent::CompensationRequested {
+            steps_to_compensate,
+            ..
+        } => steps_to_compensate.first().map(Box::as_ref),
+        _ => None,
     }
 }
 
@@ -617,6 +656,7 @@ impl SagaResolutionState {
         Self {
             saga_started_seen: false,
             step_flags: HashMap::new(),
+            waiting_triggers: Vec::new(),
             compensable_steps: Vec::new(),
             accepted_participants: HashMap::new(),
             accepted_steps: HashMap::new(),
@@ -772,11 +812,22 @@ impl SagaResolutionState {
             .insert(Box::from(step), vec![execution_id.clone()]);
     }
 
+    fn can_trigger(&self) -> bool {
+        matches!(
+            self.phase,
+            ResolutionPhase::Forward {
+                held_failure: None,
+                ..
+            }
+        )
+    }
+
     fn release_step_tracking(&mut self, keep_post_failure_evidence: bool) {
         self.accepted_steps = HashMap::new();
         self.accepted_compensations = HashMap::new();
         self.seen_accepted_comp_executions = HashMap::new();
         self.restored_live_expected = None;
+        self.waiting_triggers = Vec::new();
         if keep_post_failure_evidence {
             self.step_flags.retain(|_, flags| {
                 flags.0 &= StepFlags::POST_FAILURE_MASK;
@@ -1168,6 +1219,60 @@ impl TerminalResolver {
         )
     }
 
+    /// Participant replay and the resolver journal can supply the same result.
+    /// Keep one trigger per run and step until activation and path proof.
+    pub(crate) fn defer_trigger(&mut self, event: SagaChoreographyEvent) {
+        let ctx = event.context();
+        if let Some(state) = self.states.get_mut(&ctx.saga_id)
+            && state.run_started_at_millis == ctx.saga_started_at_millis
+            && state.can_trigger()
+            && state.has_flag(ctx.step_name(), StepFlags::COMPLETED)
+            && !state
+                .waiting_triggers
+                .iter()
+                .any(|e| e.context().step_name == ctx.step_name)
+        {
+            state.waiting_triggers.push(event);
+        }
+    }
+
+    /// Take only proved payloads. An unrelated completion may supply the
+    /// missing ancestor of a result that arrived earlier.
+    pub(crate) fn ready_triggers(&mut self, id: SagaId) -> Vec<SagaChoreographyEvent> {
+        let Some(state) = self.states.get_mut(&id).filter(|s| s.can_trigger()) else {
+            return Vec::new();
+        };
+        let steps = &self.policy.workflow_steps;
+        let flags = &state.step_flags;
+        state
+            .waiting_triggers
+            .extract_if(.., |e| {
+                steps.is_empty()
+                    || crate::workflow_contract::workflow_step_reachable_with(
+                        steps,
+                        e.context().step_name(),
+                        |step| {
+                            flags
+                                .get(step)
+                                .is_some_and(|f| f.contains(StepFlags::COMPLETED))
+                        },
+                    )
+            })
+            .collect()
+    }
+
+    pub(crate) fn recovered_triggers(&mut self) -> Vec<SagaChoreographyEvent> {
+        let mut ids: Vec<_> = self
+            .states
+            .iter()
+            .filter_map(|(id, state)| (!state.waiting_triggers.is_empty()).then_some(*id))
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .flat_map(|id| self.ready_triggers(id))
+            .collect()
+    }
+
     /// The evidence was already ingested. Only the actual delivery at activation
     /// can make a newly ready dependent count as in-flight work.
     pub(crate) fn record_recovered_delivery(
@@ -1266,6 +1371,24 @@ impl TerminalResolver {
                 false,
                 &delivered_steps,
             );
+            // The resolver can be the only durable copy of an out-of-order
+            // result. Restore its payload only if its path was blocked.
+            if matches!(event, SagaChoreographyEvent::StepCompleted { .. })
+                && let Some(state) = self.states.get(&ctx.saga_id)
+                && self
+                    .policy
+                    .workflow_steps
+                    .iter()
+                    .any(|s| s.depends_on.is_satisfied_by(ctx.step_name()))
+                && !crate::workflow_contract::workflow_step_reachable_with(
+                    &self.policy.workflow_steps,
+                    ctx.step_name(),
+                    |step| state.has_flag(step, StepFlags::COMPLETED),
+                )
+            {
+                self.defer_trigger(event.clone());
+            }
+            self.record_durable_compensation_request(event);
             if let SagaChoreographyEvent::CompensationCompleted { context } = event {
                 let comp_key = (
                     context.saga_id,
@@ -1335,6 +1458,17 @@ impl TerminalResolver {
         }
         for &(_, saga_id) in &self.deadline_index {
             if let Some(state) = self.states.get_mut(&saga_id) {
+                // Never infer new work from history after all direct owners
+                // have already reported execution.
+                state.waiting_triggers.retain(|event| {
+                    self.policy.workflow_steps.iter().any(|step| {
+                        step.depends_on.is_satisfied_by(event.context().step_name())
+                            && !state
+                                .step_flags
+                                .get(step.step_name)
+                                .is_some_and(|flags| flags.contains(StepFlags::STARTED))
+                    })
+                });
                 state
                     .restored_live_expected
                     .get_or_insert_with(HashSet::new);
@@ -1399,6 +1533,77 @@ impl TerminalResolver {
             self.finalize_state_index(saga_id);
         }
         out
+    }
+
+    /// Selects each rollback's outstanding unstarted head after replay and deadline
+    /// evaluation. Already recorded requests can be delivered without another row.
+    pub(crate) fn recovery_compensation_requests(
+        &self,
+    ) -> (Vec<SagaChoreographyEvent>, Vec<SagaChoreographyEvent>) {
+        let mut requests: Vec<_> = self
+            .states
+            .iter()
+            .filter_map(|(id, state)| {
+                let ResolutionPhase::RollingBack { plan, .. } = &state.phase else {
+                    return None;
+                };
+                let request = plan.requested.as_ref()?;
+                let owner = request.owner();
+                (!state.has_flag(owner, StepFlags::COMP_STARTED)
+                    && !state.has_flag(owner, StepFlags::COMP_COMPLETED)
+                    && !state.accepted_compensations.contains_key(owner))
+                .then_some((*id, request))
+            })
+            .collect();
+        requests.sort_unstable_by_key(|(id, _)| *id);
+        let mut new = Vec::new();
+        let mut durable = Vec::new();
+        for (_, request) in requests {
+            if request.durable {
+                durable.push(request.event.as_ref().clone());
+            } else {
+                new.push(request.event.as_ref().clone());
+            }
+        }
+        (new, durable)
+    }
+
+    pub(crate) fn is_redundant_recovered_compensation_request(
+        &self,
+        event: &SagaChoreographyEvent,
+    ) -> bool {
+        let Some(owner) = compensation_request_owner(event) else {
+            return false;
+        };
+        let context = event.context();
+        self.states.get(&context.saga_id).is_some_and(|state| {
+            state.run_started_at_millis == context.saga_started_at_millis
+                && (state.has_flag(owner, StepFlags::COMP_COMPLETED)
+                    || matches!(
+                        &state.phase,
+                        ResolutionPhase::RollingBack { plan, .. }
+                            if plan.requested.as_ref().is_some_and(|request| {
+                                request.durable && resolver_output_matches(&request.event, event)
+                            })
+                    ))
+        })
+    }
+
+    pub(crate) fn record_durable_compensation_request(&mut self, event: &SagaChoreographyEvent) {
+        let Some(owner) = compensation_request_owner(event) else {
+            return;
+        };
+        let context = event.context();
+        if let Some(state) = self.states.get_mut(&context.saga_id)
+            && state.run_started_at_millis == context.saga_started_at_millis
+            && let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase
+            && let Some(request) = &mut plan.requested
+            && !request.durable
+            && request.owner() == owner
+        {
+            *request.event = event.clone();
+            request.durable = true;
+        }
     }
 
     fn ingest_at(
@@ -1841,8 +2046,9 @@ impl TerminalResolver {
                         ActiveEventFlow::EarlyReturn
                     } else {
                         if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-                            plan.requested
-                                .retain(|step| step.as_ref() != context.step_name.as_ref());
+                            if plan.is_requested(context.step_name.as_ref()) {
+                                plan.requested = None;
+                            }
                             plan.queue
                                 .retain(|step| step.as_ref() != context.step_name.as_ref());
                             advance_rollback(state, context, None, None, &mut out);
@@ -1872,21 +2078,9 @@ impl TerminalResolver {
                     made_progress: false,
                 }
             }
-            SagaChoreographyEvent::CompensationRequested {
-                context,
-                failure,
-                reason,
-                steps_to_compensate,
-                ..
-            } => handle_compensation_requested(
-                state,
-                context,
-                failure,
-                reason,
-                steps_to_compensate,
-                now_millis,
-                &mut out,
-            ),
+            SagaChoreographyEvent::CompensationRequested { .. } => {
+                handle_compensation_requested(state, event, now_millis, &mut out)
+            }
             SagaChoreographyEvent::SagaCompleted { .. }
             | SagaChoreographyEvent::SagaFailed { .. }
             | SagaChoreographyEvent::SagaQuarantined { .. } => {
@@ -2393,9 +2587,7 @@ fn handle_step_completed(
                 }
                 // A failure of record absorbs later forward success.
                 if held_is_none
-                    && policy
-                        .success_criteria
-                        .is_satisfied_with(|s| state.has_flag(s, StepFlags::COMPLETED))
+                    && policy.is_success_satisfied_with(|s| state.has_flag(s, StepFlags::COMPLETED))
                 {
                     if let Some(failed_step) = uncompensated_failed_step(state).map(Box::from) {
                         let failure = match &mut state.phase {
@@ -2537,13 +2729,20 @@ fn handle_compensation_accepted(
 
 fn handle_compensation_requested(
     state: &mut SagaResolutionState,
-    context: &SagaContext,
-    failure: &SagaFailureDetails,
-    reason: &str,
-    steps_to_compensate: &[Box<str>],
+    event: &SagaChoreographyEvent,
     now_millis: u64,
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> ActiveEventFlow {
+    let SagaChoreographyEvent::CompensationRequested {
+        context,
+        failure,
+        reason,
+        steps_to_compensate,
+        ..
+    } = event
+    else {
+        unreachable!("expected a compensation request")
+    };
     let mut changed = false;
     if !state.is_rolling_back() {
         // Adopt an externally issued request via begin_rollback so
@@ -2560,14 +2759,14 @@ fn handle_compensation_requested(
             } => held.requires_compensation,
             _ => state.has_compensable_step(&primary_failure.step_name),
         };
-        let timeout_reason = (primary_failure.step_name.as_ref() == TERMINAL_RESOLVER_STEP)
-            .then(|| Box::from(reason));
+        let timeout_reason =
+            (primary_failure.step_name.as_ref() == TERMINAL_RESOLVER_STEP).then(|| reason.clone());
         let anchor = state.overall_anchor_millis.max(now_millis);
         begin_rollback(
             state,
             primary_failure,
             primary_requires_compensation,
-            reason.into(),
+            reason.clone(),
             timeout_reason,
             anchor,
         );
@@ -2584,11 +2783,25 @@ fn handle_compensation_requested(
             continue;
         }
         if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-            if plan.requested.is_empty() {
+            if plan.requested.is_none() {
                 plan.queue.retain(|queued| queued != step);
-                plan.requested.push(step.clone());
+                let mut request = event.clone();
+                if let SagaChoreographyEvent::CompensationRequested {
+                    steps_to_compensate,
+                    ..
+                } = &mut request
+                    && steps_to_compensate.first() != Some(step)
+                {
+                    // Only the first recipient of a legacy multi-step request
+                    // can act on it. A later owner needs its own request.
+                    *steps_to_compensate = vec![step.clone()];
+                }
+                plan.requested = Some(OutstandingCompensation {
+                    event: Box::new(request),
+                    durable: false,
+                });
                 changed = true;
-            } else if !plan.requested.contains(step) && !plan.queue.contains(step) {
+            } else if !plan.is_requested(step) && !plan.queue.contains(step) {
                 plan.queue.push_back(step.clone());
                 changed = true;
             }
@@ -2866,18 +3079,22 @@ fn advance_rollback(
     let ResolutionPhase::RollingBack { failure, plan, .. } = &mut state.phase else {
         return;
     };
-    if !plan.requested.is_empty() {
+    if plan.requested.is_some() {
         return;
     }
     if let Some(step) = plan.queue.pop_front() {
-        plan.requested.push(step.clone());
-        out.push(SagaChoreographyEvent::CompensationRequested {
+        let event = SagaChoreographyEvent::CompensationRequested {
             context: make_terminal_context(context, timestamp_override),
             failed_step: failure.step_name.clone(),
             reason: plan.reason.clone(),
             failure: failure.clone(),
             steps_to_compensate: vec![step],
+        };
+        plan.requested = Some(OutstandingCompensation {
+            event: Box::new(event.clone()),
+            durable: false,
         });
+        out.push(event);
         return;
     }
     let reason = plan.reason.clone();
@@ -2956,7 +3173,7 @@ fn begin_rollback(
         primary_requires_compensation,
         plan: RollbackPlan {
             queue,
-            requested: Vec::new(),
+            requested: None,
             reason,
             timeout_reason,
         },
@@ -3380,6 +3597,9 @@ fn expect_ready_steps(
     delivered_steps: &HashSet<Box<str>>,
     record_live_expected: bool,
 ) {
+    if delivered_steps.is_empty() {
+        return;
+    }
     // Older histories can include work triggered during a held failure. Replay
     // can wait for its recorded disposition, but speculative expectations are
     // cleared at activation and never authorize a fresh claim.
@@ -3392,7 +3612,17 @@ fn expect_ready_steps(
     }
     let trigger = match event {
         SagaChoreographyEvent::SagaStarted { .. } => None,
-        SagaChoreographyEvent::StepCompleted { context, .. } => Some(context.step_name.as_ref()),
+        SagaChoreographyEvent::StepCompleted { context, .. } => {
+            let completed = context.step_name.as_ref();
+            if !crate::workflow_contract::workflow_step_reachable_with(
+                &policy.workflow_steps,
+                completed,
+                |step| state.has_flag(step, StepFlags::COMPLETED),
+            ) {
+                return;
+            }
+            Some(completed)
+        }
         _ => return,
     };
     for step in policy.workflow_steps.iter() {
@@ -3402,7 +3632,12 @@ fn expect_ready_steps(
         };
         if triggered
             && delivered_steps.contains(step.step_name)
-            && !has_missing_dependencies(step.depends_on, state)
+            && (trigger.is_none()
+                || crate::workflow_contract::workflow_step_reachable_with(
+                    &policy.workflow_steps,
+                    step.step_name,
+                    |name| name == step.step_name || state.has_flag(name, StepFlags::COMPLETED),
+                ))
         {
             let step_name: Box<str> = step.step_name.into();
             if record_live_expected
@@ -3686,22 +3921,6 @@ fn step_label(step: &SagaWorkflowStepContract) -> String {
     format!("{}({})", step.step_name, step.participant_id)
 }
 
-fn has_missing_dependencies(depends_on: DependencySpec, state: &SagaResolutionState) -> bool {
-    match depends_on {
-        DependencySpec::OnSagaStart => false,
-        DependencySpec::After(step) => !state.has_flag(step, StepFlags::COMPLETED),
-        DependencySpec::AnyOf(steps) => {
-            !steps.is_empty()
-                && !steps
-                    .iter()
-                    .any(|step| state.has_flag(step, StepFlags::COMPLETED))
-        }
-        DependencySpec::AllOf(steps) => steps
-            .iter()
-            .any(|step| !state.has_flag(step, StepFlags::COMPLETED)),
-    }
-}
-
 fn missing_dependencies(
     depends_on: DependencySpec,
     state: &SagaResolutionState,
@@ -3893,9 +4112,9 @@ fn resolve_generic_timeout(
     if let ResolutionPhase::RollingBack { plan, .. } = &state.phase {
         let step = plan
             .requested
-            .first()
-            .or_else(|| plan.queue.front())
-            .cloned()
+            .as_ref()
+            .map(|request| Box::from(request.owner()))
+            .or_else(|| plan.queue.front().cloned())
             .unwrap_or_else(|| TERMINAL_RESOLVER_STEP.into());
         let participant_id = state
             .accepted_compensations

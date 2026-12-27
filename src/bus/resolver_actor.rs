@@ -209,8 +209,8 @@ impl icanact_core::TellAskTell for TerminalResolverTell {}
 
 pub(super) struct TerminalResolverActor {
     pub(super) resolver: TerminalResolver,
-    /// Resolver outputs and unbroadcast forward completions from recovery.
-    /// Activation settles outputs first, then releases eligible triggers.
+    /// Resolver outputs held until recovery activation. The resolver keeps
+    /// pending forward triggers and the outstanding rollback request per run.
     pub(super) held_events: Vec<SagaChoreographyEvent>,
     /// Incoming known-run quarantine replies held until activation. One per
     /// represented quarantined run: bounded by admission capacity, no replay of
@@ -281,7 +281,8 @@ pub(super) fn with_post_release_observe_hook<R>(
 }
 
 impl TerminalResolverActor {
-    fn observe_persisted(&self, event: &SagaChoreographyEvent) -> bool {
+    fn observe_persisted(&mut self, event: &SagaChoreographyEvent) -> bool {
+        self.resolver.record_durable_compensation_request(event);
         let observed = self.gate.observe(event);
         if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
             if observed {
@@ -305,62 +306,6 @@ impl TerminalResolverActor {
                     && output.context().saga_started_at_millis == source.saga_started_at_millis)
             })
             .collect()
-    }
-
-    fn prune_pre_activation_compensation_requests(
-        &mut self,
-        event: &SagaChoreographyEvent,
-        outputs: &[SagaChoreographyEvent],
-    ) {
-        if self.activated {
-            return;
-        }
-        if let SagaChoreographyEvent::CompensationCompleted { context } = event {
-            let is_stale_request = |candidate: &SagaChoreographyEvent| {
-                let c = candidate.context();
-                c.saga_id == context.saga_id
-                    && c.saga_started_at_millis == context.saga_started_at_millis
-                    && matches!(
-                        candidate,
-                        SagaChoreographyEvent::CompensationRequested {
-                            steps_to_compensate,
-                            ..
-                        } if steps_to_compensate.len() == 1
-                            && steps_to_compensate[0].as_ref() == context.step_name.as_ref()
-                    )
-            };
-            self.held_events.retain(|e| !is_stale_request(e));
-        }
-        let is_ordinary_terminal = |e: &SagaChoreographyEvent| {
-            matches!(
-                e,
-                SagaChoreographyEvent::SagaCompleted { .. }
-                    | SagaChoreographyEvent::SagaFailed { .. }
-            ) && e.context().step_name.as_ref() == TERMINAL_RESOLVER_STEP
-        };
-        let mut resolved_runs: Vec<(SagaId, u64)> = Vec::new();
-        if is_ordinary_terminal(event) {
-            let c = event.context();
-            resolved_runs.push((c.saga_id, c.saga_started_at_millis));
-        }
-        for output in outputs {
-            if is_ordinary_terminal(output) {
-                let c = output.context();
-                resolved_runs.push((c.saga_id, c.saga_started_at_millis));
-            }
-        }
-        if !resolved_runs.is_empty() {
-            let is_resolved_comp_req = |candidate: &SagaChoreographyEvent| {
-                matches!(
-                    candidate,
-                    SagaChoreographyEvent::CompensationRequested { .. }
-                ) && {
-                    let c = candidate.context();
-                    resolved_runs.contains(&(c.saga_id, c.saga_started_at_millis))
-                }
-            };
-            self.held_events.retain(|e| !is_resolved_comp_req(e));
-        }
     }
 
     fn is_authoritative_resolver_output(event: &SagaChoreographyEvent) -> bool {
@@ -456,7 +401,11 @@ impl TerminalResolverActor {
             }
         }
         if !self.activated {
-            self.held_events.extend(terminal_events);
+            // The rollback plan keeps the current request through replay.
+            self.held_events
+                .extend(terminal_events.into_iter().filter(|event| {
+                    !matches!(event, SagaChoreographyEvent::CompensationRequested { .. })
+                }));
             return;
         }
         let mut filtered: Vec<SagaChoreographyEvent> = Vec::with_capacity(terminal_events.len());
@@ -1116,11 +1065,18 @@ impl SyncActor for TerminalResolverActor {
                     matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
                         && self.gate.known_run(event.context()) == KnownRun::Known;
                 self.ingest_event(&event, &delivered_steps);
-                if kind == IngressKind::DeferredCompletion {
+                if matches!(event, SagaChoreographyEvent::StepFailed { .. }) {
+                    self.gate.ingress.finish_failure(event.context());
+                }
+                if matches!(event, SagaChoreographyEvent::StepCompleted { .. }) {
+                    let id = event.context().saga_id;
+                    if kind == IngressKind::DeferredCompletion {
+                        self.resolver.defer_trigger(event);
+                    }
                     if self.activated {
-                        self.release_completion(event);
-                    } else {
-                        self.held_events.push(event);
+                        for trigger in self.resolver.ready_triggers(id) {
+                            self.release_completion(trigger);
+                        }
                     }
                     return;
                 }
@@ -1152,20 +1108,21 @@ impl SyncActor for TerminalResolverActor {
                 self.resolver
                     .clamp_anchors_to_now(SagaContext::now_millis());
                 let settled = self.resolver.settle_restored_unstarted_steps();
-                self.held_events.extend(settled);
                 let expired = self.resolver.poll_timeouts();
-                self.held_events.extend(expired);
-                let (triggers, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_events)
-                    .into_iter()
-                    .partition(|event| {
-                        matches!(event, SagaChoreographyEvent::StepCompleted { .. })
-                    });
+                let mut pending = std::mem::take(&mut self.held_events);
+                pending.extend(settled.into_iter().chain(expired).filter(|event| {
+                    !matches!(event, SagaChoreographyEvent::CompensationRequested { .. })
+                }));
+                let (new_requests, durable_requests) =
+                    self.resolver.recovery_compensation_requests();
+                pending.extend(new_requests);
                 // Fence all quarantined runs in `pending` FIRST before persisting
                 // or broadcasting so earlier ordinary outputs for a quarantined run
                 // are suppressed and overflowed pending fences stay tracked until
                 // `publish_terminal_events_inner` actually persists them.
                 self.publish_terminal_events_inner(pending, false, true);
-                for event in triggers {
+                self.publish_terminal_events_inner(durable_requests, true, false);
+                for event in self.resolver.recovered_triggers() {
                     self.release_completion(event);
                 }
                 for event in std::mem::take(&mut self.held_quarantine_replies).into_values() {
@@ -1276,7 +1233,25 @@ impl TerminalResolverActor {
         event: &SagaChoreographyEvent,
         delivered_steps: &HashSet<Arc<str>>,
     ) {
-        match self.gate.fence(event) {
+        let fence = self.gate.fence(event);
+        if matches!(event, SagaChoreographyEvent::CompensationRequested { .. })
+            && (self.gate.is_quarantined(event.context())
+                || self
+                    .resolver
+                    .is_redundant_recovered_compensation_request(event))
+        {
+            return;
+        }
+        if let SagaChoreographyEvent::CompensationCompleted { context } = event
+            && self.resolver.is_comp_completed_for_run(
+                context.saga_id,
+                context.saga_started_at_millis,
+                context.step_name.as_ref(),
+            )
+        {
+            return;
+        }
+        match fence {
             Fence::Pass => {}
             Fence::Drop => {
                 tracing::warn!(
@@ -1600,7 +1575,6 @@ impl TerminalResolverActor {
                 }
                 let _ = self.observe_persisted(&filtered_outputs[idx]);
             }
-            self.prune_pre_activation_compensation_requests(event, &filtered_outputs);
             self.publish_terminal_events_inner(filtered_outputs, persist_outputs, false);
             return;
         }
@@ -1612,7 +1586,6 @@ impl TerminalResolverActor {
             self.handle_capacity_quarantine_with_extra(event_ctx, extra_quarantines);
             return;
         }
-        self.prune_pre_activation_compensation_requests(event, &filtered_outputs);
         self.publish_terminal_events(filtered_outputs);
     }
 }

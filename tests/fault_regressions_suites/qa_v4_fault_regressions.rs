@@ -1068,7 +1068,8 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
         );
     }
 
-    // 4c: Completed intermediate step b in a -> b -> c prevents late non-authoritative StepFailed(a) from falsely declaring DAG unwinnable.
+    // 4c: A late non-authoritative failure of a does not abort the run after b completes.
+    // Settling successfully still requires a completed path through a, b, and c.
     {
         static CHAIN: &[SagaWorkflowStepContract] = &[
             SagaWorkflowStepContract {
@@ -1097,47 +1098,65 @@ fn pb04_resolver_rollback_upgrade_conflicting_execution_ids_completed_dag_and_ba
             CHAIN,
         )
         .unwrap();
-        let mut resolver = TerminalResolver::try_new(policy).unwrap();
-        let c = ctx_at("qa_v4_pb04c", 4004, "a", base, base);
-        let _ = resolver.ingest(&SagaChoreographyEvent::SagaStarted {
-            context: c.clone(),
-            payload: vec![],
-        });
-        // Complete intermediate step b (already past a!).
-        let _ = resolver.ingest(&SagaChoreographyEvent::step_completed(
-            c.clone().try_with_step_name("b").unwrap(),
-            vec![2],
-            vec![],
-            false,
-        ));
-        // Late non-authoritative StepFailed(a) must NOT abort the run!
-        let late_a = resolver.ingest(&SagaChoreographyEvent::step_failed_for_participant(
-            c.clone().try_with_step_name("a").unwrap(),
-            "a".into(),
-            None,
-            "late upstream error".into(),
-            false,
-        ));
-        assert!(
-            !late_a.iter().any(|e| matches!(
-                e,
-                SagaChoreographyEvent::SagaFailed { .. }
-                    | SagaChoreographyEvent::SagaQuarantined { .. }
-            )),
-            "late non-authoritative StepFailed(a) must not abort after b completed, got {late_a:?}"
-        );
-        // Step c completes and the saga finishes cleanly.
-        let done = resolver.ingest(&SagaChoreographyEvent::step_completed(
-            c.clone().try_with_step_name("c").unwrap(),
-            vec![3],
-            vec![],
-            false,
-        ));
-        assert!(
-            done.iter()
-                .any(|e| matches!(e, SagaChoreographyEvent::SagaCompleted { .. })),
-            "saga must still complete after late non-authoritative failure on a"
-        );
+        for a_completed in [false, true] {
+            let mut resolver = TerminalResolver::try_new(policy.clone()).unwrap();
+            let c = ctx_at("qa_v4_pb04c", 4004, "a", base, base);
+            assert!(
+                resolver
+                    .ingest(&SagaChoreographyEvent::SagaStarted {
+                        context: c.clone(),
+                        payload: vec![],
+                    })
+                    .is_empty()
+            );
+            if a_completed {
+                assert!(
+                    resolver
+                        .ingest(&SagaChoreographyEvent::step_completed(
+                            c.clone(),
+                            vec![1],
+                            vec![],
+                            false,
+                        ))
+                        .is_empty()
+                );
+            }
+            let b = SagaChoreographyEvent::step_completed(
+                c.clone().try_with_step_name("b").unwrap(),
+                vec![2],
+                vec![],
+                false,
+            );
+            assert!(resolver.ingest(&b).is_empty());
+            let late_a = resolver.ingest(&SagaChoreographyEvent::step_failed_for_participant(
+                c.clone(),
+                "a".into(),
+                None,
+                "late upstream error".into(),
+                false,
+            ));
+            assert!(
+                late_a.is_empty(),
+                "late non-authoritative failure of a aborted the run after b completed: {late_a:?}"
+            );
+            let done = resolver.ingest(&SagaChoreographyEvent::step_completed(
+                c.try_with_step_name("c").unwrap(),
+                vec![3],
+                vec![],
+                false,
+            ));
+            if a_completed {
+                assert!(matches!(
+                    done.as_slice(),
+                    [SagaChoreographyEvent::SagaCompleted { .. }]
+                ));
+            } else {
+                assert!(
+                    done.is_empty(),
+                    "completed without a prerequisite: {done:?}"
+                );
+            }
+        }
     }
 
     // 4d: Cyclic workflow_steps rejected by TerminalResolver::try_new.

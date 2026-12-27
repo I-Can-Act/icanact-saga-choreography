@@ -107,6 +107,29 @@ fn completed_effect(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     }
 }
 
+fn complete_open_position_run(resolver: &mut TerminalResolver, saga_id: u64, started_at: u64) {
+    let start = SagaChoreographyEvent::SagaStarted {
+        context: ctx_at("risk_check", saga_id, started_at, started_at),
+        payload: vec![],
+    };
+    assert!(resolver.ingest_at(&start, started_at).is_empty());
+
+    let (last, prerequisites) = OPEN_POSITION_STEPS.split_last().unwrap();
+    for step in prerequisites {
+        let at = started_at + 1;
+        let context = ctx_at(step.step_name, saga_id, started_at, at);
+        let completed = SagaChoreographyEvent::step_completed(context, vec![], vec![], true);
+        assert!(resolver.ingest_at(&completed, at).is_empty());
+    }
+    let at = started_at + 2;
+    let context = ctx_at(last.step_name, saga_id, started_at, at);
+    let completed = SagaChoreographyEvent::step_completed(context, vec![], vec![], false);
+    assert!(matches!(
+        resolver.ingest_at(&completed, at).as_slice(),
+        [SagaChoreographyEvent::SagaCompleted { .. }]
+    ));
+}
+
 fn completed_irreversible_effect(base: &SagaContext, step: &str) -> SagaChoreographyEvent {
     SagaChoreographyEvent::StepCompleted {
         context: base.next_step_unchecked(step),
@@ -406,6 +429,154 @@ fn allof_success_emits_single_saga_completed() {
         out2.first(),
         Some(SagaChoreographyEvent::SagaCompleted { .. })
     ));
+}
+
+#[test]
+fn reverse_replay_waits_for_every_required_ancestor() {
+    let policy = open_position_policy(Duration::from_secs(5));
+    let now = SagaContext::now_millis();
+    let base = ctx_at("risk_check", 1790, now, now);
+    let order = completed_effect(&base, "create_order");
+    let history = [
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: vec![],
+        },
+        order.clone(),
+        order.clone(),
+        completed_effect(&base, "book_snapshot_check"),
+        completed_effect(&base, "universe_filter_hold"),
+        completed_effect(&base, "positions_check"),
+    ];
+    let mut resolver = TerminalResolver::new(policy.clone());
+    assert!(resolver.restore_for_recovery(&history).is_empty());
+    let root = completed_effect(&base, "risk_check");
+    let done = resolver.ingest_at(&root, now + 1);
+    assert!(matches!(
+        done.as_slice(),
+        [SagaChoreographyEvent::SagaCompleted { .. }]
+    ));
+    assert!(resolver.ingest_at(&root, now + 2).is_empty());
+    assert!(resolver.ingest_at(&order, now + 3).is_empty());
+
+    let mut compacted = TerminalResolver::new(policy);
+    assert!(compacted.restore_for_recovery(&done).is_empty());
+    assert!(compacted.ingest_at(&order, now + 4).is_empty());
+    assert_eq!(
+        compacted.states[&base.saga_id].terminal_kind(),
+        Some(ParticipantTerminalKind::Completed)
+    );
+}
+
+#[test]
+fn anyof_and_quorum_count_only_distinct_steps_with_satisfied_paths() {
+    static STEPS: &[SagaWorkflowStepContract] = &[
+        SagaWorkflowStepContract {
+            step_name: "blocked_root",
+            participant_id: "p1",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "ready_root",
+            participant_id: "p2",
+            depends_on: DependencySpec::OnSagaStart,
+        },
+        SagaWorkflowStepContract {
+            step_name: "blocked_branch",
+            participant_id: "p3",
+            depends_on: DependencySpec::After("blocked_root"),
+        },
+        SagaWorkflowStepContract {
+            step_name: "ready_branch",
+            participant_id: "p4",
+            depends_on: DependencySpec::After("ready_root"),
+        },
+        SagaWorkflowStepContract {
+            step_name: "join",
+            participant_id: "p5",
+            depends_on: DependencySpec::AnyOf(&["blocked_branch", "ready_branch"]),
+        },
+    ];
+    for criteria in [
+        SuccessCriteria::AnyOf(HashSet::from(["blocked_branch".into(), "join".into()])),
+        SuccessCriteria::Quorum {
+            group_steps: HashSet::from([
+                "blocked_branch".into(),
+                "ready_branch".into(),
+                "join".into(),
+            ]),
+            required_count: 2,
+        },
+    ] {
+        let policy = TerminalPolicy::try_new(
+            "order_lifecycle".into(),
+            "branch_success".into(),
+            FailureAuthority::AnyParticipant,
+            criteria,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            STEPS,
+        )
+        .expect("valid workflow graph");
+        let mut resolver = TerminalResolver::new(policy);
+        let base = ctx_at("ready_root", 1791, 1_000, 1_000);
+        let started = SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: vec![],
+        };
+        assert!(resolver.ingest_at(&started, 1_000).is_empty());
+        for step in [
+            "blocked_branch",
+            "ready_branch",
+            "ready_root",
+            "ready_branch",
+        ] {
+            let out = resolver.ingest_at(&completed_effect(&base, step), 1_001);
+            assert!(out.is_empty(), "unexpected terminal after {step}: {out:?}");
+        }
+        let done = resolver.ingest_at(&completed_effect(&base, "join"), 1_002);
+        assert!(matches!(
+            done.as_slice(),
+            [SagaChoreographyEvent::SagaCompleted { .. }]
+        ));
+    }
+}
+
+#[test]
+fn delivery_receipt_requires_transitive_dependencies_to_mark_work_expected() {
+    let mut steps = OPEN_POSITION_STEPS.to_vec();
+    steps
+        .iter_mut()
+        .find(|step| step.step_name == "create_order")
+        .unwrap()
+        .depends_on = DependencySpec::AllOf(&["book_snapshot_check", "risk_check"]);
+    let policy = open_position_policy(Duration::from_secs(5))
+        .try_with_owned_workflow_steps(steps)
+        .expect("valid workflow graph");
+    let mut resolver = TerminalResolver::new(policy);
+    let base = ctx_at("risk_check", 1792, 1_000, 1_000);
+    let started = SagaChoreographyEvent::SagaStarted {
+        context: base.clone(),
+        payload: vec![],
+    };
+    let book = completed_effect(&base, "book_snapshot_check");
+    let risk = completed_effect(&base, "risk_check");
+    let delivered = HashSet::from([std::sync::Arc::from("create_order")]);
+    assert!(resolver.ingest_at(&started, 1_000).is_empty());
+    assert!(resolver.ingest_at(&book, 1_001).is_empty());
+    assert!(resolver.ingest_at(&risk, 1_002).is_empty());
+    resolver.record_recovered_delivery(&risk, &delivered);
+    assert!(!resolver.states[&base.saga_id].has_flag("create_order", super::StepFlags::EXPECTED));
+
+    for step in ["positions_check", "universe_filter_hold"] {
+        assert!(
+            resolver
+                .ingest_at(&completed_effect(&base, step), 1_003)
+                .is_empty()
+        );
+    }
+    resolver.record_recovered_delivery(&book, &delivered);
+    assert!(resolver.states[&base.saga_id].has_flag("create_order", super::StepFlags::EXPECTED));
 }
 
 #[test]
@@ -803,27 +974,7 @@ fn terminal_cache_is_bounded_and_eviction_is_not_a_durable_fence() {
         TerminalResolver::with_latch_retention(open_position_policy(Duration::from_secs(5)), 2);
 
     for (saga_id, started) in [(21_u64, 1_000_u64), (22, 2_000), (23, 3_000)] {
-        let _ = resolver.ingest_at(
-            &SagaChoreographyEvent::SagaStarted {
-                context: ctx_at("create_order", saga_id, started, started),
-                payload: Vec::new(),
-            },
-            started,
-        );
-        let completed = resolver.ingest_at(
-            &SagaChoreographyEvent::StepCompleted {
-                context: ctx_at("create_order", saga_id, started, started + 10),
-                output: Vec::new(),
-                saga_input: Vec::new(),
-                compensation_available: false,
-                has_declared_effect: false,
-            },
-            started + 10,
-        );
-        assert!(matches!(
-            completed.as_slice(),
-            [SagaChoreographyEvent::SagaCompleted { .. }]
-        ));
+        complete_open_position_run(&mut resolver, saga_id, started);
         assert!(resolver.terminal_latched_order.len() <= 2);
         assert!(resolver.states.len() <= 2);
         assert!(resolver.deadline_index.is_empty());
@@ -2063,16 +2214,7 @@ fn quarantined_runs_are_never_evicted_from_resolver_states() {
     );
 
     for (id, ts) in [(101, 2_000), (102, 3_000)] {
-        let _ = resolver.ingest_at(
-            &SagaChoreographyEvent::StepCompleted {
-                context: ctx_at("create_order", id, ts, ts),
-                output: vec![],
-                saga_input: vec![],
-                compensation_available: false,
-                has_declared_effect: false,
-            },
-            ts,
-        );
+        complete_open_position_run(&mut resolver, id, ts);
     }
     assert!(
         resolver.states.contains_key(&SagaId::new(100)),
@@ -3886,29 +4028,7 @@ fn pb06_5_try_new_and_clamp_anchors_to_now() {
 fn perf03a_terminal_frees_step_tracking_and_evict_reconciled_quarantine() {
     let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
     // Completed without rollback frees all tracking collections.
-    let base_ok = ctx_at("risk_check", 1050, 1_000, 1_000);
-    let _ = resolver.ingest_at(
-        &SagaChoreographyEvent::SagaStarted {
-            context: base_ok.clone(),
-            payload: vec![],
-        },
-        1_000,
-    );
-    let _ = resolver.ingest_at(&completed_effect(&base_ok, "risk_check"), 1_001);
-    let ok = resolver.ingest_at(
-        &SagaChoreographyEvent::StepCompleted {
-            context: base_ok.next_step_unchecked("create_order"),
-            output: vec![],
-            saga_input: vec![],
-            compensation_available: false,
-            has_declared_effect: false,
-        },
-        1_002,
-    );
-    assert!(matches!(
-        ok.as_slice(),
-        [SagaChoreographyEvent::SagaCompleted { .. }]
-    ));
+    complete_open_position_run(&mut resolver, 1050, 1_000);
     let s_ok = &resolver.states[&SagaId::new(1050)];
     assert_eq!(s_ok.step_flags.capacity(), 0);
     assert_eq!(s_ok.compensable_steps.capacity(), 0);
@@ -3993,26 +4113,8 @@ fn perf04b_deadline_index_polls_only_due_runs_and_unlatch_skips_stale_generation
         1_102,
     );
     assert_eq!(resolver.states[&SagaId::new(1060)].latch_gen, 0);
-    let _ = resolver.ingest_at(
-        &SagaChoreographyEvent::StepCompleted {
-            context: ctx_at("create_order", 1063, 1_500, 1_500),
-            output: vec![],
-            saga_input: vec![],
-            compensation_available: false,
-            has_declared_effect: false,
-        },
-        1_500,
-    );
-    let _ = resolver.ingest_at(
-        &SagaChoreographyEvent::StepCompleted {
-            context: ctx_at("create_order", 1064, 1_600, 1_600),
-            output: vec![],
-            saga_input: vec![],
-            compensation_available: false,
-            has_declared_effect: false,
-        },
-        1_600,
-    );
+    complete_open_position_run(&mut resolver, 1063, 1_500);
+    complete_open_position_run(&mut resolver, 1064, 1_600);
     // Retention is 2: 1062 evicted, 1063 and 1064 retained, quarantined 1060 pinned.
     assert!(resolver.states.contains_key(&SagaId::new(1060)));
     assert!(!resolver.states.contains_key(&SagaId::new(1062)));
@@ -4358,7 +4460,7 @@ fn pb04b_unseen_step_accepted_execution_quarantines_rollback_owned_and_settled_s
 }
 
 #[test]
-fn pb04c_late_non_authoritative_failure_upstream_of_completed_step_does_not_abort() {
+fn late_non_authoritative_failure_does_not_latch_failure_or_prove_the_missing_root() {
     static CHAIN: &[SagaWorkflowStepContract] = &[
         SagaWorkflowStepContract {
             step_name: "a",
@@ -4383,6 +4485,17 @@ fn pb04c_late_non_authoritative_failure_upstream_of_completed_step_does_not_abor
         ])));
     let mut resolver = TerminalResolver::try_new(policy).expect("valid policy");
     let base = ctx_at("a", 1220, 1_000, 1_000);
+    assert!(
+        resolver
+            .ingest_at(
+                &SagaChoreographyEvent::SagaStarted {
+                    context: base.clone(),
+                    payload: vec![],
+                },
+                1_000,
+            )
+            .is_empty()
+    );
 
     assert!(
         resolver
@@ -4395,10 +4508,15 @@ fn pb04c_late_non_authoritative_failure_upstream_of_completed_step_does_not_abor
             .ingest_at(&safe_rejection(&base, "a"), 1_002)
             .is_empty()
     );
-    let done = resolver.ingest_at(&completed_effect(&base, "create_order"), 1_003);
+    // The early completion does not establish a successful path through `a`.
+    let out = resolver.ingest_at(&completed_effect(&base, "create_order"), 1_003);
+    assert!(out.is_empty());
     assert!(matches!(
-        done.as_slice(),
-        [SagaChoreographyEvent::SagaCompleted { .. }]
+        resolver.states[&base.saga_id].phase,
+        ResolutionPhase::Forward {
+            held_failure: None,
+            ..
+        }
     ));
 }
 
@@ -4659,13 +4777,6 @@ fn perf04_accepted_compensation_timeout_selects_earliest_expired_entry() {
         },
         1_003,
     );
-    // Simulate two concurrently tracked accepted compensations to verify earliest-deadline tie-breaking.
-    if let Some(state) = resolver.states.get_mut(&base.saga_id())
-        && let super::ResolutionPhase::RollingBack { plan, .. } = &mut state.phase
-    {
-        plan.queue.clear();
-        plan.requested = vec!["risk_check".into(), "positions_check".into()];
-    }
     let _ = resolver.ingest_at(
         &SagaChoreographyEvent::CompensationAccepted {
             context: base.next_step_unchecked("risk_check"),
@@ -4676,16 +4787,18 @@ fn perf04_accepted_compensation_timeout_selects_earliest_expired_entry() {
         },
         1_004,
     );
-    let _ = resolver.ingest_at(
-        &SagaChoreographyEvent::CompensationAccepted {
-            context: base.next_step_unchecked("positions_check"),
+    // Exercise deadline ordering with two acceptances in restored state.
+    let state = resolver.states.get_mut(&base.saga_id()).unwrap();
+    state.accepted_compensations.insert(
+        "positions_check".into(),
+        super::AcceptedCompensationResolverState {
             participant_id: "positions".into(),
             execution_id: StepExecutionId::new("comp-pos"),
             deadline_at_millis: 1_100,
             hard_deadline_at_millis: 1_400,
         },
-        1_005,
     );
+    resolver.sync_deadline_index(base.saga_id());
 
     // At 1_300 both idle deadlines have expired; positions_check (1_100) must win.
     let expired = resolver.poll_timeouts_at(1_300);
@@ -4727,7 +4840,7 @@ fn wave2_pb08_compensation_requested_ignores_reserved_empty_and_serializes_queue
     let state = &resolver.states[&SagaId::new(2001)];
     match &state.phase {
         super::ResolutionPhase::RollingBack { plan, .. } => {
-            assert_eq!(plan.requested, vec![Box::<str>::from("positions_check")]);
+            assert!(plan.is_requested("positions_check"));
             assert_eq!(
                 plan.queue.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
                 vec!["risk_check"]
@@ -5497,6 +5610,62 @@ fn round3_ingest_delivered_without_timeouts_defers_overall_and_accepted_deadline
             "comp_avail={comp_avail}: poll_timeouts must still fire when only step_a recovered, got {timed_out:?}"
         );
     }
+}
+
+#[test]
+fn recovery_releases_next_legacy_rollback_owner_only_after_head_proof() {
+    let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(60)));
+    let base = ctx_at("risk_check", 9921, 1_000, 1_000);
+    let stored_request = SagaChoreographyEvent::CompensationRequested {
+        context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+        failed_step: "create_order".into(),
+        reason: "order failed".into(),
+        failure: crate::SagaFailureDetails::new(
+            "create_order",
+            "order-manager",
+            None,
+            "order failed",
+            1_003,
+        ),
+        steps_to_compensate: vec!["positions_check".into(), "risk_check".into()],
+    };
+    let _ = resolver.restore_for_recovery(&[
+        SagaChoreographyEvent::SagaStarted {
+            context: base.clone(),
+            payload: Vec::new(),
+        },
+        completed_effect(&base, "risk_check"),
+        completed_effect(&base, "positions_check"),
+        stored_request.clone(),
+    ]);
+    let (new, durable) = resolver.recovery_compensation_requests();
+    assert!(new.is_empty());
+    assert_eq!(durable, vec![stored_request]);
+
+    let _ = resolver.ingest_delivered_with_timeouts(
+        &SagaChoreographyEvent::CompensationStarted {
+            context: base.next_step_unchecked("positions_check"),
+        },
+        &HashSet::new(),
+        false,
+    );
+    assert_eq!(
+        resolver.recovery_compensation_requests(),
+        (Vec::new(), Vec::new())
+    );
+
+    let _ = resolver.ingest_delivered_with_timeouts(
+        &undone(&base, "positions_check"),
+        &HashSet::new(),
+        false,
+    );
+    let (new, durable) = resolver.recovery_compensation_requests();
+    assert!(durable.is_empty());
+    assert!(matches!(
+        new.as_slice(),
+        [SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }]
+            if steps_to_compensate.as_slice() == [Box::<str>::from("risk_check")]
+    ));
 }
 
 #[test]

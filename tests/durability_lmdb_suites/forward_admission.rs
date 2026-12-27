@@ -666,3 +666,6 @@ fn buffered_shortfall_keeps_the_same_owner_snapshot() {
 
 #[path = "forward_admission/restart.rs"]
 mod restart;
+
+#[path = "forward_admission/delivery_edge_cases.rs"]
+mod delivery_edge_cases;

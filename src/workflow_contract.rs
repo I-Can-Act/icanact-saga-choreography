@@ -466,6 +466,47 @@ pub(crate) fn workflow_satisfiable_with_completed(
     is_live: impl Fn(&str) -> bool,
     is_completed: impl Fn(&str) -> bool,
 ) -> bool {
+    with_workflow_reachability(
+        steps,
+        is_live,
+        is_completed,
+        |name_reachable| match criteria {
+            SuccessCriteria::AllOf(required) => {
+                !required.is_empty() && required.iter().all(|name| name_reachable(name.as_ref()))
+            }
+            SuccessCriteria::AnyOf(required) => {
+                required.iter().any(|name| name_reachable(name.as_ref()))
+            }
+            SuccessCriteria::Quorum {
+                group_steps,
+                required_count,
+            } => {
+                *required_count > 0
+                    && group_steps
+                        .iter()
+                        .filter(|name| name_reachable(name.as_ref()))
+                        .count()
+                        >= *required_count
+            }
+        },
+    )
+}
+
+/// Checks whether the step and a dependency path to a start step satisfy `is_live`.
+pub(crate) fn workflow_step_reachable_with(
+    steps: &[SagaWorkflowStepContract],
+    step_name: &str,
+    is_live: impl Fn(&str) -> bool,
+) -> bool {
+    with_workflow_reachability(steps, is_live, |_| false, |reachable| reachable(step_name))
+}
+
+fn with_workflow_reachability(
+    steps: &[SagaWorkflowStepContract],
+    is_live: impl Fn(&str) -> bool,
+    is_completed: impl Fn(&str) -> bool,
+    evaluate: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> bool,
+) -> bool {
     const STACK_MEMO_CAP: usize = 64;
     const LINEAR_SCAN_THRESHOLD: usize = 8;
 
@@ -537,31 +578,11 @@ pub(crate) fn workflow_satisfiable_with_completed(
         &mut heap_memo[..]
     };
 
-    let mut name_reachable = |name: &str| {
+    evaluate(&mut |name| {
         step_index
             .position(name)
             .is_some_and(|idx| reachable(idx, steps, &step_index, &is_live, &is_completed, memo))
-    };
-
-    match criteria {
-        SuccessCriteria::AllOf(required) => {
-            !required.is_empty() && required.iter().all(|name| name_reachable(name.as_ref()))
-        }
-        SuccessCriteria::AnyOf(required) => {
-            required.iter().any(|name| name_reachable(name.as_ref()))
-        }
-        SuccessCriteria::Quorum {
-            group_steps,
-            required_count,
-        } => {
-            *required_count > 0
-                && group_steps
-                    .iter()
-                    .filter(|name| name_reachable(name.as_ref()))
-                    .count()
-                    >= *required_count
-        }
-    }
+    })
 }
 
 #[cfg(test)]

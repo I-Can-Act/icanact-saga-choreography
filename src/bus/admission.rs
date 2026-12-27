@@ -174,6 +174,12 @@ pub(super) struct Refusal {
     pub(super) reject_run_waiter: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardProgress {
+    Claimed,
+    Completed,
+}
+
 #[derive(Clone)]
 pub(super) struct RunEntry {
     started_at_millis: u64,
@@ -181,7 +187,7 @@ pub(super) struct RunEntry {
     start: RunStart,
     /// Managed steps claimed for this run, independent of the current subscriber.
     /// Rebuilt from retained forward events and released on closure.
-    forward_steps: HashSet<Box<str>>,
+    forward_steps: HashMap<Box<str>, ForwardProgress>,
     /// Steps that received their last trigger before a decisive failure.
     held_forward_steps: Option<HashSet<Box<str>>>,
     /// The start's admission intent is already journaled; the resolver must not
@@ -199,6 +205,8 @@ pub(super) struct RunEntry {
     rollback_owned_steps: HashSet<Box<str>>,
     /// Steps explicitly requested via `CompensationRequested` while the run is active.
     rollback_requested_steps: HashSet<Box<str>>,
+    /// The head released by the attached resolver to the participant.
+    rollback_head: Option<Box<str>>,
     /// Steps with pre-failure `StepFailed { requires_compensation: true }`.
     pending_compensating_failures: HashSet<Box<str>>,
     /// Primary failure step whose `requires_compensation: true` was already
@@ -214,7 +222,7 @@ impl RunEntry {
             started_at_millis,
             phase: RunPhase::Active,
             start: RunStart::Absent,
-            forward_steps: HashSet::new(),
+            forward_steps: HashMap::new(),
             held_forward_steps: None,
             prejournaled: false,
             had_rollback: false,
@@ -223,6 +231,7 @@ impl RunEntry {
             compensated_steps: HashSet::new(),
             rollback_owned_steps: HashSet::new(),
             rollback_requested_steps: HashSet::new(),
+            rollback_head: None,
             pending_compensating_failures: HashSet::new(),
             settled_primary_failure: None,
             accepted: HashMap::new(),
@@ -302,6 +311,7 @@ impl RunEntry {
         self.held_forward_steps = None;
         self.rollback_owned_steps.clear();
         self.rollback_requested_steps.clear();
+        self.rollback_head = None;
         let cleared = self.clear_fingerprints();
         self.compensated_steps.clear();
         self.pending_compensating_failures.clear();
@@ -724,10 +734,11 @@ impl AdmissionIndex {
         run.phase = run.phase.merge(phase);
         if was_active && run.phase != RunPhase::Active {
             self.active_runs = self.active_runs.saturating_sub(1);
-            run.forward_steps = HashSet::new();
+            run.forward_steps = HashMap::new();
             run.held_forward_steps = None;
             run.rollback_owned_steps.clear();
             run.rollback_requested_steps.clear();
+            run.rollback_head = None;
         }
         if !was_quarantined && run.phase == RunPhase::Quarantined {
             entered_quarantine = true;
@@ -875,9 +886,14 @@ impl AdmissionIndex {
                     | SagaChoreographyEvent::StepCompleted { .. }
                     | SagaChoreographyEvent::StepFailed { .. }
             )
-            && !run.forward_steps.contains(context.step_name.as_ref())
         {
-            run.forward_steps.insert(context.step_name.clone());
+            let progress = run
+                .forward_steps
+                .entry(context.step_name.clone())
+                .or_insert(ForwardProgress::Claimed);
+            if matches!(event, SagaChoreographyEvent::StepCompleted { .. }) {
+                *progress = ForwardProgress::Completed;
+            }
         }
         // Record rollback/compensation progress before terminal early return so
         // `had_rollback` and `compensated_steps` stay aligned with TerminalResolver.
@@ -921,6 +937,9 @@ impl AdmissionIndex {
                 }
             }
             SagaChoreographyEvent::CompensationCompleted { context } => {
+                if run.rollback_head.as_deref() == Some(context.step_name.as_ref()) {
+                    run.rollback_head = None;
+                }
                 if run.phase == RunPhase::Active
                     && run.had_rollback
                     && run
@@ -1335,9 +1354,10 @@ impl ResolverGate {
                     staged_run.phase = staged_run.phase.merge(existing_run.phase);
                     if old_phase == RunPhase::Active && staged_run.phase != RunPhase::Active {
                         staged.active_runs = staged.active_runs.saturating_sub(1);
-                        staged_run.forward_steps = HashSet::new();
+                        staged_run.forward_steps = HashMap::new();
                         staged_run.rollback_owned_steps.clear();
                         staged_run.rollback_requested_steps.clear();
+                        staged_run.rollback_head = None;
                     }
                     if staged_run.phase == RunPhase::Quarantined {
                         let cleared = staged_run.clear_quarantine_tracking();
@@ -1362,9 +1382,21 @@ impl ResolverGate {
                         }
                         if staged_run.phase == RunPhase::Active {
                             staged_run.held_forward_steps = existing_run.held_forward_steps.clone();
-                            staged_run
-                                .forward_steps
-                                .extend(existing_run.forward_steps.iter().cloned());
+                            staged_run.rollback_head = existing_run
+                                .rollback_head
+                                .as_ref()
+                                .filter(|head| !staged_run.compensated_steps.contains(*head))
+                                .cloned();
+                            for (step, progress) in &existing_run.forward_steps {
+                                if *progress == ForwardProgress::Completed {
+                                    staged_run.forward_steps.insert(step.clone(), *progress);
+                                } else {
+                                    staged_run
+                                        .forward_steps
+                                        .entry(step.clone())
+                                        .or_insert(*progress);
+                                }
+                            }
                             for step in &existing_run.rollback_owned_steps {
                                 staged_run.rollback_owned_steps.insert(step.clone());
                             }
@@ -1773,7 +1805,10 @@ impl ResolverGate {
     ) -> Result<ForwardStatus, Box<str>> {
         let mut woke = false;
         let result = (|| {
-            let mut index = self.index();
+            let mut index = self
+                .admission
+                .lock()
+                .map_err(|_| Box::<str>::from("terminal resolver admission index unavailable"))?;
             self.ensure_resident(&mut index, context.saga_id, &mut woke)?;
             if self.is_detached() || !self.is_alive() {
                 return Err("terminal resolver is unavailable".into());
@@ -1803,14 +1838,90 @@ impl ResolverGate {
                 return Err("step requires an admitted saga start".into());
             }
             match check {
-                ForwardCheck::Claim if !run.forward_steps.insert(context.step_name.clone()) => {
+                ForwardCheck::Claim if run.forward_steps.contains_key(context.step_name.as_ref()) => {
                     Err("forward step already claimed but participant proof is missing; reconciliation required".into())
                 }
-                ForwardCheck::Confirm if !run.forward_steps.contains(context.step_name.as_ref()) => {
+                ForwardCheck::Claim => {
+                    run.forward_steps.insert(context.step_name.clone(), ForwardProgress::Claimed);
+                    Ok(ForwardStatus::Allowed)
+                }
+                ForwardCheck::Confirm if !run.forward_steps.contains_key(context.step_name.as_ref()) => {
                     Err("forward execution claim lost; reconciliation required".into())
                 }
                 _ => Ok(ForwardStatus::Allowed),
             }
+        })();
+        self.notify_watchdog_if_needed(woke);
+        result
+    }
+
+    /// An earlier failure can settle between initial admission and ticket
+    /// reservation. Recheck before issuing a trigger. A proved live path keeps
+    /// its synchronous owner receipts, including reentrant progress.
+    pub(super) fn route_completion(
+        &self,
+        context: &SagaContext,
+        steps: &[crate::SagaWorkflowStepContract],
+        follows_failure: bool,
+    ) -> PublicationAdmission {
+        let mut index = self.index();
+        let Some(run) = index.run_mut(context) else {
+            return PublicationAdmission::ResolverOnly(IngressKind::Progress);
+        };
+        if run.forward_stopped()
+            || run.held_forward_steps.is_some()
+            || self.is_quarantined(context)
+            || self.is_detached()
+        {
+            return PublicationAdmission::ResolverOnly(IngressKind::Progress);
+        }
+        let name = context.step_name();
+        let triggers_work = steps.iter().any(|s| s.depends_on.is_satisfied_by(name));
+        if triggers_work
+            && (follows_failure
+                || !crate::workflow_contract::workflow_step_reachable_with(steps, name, |step| {
+                    step == name || run.forward_steps.get(step) == Some(&ForwardProgress::Completed)
+                }))
+        {
+            return PublicationAdmission::ResolverOnly(IngressKind::DeferredCompletion);
+        }
+        run.forward_steps
+            .insert(context.step_name.clone(), ForwardProgress::Completed);
+        PublicationAdmission::Fanout
+    }
+
+    /// Called only for authenticated resolver fanout. A participant's recovered
+    /// request is evidence and cannot release new work.
+    pub(super) fn release_rollback_head(&self, context: &SagaContext, head: &str) {
+        if let Some(run) = self.index().run_mut(context)
+            && run.phase == RunPhase::Active
+            && !run.compensated_steps.contains(head)
+        {
+            run.rollback_head = Some(head.into());
+        }
+    }
+
+    pub(super) fn check_compensation(&self, context: &SagaContext) -> Result<(), Box<str>> {
+        let mut woke = false;
+        let result = (|| {
+            let mut index = self
+                .admission
+                .lock()
+                .map_err(|_| Box::<str>::from("terminal resolver admission index unavailable"))?;
+            self.ensure_resident(&mut index, context.saga_id, &mut woke)?;
+            if self.is_detached() || !self.is_alive() {
+                return Err("terminal resolver is unavailable".into());
+            }
+            if !self.activated.load(Ordering::Acquire) || self.is_quarantined(context) {
+                return Err("saga run is stopped or recovery is not activated".into());
+            }
+            if !index.run(context).is_some_and(|run| {
+                run.phase == RunPhase::Active
+                    && run.rollback_head.as_deref() == Some(context.step_name.as_ref())
+            }) {
+                return Err("step does not own the current rollback request".into());
+            }
+            Ok(())
         })();
         self.notify_watchdog_if_needed(woke);
         result

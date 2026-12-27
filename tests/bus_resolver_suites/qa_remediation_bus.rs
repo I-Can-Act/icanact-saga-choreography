@@ -624,6 +624,7 @@ fn ingress_driven_recovery_output_is_held_until_activation_too() {
         &mut support,
         &bus,
         vec![
+            completed(&ctx, "a"),
             completed(&ctx, "b"),
             SagaChoreographyEvent::StepStarted {
                 context: ctx.try_next_step("b").expect("valid step"),

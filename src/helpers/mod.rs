@@ -775,7 +775,7 @@ fn finish_step_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
     saga_input: Vec<u8>,
     output: std::thread::Result<Result<StepOutput, StepError>>,
     emit: &mut F,
-) -> (Option<StepResult>, Notification) {
+) -> (Option<PreparedDispatch>, Notification) {
     let output = match output {
         Ok(output) => output,
         Err(payload) => handle_sync_panic(
@@ -792,20 +792,18 @@ fn finish_step_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
     commit_step_result(actor, who, exec_context, saga_input, output, now, emit)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_dispatch_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
     actor: &mut A,
     who: &Who,
     exec_context: &SagaContext,
-    saga_input: Vec<u8>,
-    result: StepResult,
+    dispatch: PreparedDispatch,
     dispatched: std::thread::Result<Result<EffectDispatchOutcome, EffectDispatchError>>,
     emit: &mut F,
 ) -> Notification {
     let dispatched = match dispatched {
         Ok(dispatched) => dispatched,
         Err(payload) => {
-            retain_dispatch_panic_evidence(actor, exec_context, &result, &*payload);
+            retain_dispatch_panic_evidence(actor, exec_context, &dispatch.result, &*payload);
             handle_sync_panic(
                 actor,
                 who,
@@ -818,15 +816,7 @@ fn finish_dispatch_outcome<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
         }
     };
     let now = actor.now_millis();
-    commit_dispatch_result(
-        actor,
-        who,
-        exec_context,
-        (saga_input, result),
-        dispatched,
-        now,
-        emit,
-    )
+    commit_dispatch_result(actor, who, exec_context, dispatch, dispatched, now, emit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -899,22 +889,11 @@ where
             let output = catch_unwind(AssertUnwindSafe(|| {
                 adapter.execute_step(actor, &exec_context, &input)
             }));
-            let (dispatch, mut notification) = finish_step_outcome(
-                actor,
-                &who,
-                &exec_context,
-                saga_input.clone(),
-                output,
-                &mut emit,
-            );
-            if let Some(result) = dispatch {
+            let (dispatch, mut notification) =
+                finish_step_outcome(actor, &who, &exec_context, saga_input, output, &mut emit);
+            if let Some(dispatch) = dispatch {
                 let dispatched = {
-                    let request = EffectDispatchRequest {
-                        context: &exec_context,
-                        effect: result.effect.as_deref().unwrap_or_default(),
-                        output: &result.output,
-                        compensation_data: &result.compensation_data,
-                    };
+                    let request = dispatch.request(&exec_context);
                     catch_unwind(AssertUnwindSafe(|| {
                         adapter.dispatch_effect(actor, &request)
                     }))
@@ -923,8 +902,7 @@ where
                     actor,
                     &who,
                     &exec_context,
-                    saga_input,
-                    result,
+                    dispatch,
                     dispatched,
                     &mut emit,
                 );
@@ -1063,35 +1041,23 @@ where
                 None,
                 |actor_ref| { adapter.execute_step(actor_ref, &exec_context, &input) }
             );
-            let (dispatch, mut notification) = finish_step_outcome(
-                actor,
-                &who,
-                &exec_context,
-                saga_input.clone(),
-                output,
-                &mut emit,
-            );
-            if let Some(result) = dispatch {
-                let request = EffectDispatchRequest {
-                    context: &exec_context,
-                    effect: result.effect.as_deref().unwrap_or_default(),
-                    output: &result.output,
-                    compensation_data: &result.compensation_data,
-                };
+            let (dispatch, mut notification) =
+                finish_step_outcome(actor, &who, &exec_context, saga_input, output, &mut emit);
+            if let Some(dispatch) = dispatch {
+                let request = dispatch.request(&exec_context);
                 let dispatched = run_guarded_async!(
                     actor,
                     exec_context,
                     who.participant_id,
                     crate::support::AsyncCancelPhase::Effect,
-                    result.effect.clone(),
+                    dispatch.result.effect.clone(),
                     |actor_ref| { adapter.dispatch_effect(actor_ref, &request) }
                 );
                 notification = finish_dispatch_outcome(
                     actor,
                     &who,
                     &exec_context,
-                    saga_input,
-                    result,
+                    dispatch,
                     dispatched,
                     &mut emit,
                 );
@@ -1724,6 +1690,22 @@ struct StepResult {
     receipt: Option<Box<str>>,
 }
 
+struct PreparedDispatch {
+    saga_input: Vec<u8>,
+    result: StepResult,
+}
+
+impl PreparedDispatch {
+    fn request<'a>(&'a self, context: &'a SagaContext) -> EffectDispatchRequest<'a> {
+        EffectDispatchRequest {
+            context,
+            effect: self.result.effect.as_deref().unwrap_or_default(),
+            output: &self.result.output,
+            compensation_data: &self.result.compensation_data,
+        }
+    }
+}
+
 /// Persists forward execution intent, then publishes `StepStarted`.
 #[allow(clippy::too_many_arguments)]
 fn begin_step<A, F, S>(
@@ -2343,7 +2325,7 @@ fn commit_step_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
     output: Result<StepOutput, StepError>,
     now: u64,
     emit: &mut F,
-) -> (Option<StepResult>, Notification) {
+) -> (Option<PreparedDispatch>, Notification) {
     let output = match output {
         Ok(output) => output,
         Err(error) => {
@@ -2368,23 +2350,50 @@ fn commit_step_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
             };
         return (None, notification);
     }
-    match persist_result(actor, who, exec_context, &result, now, emit) {
-        Ok(()) => (Some(result), Notification::None),
-        Err(Some(reason)) => (None, Notification::Quarantined(reason)),
-        Err(None) => (None, Notification::None),
+    if let Err(reason) = persist_result(actor, who, exec_context, &result, now, emit) {
+        return (
+            None,
+            reason.map_or(Notification::None, Notification::Quarantined),
+        );
     }
+    // Execution and declared dispatch are separate handoffs. Persistence and
+    // the execute callback may both take time while a fence becomes visible.
+    let check = actor
+        .saga_support()
+        .bus
+        .as_ref()
+        .map_or(Ok(ForwardStatus::Allowed), |bus| {
+            bus.check_forward_step(exec_context, ForwardCheck::Confirm)
+        });
+    let reason = match check {
+        Ok(ForwardStatus::Allowed) => {
+            return (
+                Some(PreparedDispatch { saga_input, result }),
+                Notification::None,
+            );
+        }
+        Ok(ForwardStatus::Stopped | ForwardStatus::Settled(_)) => {
+            "forward work stopped before effect dispatch".into()
+        }
+        Err(reason) => format!("effect dispatch refused: {reason}").into(),
+    };
+    let notification = quarantine_dispatch(actor, who, exec_context, &result, reason, now, emit);
+    (None, notification)
 }
 
 fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
     actor: &mut A,
     who: &Who,
     exec_context: &SagaContext,
-    completion: (Vec<u8>, StepResult),
+    dispatch: PreparedDispatch,
     dispatched: Result<EffectDispatchOutcome, EffectDispatchError>,
     now: u64,
     emit: &mut F,
 ) -> Notification {
-    let (saga_input, mut result) = completion;
+    let PreparedDispatch {
+        saga_input,
+        mut result,
+    } = dispatch;
     match dispatched {
         Ok(outcome) => {
             result.receipt = Some(log_dispatch_receipt(
@@ -2394,37 +2403,57 @@ fn commit_dispatch_result<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
             ))
         }
         Err(error) => {
-            let reason = dispatch_failure_reason(&error);
-            retain_step_reconciliation_evidence(
-                actor,
-                exec_context,
-                &result.output,
-                &result.compensation_data,
-                result.effect.as_deref(),
-                result.receipt.as_deref(),
-                &reason,
-                "saga_reconciliation_evidence_failed",
-            );
-            if quarantine_run_with_override(
+            return quarantine_dispatch(
                 actor,
                 who,
                 exec_context,
-                None,
-                None,
-                reason.clone(),
+                &result,
+                dispatch_failure_reason(&error),
                 now,
-                true,
                 emit,
-            ) {
-                return Notification::Quarantined(reason);
-            }
-            return Notification::None;
+            );
         }
     }
     match finish_step(actor, who, exec_context, saga_input, result, now, emit) {
         Ok(()) => Notification::None,
         Err(Some(reason)) => Notification::Quarantined(reason),
         Err(None) => Notification::None,
+    }
+}
+
+fn quarantine_dispatch<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    exec_context: &SagaContext,
+    result: &StepResult,
+    reason: Box<str>,
+    now: u64,
+    emit: &mut F,
+) -> Notification {
+    retain_step_reconciliation_evidence(
+        actor,
+        exec_context,
+        &result.output,
+        &result.compensation_data,
+        result.effect.as_deref(),
+        result.receipt.as_deref(),
+        &reason,
+        "saga_reconciliation_evidence_failed",
+    );
+    if quarantine_run_with_override(
+        actor,
+        who,
+        exec_context,
+        None,
+        None,
+        reason.clone(),
+        now,
+        true,
+        emit,
+    ) {
+        Notification::Quarantined(reason)
+    } else {
+        Notification::None
     }
 }
 
@@ -2706,6 +2735,17 @@ fn persist_comp_request_and_reload<A: SagaStateExt, F: FnMut(SagaChoreographyEve
         }
         return Err(CompensationStart::Skip);
     }
+    read_compensation_entries(actor, who, context, exec_context, now, emit)
+}
+
+fn read_compensation_entries<A: SagaStateExt, F: FnMut(SagaChoreographyEvent)>(
+    actor: &mut A,
+    who: &Who,
+    context: &SagaContext,
+    exec_context: &SagaContext,
+    now: u64,
+    emit: &mut F,
+) -> Result<Vec<JournalEntry>, CompensationStart> {
     actor
         .saga_store()
         .read_for_saga_type(&context.saga_type, context.saga_id)
@@ -2755,6 +2795,14 @@ where
     {
         return CompensationStart::Skip;
     }
+    let bus = actor.saga_support().bus.clone();
+    let check = || {
+        bus.as_ref()
+            .map_or(Ok(()), |bus| bus.check_compensation_step(exec_context))
+    };
+    if check().is_err() {
+        return CompensationStart::Skip;
+    }
 
     let has_volatile_cache = matches!(
         volatile_state,
@@ -2768,8 +2816,7 @@ where
         return CompensationStart::Acknowledge;
     }
 
-    let duplicate_open_request =
-        evidence.undo_intent_open && analysis.latest_target_comp_request_head == Some(&*who.step);
+    let mut request_already_recorded = analysis.latest_target_comp_request_head == Some(&*who.step);
     let request_event = ParticipantEvent::CompensationRequestRecorded {
         context: context.clone(),
         failed_step: request.failed_step,
@@ -2786,9 +2833,8 @@ where
     // Fast path (PERF-01): when volatile state is Completed/Executing and the request is
     // not yet recorded, atomically commit `[CompensationRequestRecorded, CompensationStarted]`
     // in one write_txn / fsync iff no concurrent store handle modified this run since our
-    // initial read. Falls back to strict persist-request -> re-read -> re-analyze on conflict
-    // or for custom stores using the default `Ok(None)` fallback.
-    let mut request_already_recorded = duplicate_open_request;
+    // initial read. On conflict, refresh the evidence and check for a request
+    // another writer has already recorded before falling back to strict writes.
     let mut already_committed_batch = false;
     let post_entries;
     let post_analysis;
@@ -2811,18 +2857,40 @@ where
                     evidence
                 }
                 Ok(None) => {
-                    post_entries = match persist_comp_request_and_reload(
+                    if check().is_err() {
+                        return CompensationStart::Skip;
+                    }
+                    let current_entries = match read_compensation_entries(
                         actor,
                         who,
                         context,
                         exec_context,
-                        request_event.clone(),
                         now,
                         emit,
                     ) {
                         Ok(entries) => entries,
                         Err(ret) => return ret,
                     };
+                    let current = analyze_entries(&current_entries, Some(context));
+                    if current.latest_target_comp_request_head == Some(&*who.step) {
+                        post_entries = current_entries;
+                    } else {
+                        if check().is_err() {
+                            return CompensationStart::Skip;
+                        }
+                        post_entries = match persist_comp_request_and_reload(
+                            actor,
+                            who,
+                            context,
+                            exec_context,
+                            request_event.clone(),
+                            now,
+                            emit,
+                        ) {
+                            Ok(entries) => entries,
+                            Err(ret) => return ret,
+                        };
+                    }
                     request_already_recorded = true;
                     post_analysis = analyze_entries(&post_entries, Some(context));
                     &post_analysis.evidence
@@ -2874,6 +2942,9 @@ where
         match classify_undo_evidence(effective_evidence) {
             UndoClassification::Quarantined => return CompensationStart::Skip,
             UndoClassification::AlreadyUndone => {
+                if check().is_err() {
+                    return CompensationStart::Skip;
+                }
                 record_already_undone_state(actor, who, context, effective_evidence, now);
                 return CompensationStart::Acknowledge;
             }
@@ -2895,6 +2966,9 @@ where
                     ) {
                         return CompensationStart::Quarantined(reason);
                     }
+                    return CompensationStart::Skip;
+                }
+                if check().is_err() {
                     return CompensationStart::Skip;
                 }
                 if let Some(accepted) = actor
@@ -3007,6 +3081,9 @@ where
     }
 
     if !already_committed_batch {
+        if check().is_err() {
+            return CompensationStart::Skip;
+        }
         let persist_res = if !request_already_recorded {
             actor.record_batch_for_run_strict(context, vec![request_event, started_event])
         } else {
@@ -3029,6 +3106,25 @@ where
             }
             return CompensationStart::Skip;
         }
+    }
+
+    // A fence can arrive while the local intent is being persisted. Preserve
+    // that evidence and never acknowledge an undo that did not run.
+    if let Err(reason) = check() {
+        let reason: Box<str> = format!("compensation refused before execution: {reason}").into();
+        if quarantine_run(
+            actor,
+            who,
+            exec_context,
+            None,
+            None,
+            reason.clone(),
+            now,
+            emit,
+        ) {
+            return CompensationStart::Quarantined(reason);
+        }
+        return CompensationStart::Skip;
     }
 
     let run = actor
