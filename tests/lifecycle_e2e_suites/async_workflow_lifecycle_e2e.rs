@@ -21,8 +21,9 @@ use icanact_saga_choreography::{
     CompensationOutput, DependencySpec, FailureAuthority, HasSagaParticipantSupport,
     HasSagaWorkflowParticipants, InMemoryParticipantStore, ParticipantStore, SagaChoreographyBus,
     SagaChoreographyEvent, SagaContext, SagaId, SagaParticipant, SagaParticipantSupport,
-    SagaStateExt, SagaTerminalOutcome, SagaWorkflowParticipant, StepError, StepExecutionId,
-    StepOutput, SuccessCriteria, TerminalPolicy,
+    SagaStateExt, SagaTerminalOutcome, SagaWorkflowContract, SagaWorkflowParticipant,
+    SagaWorkflowStepContract, StepError, StepExecutionId, StepOutput, SuccessCriteria,
+    TerminalPolicy,
 };
 
 struct HarnessActor {
@@ -1824,7 +1825,7 @@ fn accepted_compensation_failure_leaves_no_compensating_state() {
         .expect("accepted compensation failure should recover");
         if is_ambiguous {
             // Unconfirmed quarantine replays as SagaQuarantined (never auto-resolves or
-            // retries compensation) until publication is marked processed.
+            // retries compensation). Collection alone cannot prove resolver persistence.
             assert!(
                 matches!(
                     recovery_events.as_slice(),
@@ -1845,8 +1846,8 @@ fn accepted_compensation_failure_leaves_no_compensating_state() {
             )
             .expect("acknowledged quarantine recovery should succeed");
             assert!(
-                after_ack.is_empty(),
-                "acknowledged quarantined compensation must not replay: {after_ack:?}"
+                matches!(after_ack.as_slice(), [SagaChoreographyEvent::SagaQuarantined {reason,..}] if reason.as_ref() == "authoritative cancel failure"),
+                "a local delivery marker alone cannot suppress quarantine: {after_ack:?}"
             );
         } else {
             assert!(matches!(
@@ -2318,14 +2319,62 @@ fn resolver_timeout_step_failure_blocks_late_accepted_completion() {
     ));
 }
 
+struct AcceptedStepTestContract<const STALLED_TIMEOUT_MS: u64>;
+
+impl<const STALLED_TIMEOUT_MS: u64> SagaWorkflowContract
+    for AcceptedStepTestContract<STALLED_TIMEOUT_MS>
+{
+    fn saga_type() -> &'static str {
+        "order_lifecycle"
+    }
+
+    fn first_step() -> &'static str {
+        "create_order"
+    }
+
+    fn steps() -> &'static [SagaWorkflowStepContract] {
+        &[SagaWorkflowStepContract {
+            step_name: "create_order",
+            participant_id: "order-manager",
+            depends_on: DependencySpec::OnSagaStart,
+        }]
+    }
+
+    fn terminal_policy() -> TerminalPolicy {
+        terminal_policy()
+            .try_with_stalled_timeout(Duration::from_millis(STALLED_TIMEOUT_MS))
+            .unwrap()
+    }
+}
+
+fn start_test_world_order<const STALLED_TIMEOUT_MS: u64>(
+    world: &SagaTestWorld,
+    saga_id: u64,
+) -> SagaContext {
+    world
+        .register_workflow_contract_provider::<AcceptedStepTestContract<STALLED_TIMEOUT_MS>>()
+        .expect("workflow contract should register");
+    world
+        .attach_terminal_resolver_for_contract::<AcceptedStepTestContract<STALLED_TIMEOUT_MS>>(
+            "testkit-terminal",
+        )
+        .expect("terminal resolver should attach");
+    // The harness drives the bound step's acceptance and outcome explicitly.
+    world
+        .bus()
+        .subscribe_workflow_step_fn("order_lifecycle", "create_order", |_| true)
+        .expect("order step should bind");
+    let context =
+        SagaContext::try_new_root(SagaId::new(saga_id), "order_lifecycle", "create_order").unwrap();
+    world.start_saga(context.clone(), b"original-saga-input".to_vec());
+    context
+}
+
 #[test]
 fn saga_test_world_waits_for_and_resolves_accepted_steps() {
     let world = SagaTestWorld::new();
-    world
-        .attach_terminal_resolver(terminal_policy(), "testkit-terminal")
-        .expect("terminal resolver should attach");
     let mut actor = HarnessActor::default();
-    let ctx = context("create_order", 6);
+    let ctx = start_test_world_order::<10_000>(&world, 6);
     let execution_id = StepExecutionId::new("effect-6");
 
     let accepted = accept_workflow_step(
@@ -2338,6 +2387,7 @@ fn saga_test_world_waits_for_and_resolves_accepted_steps() {
         }),
     )
     .expect("step should be accepted");
+    let accepted_at_millis = accepted.context().event_timestamp_millis();
     world.publish(accepted);
 
     let observed =
@@ -2356,7 +2406,7 @@ fn saga_test_world_waits_for_and_resolves_accepted_steps() {
             "order_lifecycle",
             ctx.saga_id(),
             execution_id,
-            completion(1_700_000_000_050, b"created", b"input", Vec::new()),
+            completion(accepted_at_millis + 50, b"created", b"input", Vec::new()),
         )
         .expect("testkit helper should publish late completion");
 
@@ -2369,37 +2419,8 @@ fn saga_test_world_waits_for_and_resolves_accepted_steps() {
 #[test]
 fn saga_test_world_progress_helper_publishes_resolver_heartbeat() {
     let world = SagaTestWorld::new();
-    world
-        .attach_terminal_resolver(
-            TerminalPolicy::try_new(
-                "order_lifecycle".into(),
-                "order_lifecycle/progress-testkit".into(),
-                FailureAuthority::AnyParticipant,
-                SuccessCriteria::AllOf(["create_order".into()].into()),
-                Duration::from_secs(30),
-                Duration::from_millis(100),
-                &[],
-            )
-            .unwrap(),
-            "testkit-progress-terminal",
-        )
-        .expect("terminal resolver should attach");
     let mut actor = HarnessActor::default();
-    let now_millis = SagaContext::now_millis();
-    let ctx = SagaContext::try_from_parts(
-        SagaId::new(8),
-        "order_lifecycle",
-        "create_order",
-        8,
-        8,
-        8,
-        0,
-        0,
-        [0; 32],
-        now_millis,
-        now_millis,
-    )
-    .unwrap();
+    let ctx = start_test_world_order::<100>(&world, 8);
     let execution_id = StepExecutionId::new("effect-8");
 
     world

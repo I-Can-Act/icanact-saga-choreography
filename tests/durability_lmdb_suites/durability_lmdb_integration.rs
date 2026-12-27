@@ -1250,12 +1250,379 @@ mod workflow_reopen {
         );
     }
 
+    #[test]
+    fn clean_rejection_acknowledges_undo_live_and_after_lmdb_reopen() {
+        use icanact_saga_choreography::{
+            AcceptedStepPolicy, AcceptedStepTimeoutOutcome, StepExecutionId,
+            durability::AcceptedStepFailure,
+        };
+        use std::time::Duration;
+
+        let run = ctx(100);
+        for reopen in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let now = SagaContext::now_millis();
+            let execution_id = StepExecutionId::new("rejected-payment");
+            let mut actor = Actor::open(temp.path());
+            actor
+                .accept_step(
+                    run.clone(),
+                    "pay".into(),
+                    execution_id.clone(),
+                    AcceptedStepPolicy::try_new(
+                        Duration::from_secs(60),
+                        Duration::from_secs(120),
+                        AcceptedStepTimeoutOutcome::QuarantineSaga,
+                    )
+                    .unwrap(),
+                    b"in".to_vec(),
+                    Vec::new(),
+                    now,
+                )
+                .unwrap();
+            let failure = actor
+                .accepted_step("wf_pay", run.saga_id(), execution_id)
+                .fail(AcceptedStepFailure {
+                    failed_at_millis: now,
+                    reason: "payment rejected".into(),
+                    requires_compensation: false,
+                })
+                .unwrap();
+            let assert_rejection = |event| {
+                assert!(matches!(
+                    event,
+                    SagaChoreographyEvent::StepFailed {
+                        context, error, requires_compensation: false, ..
+                    } if context.saga_id() == run.saga_id() && error.as_ref() == "payment rejected"
+                ));
+            };
+            assert_rejection(failure);
+
+            if reopen {
+                drop(actor);
+                actor = Actor::open(temp.path());
+                let [failure] = actor
+                    .saga
+                    .take_startup_recovery_events()
+                    .try_into()
+                    .unwrap();
+                assert_rejection(failure);
+            }
+            let evidence = actor.participant_run_evidence_strict(&run).unwrap();
+            assert!(evidence.forward_definitively_rejected);
+            assert!(!evidence.undo_intent_open);
+            let assert_ack = |events: Vec<SagaChoreographyEvent>| {
+                assert!(
+                    matches!(events.as_slice(), [SagaChoreographyEvent::CompensationCompleted { context }]
+                        if context.saga_id() == run.saga_id() && context.step_name() == "pay"),
+                    "{events:?}"
+                );
+            };
+            assert_ack(deliver(&mut actor, undo_request(&run)));
+            assert_eq!((actor.pay_calls, actor.comp_calls), (0, 0));
+            drop(actor);
+            let mut actor = Actor::open(temp.path());
+            assert_ack(actor.saga.take_startup_recovery_events());
+            deliver(
+                &mut actor,
+                SagaChoreographyEvent::SagaFailed {
+                    context: resolver_ctx(&run),
+                    reason: "rolled back".into(),
+                    failure: None,
+                },
+            );
+            assert_eq!(actor.saga.store().compact_terminal_detail(1).unwrap(), 1);
+            drop(actor);
+            let mut compacted = Actor::open(temp.path());
+            assert!(compacted.saga.take_startup_recovery_events().is_empty());
+            assert!(deliver(&mut compacted, start(&run)).is_empty());
+            assert_eq!((compacted.pay_calls, compacted.comp_calls), (0, 0));
+        }
+    }
+
+    #[test]
+    fn late_forward_proof_after_undo_quarantines_live_and_after_lmdb_reopen() {
+        let older = ctx(100);
+        let run = ctx(200);
+        for reopen in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let older_fence = {
+                let mut actor = Actor::open(temp.path());
+                deliver(&mut actor, start(&older));
+                deliver(&mut actor, undo_request(&older));
+                deliver(
+                    &mut actor,
+                    SagaChoreographyEvent::SagaFailed {
+                        context: resolver_ctx(&older),
+                        reason: "older run rolled back".into(),
+                        failure: None,
+                    },
+                );
+                assert_eq!(actor.saga.store().compact_terminal_detail(1).unwrap(), 1);
+                actor
+                    .saga
+                    .store()
+                    .read_for_saga_type("wf_pay", older.saga_id())
+                    .unwrap()
+                    .into_iter()
+                    .find(|entry| {
+                        matches!(
+                            entry.event,
+                            ParticipantEvent::ParticipantTerminalRecorded {
+                                outcome: ParticipantTerminalKind::Failed,
+                                ..
+                            }
+                        )
+                    })
+                    .expect("compacted failed fence")
+                    .event
+            };
+            let mut actor = Actor::open(temp.path());
+            assert!(actor.saga.take_startup_recovery_events().is_empty());
+            assert!(deliver(&mut actor, start(&older)).is_empty());
+            deliver(&mut actor, start(&run));
+            deliver(&mut actor, undo_request(&run));
+            assert_eq!((actor.pay_calls, actor.comp_calls), (1, 1));
+
+            // An old terminal boundary can arrive between rows for the active run.
+            actor
+                .saga
+                .store()
+                .append_for_run(&older, older_fence)
+                .unwrap();
+            let proof = actor
+                .saga
+                .store()
+                .read_for_saga_type("wf_pay", run.saga_id())
+                .unwrap()
+                .into_iter()
+                .find(|entry| {
+                    matches!(
+                        entry.event,
+                        ParticipantEvent::ParticipantForwardOutcomeRecorded { .. }
+                    )
+                })
+                .expect("forward proof")
+                .event;
+            actor.saga.store().append_for_run(&run, proof).unwrap();
+            let evidence = actor.participant_run_evidence_strict(&run).unwrap();
+            assert!(evidence.needs_reconciliation);
+            assert!(!evidence.undo_completed);
+
+            let emitted = if reopen {
+                drop(actor);
+                actor = Actor::open(temp.path());
+                actor.saga.take_startup_recovery_events()
+            } else {
+                deliver(&mut actor, undo_request(&run))
+            };
+            assert!(
+                matches!(
+                    emitted.as_slice(),
+                    [SagaChoreographyEvent::SagaQuarantined { context, .. }]
+                        if context.saga_started_at_millis() == run.saga_started_at_millis()
+                ),
+                "reopen={reopen}, emitted={emitted:?}"
+            );
+            let prior_calls = if reopen { 0 } else { 1 };
+            assert_eq!(
+                (actor.pay_calls, actor.comp_calls),
+                (prior_calls, prior_calls)
+            );
+        }
+    }
+
     icanact_saga_choreography::define_saga_workflow_contract! {
         struct ReopenContract {
             saga_type: "wf_pay", first_step: pay, failure_authority: any,
             success_criteria: all_of [pay], overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
             steps: { pay => { participant: "pay", depends_on: on_start } }
         }
+    }
+
+    icanact_saga_choreography::define_saga_workflow_contract! {
+        struct StartupRecoveryContract {
+            saga_type: "wf_pay", first_step: pay, failure_authority: any,
+            success_criteria: all_of [later], overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
+            steps: {
+                pay => { participant: "pay", depends_on: on_start },
+                later => { participant: "later", depends_on: after [pay] }
+            }
+        }
+    }
+
+    icanact_saga_choreography::define_saga_workflow_contract! {
+        struct ReverseNamedContract {
+            saga_type: "pay", first_step: wf_pay, failure_authority: any,
+            success_criteria: all_of [wf_pay], overall_timeout_ms: 60_000, stalled_timeout_ms: 60_000,
+            steps: { wf_pay => { participant: "pay", depends_on: on_start } }
+        }
+    }
+
+    #[test]
+    fn workflow_setup_replays_lmdb_completion_and_pending_compensation() {
+        use icanact_saga_choreography::durability::RecoveryCollectionError;
+        use icanact_saga_choreography::{
+            LmdbTerminalResolverJournal, SagaChoreographyBus, StepExecutionId,
+            TerminalResolverJournal,
+        };
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let completed_run = ctx(SagaContext::now_millis());
+        let undo_run = SagaContext::try_new_root(SagaId::new(62), "wf_pay", "pay").unwrap();
+        let undo_context = undo_run.try_next_step("pay").unwrap();
+        let pending = StepExecutionId::new("pending-undo");
+        let journal = Arc::new(LmdbTerminalResolverJournal::open(temp.path(), "wf_pay").unwrap());
+        {
+            let mut actor = Actor::open(temp.path());
+            for run in [&completed_run, &undo_run] {
+                journal.append(start(run)).unwrap();
+                let completion = deliver(&mut actor, start(run))
+                    .into_iter()
+                    .find(|event| matches!(event, SagaChoreographyEvent::StepCompleted { .. }))
+                    .expect("original completion");
+                if run.saga_id() == undo_run.saga_id() {
+                    journal.append(completion).unwrap();
+                }
+            }
+            assert_eq!(actor.pay_calls, 2);
+            let SagaChoreographyEvent::CompensationRequested {
+                context,
+                failed_step,
+                reason,
+                failure,
+                steps_to_compensate,
+            } = undo_request(&undo_run)
+            else {
+                unreachable!();
+            };
+            let now = context.event_timestamp_millis();
+            actor
+                .saga
+                .store()
+                .append_batch_for_run(
+                    &undo_context,
+                    vec![
+                        ParticipantEvent::CompensationRequestRecorded {
+                            context,
+                            failed_step,
+                            reason,
+                            failure,
+                            steps_to_compensate,
+                            requested_at_millis: now,
+                        },
+                        ParticipantEvent::AcceptedCompensationRecorded {
+                            context: undo_context.clone(),
+                            participant_id: "pay".into(),
+                            execution_id: pending.clone(),
+                            saga_input: b"in".to_vec(),
+                            compensation_data: b"refund".to_vec(),
+                            idle_timeout_millis: 60_000,
+                            hard_timeout_millis: 60_000,
+                            accepted_at_millis: now,
+                            deadline_at_millis: now + 60_000,
+                            hard_deadline_at_millis: now + 60_000,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+
+        let bus = SagaChoreographyBus::new();
+        let setup = bus
+            .workflow::<StartupRecoveryContract>()
+            .unwrap()
+            .attach_durable_resolver("qa", Arc::clone(&journal))
+            .unwrap();
+        let _pay = bus
+            .subscribe_workflow_step_fn("wf_pay", "pay", |_| true)
+            .unwrap();
+        let _later = bus
+            .subscribe_workflow_step_fn("wf_pay", "later", |_| true)
+            .unwrap();
+        let mut actor = Actor {
+            saga: SagaParticipantSupport::new(
+                LmdbParticipantStore::open(temp.path(), "pay").unwrap(),
+            ),
+            pay_calls: 0,
+            declared_effect: false,
+            comp_calls: 0,
+            last_comp_data: Vec::new(),
+        };
+        assert!(matches!(
+            setup.recover_and_publish_step(&mut actor.saga, "pay"),
+            Err(RecoveryCollectionError::BusNotAttached)
+        ));
+        actor.saga.attach_bus(SagaChoreographyBus::new()).unwrap();
+        assert!(matches!(
+            setup.recover_and_publish_step(&mut actor.saga, "pay"),
+            Err(RecoveryCollectionError::BusMismatch)
+        ));
+        actor.saga.attach_bus(bus.clone()).unwrap();
+        assert!(matches!(
+            setup.recover_and_publish_participant(&mut actor.saga, &[("wf_pay", "pay")]),
+            Err(RecoveryCollectionError::InvalidRegistration { .. })
+        ));
+        assert!(matches!(
+            setup.recover_and_publish_step(&mut actor.saga, "unknown_step"),
+            Err(RecoveryCollectionError::InvalidRegistration { .. })
+        ));
+        assert_eq!(
+            setup
+                .recover_and_publish_step(&mut actor.saga, "pay")
+                .unwrap(),
+            3
+        );
+        // The same pair is valid when another workflow really declares it.
+        bus.register_workflow_contract_provider::<ReverseNamedContract>()
+            .unwrap();
+        assert_eq!(
+            setup
+                .recover_and_publish_participant(&mut actor.saga, &[("wf_pay", "pay")])
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            actor
+                .saga
+                .saga_state_for_type("wf_pay", completed_run.saga_id()),
+            Some(SagaStateEntry::Completed(_))
+        ));
+        assert!(matches!(
+            actor.saga.saga_state_for_type("wf_pay", undo_run.saga_id()),
+            Some(SagaStateEntry::Compensating(_))
+        ));
+        assert!(deliver(&mut actor, start(&completed_run)).is_empty());
+        assert!(deliver(&mut actor, undo_request(&undo_run)).is_empty());
+        assert_eq!((actor.pay_calls, actor.comp_calls), (0, 0));
+        setup.activate().unwrap();
+
+        let completed: Vec<_> = bus
+            .read_durable_run_events(&completed_run)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect();
+        assert!(
+            matches!(completed.as_slice(), [SagaChoreographyEvent::SagaStarted { .. },
+            SagaChoreographyEvent::StepCompleted { output, .. }]
+            if output == b"paid"),
+            "{completed:?}"
+        );
+        let undo: Vec<_> = bus
+            .read_durable_run_events(&undo_run)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect();
+        assert!(
+            matches!(undo.as_slice(), [SagaChoreographyEvent::SagaStarted { .. },
+            SagaChoreographyEvent::StepCompleted { .. }, SagaChoreographyEvent::CompensationRequested { .. },
+            SagaChoreographyEvent::CompensationAccepted { execution_id, .. }]
+            if execution_id == &pending),
+            "{undo:?}"
+        );
     }
 
     #[test]
@@ -1645,6 +2012,120 @@ fn lmdb_v3_ctx(saga_id: u64, saga_type: &str, step_name: &str) -> SagaContext {
 }
 
 #[test]
+fn recovery_owner_is_scoped_to_workflow_and_ignores_receipt_contexts() {
+    use icanact_saga_choreography::durability::{
+        RecoveryCollectionError, recover_participants_startup,
+    };
+    use icanact_saga_choreography::storage::ParticipantForwardOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let open =
+        || SagaParticipantSupport::new(LmdbParticipantStore::open(temp.path(), "worker").unwrap());
+    let owner = lmdb_v3_ctx(906, "owner_proof", "pay");
+    let other_workflow = lmdb_v3_ctx(906, "metadata_only", "upstream");
+    {
+        let mut support = open();
+        assert!(
+            recover_participants_startup(&mut support, &[("pack", owner.saga_type())])
+                .unwrap()
+                .is_empty()
+        );
+        support
+            .store()
+            .append_batch_for_run(
+                &owner,
+                vec![
+                    ParticipantEvent::ParticipantForwardOutcomeRecorded {
+                        outcome: ParticipantForwardOutcome {
+                            context: owner.clone(),
+                            saga_input: b"in".to_vec(),
+                            output: b"out".to_vec(),
+                            compensation_data: Vec::new(),
+                            effect: None,
+                            receipt: None,
+                            recorded_at_millis: owner.event_timestamp_millis(),
+                        },
+                    },
+                    ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                        context: owner.try_next_step("pack").unwrap(),
+                        recorded_at_millis: owner.event_timestamp_millis(),
+                    },
+                ],
+            )
+            .unwrap();
+        support
+            .store()
+            .append_batch_for_run(
+                &other_workflow,
+                vec![
+                    ParticipantEvent::ParticipantDependencyCompletedRecorded {
+                        context: other_workflow.clone(),
+                        recorded_at_millis: other_workflow.event_timestamp_millis(),
+                    },
+                    ParticipantEvent::CompensationRequestRecorded {
+                        context: SagaContext::try_from_parts(
+                            other_workflow.saga_id(),
+                            other_workflow.saga_type(),
+                            TERMINAL_RESOLVER_STEP,
+                            other_workflow.correlation_id(),
+                            other_workflow.trace_id(),
+                            SagaContext::next_trace_id(),
+                            1,
+                            0,
+                            other_workflow.initiator_peer_id(),
+                            other_workflow.saga_started_at_millis(),
+                            other_workflow.event_timestamp_millis(),
+                        )
+                        .unwrap(),
+                        failed_step: "later".into(),
+                        reason: "rollback".into(),
+                        failure: icanact_saga_choreography::SagaFailureDetails::new(
+                            "later",
+                            "later",
+                            None,
+                            "rollback",
+                            other_workflow.event_timestamp_millis(),
+                        ),
+                        steps_to_compensate: vec!["upstream".into(), "pack".into()],
+                        requested_at_millis: other_workflow.event_timestamp_millis(),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+
+    let mut support = open();
+    let wrong = recover_participants_startup(&mut support, &[("pack", owner.saga_type())]);
+    assert!(
+        matches!(
+            &wrong,
+            Err(RecoveryCollectionError::RegistrationOwnerMismatch {
+                saga_id, saga_type, step_name, recorded_step,
+            }) if *saga_id == owner.saga_id() && saga_type.as_ref() == owner.saga_type()
+                && step_name.as_ref() == "pack" && recorded_step.as_ref() == "pay"
+        ),
+        "{wrong:?}"
+    );
+    assert!(
+        support
+            .saga_state_for_type(owner.saga_type(), owner.saga_id())
+            .is_none()
+    );
+    let events = recover_participants_startup(
+        &mut support,
+        &[
+            ("pay", owner.saga_type()),
+            ("pack", other_workflow.saga_type()),
+        ],
+    )
+    .unwrap();
+    assert!(
+        matches!(events.as_slice(), [SagaChoreographyEvent::StepCompleted { context, .. }]
+        if context.step_name() == "pay" && context.saga_type() == owner.saga_type())
+    );
+}
+
+#[test]
 fn v3_shared_base_isolates_participants_and_resolver_through_maintenance_and_reopen() {
     use icanact_saga_choreography::{LmdbTerminalResolverJournal, TerminalResolverJournal};
     let temp = tempfile::tempdir().unwrap();
@@ -1933,6 +2414,15 @@ fn accepted_step_and_compensation_renewals_survive_v3_reopen_without_payload_dup
     }
     let mut support =
         SagaParticipantSupport::new(LmdbParticipantStore::open(temp.path(), "work").unwrap());
+    let wrong = recover_participants_startup(&mut support, &[("other", "renewals")]);
+    assert!(wrong.is_err(), "{wrong:?}");
+    for context in [&step, &undo] {
+        assert!(
+            support
+                .saga_state_for_type("renewals", context.saga_id())
+                .is_none()
+        );
+    }
     let replay = recover_participants_startup(&mut support, &[("work", "renewals")]).unwrap();
     assert!(replay.iter().any(|event| matches!(event, SagaChoreographyEvent::StepAccepted { execution_id, deadline_at_millis, .. }
         if execution_id == &forward_id && *deadline_at_millis == forward_deadline)));

@@ -7,21 +7,25 @@ mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use icanact_core::local::{FirehosePubSub, FirehoseSubscription, PublishStats};
 use icanact_core::local_sync;
 
-use self::admission::{AdmissionIndex, AdmissionLimits, KnownRun, Refusal, ResolverGate, RunPhase};
+#[cfg(test)]
+use self::admission::KnownRun;
+use self::admission::{
+    AdmissionIndex, AdmissionLimits, PublicationAdmission, Refusal, ResolverGate, RunPhase,
+};
 use self::ingress::{
-    IngressDelivery, IngressOrder, ResolverIngress, UnwindSafePublish,
+    IngressDelivery, IngressKind, IngressOrder, IngressTicket, ResolverIngress, UnwindSafePublish,
     publish_checked_result_unwind_safe, publish_checked_unwind_safe,
 };
 use self::resolver_actor::{
     ActivationAck, ActivationSignal, EvictionAck, EvictionSignal, TerminalResolverActor,
-    TerminalResolverRuntime, TerminalResolverTell, shutdown_resolver_handle,
+    TerminalResolverRuntime, TerminalResolverTell, in_resolver_execution, shutdown_resolver_handle,
 };
 use crate::events::{SagaReplyError, SagaReplyToHandle};
 use crate::workflow_contract::required_path_steps_from_success_criteria;
@@ -36,10 +40,8 @@ use crate::{
 struct WorkflowContractState {
     first_step: Box<str>,
     declared_steps: HashSet<Box<str>>,
-    required_path_steps: HashSet<Box<str>>,
-    required_path_description: Box<str>,
     steps: &'static [SagaWorkflowStepContract],
-    criteria: crate::SuccessCriteria,
+    policy: TerminalPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +128,18 @@ pub(crate) enum PublishOrigin {
     External,
     ParticipantRecovery,
     Resolver,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ForwardCheck {
+    Claim,
+    Confirm,
+}
+
+pub(crate) enum ForwardStatus {
+    Allowed,
+    Stopped,
+    Settled(crate::ParticipantTerminalKind),
 }
 
 impl PublishOrigin {
@@ -550,12 +564,10 @@ struct BusState {
     quarantined_order: VecDeque<(RunKey, u64)>,
     workflow_contracts_by_saga_type: HashMap<Box<str>, Arc<WorkflowContractState>>,
     step_subscriptions: HashMap<FirehoseSubscription, BoundStepSpec>,
-    step_subscription_counts: HashMap<Box<str>, HashMap<Box<str>, usize>>,
+    step_owners: HashMap<Box<str>, HashMap<Box<str>, FirehoseSubscription>>,
     runtimes: HashMap<Box<str>, TerminalResolverRuntime>,
     detached: HashSet<Box<str>>,
     detaching_types: HashSet<Box<str>>,
-    detaching_namespaces: Vec<(Box<str>, Box<str>)>,
-    detaching_journals: Vec<usize>,
 }
 
 impl BusState {
@@ -738,8 +750,6 @@ impl BusState {
 struct DetachGuard {
     state: Arc<RwLock<BusState>>,
     saga_type: Box<str>,
-    journal_addr: Option<usize>,
-    journal_ns: Option<(Box<str>, Box<str>)>,
 }
 
 impl Drop for DetachGuard {
@@ -749,21 +759,99 @@ impl Drop for DetachGuard {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.detaching_types.remove(self.saga_type.as_ref());
-        if let Some(addr) = self.journal_addr
-            && let Some(pos) = state.detaching_journals.iter().position(|&a| a == addr)
-        {
-            state.detaching_journals.swap_remove(pos);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JournalIdentity {
+    Namespace(Box<str>, Box<str>),
+    Instance(usize),
+}
+
+struct JournalLeaseOwner {
+    saga_type: Box<str>,
+    detaching: bool,
+}
+
+fn journal_leases() -> &'static Mutex<HashMap<JournalIdentity, JournalLeaseOwner>> {
+    static LEASES: OnceLock<Mutex<HashMap<JournalIdentity, JournalLeaseOwner>>> = OnceLock::new();
+    LEASES.get_or_init(Mutex::default)
+}
+
+struct JournalLease {
+    identity: JournalIdentity,
+}
+
+impl JournalLease {
+    fn claim(
+        journal: &dyn TerminalResolverJournal,
+        saga_type: &str,
+    ) -> Result<Self, SagaBusSetupError> {
+        let identity = match journal.storage_namespace_id() {
+            Some((environment, namespace)) => JournalIdentity::Namespace(environment, namespace),
+            None => JournalIdentity::Instance(journal.instance_identity()),
+        };
+        let mut leases = journal_leases()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(owner) = leases.get(&identity) {
+            let detail = if owner.detaching {
+                "terminal resolver journal is currently detaching; retry after detach completes"
+                    .into()
+            } else {
+                format!(
+                    "terminal resolver journal is already used by saga_type={}",
+                    owner.saga_type
+                )
+                .into_boxed_str()
+            };
+            return Err(SagaBusSetupError::ConflictingPolicy {
+                saga_type: saga_type.into(),
+                detail,
+            });
         }
-        if let Some(ns) = &self.journal_ns
-            && let Some(pos) = state.detaching_namespaces.iter().position(|n| n == ns)
-        {
-            state.detaching_namespaces.swap_remove(pos);
+        leases.insert(
+            identity.clone(),
+            JournalLeaseOwner {
+                saga_type: saga_type.into(),
+                detaching: false,
+            },
+        );
+        Ok(Self { identity })
+    }
+
+    fn mark_detaching(&self) {
+        let mut leases = journal_leases()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(owner) = leases.get_mut(&self.identity) {
+            owner.detaching = true;
         }
     }
 }
 
-fn journal_ptr_addr(journal: &Arc<dyn TerminalResolverJournal>) -> usize {
-    Arc::as_ptr(journal) as *const () as usize
+impl Drop for JournalLease {
+    fn drop(&mut self) {
+        journal_leases()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.identity);
+    }
+}
+
+fn resolver_attachment_matches(
+    runtime: &TerminalResolverRuntime,
+    policy: &TerminalPolicy,
+    responder: &str,
+    journal: &Option<Arc<dyn TerminalResolverJournal>>,
+) -> bool {
+    runtime.responder == responder
+        && &runtime.policy == policy
+        && match (&runtime.gate.journal, journal) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
 }
 
 struct StartConfiguration {
@@ -882,7 +970,7 @@ impl Drop for BusInner {
             (std::mem::take(&mut state.runtimes), run_replies)
         };
         for (_, runtime) in runtimes {
-            runtime.gate.detached.store(true, Ordering::Release);
+            runtime.gate.mark_detached();
             self.bus.unsubscribe(runtime.subscription);
             shutdown_resolver_handle(&runtime.handle);
         }
@@ -915,48 +1003,66 @@ const DEFAULT_WAITER_TTL: Duration = Duration::from_secs(300);
 /// worker saturation.
 const TERMINAL_RESOLVER_EXECUTION_GROUP: u64 = 0x5341_4741_5245_534F;
 
-fn same_policy(a: &TerminalPolicy, b: &TerminalPolicy) -> bool {
-    use crate::{FailureAuthority as F, SuccessCriteria as S};
-    let authority = match (&a.failure_authority, &b.failure_authority) {
-        (F::AnyParticipant, F::AnyParticipant) => true,
-        (F::OnlySteps(a), F::OnlySteps(b)) | (F::DenySteps(a), F::DenySteps(b)) => a == b,
-        _ => false,
-    };
-    let criteria = match (&a.success_criteria, &b.success_criteria) {
-        (S::AllOf(a), S::AllOf(b)) | (S::AnyOf(a), S::AnyOf(b)) => a == b,
-        (
-            S::Quorum {
-                group_steps: a,
-                required_count: ac,
-            },
-            S::Quorum {
-                group_steps: b,
-                required_count: bc,
-            },
-        ) => a == b && ac == bc,
-        _ => false,
-    };
-    a.saga_type == b.saga_type
-        && a.policy_id == b.policy_id
-        && authority
-        && criteria
-        && a.overall_timeout == b.overall_timeout
-        && a.stalled_timeout == b.stalled_timeout
-        && a.workflow_steps == b.workflow_steps
-}
-
-fn required_path_description(
-    steps: &[SagaWorkflowStepContract],
-    required_path_steps: &HashSet<Box<str>>,
-) -> String {
-    let mut labels = Vec::new();
-    for step in steps {
-        if required_path_steps.contains(step.step_name) {
-            labels.push(format!("{}({})", step.step_name, step.participant_id));
+impl WorkflowContractState {
+    /// Only materialize labels on failure. Delivery is determined by the DAG,
+    /// not by aggregate counts (which also include observers).
+    fn delivery_shortfall(
+        &self,
+        event: &SagaChoreographyEvent,
+        receipt: &DeliveryReceipt,
+    ) -> SagaBusPublishError {
+        use crate::SuccessCriteria;
+        let context = event.context();
+        let (minimum, path) = if let SagaChoreographyEvent::CompensationRequested {
+            steps_to_compensate,
+            ..
+        } = event
+        {
+            (1, steps_to_compensate.first().cloned().unwrap_or_default())
+        } else {
+            let criteria = self.policy.success_criteria();
+            let mandatory = required_path_steps_from_success_criteria(self.steps, criteria);
+            let (candidates, threshold) = match criteria {
+                SuccessCriteria::AllOf(steps) => (steps, steps.len()),
+                SuccessCriteria::AnyOf(steps) => (steps, 1),
+                SuccessCriteria::Quorum {
+                    group_steps,
+                    required_count,
+                } => (group_steps, *required_count),
+            };
+            let mut labels = Vec::new();
+            let mut missing = Vec::new();
+            for step in self.steps {
+                if mandatory.contains(step.step_name) || candidates.contains(step.step_name) {
+                    labels.push(format!("{}({})", step.step_name, step.participant_id));
+                }
+                if !receipt.steps.contains(step.step_name) {
+                    missing.push(step.step_name);
+                }
+            }
+            labels.sort_unstable();
+            missing.sort_unstable();
+            let mut path = labels.join(",");
+            if threshold < candidates.len() {
+                path = format!("{threshold} of [{path}]");
+            }
+            if !missing.is_empty() {
+                path.push_str(" missing=");
+                path.push_str(&missing.join(","));
+            }
+            (mandatory.len().max(threshold), path.into_boxed_str())
+        };
+        SagaBusPublishError::RequiredPathDeliveryShortfall {
+            saga_id: context.saga_id,
+            saga_type: context.saga_type.clone(),
+            step_name: context.step_name.clone(),
+            event_type: event.event_type(),
+            attempted: receipt.attempted,
+            delivered: receipt.delivered,
+            required_min_delivered: u32::try_from(minimum).unwrap_or(u32::MAX),
+            required_path: path,
         }
     }
-    labels.sort_unstable();
-    labels.join(",")
 }
 
 /// Typed error returned by [`SagaChoreographyBus`] publish and waiter registration operations.
@@ -1002,7 +1108,7 @@ pub enum SagaBusPublishError {
     },
     /// Fanout did not deliver to enough required workflow-step roles to satisfy the contract.
     #[error(
-        "required_path_delivery_shortfall: saga_type={saga_type} saga_id={saga_id} step={step_name} event_type={event_type} attempted={attempted} delivered={delivered} required_min_delivered={required_min_delivered} required_path={required_path}"
+        "required_path_delivery_shortfall: saga_type={saga_type} saga_id={saga_id} step={step_name} event_type={event_type} scope=workflow_owners attempted={attempted} delivered={delivered} required_min_delivered={required_min_delivered} required_path={required_path}"
     )]
     RequiredPathDeliveryShortfall {
         /// Identifier of the affected saga run.
@@ -1013,13 +1119,13 @@ pub enum SagaBusPublishError {
         step_name: Box<str>,
         /// Event variant name.
         event_type: &'static str,
-        /// Number of subscriber deliveries attempted.
+        /// Workflow owner attempts before resolver ingress, excluding observers.
         attempted: u32,
-        /// Number of subscriber deliveries that succeeded.
+        /// Successful workflow owner deliveries before resolver ingress.
         delivered: u32,
-        /// Minimum delivered count required along the workflow path.
+        /// Lower bound on required roles. Dependencies can require additional owners.
         required_min_delivered: u32,
-        /// Sorted description of required step-to-participant bindings.
+        /// Required bindings or alternatives, followed by missing owner receipts.
         required_path: Box<str>,
     },
 }
@@ -1049,6 +1155,14 @@ pub enum SagaBusSetupError {
         /// Saga type topic.
         saga_type: Box<str>,
         /// Undeclared step name.
+        step_name: Box<str>,
+    },
+    /// A workflow step already has a live owner on this bus.
+    #[error("workflow step already has an owner: saga_type={saga_type} step={step_name}")]
+    WorkflowStepAlreadyBound {
+        /// Saga type topic.
+        saga_type: Box<str>,
+        /// Step name whose owner is already registered.
         step_name: Box<str>,
     },
     /// A participant's dependency specification did not match the workflow contract.
@@ -1087,7 +1201,7 @@ pub enum SagaBusSetupError {
         /// Missing required step name.
         step: Box<str>,
     },
-    /// A terminal resolver policy or journal conflicted with an existing or detaching attachment.
+    /// A workflow contract, resolver policy, or journal conflicts with existing setup.
     #[error("{detail}")]
     ConflictingPolicy {
         /// Saga type topic.
@@ -1106,6 +1220,16 @@ pub enum SagaBusSetupError {
     ResolverNotAttached {
         /// Saga type topic.
         saga_type: Box<str>,
+    },
+    /// A blocking administration call was made during terminal resolver execution.
+    #[error(
+        "terminal resolver cannot perform {operation} during resolver execution: saga_type={saga_type}"
+    )]
+    BlockingResolverOperation {
+        /// Saga type topic targeted by the call.
+        saga_type: Box<str>,
+        /// Name of the blocking administration operation.
+        operation: &'static str,
     },
     /// Activating recovery on the attached terminal resolver failed or was interrupted.
     #[error("terminal resolver recovery {action} saga_type={saga_type}")]
@@ -1171,8 +1295,8 @@ pub struct WorkflowContractRegistered;
 /// Typestate marker: terminal resolver attached, ready to spawn participants and activate.
 pub struct WorkflowResolverAttached;
 
-/// Typestate startup coordinator enforcing contract registration -> resolver attachment
-/// -> participant spawning/recovery -> recovery activation.
+/// Startup coordinator that makes participant setup available after contract registration
+/// and resolver attachment. Complete participant binding and recovery before activation.
 #[must_use = "workflow setup is incomplete until .activate() is called"]
 pub struct WorkflowSetup<'a, C, S> {
     bus: &'a SagaChoreographyBus,
@@ -1243,8 +1367,28 @@ where
         self.bus.spawn_async(actor)
     }
 
-    /// Recovers startup decisions for `support` across `registrations` (`(saga_type, step_name)`)
-    /// and strictly publishes any pending events onto the attached bus.
+    /// Recovers one declared step of contract `C` and publishes its pending events.
+    ///
+    /// Attach `support` to this setup's bus and bind the participants before calling.
+    /// Check the result before activating the resolver.
+    pub fn recover_and_publish_step<S>(
+        &self,
+        support: &mut crate::SagaParticipantSupport<S>,
+        step_name: &str,
+    ) -> Result<usize, crate::durability::RecoveryCollectionError>
+    where
+        S: crate::ParticipantStore,
+    {
+        self.recover_and_publish_participant(support, &[(step_name, C::saga_type())])
+    }
+
+    /// Recovers a participant shared by several workflows and publishes its pending events.
+    ///
+    /// Each registration is `(step_name, saga_type)` and must name a step in a
+    /// contract registered on this bus. For a single registration of contract `C`,
+    /// prefer [`Self::recover_and_publish_step`]. Attach `support` to this setup's bus
+    /// and bind the participants before calling. Check the result before activating
+    /// the resolvers.
     pub fn recover_and_publish_participant<S>(
         &self,
         support: &mut crate::SagaParticipantSupport<S>,
@@ -1253,6 +1397,30 @@ where
     where
         S: crate::ParticipantStore,
     {
+        use crate::durability::RecoveryCollectionError;
+
+        let bus = support
+            .bus
+            .as_ref()
+            .ok_or(RecoveryCollectionError::BusNotAttached)?;
+        if !self.bus.same_bus(bus) {
+            return Err(RecoveryCollectionError::BusMismatch);
+        }
+        {
+            let state = self.bus.read_state();
+            for &(step_name, saga_type) in registrations {
+                if !state
+                    .workflow_contracts_by_saga_type
+                    .get(saga_type)
+                    .is_some_and(|contract| contract.declared_steps.contains(step_name))
+                {
+                    return Err(RecoveryCollectionError::InvalidRegistration {
+                        step_name: step_name.into(),
+                        saga_type: saga_type.into(),
+                    });
+                }
+            }
+        }
         crate::durability::recover_and_publish_participant_startup(support, registrations)
     }
 
@@ -1487,26 +1655,13 @@ impl SagaChoreographyBus {
             .map_err(|err| SagaBusSetupError::InvalidSubscription(err.to_string().into_boxed_str()))
     }
 
-    /// Removes `sub`, updating step coverage counts and detaching its resolver if applicable.
+    /// Removes `sub`, releasing step ownership or detaching its resolver if applicable.
     pub fn unsubscribe(&self, sub: FirehoseSubscription) -> bool {
         let detached = {
             let mut state = self.write_state();
-            if let Some(spec) = state.step_subscriptions.remove(&sub)
-                && let Some(counts) = state
-                    .step_subscription_counts
-                    .get_mut(spec.saga_type.as_ref())
-            {
-                if let Some(count) = counts.get_mut(spec.step_name.as_ref()) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        counts.remove(spec.step_name.as_ref());
-                    }
-                }
-                if counts.is_empty() {
-                    state
-                        .step_subscription_counts
-                        .remove(spec.saga_type.as_ref());
-                }
+            if state.step_subscriptions.contains_key(&sub) {
+                drop(state);
+                return self.unsubscribe_workflow_step(sub);
             }
             let runtime_key = state.runtimes.iter().find_map(|(saga_type, runtime)| {
                 (runtime.subscription == sub).then(|| saga_type.clone())
@@ -1518,6 +1673,23 @@ impl SagaChoreographyBus {
             return self.finish_detach(runtime, detach_guard);
         }
         self.inner.bus.unsubscribe(sub)
+    }
+
+    fn unsubscribe_workflow_step(&self, sub: FirehoseSubscription) -> bool {
+        // Keep the route claimed until transport removal. Removing the callback
+        // outside the state lock lets its captures safely reenter the bus on drop.
+        let removed = self.inner.bus.unsubscribe(sub.clone());
+        let mut state = self.write_state();
+        if let Some(spec) = state.step_subscriptions.remove(&sub)
+            && let Some(owners) = state.step_owners.get_mut(spec.saga_type.as_ref())
+        {
+            let owner = owners.remove(spec.step_name.as_ref());
+            debug_assert_eq!(owner.as_ref(), Some(&sub));
+            if owners.is_empty() {
+                state.step_owners.remove(spec.saga_type.as_ref());
+            }
+        }
+        removed
     }
 
     /// Best-effort publication that returns delivery stats without surfacing
@@ -1548,15 +1720,7 @@ impl SagaChoreographyBus {
         if origin.is_external_like()
             && let Err(reason) = validate_external_event_context(&event, origin)
         {
-            let context = event.context();
-            return (
-                PublishStats::default(),
-                Some(SagaBusPublishError::AdmissionRejected {
-                    saga_id: context.saga_id,
-                    saga_type: context.saga_type.clone(),
-                    reason,
-                }),
-            );
+            return rejected_publication(event.context(), reason);
         }
         let mut start_snapshot = None;
         if let SagaChoreographyEvent::SagaStarted { context, .. } = &event {
@@ -1676,11 +1840,45 @@ impl SagaChoreographyBus {
         }
     }
 
+    pub(crate) fn has_resolver_authority(&self, saga_type: &str) -> bool {
+        let state = self.read_state();
+        state.runtimes.contains_key(saga_type)
+            || state.detached.contains(saga_type)
+            || state
+                .workflow_contracts_by_saga_type
+                .contains_key(saga_type)
+            || state.step_owners.contains_key(saga_type)
+    }
+
     fn gate(&self, saga_type: &str) -> Option<Arc<ResolverGate>> {
         self.read_state()
             .runtimes
             .get(saga_type)
             .map(|r| Arc::clone(&r.gate))
+    }
+
+    pub(crate) fn recovery_in_progress(&self, saga_type: &str) -> bool {
+        self.gate(saga_type)
+            .is_some_and(|gate| !gate.activated.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn check_forward_step(
+        &self,
+        context: &SagaContext,
+        check: ForwardCheck,
+    ) -> Result<ForwardStatus, Box<str>> {
+        let gate = {
+            let state = self.read_state();
+            let Some(runtime) = state.runtimes.get(context.saga_type()) else {
+                if state.detached.contains(context.saga_type()) {
+                    return Err("terminal resolver detached before execution".into());
+                }
+                // Standalone participant without a managed workflow.
+                return Ok(ForwardStatus::Allowed);
+            };
+            Arc::clone(&runtime.gate)
+        };
+        gate.check_forward(context, check)
     }
 
     fn broadcast_without_resolver_ingress(&self, event: SagaChoreographyEvent) -> PublishStats {
@@ -1711,202 +1909,113 @@ impl SagaChoreographyBus {
         start_snapshot: Option<StartConfiguration>,
         fanout_participants: bool,
     ) -> (PublishStats, Option<SagaBusPublishError>) {
-        if origin.is_external_like()
-            && let Err(reason) = validate_external_event_context(&event, origin)
-        {
-            let context = event.context();
-            return (
-                PublishStats::default(),
-                Some(SagaBusPublishError::AdmissionRejected {
-                    saga_id: context.saga_id,
-                    saga_type: context.saga_type.clone(),
-                    reason,
-                }),
-            );
-        }
         let context = event.context().clone();
-        let (contract, resolver, resolver_owned, gate) = match start_snapshot {
-            Some(snapshot) => {
-                let gate = snapshot.resolver.as_ref().map(|(_, g)| Arc::clone(g));
-                let resolver_owned = snapshot.resolver.is_some() || snapshot.detached;
-                let resolver = if include_resolver {
-                    snapshot.resolver
-                } else {
-                    None
-                };
-                (snapshot.contract, resolver, resolver_owned, gate)
-            }
+        let is_start = matches!(&event, SagaChoreographyEvent::SagaStarted { .. });
+        let (contract, resolver) = match start_snapshot {
+            Some(snapshot) => (snapshot.contract, snapshot.resolver),
             None => {
                 let state = self.read_state();
-                let runtime = state.runtimes.get(context.saga_type.as_ref());
-                let detached = state.detached.contains(context.saga_type.as_ref());
-                let gate = runtime.map(|r| Arc::clone(&r.gate));
-                let resolver = if include_resolver {
-                    runtime.map(|r| (r.resolver_ref.clone(), Arc::clone(&r.gate)))
-                } else {
-                    None
-                };
-                (
-                    state
-                        .workflow_contracts_by_saga_type
-                        .get(context.saga_type.as_ref())
-                        .cloned(),
-                    resolver,
-                    runtime.is_some() || detached,
-                    gate,
-                )
+                let saga_type = context.saga_type.as_ref();
+                let runtime = state.runtimes.get(saga_type);
+                let contract = state.workflow_contracts_by_saga_type.get(saga_type);
+                if origin.is_external_like() && runtime.is_none() {
+                    if state.detached.contains(saga_type) {
+                        return rejected_publication(
+                            &context,
+                            "terminal resolver is detached".into(),
+                        );
+                    }
+                    if contract.is_some() || state.step_owners.contains_key(saga_type) {
+                        return rejected_publication(
+                            &context,
+                            "workflow requires an attached terminal resolver".into(),
+                        );
+                    }
+                }
+                let resolver = runtime
+                    .filter(|_| include_resolver)
+                    .map(|r| (r.resolver_ref.clone(), Arc::clone(&r.gate)));
+                (contract.cloned(), resolver)
             }
         };
-        if resolver_owned
-            && origin.is_external_like()
-            && matches!(&event, SagaChoreographyEvent::CompensationRequested { .. })
+        if origin.is_external_like()
+            && matches!(
+                event,
+                SagaChoreographyEvent::SagaCompleted { .. }
+                    | SagaChoreographyEvent::SagaFailed { .. }
+            )
         {
-            match gate.as_ref() {
-                Some(gate)
-                    if origin == PublishOrigin::ParticipantRecovery
-                        && !gate.activated.load(Ordering::Acquire)
-                        && include_resolver =>
-                {
-                    if fanout_participants {
-                        // Fall through to normal fanout so bound participants
-                        // receive CompensationRequested (with owner-step shortfall
-                        // checking) and the resolver receives it too.
-                    } else if let Some((resolver_ref, gate)) = resolver.as_ref() {
-                        // During pre-activation participant startup recovery, ingest
-                        // directly into the unactivated resolver without fanning out
-                        // spurious live rollback requests.
-                        return match gate.open_ingress(
-                            Arc::downgrade(&self.inner),
-                            resolver_ref,
-                            &context,
-                        ) {
-                            Ok(ticket) => {
-                                let delivery = ticket.deliver(ResolverIngress {
-                                    event,
-                                    delivered_steps: HashSet::new(),
-                                });
-                                match delivery {
-                                    IngressDelivery::Enqueued | IngressDelivery::Buffered => (
-                                        PublishStats {
-                                            attempted: 1,
-                                            delivered: 1,
-                                        },
-                                        None,
-                                    ),
-                                    IngressDelivery::DroppedAndFenced => (
-                                        PublishStats::default(),
-                                        Some(SagaBusPublishError::PartialDelivery {
-                                            saga_id: context.saga_id,
-                                            saga_type: context.saga_type,
-                                            step_name: context.step_name,
-                                            attempted: 1,
-                                            delivered: 0,
-                                        }),
-                                    ),
-                                }
-                            }
-                            Err(()) => {
-                                let reason = "terminal resolver ingress inflight limit reached; reconciliation required";
-                                self.fence_and_broadcast_delivery(&context, reason.into(), false);
-                                gate.fence_ingress(&context);
-                                (
-                                    PublishStats::default(),
-                                    Some(SagaBusPublishError::AdmissionRejected {
-                                        saga_id: context.saga_id,
-                                        saga_type: context.saga_type,
-                                        reason: reason.into(),
-                                    }),
-                                )
-                            }
-                        };
-                    }
-                }
-                _ => {
-                    return (
-                        PublishStats::default(),
-                        Some(SagaBusPublishError::AdmissionRejected {
-                            saga_id: context.saga_id,
-                            saga_type: context.saga_type,
-                            reason: "compensation request requires terminal resolver authority"
-                                .into(),
-                        }),
-                    );
-                }
-            }
+            return rejected_publication(
+                &context,
+                "ordinary terminal event requires terminal resolver authority".into(),
+            );
         }
-        if let Some(outcome) = event.terminal_outcome() {
-            let is_quarantine = matches!(outcome, SagaTerminalOutcome::Quarantined { .. });
-            if !is_quarantine {
-                if resolver_owned && origin.is_external_like() {
-                    return (
-                        PublishStats::default(),
-                        Some(SagaBusPublishError::AdmissionRejected {
-                            saga_id: context.saga_id,
-                            saga_type: context.saga_type,
-                            reason: "ordinary terminal event requires terminal resolver authority"
-                                .into(),
-                        }),
+        let undeclared_effect = if origin.is_external_like()
+            && let Some(contract) = &contract
+            && !contract.declared_steps.contains(context.step_name.as_ref())
+        {
+            match classify_step_progress(&event) {
+                Some(StepProgress::Clean) => {
+                    return rejected_publication(
+                        &context,
+                        format!(
+                            "step `{}` is undeclared in the workflow contract",
+                            context.step_name
+                        )
+                        .into(),
                     );
                 }
-                if gate
-                    .as_ref()
-                    .is_some_and(|gate| gate.is_quarantined(&context))
-                {
-                    return (PublishStats::default(), None);
-                }
+                Some(StepProgress::Effect) => true,
+                None => false,
             }
-            let store_outcome = if is_quarantine && resolver_owned && origin.is_external_like() {
-                let Some(gate) = gate.as_ref() else {
-                    return (
-                        PublishStats::default(),
-                        Some(SagaBusPublishError::AdmissionRejected {
-                            saga_id: context.saga_id,
-                            saga_type: context.saga_type,
-                            reason: "external quarantine rejected: terminal resolver is detached"
-                                .into(),
-                        }),
-                    );
-                };
-                match gate.known_run(&context) {
-                    // Defer committing the authoritative terminal reply until
-                    // resolver ingestion (or delivery failure quarantine) so
-                    // waiters never observe a phantom Quarantined if ingress
-                    // fails before persistence.
-                    KnownRun::Known => false,
-                    KnownRun::Unknown => {
-                        return (
-                            PublishStats::default(),
-                            Some(SagaBusPublishError::AdmissionRejected {
-                                saga_id: context.saga_id,
-                                saga_type: context.saga_type,
-                                reason: "external quarantine rejected for unknown saga run".into(),
-                            }),
-                        );
-                    }
-                    KnownRun::LookupFailed => {
-                        return (
-                            PublishStats::default(),
-                            Some(SagaBusPublishError::AdmissionRejected {
-                                saga_id: context.saga_id,
-                                saga_type: context.saga_type,
-                                reason:
-                                    "external quarantine rejected: terminal resolver run lookup failed"
-                                        .into(),
-                            }),
-                        );
-                    }
-                }
-            } else {
-                true
-            };
-            if store_outcome && !self.store_terminal_outcome(&context, outcome) {
-                return (PublishStats::default(), None);
+        } else {
+            false
+        };
+        let admission = if origin.is_external_like()
+            && !is_start
+            && let Some((_, gate)) = &resolver
+        {
+            let recovered_request =
+                matches!(&event, SagaChoreographyEvent::CompensationRequested { .. });
+            if recovered_request
+                && (origin != PublishOrigin::ParticipantRecovery
+                    || gate.activated.load(Ordering::Acquire))
+            {
+                return rejected_publication(
+                    &context,
+                    "compensation request requires terminal resolver authority".into(),
+                );
             }
+            match gate.admit_non_start(&event, undeclared_effect) {
+                Ok(PublicationAdmission::Fanout) if recovered_request && !fanout_participants => {
+                    PublicationAdmission::ResolverOnly(IngressKind::Progress)
+                }
+                Ok(admission) => admission,
+                Err(reason) => return rejected_publication(&context, reason),
+            }
+        } else {
+            PublicationAdmission::Fanout
+        };
+        if matches!(admission, PublicationAdmission::Ignore) {
+            return (PublishStats::default(), None);
+        }
+        // A managed quarantine is confirmed by resolver ingress. Whoever raised
+        // it may notify participants, but only the resolver can settle its waiter.
+        if origin == PublishOrigin::Resolver
+            && let Some(outcome) = event.terminal_outcome()
+            && !self.store_terminal_outcome(&context, outcome)
+        {
+            return (PublishStats::default(), None);
         }
         let ticket = match resolver.as_ref() {
             Some((resolver, gate)) => {
                 match gate.open_ingress(Arc::downgrade(&self.inner), resolver, &context) {
-                    Ok(ticket) => Some(ticket),
+                    Ok(ticket) => {
+                        if is_start {
+                            gate.mark_start_fanout(&context);
+                        }
+                        Some(ticket)
+                    }
                     Err(()) => {
                         let reason = "terminal resolver ingress inflight limit reached; reconciliation required";
                         self.fence_and_broadcast_delivery(&context, reason.into(), false);
@@ -1924,6 +2033,56 @@ impl SagaChoreographyBus {
             }
             None => None,
         };
+        // The ordered ticket carries the evidence once. Eligibility for participant
+        // delivery is rechecked by the actor after activation, including when
+        // activation overtakes a buffered ticket.
+        if let PublicationAdmission::ResolverOnly(kind) = admission {
+            let ticket = ticket.expect("evidence-only admission requires resolver ingress");
+            let delivered = match ticket.deliver(ResolverIngress {
+                event,
+                delivered_steps: HashSet::new(),
+                kind,
+            }) {
+                IngressDelivery::Enqueued | IngressDelivery::Buffered => 1,
+                IngressDelivery::DroppedAndFenced => 0,
+            };
+            let error = (delivered == 0).then_some(SagaBusPublishError::PartialDelivery {
+                saga_id: context.saga_id,
+                saga_type: context.saga_type,
+                step_name: context.step_name,
+                attempted: 1,
+                delivered,
+            });
+            return (
+                PublishStats {
+                    attempted: 1,
+                    delivered,
+                },
+                error,
+            );
+        }
+        self.deliver_admitted(
+            topic,
+            event,
+            contract,
+            ticket,
+            origin.is_external_like(),
+            None,
+        )
+    }
+
+    /// Participant delivery uses the same receipts and shortfall handling for
+    /// live events and for triggers released by the resolver at activation.
+    fn deliver_admitted(
+        &self,
+        topic: &str,
+        event: SagaChoreographyEvent,
+        contract: Option<Arc<WorkflowContractState>>,
+        ticket: Option<IngressTicket<'_>>,
+        external: bool,
+        recovering: Option<&mut TerminalResolver>,
+    ) -> (PublishStats, Option<SagaBusPublishError>) {
+        let context = event.context().clone();
         let publication = Publication {
             event,
             delivered_steps: Mutex::default(),
@@ -1978,109 +2137,52 @@ impl SagaChoreographyBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut error = None;
         if let Some(contract) = contract {
-            let shortfall = match &publication.event {
-                SagaChoreographyEvent::SagaStarted { .. }
-                | SagaChoreographyEvent::StepCompleted { .. } => {
-                    receipt.overflowed
-                        || !crate::workflow_contract::workflow_satisfiable_with(
-                            contract.steps,
-                            &contract.criteria,
-                            |step| receipt.steps.contains(step),
-                        )
-                }
-                SagaChoreographyEvent::CompensationRequested {
-                    steps_to_compensate,
-                    ..
-                } => {
-                    receipt.overflowed
-                        || steps_to_compensate
-                            .first()
-                            .is_some_and(|owner_step| !receipt.steps.contains(owner_step.as_ref()))
-                }
-                SagaChoreographyEvent::StepStarted { .. }
-                | SagaChoreographyEvent::StepAccepted { .. }
-                | SagaChoreographyEvent::StepFailed { .. }
-                | SagaChoreographyEvent::CompensationStarted { .. }
-                | SagaChoreographyEvent::CompensationAccepted { .. }
-                | SagaChoreographyEvent::CompensationCompleted { .. }
-                | SagaChoreographyEvent::CompensationFailed { .. } => {
-                    receipt.overflowed
-                        || (origin != PublishOrigin::Resolver
-                            && resolver.is_none()
-                            && !crate::workflow_contract::workflow_satisfiable_with(
-                                contract.steps,
-                                &contract.criteria,
-                                |step| receipt.steps.contains(step),
-                            ))
-                }
-                SagaChoreographyEvent::SagaCompleted { .. }
-                | SagaChoreographyEvent::SagaFailed { .. }
-                | SagaChoreographyEvent::SagaQuarantined { .. } => {
-                    if receipt.overflowed {
-                        let required_min_delivered =
-                            u32::try_from(contract.required_path_steps.len())
-                                .ok()
-                                .and_then(|n| n.checked_add(1))
-                                .unwrap_or(u32::MAX);
-                        tracing::error!(
-                            target: "core::saga",
-                            event = "terminal_event_delivery_overflow",
-                            saga_type = %context.saga_type,
-                            saga_id = context.saga_id.get(),
-                            step = %context.step_name,
-                            event_type = publication.event.event_type(),
-                            attempted = stats.attempted,
-                            delivered = stats.delivered,
-                            required_min_delivered,
-                            required_path = %contract.required_path_description
-                        );
-                        error = Some(SagaBusPublishError::RequiredPathDeliveryShortfall {
-                            saga_id: context.saga_id,
-                            saga_type: context.saga_type.clone(),
-                            step_name: context.step_name.clone(),
-                            event_type: publication.event.event_type(),
-                            attempted: stats.attempted,
-                            delivered: stats.delivered,
-                            required_min_delivered,
-                            required_path: contract.required_path_description.clone(),
-                        });
-                    }
-                    false
-                }
+            let event = &publication.event;
+            let satisfies_workflow = || {
+                crate::workflow_contract::workflow_satisfiable_with(
+                    contract.steps,
+                    contract.policy.success_criteria(),
+                    |step| receipt.steps.contains(step),
+                )
             };
+            let shortfall = receipt.overflowed
+                || match event {
+                    SagaChoreographyEvent::SagaStarted { .. }
+                    | SagaChoreographyEvent::StepCompleted { .. } => !satisfies_workflow(),
+                    SagaChoreographyEvent::CompensationRequested {
+                        steps_to_compensate,
+                        ..
+                    } => steps_to_compensate
+                        .first()
+                        .is_some_and(|owner| !receipt.steps.contains(owner.as_ref())),
+                    _ if event.is_terminal() => false,
+                    _ => external && ticket.is_none() && !satisfies_workflow(),
+                };
             if shortfall {
-                let required_min_delivered = u32::try_from(contract.required_path_steps.len())
-                    .ok()
-                    .and_then(|n| n.checked_add(1));
-                let required_min_delivered = required_min_delivered.unwrap_or(u32::MAX);
-                let reason = format!(
-                    "required_path_delivery_shortfall: saga_type={} event_type={} step={} delivered={} attempted={} required_min_delivered={} required_path={}",
-                    context.saga_type,
-                    publication.event.event_type(),
-                    context.step_name,
-                    stats.delivered,
-                    stats.attempted,
-                    required_min_delivered,
-                    contract.required_path_description
-                );
-                self.publish_delivery_quarantine(&context, reason);
-                error = Some(SagaBusPublishError::RequiredPathDeliveryShortfall {
-                    saga_id: context.saga_id,
-                    saga_type: context.saga_type.clone(),
-                    step_name: context.step_name.clone(),
-                    event_type: publication.event.event_type(),
-                    attempted: stats.attempted,
-                    delivered: stats.delivered,
-                    required_min_delivered,
-                    required_path: contract.required_path_description.clone(),
-                });
+                // Snapshot owner delivery before resolver ingress. Both the terminal
+                // reason and the strict error must describe that same instant.
+                let failure = contract.delivery_shortfall(event, &receipt);
+                if event.is_terminal() {
+                    tracing::error!(
+                        target: "core::saga",
+                        event = "terminal_event_delivery_overflow",
+                        error = %failure,
+                    );
+                } else {
+                    self.publish_delivery_quarantine(&context, failure.to_string());
+                }
+                error = Some(failure);
             }
+        }
+        if let Some(resolver) = recovering {
+            resolver.record_recovered_delivery(&publication.event, &receipt.steps);
         }
         if let Some(ticket) = ticket {
             let delivery = if receipt.resolver_selected {
                 ticket.deliver(ResolverIngress {
                     event: publication.event,
                     delivered_steps: receipt.steps,
+                    kind: IngressKind::Progress,
                 })
             } else {
                 ticket.abandon("terminal resolver was not selected during fanout")
@@ -2120,15 +2222,12 @@ impl SagaChoreographyBus {
                 }
             }
         }
-        if let Some(SagaBusPublishError::RequiredPathDeliveryShortfall { delivered, .. }) =
-            &mut error
-        {
-            *delivered = stats.delivered;
-        }
         (stats, error)
     }
 
     /// Validates and registers the workflow contract provided by `C`.
+    /// Re-registration requires the same first step and effective terminal policy.
+    /// The policy must also match any resolver already attached to this saga type.
     pub fn register_workflow_contract_provider<C: SagaWorkflowContract>(
         &self,
     ) -> Result<(), SagaBusSetupError> {
@@ -2142,27 +2241,25 @@ impl SagaChoreographyBus {
             declared_steps.insert(step.step_name.into());
             contract_steps_by_name.insert(step.step_name, step);
         }
-        let required_path_steps =
-            required_path_steps_from_success_criteria(C::steps(), &policy.success_criteria);
-        let required_path_description = required_path_description(C::steps(), &required_path_steps);
-        let contract_state = Arc::new(WorkflowContractState {
-            first_step: C::first_step().into(),
-            declared_steps: declared_steps.clone(),
-            required_path_steps,
-            required_path_description: required_path_description.into(),
-            steps: C::steps(),
-            criteria: policy.success_criteria.clone(),
-        });
-
         let mut state = self.write_state();
-        if let Some(runtime) = state.runtimes.get(C::saga_type())
-            && runtime.policy.workflow_steps() != C::steps()
-        {
+        if let Some(registered) = state.workflow_contracts_by_saga_type.get(C::saga_type()) {
+            if registered.first_step.as_ref() == C::first_step() && registered.policy == policy {
+                return Ok(());
+            }
             return Err(SagaBusSetupError::ConflictingPolicy {
                 saga_type: C::saga_type().into(),
                 detail:
-                    "workflow contract steps do not match attached terminal resolver workflow_steps"
+                    "workflow contract conflicts with the registered first step or terminal policy"
                         .into(),
+            });
+        }
+        if let Some(runtime) = state.runtimes.get(C::saga_type())
+            && runtime.policy != policy
+        {
+            return Err(SagaBusSetupError::ConflictingPolicy {
+                saga_type: C::saga_type().into(),
+                detail: "workflow contract terminal policy does not match attached terminal resolver policy"
+                    .into(),
             });
         }
         let mut unknown: Vec<_> = state
@@ -2212,15 +2309,21 @@ impl SagaChoreographyBus {
             }
         }
 
-        state
-            .workflow_contracts_by_saga_type
-            .insert(C::saga_type().into(), contract_state);
+        state.workflow_contracts_by_saga_type.insert(
+            C::saga_type().into(),
+            Arc::new(WorkflowContractState {
+                first_step: C::first_step().into(),
+                declared_steps,
+                steps: C::steps(),
+                policy,
+            }),
+        );
 
         Ok(())
     }
 
-    /// Subscribes a live workflow-step role. Only successful role receipts
-    /// satisfy the workflow DAG; ordinary observers never supply coverage.
+    /// Subscribes the exclusive owner of a workflow step for this saga type.
+    /// Only successful receipts from workflow-step owners satisfy the workflow DAG.
     pub fn subscribe_workflow_step_fn<F>(
         &self,
         saga_type: &str,
@@ -2330,7 +2433,7 @@ impl SagaChoreographyBus {
         crate::binding::AsyncBindBuilder::new(self, actor_ref)
     }
 
-    /// Subscribes a live workflow-step role with optional participant metadata
+    /// Subscribes the exclusive owner of a workflow step with optional participant metadata
     /// and dependency declaration validated against the registered contract.
     pub fn subscribe_workflow_step_with_contract_fn<F>(
         &self,
@@ -2351,6 +2454,16 @@ impl SagaChoreographyBus {
             participant_id,
             depends_on,
         )?;
+        if state
+            .step_owners
+            .get(saga_type)
+            .is_some_and(|owners| owners.contains_key(step_name))
+        {
+            return Err(SagaBusSetupError::WorkflowStepAlreadyBound {
+                saga_type: saga_type.into(),
+                step_name: step_name.into(),
+            });
+        }
         let role_name: Arc<str> = Arc::from(step_name);
         let sub = self
             .inner
@@ -2367,12 +2480,11 @@ impl SagaChoreographyBus {
             .map_err(|e| SagaBusSetupError::InvalidSubscription(e.to_string().into_boxed_str()))?;
         let saga_type_key: Box<str> = saga_type.into();
         let step_name_key: Box<str> = step_name.into();
-        *state
-            .step_subscription_counts
+        state
+            .step_owners
             .entry(saga_type_key.clone())
             .or_default()
-            .entry(step_name_key.clone())
-            .or_insert(0) += 1;
+            .insert(step_name_key.clone(), sub.clone());
         state.step_subscriptions.insert(
             sub.clone(),
             BoundStepSpec {
@@ -2391,8 +2503,11 @@ impl SagaChoreographyBus {
         saga_type: &str,
         event: SagaChoreographyEvent,
     ) -> PublishStats {
-        self.fanout_with_snapshot(saga_type, event, true, PublishOrigin::External, None, false)
-            .0
+        if saga_type == event.context().saga_type.as_ref() {
+            self.publish_best_effort(event)
+        } else {
+            PublishStats::default()
+        }
     }
 
     /// Registers a run-scoped terminal reply waiter. If the run already has a
@@ -2528,6 +2643,7 @@ impl SagaChoreographyBus {
     }
 
     /// Attaches an in-memory terminal resolver actor for `policy` with the given `responder` name.
+    /// If a workflow contract is registered, its effective terminal policy must match.
     pub fn attach_terminal_resolver(
         &self,
         policy: TerminalPolicy,
@@ -2543,31 +2659,17 @@ impl SagaChoreographyBus {
         saga_type: &str,
     ) -> Option<(TerminalResolverRuntime, DetachGuard)> {
         let runtime = state.runtimes.remove(saga_type)?;
-        runtime.gate.detached.store(true, Ordering::Release);
+        runtime.gate.mark_detached();
         runtime
             .gate
             .has_watchdog_work
             .store(false, Ordering::Release);
         let saga_type_owned: Box<str> = saga_type.into();
-        let journal_addr = runtime.gate.journal.as_ref().map(journal_ptr_addr);
-        let journal_ns = runtime
-            .gate
-            .journal
-            .as_ref()
-            .and_then(|j| j.storage_namespace_id());
         state.detached.insert(saga_type_owned.clone());
         state.detaching_types.insert(saga_type_owned.clone());
-        if let Some(addr) = journal_addr {
-            state.detaching_journals.push(addr);
-        }
-        if let Some(ns) = journal_ns.clone() {
-            state.detaching_namespaces.push(ns);
-        }
         let guard = DetachGuard {
             state: Arc::clone(&self.inner.state),
             saga_type: saga_type_owned,
-            journal_addr,
-            journal_ns,
         };
         Some((runtime, guard))
     }
@@ -2629,6 +2731,7 @@ impl SagaChoreographyBus {
     }
 
     /// Attaches a durable, journal-backed terminal resolver actor for `policy` and `journal`.
+    /// If a workflow contract is registered, its effective terminal policy must match.
     pub fn attach_durable_terminal_resolver<J: TerminalResolverJournal>(
         &self,
         policy: TerminalPolicy,
@@ -2664,23 +2767,19 @@ impl SagaChoreographyBus {
             {
                 if policy.workflow_steps().is_empty() {
                     policy = policy.try_with_workflow_steps(contract.steps)?;
-                } else if policy.workflow_steps() != contract.steps {
+                }
+                if policy != contract.policy {
                     return Err(SagaBusSetupError::ConflictingPolicy {
                         saga_type: saga_type_topic,
-                        detail: "terminal policy workflow_steps do not match registered workflow contract".into(),
+                        detail:
+                            "terminal policy does not match registered workflow contract policy"
+                                .into(),
                     });
                 }
             }
             policy.validate()?;
             if let Some(runtime) = state.runtimes.get(saga_type_topic.as_ref()) {
-                if runtime.responder == responder
-                    && same_policy(&runtime.policy, &policy)
-                    && match (&runtime.gate.journal, &journal) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                        _ => false,
-                    }
-                {
+                if resolver_attachment_matches(runtime, &policy, responder, &journal) {
                     return Ok(());
                 }
                 return Err(SagaBusSetupError::ConflictingPolicy {
@@ -2688,8 +2787,29 @@ impl SagaChoreographyBus {
                     detail: "conflicting terminal resolver attachment".into(),
                 });
             }
-            Self::check_journal_unshared(&state, &saga_type_topic, &journal)?;
         }
+        // Reserve the journal before any recovery I/O. The journal supplies
+        // its identity outside both the bus state and lease registry locks.
+        let journal_lease = match journal
+            .as_deref()
+            .map(|journal| JournalLease::claim(journal, &saga_type_topic))
+            .transpose()
+        {
+            Ok(lease) => lease,
+            Err(error) => {
+                if self
+                    .read_state()
+                    .runtimes
+                    .get(saga_type_topic.as_ref())
+                    .is_some_and(|runtime| {
+                        resolver_attachment_matches(runtime, &policy, responder, &journal)
+                    })
+                {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         let responder: Arc<str> = Arc::from(responder);
         let (resolver, recovery_events, admission, recovery_history) = match &journal {
             Some(journal) => {
@@ -2783,7 +2903,7 @@ impl SagaChoreographyBus {
                 }
                 // Streaming stores retain unresolved/quarantined IDs and their
                 // bounded sibling history. Unrelated closed IDs stay unloaded.
-                let admission = AdmissionIndex::from_events(limits, events.iter());
+                let mut admission = AdmissionIndex::from_events(limits, events.iter());
                 if admission.exceeds_capacity() {
                     return Err(SagaBusSetupError::OversizedHistory(
                         "terminal resolver recovery exceeds admission capacity; increase SAGA_ADMISSION_CAPACITY or maintain resolved journal detail without deleting fences".into(),
@@ -2794,22 +2914,55 @@ impl SagaChoreographyBus {
                 // Never re-derive work or success from it. Keep actual quarantine
                 // rows in order: they seed the original fence and must still
                 // quarantine an already-active successor during reconstruction.
-                let phases = closed_run_phases(&events);
+                let mut recovery_events = Vec::new();
                 events.retain(|event| {
                     let context = event.context();
-                    match phases.get(&(context.saga_id, context.saga_started_at_millis)) {
-                        Some(RunPhase::Completed | RunPhase::Failed) => false,
+                    match admission.phase(context) {
+                        Some(RunPhase::Completed | RunPhase::Failed) | None => false,
                         Some(RunPhase::Quarantined) => {
                             matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
                         }
-                        _ => true,
+                        Some(RunPhase::Active) if admission.has_admitted_start(context) => true,
+                        Some(RunPhase::Active) => {
+                            // Unresolved detail is never compacted. Missing admission
+                            // requires one held fence, never replay as executable work.
+                            admission.raise(
+                                context.saga_id,
+                                context.saga_started_at_millis,
+                                RunPhase::Quarantined,
+                            );
+                            recovery_events.push(SagaChoreographyEvent::SagaQuarantined {
+                                context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                                reason:
+                                    "unresolved history has no saga start; reconciliation required"
+                                        .into(),
+                                step: context.step_name.clone(),
+                                participant_id: TERMINAL_RESOLVER_STEP.into(),
+                            });
+                            false
+                        }
                     }
                 });
                 let mut resolver = TerminalResolver::with_latch_retention(
                     policy.clone(),
                     self.inner.config.terminal_latch_retention,
                 );
-                let recovery_events = resolver.restore_for_recovery(&events);
+                recovery_events.extend(resolver.restore_for_recovery(&events));
+                for event in &events {
+                    if let SagaChoreographyEvent::SagaStarted { context, .. } = event
+                        && let Some(steps) = resolver.held_forward_steps_for_run(
+                            context.saga_id,
+                            context.saga_started_at_millis,
+                        )
+                    {
+                        admission.hold_forward(context, steps);
+                    }
+                }
+                for output in &recovery_events {
+                    if matches!(output, SagaChoreographyEvent::CompensationRequested { .. }) {
+                        admission.stop_forward(output.context());
+                    }
+                }
                 (resolver, recovery_events, admission, events)
             }
             None => (
@@ -2830,6 +2983,7 @@ impl SagaChoreographyBus {
             journal,
             mailbox_capacity: self.inner.config.resolver_mailbox_capacity,
             limits,
+            journal_lease,
             _release: self.inner.release.guard(),
             activated: AtomicBool::new(!durable),
             recovery_finished: AtomicBool::new(!durable),
@@ -2902,15 +3056,12 @@ impl SagaChoreographyBus {
             let contract_mismatch = state
                 .workflow_contracts_by_saga_type
                 .get(saga_type_topic.as_ref())
-                .is_some_and(|c| runtime.policy.workflow_steps() != c.steps);
-            let unshared =
-                Self::check_journal_unshared(&state, &saga_type_topic, &runtime.gate.journal);
+                .is_some_and(|contract| runtime.policy != contract.policy);
             if detaching
                 || contract_mismatch
                 || state.runtimes.contains_key(saga_type_topic.as_ref())
-                || unshared.is_err()
             {
-                Some((runtime, detaching, contract_mismatch, unshared))
+                Some((runtime, detaching, contract_mismatch))
             } else {
                 state.detached.remove(saga_type_topic.as_ref());
                 let wake = runtime.gate.has_watchdog_work.load(Ordering::Acquire);
@@ -2921,19 +3072,17 @@ impl SagaChoreographyBus {
                 None
             }
         };
-        if let Some((loser, detaching, contract_mismatch, unshared)) = loser {
-            loser.gate.detached.store(true, Ordering::Release);
+        if let Some((loser, detaching, contract_mismatch)) = loser {
+            loser.gate.mark_detached();
             self.inner.bus.unsubscribe(loser.subscription);
             shutdown_resolver_handle(&loser.handle);
             if contract_mismatch {
                 return Err(SagaBusSetupError::ConflictingPolicy {
                     saga_type: saga_type_topic,
-                    detail:
-                        "terminal policy workflow_steps do not match registered workflow contract"
-                            .into(),
+                    detail: "terminal policy does not match registered workflow contract policy"
+                        .into(),
                 });
             }
-            unshared?;
             if detaching {
                 return Err(SagaBusSetupError::ConflictingPolicy {
                     saga_type: saga_type_topic,
@@ -2950,14 +3099,12 @@ impl SagaChoreographyBus {
                     saga_type: saga_type_topic.clone(),
                     detail: "terminal resolver detached during attachment".into(),
                 })?;
-            if winner.responder == loser.responder
-                && same_policy(&winner.policy, &loser.policy)
-                && match (&winner.gate.journal, &loser.gate.journal) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    _ => false,
-                }
-            {
+            if resolver_attachment_matches(
+                winner,
+                &loser.policy,
+                &loser.responder,
+                &loser.gate.journal,
+            ) {
                 return Ok(());
             }
             return Err(SagaBusSetupError::ConflictingPolicy {
@@ -2966,49 +3113,6 @@ impl SagaChoreographyBus {
             });
         }
         Ok(())
-    }
-
-    /// Refuses a journal instance another saga type on this bus already uses
-    /// or one that is currently detaching.
-    fn check_journal_unshared(
-        state: &BusState,
-        saga_type: &str,
-        journal: &Option<Arc<dyn TerminalResolverJournal>>,
-    ) -> Result<(), SagaBusSetupError> {
-        let Some(journal) = journal else {
-            return Ok(());
-        };
-        let target_addr = journal_ptr_addr(journal);
-        let target_ns = journal.storage_namespace_id();
-        if state.detaching_journals.contains(&target_addr)
-            || target_ns
-                .as_ref()
-                .is_some_and(|ns| state.detaching_namespaces.contains(ns))
-        {
-            return Err(SagaBusSetupError::ConflictingPolicy {
-                saga_type: saga_type.into(),
-                detail:
-                    "terminal resolver journal is currently detaching; retry after detach completes"
-                        .into(),
-            });
-        }
-        let owner = state.runtimes.iter().find(|(owner, runtime)| {
-            owner.as_ref() != saga_type
-                && runtime.gate.journal.as_ref().is_some_and(|used| {
-                    Arc::ptr_eq(used, journal)
-                        || (target_ns.is_some() && used.storage_namespace_id() == target_ns)
-                })
-        });
-        match owner {
-            Some((owner, _)) => Err(SagaBusSetupError::ConflictingPolicy {
-                saga_type: saga_type.into(),
-                detail: format!(
-                    "terminal resolver journal is already used by saga_type={owner}; use a separate journal for saga_type={saga_type}"
-                )
-                .into_boxed_str(),
-            }),
-            None => Ok(()),
-        }
     }
 
     /// Attaches an in-memory terminal resolver using `C::effective_terminal_policy`.
@@ -3039,6 +3143,7 @@ impl SagaChoreographyBus {
     ///
     /// On a durable resolver the quarantine is persisted first if it is not yet in the
     /// journal; if that append fails, nothing is evicted and an error is returned.
+    /// Calls from a resolver callback return [`SagaBusSetupError::BlockingResolverOperation`].
     pub fn evict_reconciled_quarantine(
         &self,
         context: &SagaContext,
@@ -3059,6 +3164,12 @@ impl SagaChoreographyBus {
             return Err(SagaBusSetupError::ActivationFailed {
                 saga_type: saga_type.into(),
                 action: "eviction failed: resolver unavailable",
+            });
+        }
+        if in_resolver_execution() {
+            return Err(SagaBusSetupError::BlockingResolverOperation {
+                saga_type: saga_type.into(),
+                operation: "quarantine eviction",
             });
         }
         let signal = EvictionSignal::new();
@@ -3084,6 +3195,8 @@ impl SagaChoreographyBus {
     }
 
     /// Completes recovery activation for the terminal resolver attached to `saga_type`.
+    /// A resolver callback can only use this method once recovery has finished.
+    /// Otherwise it returns [`SagaBusSetupError::BlockingResolverOperation`].
     pub fn activate_terminal_resolver_recovery(
         &self,
         saga_type: &str,
@@ -3099,6 +3212,12 @@ impl SagaChoreographyBus {
         };
         if gate.recovery_finished.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if in_resolver_execution() {
+            return Err(SagaBusSetupError::BlockingResolverOperation {
+                saga_type: saga_type.into(),
+                operation: "recovery activation",
+            });
         }
         let signal = ActivationSignal::new();
         let ack = Arc::new(ActivationAck(Arc::clone(&signal)));
@@ -3368,6 +3487,7 @@ impl SagaChoreographyBus {
                 let _ = ticket.deliver(ResolverIngress {
                     event: quarantine,
                     delivered_steps: receipt.steps,
+                    kind: IngressKind::Progress,
                 });
             } else {
                 let _ = ticket.abandon(
@@ -3422,11 +3542,11 @@ impl SagaChoreographyBus {
                 contract.first_step, context.step_name
             ));
         }
-        let counts = state.step_subscription_counts.get(saga_type);
-        let is_live = |step: &str| counts.is_some_and(|map| map.contains_key(step));
+        let owners = state.step_owners.get(saga_type);
+        let is_live = |step: &str| owners.is_some_and(|map| map.contains_key(step));
         if !crate::workflow_contract::workflow_satisfiable_with(
             contract.steps,
-            &contract.criteria,
+            contract.policy.success_criteria(),
             is_live,
         ) {
             let mut missing: Vec<_> = contract
@@ -3477,6 +3597,51 @@ impl SagaChoreographyBus {
     }
 }
 
+fn rejected_publication(
+    context: &SagaContext,
+    reason: Box<str>,
+) -> (PublishStats, Option<SagaBusPublishError>) {
+    (
+        PublishStats::default(),
+        Some(SagaBusPublishError::AdmissionRejected {
+            saga_id: context.saga_id,
+            saga_type: context.saga_type.clone(),
+            reason,
+        }),
+    )
+}
+
+enum StepProgress {
+    Clean,
+    Effect,
+}
+
+fn classify_step_progress(event: &SagaChoreographyEvent) -> Option<StepProgress> {
+    match event {
+        SagaChoreographyEvent::StepAccepted { .. }
+        | SagaChoreographyEvent::StepCompleted {
+            compensation_available: true,
+            ..
+        }
+        | SagaChoreographyEvent::StepCompleted {
+            has_declared_effect: true,
+            ..
+        }
+        | SagaChoreographyEvent::StepFailed {
+            requires_compensation: true,
+            ..
+        }
+        | SagaChoreographyEvent::CompensationStarted { .. }
+        | SagaChoreographyEvent::CompensationAccepted { .. }
+        | SagaChoreographyEvent::CompensationCompleted { .. }
+        | SagaChoreographyEvent::CompensationFailed { .. } => Some(StepProgress::Effect),
+        SagaChoreographyEvent::StepStarted { .. }
+        | SagaChoreographyEvent::StepCompleted { .. }
+        | SagaChoreographyEvent::StepFailed { .. } => Some(StepProgress::Clean),
+        _ => None,
+    }
+}
+
 fn validate_external_event_context(
     event: &SagaChoreographyEvent,
     origin: PublishOrigin,
@@ -3516,26 +3681,6 @@ fn validate_external_event_context(
         .into());
     }
     Ok(())
-}
-
-/// Final durable phases of runs in this one saga type's already-filtered history.
-/// Quarantine dominates and the first ordinary terminal is never replaced.
-fn closed_run_phases(events: &[SagaChoreographyEvent]) -> HashMap<(SagaId, u64), RunPhase> {
-    let mut phases: HashMap<(SagaId, u64), RunPhase> = HashMap::new();
-    for event in events {
-        let phase = match event {
-            SagaChoreographyEvent::SagaCompleted { .. } => RunPhase::Completed,
-            SagaChoreographyEvent::SagaFailed { .. } => RunPhase::Failed,
-            SagaChoreographyEvent::SagaQuarantined { .. } => RunPhase::Quarantined,
-            _ => RunPhase::Active,
-        };
-        let context = event.context();
-        let slot = phases
-            .entry((context.saga_id, context.saga_started_at_millis))
-            .or_insert(RunPhase::Active);
-        *slot = slot.merge(phase);
-    }
-    phases
 }
 
 impl Default for SagaChoreographyBus {

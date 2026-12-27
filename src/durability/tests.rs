@@ -2846,17 +2846,23 @@ fn pb03_recovery_replays_tombstoned_quarantine_preserves_pid_and_rejects_dup_reg
     .unwrap();
     assert_eq!(published, 1);
     assert_eq!(received.load(std::sync::atomic::Ordering::Relaxed), 1);
-    // Once published, PANIC_QUARANTINE_PUBLISH_KEY suppresses duplicate replay.
+    // Collection remains safe to use before binding to a durable resolver.
     let replay_after_publish =
         super::recover_participants_startup(&mut restarted, &[("alpha_step", "alpha_workflow")])
             .unwrap();
-    assert!(
-        replay_after_publish.is_empty(),
-        "expected empty replay after publish, got: {replay_after_publish:?}, marked={:?}",
-        restarted
-            .store
-            .is_processed_for_run(&ctx, super::PANIC_QUARANTINE_PUBLISH_KEY)
+    assert!(matches!(
+        replay_after_publish.as_slice(),
+        [crate::SagaChoreographyEvent::SagaQuarantined { .. }]
+    ));
+    assert_eq!(
+        super::recover_and_publish_participant_startup(
+            &mut restarted,
+            &[("alpha_step", "alpha_workflow")],
+        )
+        .unwrap(),
+        0
     );
+    assert_eq!(received.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -3822,6 +3828,161 @@ fn pb09a_failed_publish_leaves_quarantine_publish_key_unmarked() {
 }
 
 #[test]
+fn recovered_publication_counts_positive_delivery_and_preserves_the_first_error() {
+    let bus = crate::SagaChoreographyBus::new();
+    let positive = DeterministicContextBuilder::default()
+        .with_saga_id(9_804)
+        .with_saga_type("recover_delivered")
+        .build();
+    let ignored = DeterministicContextBuilder::default()
+        .with_saga_id(9_805)
+        .with_saga_type("recover_no_subscribers")
+        .build();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_callback = std::sync::Arc::clone(&seen);
+    let _subscriber = bus
+        .subscribe_checked_fn("recover_delivered", move |event| {
+            seen_in_callback
+                .lock()
+                .unwrap()
+                .push(event.context().saga_id);
+            true
+        })
+        .unwrap();
+    let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+    let failure = |context| crate::SagaChoreographyEvent::StepFailed {
+        context,
+        participant_id: "worker".into(),
+        error_code: None,
+        error: "rejected work".into(),
+        requires_compensation: false,
+    };
+    assert_eq!(
+        super::publish_recovered_participant_events(
+            &mut support,
+            &bus,
+            vec![failure(ignored.clone()), failure(positive.clone())],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(*seen.lock().unwrap(), [positive.saga_id]);
+
+    let error = super::publish_recovered_participant_events(
+        &mut support,
+        &bus,
+        vec![
+            crate::SagaChoreographyEvent::SagaCompleted {
+                context: ignored.clone(),
+            },
+            failure(positive.clone()),
+            crate::SagaChoreographyEvent::SagaCompleted {
+                context: positive.clone(),
+            },
+        ],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        super::RecoveryCollectionError::PublishRecovery { saga_id, .. }
+            if saga_id == ignored.saga_id
+    ));
+    assert_eq!(*seen.lock().unwrap(), [positive.saga_id, positive.saga_id]);
+}
+
+#[test]
+fn managed_panic_and_cancel_quarantines_use_the_resolver_fence_for_replay() {
+    use crate::{
+        InMemoryTerminalResolverJournal, SagaChoreographyEvent, SagaContext, TerminalPolicy,
+        TerminalResolverJournal,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let saga_type = "order_lifecycle";
+    let step_name = "create_order";
+    let journal = Arc::new(InMemoryTerminalResolverJournal::for_saga_type(saga_type).unwrap());
+    let contexts = [9_806, 9_807].map(|id| {
+        let context = DeterministicContextBuilder::default()
+            .with_saga_id(id)
+            .with_saga_type(saga_type)
+            .with_step_name(step_name)
+            .with_started_at_millis(SagaContext::now_millis())
+            .build();
+        journal
+            .append(SagaChoreographyEvent::SagaStarted {
+                context: context.clone(),
+                payload: vec![],
+            })
+            .unwrap();
+        context
+    });
+    let bus = crate::SagaChoreographyBus::new();
+    bus.attach_durable_terminal_resolver(TerminalPolicy::order_lifecycle_default(), "qa", journal)
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_in_callback = Arc::clone(&seen);
+    let _subscriber = bus
+        .subscribe_checked_fn(saga_type, move |event| {
+            if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                seen_in_callback.lock().unwrap().push(event.clone());
+            }
+            true
+        })
+        .unwrap();
+    let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
+    support.attach_bus(bus.clone()).unwrap();
+    super::publish_active_saga_panic_quarantine(
+        &mut support,
+        &contexts[0],
+        super::ActiveSagaExecutionPhase::StepExecution,
+        &"boom",
+        step_name,
+        step_name.into(),
+    );
+
+    let cancelled = &contexts[1];
+    let guard = support.arm_async_in_flight_with_context(cancelled, Some(step_name.into()));
+    support
+        .ensure_run_state(saga_type, cancelled.saga_id)
+        .in_flight_effect = Some("effect".into());
+    drop(guard);
+    support.reconcile_cancelled_async();
+
+    bus.activate_terminal_resolver_recovery(saga_type).unwrap();
+    for context in &contexts {
+        assert!(
+            !support
+                .store()
+                .is_processed_for_run(context, super::PANIC_QUARANTINE_PUBLISH_KEY)
+                .unwrap()
+        );
+        let rows = bus.read_durable_run_events(context).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|event| { event.context().saga_id == context.saga_id })
+        );
+    }
+
+    // Reconciliation evicts the live index entry while retaining the journal row.
+    assert!(bus.evict_reconciled_quarantine(&contexts[0]).unwrap());
+    let collected =
+        super::recover_participants_startup(&mut support, &[(step_name, saga_type)]).unwrap();
+    assert_eq!(collected.len(), 2);
+    let before = seen.lock().unwrap().len();
+    assert_eq!(
+        super::publish_recovered_participant_events(&mut support, &bus, collected).unwrap(),
+        0
+    );
+    assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+#[test]
 fn pb09b_accepted_comp_timeout_restart2_replays_quarantine_without_loop() {
     let store = std::sync::Arc::new(InMemoryParticipantStore::new());
     let ctx = DeterministicContextBuilder::default()
@@ -3902,11 +4063,17 @@ fn pb09b_accepted_comp_timeout_restart2_replays_quarantine_without_loop() {
         "Restart 2+ must NOT loop CompensationFailed after Quarantined was persisted"
     );
 
-    // Mark quarantine delivered -> Restart 3 emits [].
+    // An old delivery marker cannot prove the resolver retained the quarantine.
     super::mark_recovered_quarantine_published(&mut r2, &ctx, 1).unwrap();
     let mut r3 = crate::SagaParticipantSupport::new(store);
     let ev3 = super::recover_participants_startup(&mut r3, &[("pb09_step", "pb09_wf")]).unwrap();
-    assert!(ev3.is_empty(), "Restart 3 after delivery must emit []");
+    assert_eq!(ev3.len(), 3);
+    assert!(matches!(
+        &ev3[2],
+        crate::SagaChoreographyEvent::SagaQuarantined { context, .. }
+            if context.saga_id == ctx.saga_id
+                && context.saga_started_at_millis == ctx.saga_started_at_millis
+    ));
 }
 
 #[test]

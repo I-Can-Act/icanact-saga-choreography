@@ -125,6 +125,18 @@ impl TerminalResolverJournal for FaultyResolverJournal {
         }
         self.inner.append(event)
     }
+    fn append_batch(
+        &self,
+        events: &[SagaChoreographyEvent],
+    ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+        if !events.is_empty() && self.fail_append.load(Ordering::SeqCst) {
+            self.fail_count.fetch_add(1, Ordering::SeqCst);
+            return Err(TerminalResolverJournalError::Storage(
+                "injected transient append fault".into(),
+            ));
+        }
+        self.inner.append_batch(events)
+    }
 
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_all()
@@ -274,11 +286,11 @@ fn complete_chain(
 }
 
 // ============================================================================
-// 1. PB-01: Transient unseen-run append error heals without bricking saga type
+// 1. PB-01: Transient progress append error heals without bricking saga type
 // ============================================================================
 
 #[test]
-fn pb01_transient_unseen_run_append_error_heals_without_bricking_saga_type() {
+fn pb01_transient_progress_append_error_heals_without_bricking_saga_type() {
     let journal = Arc::new(FaultyResolverJournal::default());
     let bus = SagaChoreographyBus::with_config(
         SagaBusConfig::default().with_watchdog_tick_interval(Duration::from_millis(25)),
@@ -286,16 +298,25 @@ fn pb01_transient_unseen_run_append_error_heals_without_bricking_saga_type() {
     let seen = setup_chain_bus(&bus, Some(Arc::clone(&journal)));
 
     let bad = new_ctx(ChainContract::saga_type(), 1001, "a");
+    let completion =
+        SagaChoreographyEvent::step_completed(bad.next_step_unchecked("a"), vec![], vec![], true);
     journal.fail_append.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        bus.publish_strict(completion.clone()),
+        Err(SagaBusPublishError::AdmissionRejected { .. })
+    ));
+    assert_eq!(journal.fail_count.load(Ordering::SeqCst), 0);
 
-    // Non-start event for an unseen SagaId triggers a quarantine fence whose append fails once.
-    bus.publish_strict(SagaChoreographyEvent::step_completed(
-        bad.next_step_unchecked("a"),
-        vec![],
-        vec![],
-        true,
-    ))
+    journal.fail_append.store(false, Ordering::SeqCst);
+    bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: bad.clone(),
+        payload: vec![],
+    })
     .unwrap();
+
+    // After admission, a failed progress append triggers a quarantine fence.
+    journal.fail_append.store(true, Ordering::SeqCst);
+    bus.publish_strict(completion).unwrap();
 
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -304,7 +325,7 @@ fn pb01_transient_unseen_run_append_error_heals_without_bricking_saga_type() {
                     if context.saga_id() == bad.saga_id())
             })
         }),
-        "expected SagaQuarantined for unseen run with faulted append"
+        "expected SagaQuarantined for admitted run with a failed progress append"
     );
     assert!(journal.fail_count.load(Ordering::SeqCst) >= 1);
 

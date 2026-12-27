@@ -1386,20 +1386,25 @@ mod tests {
             timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
             compensation_available: false,
         });
-        world.publish(SagaChoreographyEvent::SagaFailed {
-            context: ctx_a.clone(),
-            reason: "nope".into(),
-            failure: Some(crate::SagaFailureDetails {
-                step_name: "reserve".into(),
-                participant_id: "p_a".into(),
-                error_code: None,
-                error_message: "nope".into(),
-                at_millis: 0,
-            }),
-        });
-        world.publish(SagaChoreographyEvent::SagaCompleted {
-            context: ctx_b.clone(),
-        });
+        world
+            .bus
+            .publish_from_resolver(SagaChoreographyEvent::SagaFailed {
+                context: ctx_a.clone(),
+                reason: "nope".into(),
+                failure: Some(crate::SagaFailureDetails {
+                    step_name: "reserve".into(),
+                    participant_id: "p_a".into(),
+                    error_code: None,
+                    error_message: "nope".into(),
+                    at_millis: 0,
+                }),
+            });
+        world.ensure_capture_saga_type("workflow_b").unwrap();
+        world
+            .bus
+            .publish_from_resolver(SagaChoreographyEvent::SagaCompleted {
+                context: ctx_b.clone(),
+            });
 
         assert_eq!(
             world.transcript_for_saga_type("workflow_a", saga_id).len(),
@@ -1436,7 +1441,10 @@ mod tests {
             .build();
         let publisher = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            world_pub.publish(SagaChoreographyEvent::SagaCompleted { context: ctx });
+            world_pub.ensure_capture_saga_type(ctx.saga_type()).unwrap();
+            world_pub
+                .bus
+                .publish_from_resolver(SagaChoreographyEvent::SagaCompleted { context: ctx });
         });
         let outcome = world
             .wait_for_terminal_async(SagaId::new(88), Duration::from_secs(2))

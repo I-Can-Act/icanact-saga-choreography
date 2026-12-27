@@ -33,7 +33,6 @@ pub use crate::errors::{
 };
 pub use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 
-pub(crate) use recovery::no_effect_rejection_proven_borrowed;
 pub use recovery::{
     classify_recovery, is_panic_quarantine_reason, mark_recovered_quarantine_published,
     panic_message_from_payload, panic_quarantine_reason, panic_quarantine_reason_from_entries,
@@ -177,7 +176,8 @@ pub(super) fn compensation_accepted_event(
 
 /// Reason prefix attached to quarantine records emitted after a panic during active execution.
 pub const PANIC_QUARANTINE_REASON_PREFIX: &str = "panic_during_active_";
-/// Dedupe key recording that a panic quarantine event was delivered to the bus.
+/// Delivery marker used for standalone quarantine publication. Existing markers are
+/// delivery hints for managed workflows, which require an exact durable resolver fence.
 pub const PANIC_QUARANTINE_PUBLISH_KEY: &str = "panic_quarantine_published";
 
 /// Errors returned when collecting, persisting, or publishing startup recovery decisions.
@@ -195,6 +195,15 @@ pub enum RecoveryCollectionError {
         /// Underlying journal error.
         #[source]
         source: JournalError,
+    },
+    /// Failed to check the exact run for a durable terminal resolver quarantine.
+    #[error("failed to read resolver quarantine for saga {saga_id}: {source}")]
+    ReadResolverQuarantine {
+        /// Identifier of the saga whose quarantine could not be checked.
+        saga_id: SagaId,
+        /// Underlying resolver query error.
+        #[source]
+        source: crate::SagaBusQueryError,
     },
     /// Failed to mark a recovery deduplication key for a saga.
     #[error("failed to mark recovery dedupe key for saga {saga_id}: {source}")]
@@ -217,6 +226,30 @@ pub enum RecoveryCollectionError {
         /// Saga type with duplicate registration.
         saga_type: Box<str>,
     },
+    /// The recovery step does not match the workflow contract.
+    #[error(
+        "invalid recovery registration ({step_name}, {saga_type}); expected a declared (step_name, saga_type) pair"
+    )]
+    InvalidRegistration {
+        /// Step supplied for recovery.
+        step_name: Box<str>,
+        /// Saga type supplied for recovery.
+        saga_type: Box<str>,
+    },
+    /// Stored execution evidence names a different participant step.
+    #[error(
+        "recovery registration for saga {saga_id} of type {saga_type} names step {step_name}, but participant evidence names {recorded_step}"
+    )]
+    RegistrationOwnerMismatch {
+        /// Identifier of the saga with contradictory evidence.
+        saga_id: SagaId,
+        /// Saga type supplied for recovery.
+        saga_type: Box<str>,
+        /// Step supplied for recovery.
+        step_name: Box<str>,
+        /// Step named by stored execution evidence.
+        recorded_step: Box<str>,
+    },
     /// A recovery decision could not be made durable, so it was not published.
     #[error("failed to persist recovery decision for saga {saga_id}: {source}")]
     PersistRecovery {
@@ -229,6 +262,9 @@ pub enum RecoveryCollectionError {
     /// Publishing recovered events requires an attached bus.
     #[error("saga bus is not attached for startup recovery publication")]
     BusNotAttached,
+    /// The support is attached to a different bus than the workflow setup.
+    #[error("participant support is attached to a different bus than the workflow setup")]
+    BusMismatch,
     /// Publishing a recovered event failed strictly.
     #[error("failed to publish recovered event for saga {saga_id}: {source}")]
     PublishRecovery {

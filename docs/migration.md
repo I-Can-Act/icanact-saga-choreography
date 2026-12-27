@@ -8,6 +8,21 @@ The repository contains no automated publication step; complete release validati
 before publishing. Nothing in these notes authorizes publication or certifies production
 operation.
 
+## Unreleased changes after 0c9b3f8
+
+- **Custom resolver journals must implement `append_batch`.** Commit all events in one transaction, return consecutive sequence numbers in input order and treat an empty batch as a no-op. On error roll back rows, sequence allocation and the run high water. Wrappers should delegate to the underlying atomic implementation. Wrappers around shared storage should also forward `storage_namespace_id`, or `instance_identity` for a shared in-memory instance.
+- **Publish progress only for admitted runs.** Keep the exact context, including the original start time. A registered workflow or step requires an attached resolver. Unknown runs and unavailable lookups fail before participant delivery. A delayed `StepStarted` on a fenced run returns an admission error. Late outcome evidence can still reach the resolver without starting another step. Public `SagaCompleted` and `SagaFailed` publications are refused even before setup. Tests should drive completion through the resolver.
+- **Use one effective policy and one owner.** Registration and attachment must agree on the graph, policy ID, success criteria, failure authority and deadlines. Re-registering a contract also checks its first step. Drain and unsubscribe the old owner before binding a replacement. Recover the same participant namespace and key. An existing forward claim with missing participant proof requires reconciliation. Use observers for extra listeners. One live resolver may own a journal instance or physical namespace within a process. Enforce a single writer across processes in deployment.
+- **Recover before activation.** Prefer `setup.recover_and_publish_step(&mut support, step_name)?`. The batch helper accepts `(step_name, saga_type)` pairs for registered steps on the same bus. Handle `RecoveryCollectionError::InvalidRegistration` and `BusMismatch`. For split recovery, call `durability::publish_recovered_participant_events` with the collected events in order. Unresolved histories missing their start and late forward proof after undo now require reconciliation.
+- **Check the step name against stored history.** `RecoveryCollectionError::RegistrationOwnerMismatch` means the stored execution names a different owner. Check the registration and participant key before retrying. Receipt-only dependencies and resolver request contexts do not establish ownership.
+- **Handle recovery delivery and persistence separately.** Publication counts only events with positive delivery, including buffered ingress. A previous `PANIC_QUARANTINE_PUBLISH_KEY` can survive a lost message. Managed recovery checks the exact resolver journal before suppressing quarantine. If `ReadResolverQuarantine` occurs, restore journal access and repeat recovery before activation. Existing participant markers need no migration.
+- **Expect deferred dependencies.** Recovery sends completions to the resolver first. Activation delivers eligible triggers with the original payload after applying failures, quarantines and deadlines. A decisive failure permits previously triggered siblings to settle and stops new dependent work. An accepted quarantine blocks reuse of the ID while its write is pending.
+- **Check publishers during step renames.** Clean progress for an undeclared step returns `AdmissionRejected`. Evidence of possible effects goes to the resolver for quarantine and reconciliation. Historical rows remain readable.
+- **Run blocking administration outside resolver callbacks.** Eviction and unfinished activation return `SagaBusSetupError::BlockingResolverOperation` before queuing the operation. Duplicate workflow owners return `SagaBusSetupError::WorkflowStepAlreadyBound`.
+- **Review delivery alerts.** `RequiredPathDeliveryShortfall` now counts workflow owners alone, before resolver delivery. Remove the resolver from any thresholds based on these fields. Successful `PublishStats` are unchanged. The minimum is a lower bound. Inspect the listed alternatives and missing receipts to diagnose an unsatisfied dependency.
+
+These changes preserve the LMDB schema and archive tags. Retain existing journals and external receipts during rollout. On rollback use a compatible reader and keep quarantined identities blocked until reconciled.
+
 ## Breaking changes
 
 1. **Exhaustive enums grew.** `ParticipantEvent` and `TerminalResolverJournalError` gained
@@ -69,12 +84,12 @@ operation.
    in-flight sagas and start with a new path; keep the old store for reconciliation.
 10. **Admission lookups and capacity are explicit.** A custom
     `TerminalResolverJournal` must implement every method without a default:
-    `max_run_start_millis`, `append`, `read_all`, `read_saga_for_type_bounded`,
+    `max_run_start_millis`, `append`, `append_batch`, `read_all`, `read_saga_for_type_bounded`,
     `visit_unresolved_runs_for_saga_type`, `compact_terminal_detail`, and
-    `prune_resolved_before`. Defaulted methods are `append_batch`,
+    `prune_resolved_before`. Defaulted methods include
     `read_run_for_type_bounded` (filters `read_saga_for_type_bounded` by exact
     `saga_started_at_millis` before counting against `max_entries` so sibling runs
-    never cause false capacity errors), and the hidden `storage_namespace_id` hook.
+    never cause false capacity errors) and the hidden identity hooks.
     Append/read-only journals no longer compile; the lookup-capability flag and the
     journal error's `Unsupported` variant were removed. `read_saga_for_type_bounded`
     and `read_run_for_type_bounded` must return the complete matching history or
@@ -382,8 +397,8 @@ suites in `src/bus/tests.rs`, `src/resolver/tests.rs`, `src/lmdb_owner.rs`, `src
    - **`API-03`:** `ParticipantStore::storage_namespace_id`, `LmdbParticipantStore` unique
      `participant_key` contract with `duplicate_participant_store_namespace_attached` warning,
      and `AcceptedStepError::Durability` preserving `#[source] Option<JournalError>`.
-   - **`API-04`:** fixed 4-step startup recovery recipe (`bus.publish_strict`, never
-     `SagaIngress`), shared LMDB v4 `participant_key` uniqueness docs, pre-fanout
+   - **`API-04`:** fixed 4-step startup recovery recipe (now use
+     `durability::publish_recovered_participant_events`), shared LMDB v4 `participant_key` uniqueness docs, pre-fanout
      `SagaStarted` refusal / external `SagaQuarantined` auth alignment, standalone vs
      participant `evict_reconciled_quarantine` docs, and `ReadmeDoctests` / rustdoc
      `-D warnings` verification.

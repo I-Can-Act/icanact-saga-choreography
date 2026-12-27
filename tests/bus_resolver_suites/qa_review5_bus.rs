@@ -209,15 +209,12 @@ impl FaultJournal {
     fn rows_matching(&self, pred: impl Fn(&SagaChoreographyEvent) -> bool) -> usize {
         self.rows().iter().filter(|e| pred(e)).count()
     }
-}
 
-impl TerminalResolverJournal for FaultJournal {
-    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
-        self.inner.max_run_start_millis()
-    }
-
-    fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
-        let parked = match &event {
+    fn before_append(
+        &self,
+        event: &SagaChoreographyEvent,
+    ) -> Result<(), TerminalResolverJournalError> {
+        let parked = match event {
             SagaChoreographyEvent::SagaQuarantined { reason, .. } => {
                 let mut slot = self.park_reason.lock().unwrap();
                 if *slot == Some(reason.as_ref()) {
@@ -245,7 +242,27 @@ impl TerminalResolverJournal for FaultJournal {
             self.append_failures.fetch_add(1, Ordering::SeqCst);
             return Err(TerminalResolverJournalError::Storage("append down".into()));
         }
+        Ok(())
+    }
+}
+
+impl TerminalResolverJournal for FaultJournal {
+    fn max_run_start_millis(&self) -> Result<u64, TerminalResolverJournalError> {
+        self.inner.max_run_start_millis()
+    }
+
+    fn append(&self, event: SagaChoreographyEvent) -> Result<u64, TerminalResolverJournalError> {
+        self.before_append(&event)?;
         self.inner.append(event)
+    }
+    fn append_batch(
+        &self,
+        events: &[SagaChoreographyEvent],
+    ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+        for event in events {
+            self.before_append(event)?;
+        }
+        self.inner.append_batch(events)
     }
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.inner.read_all()
@@ -467,7 +484,7 @@ fn parent_review5_recovery_quarantine_resolves_held_waiters_at_activation_only()
 // ------------------------------------------------------------------ N3
 
 #[test]
-fn late_old_quarantine_racing_successor_admission_quarantines_the_successor() {
+fn late_old_quarantine_refuses_successor_during_journal_append() {
     let journal = FaultJournal::memory();
     let (bus, seen) = durable_bus(Arc::clone(&journal));
     let base = SagaContext::now_millis();
@@ -481,33 +498,29 @@ fn late_old_quarantine_racing_successor_admission_quarantines_the_successor() {
         is_completed
     ) == 1));
 
-    // The old quarantine is journaled (parked) but not yet indexed when the
-    // successor is admitted.
+    // Admission closes before the resolver finishes writing the old quarantine.
     journal.park_next("late old uncertainty");
     let _ = bus.publish_best_effort(participant_quarantine(&old, "late old uncertainty"));
-    assert!(journal.wait_parked(), "old quarantine reached the journal");
-    bus.publish_strict(started(&new)).unwrap();
+    let parked = journal.wait_parked();
+    let admission = bus.publish_strict(started(&new));
     journal.release();
-
+    assert!(parked, "old quarantine reached the journal");
     assert!(
-        wait_until(Duration::from_secs(3), || count(
-            &seen,
-            quarantined_run(new.saga_started_at_millis())
-        ) >= 1),
-        "the successor admitted in the window must be visibly quarantined"
+        matches!(admission, Err(SagaBusPublishError::AdmissionRejected { reason, .. }) if reason.contains("quarantined"))
     );
     assert!(wait_until(Duration::from_secs(3), || {
-        journal.rows_matching(quarantined_run(new.saga_started_at_millis())) >= 1
+        journal.rows_matching(quarantined_run(old.saga_started_at_millis())) == 1
     }));
-    bus.publish_strict(step_completed(&new, "a", 3)).ok();
-    bus.publish_strict(step_completed(&new, "b", 4)).ok();
-    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
-        count(&seen, |e| is_completed(e)
-            && e.context().saga_started_at_millis()
-                == new.saga_started_at_millis()),
-        0,
-        "the successor cannot complete behind an unresolved quarantine"
+        journal.rows_matching(
+            |event| event.context().saga_started_at_millis() == new.saga_started_at_millis()
+        ),
+        0
+    );
+    assert_eq!(
+        count(&seen, |event| event.context().saga_started_at_millis()
+            == new.saga_started_at_millis()),
+        0
     );
 }
 

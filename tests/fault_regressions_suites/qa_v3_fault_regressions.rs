@@ -543,10 +543,21 @@ fn pb03_unpublished_panic_and_timeout_quarantines_replay_on_startup_recovery() {
         "replayed panic quarantine must fence the run on live resolver"
     );
     assert!(
-        rec_support
+        !rec_support
             .store()
             .is_processed_for_run(&panic_ctx, PANIC_QUARANTINE_PUBLISH_KEY)
             .unwrap()
+    );
+    assert!(
+        bus.read_durable_run_events(&panic_ctx)
+            .unwrap()
+            .iter()
+            .any(|row| matches!(row.event, SagaChoreographyEvent::SagaQuarantined { .. }))
+    );
+    assert_eq!(
+        recover_and_publish_participant_startup(&mut rec_support, &[("work", "qa_v3_pb03")])
+            .unwrap(),
+        0
     );
 
     // --- (b) Startup-detected expired QuarantineSaga accepted step persists ParticipantEvent::Quarantined ---
@@ -694,18 +705,14 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
         .subscribe_workflow_step_fn("qa_v3_pb04", "step_a", |_| true)
         .unwrap();
     let journal = Arc::new(InMemoryTerminalResolverJournal::default());
-    let panic_r1 = Arc::new(AtomicBool::new(false));
-    let panic_r1_cb = Arc::clone(&panic_r1);
+    let panic_next_progress = Arc::new(AtomicBool::new(false));
+    let panic_next_progress_cb = Arc::clone(&panic_next_progress);
     let _obs = bus
         .subscribe_checked_fn("qa_v3_pb04", move |ev| {
-            if matches!(
-                ev,
-                SagaChoreographyEvent::StepStarted { context }
-                    if context.saga_id() == SagaId::new(401)
-                        && context.saga_started_at_millis() == 100
-            ) && panic_r1_cb.swap(false, Ordering::SeqCst)
+            if matches!(ev, SagaChoreographyEvent::StepStarted { .. })
+                && panic_next_progress_cb.swap(false, Ordering::SeqCst)
             {
-                panic!("late subscriber panic on older run 1");
+                panic!("subscriber panic on progress");
             }
             true
         })
@@ -718,7 +725,7 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
     bus.activate_terminal_resolver_recovery_for_contract::<Pb04Contract>()
         .unwrap();
 
-    // --- (a) Run 1 (t=100) fails cleanly; Run 2 (t=200) starts; late panic on Run 1 fences Run 2 ---
+    // Run 1 fails cleanly. Late uncertainty on Run 1 fences its active successor.
     let r1 = ctx_at("qa_v3_pb04", 401, "step_a", 100, 100);
     let r2 = ctx_at("qa_v3_pb04", 401, "step_a", 200, 200);
     bus.publish_strict(SagaChoreographyEvent::SagaStarted {
@@ -745,17 +752,23 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
     })
     .unwrap();
 
-    // Trigger late subscriber panic for older Run 1 so IngressTicket::drop fences Run 1.
-    panic_r1.store(true, Ordering::SeqCst);
-    let panicked = bus.publish_strict(SagaChoreographyEvent::StepStarted {
-        context: r1.next_step_unchecked("step_a"),
-    });
-    assert!(
-        matches!(panicked, Err(SagaBusPublishError::PartialDelivery { .. })),
-        "subscriber panic must return PartialDelivery, got {panicked:?}"
-    );
+    panic_next_progress.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        bus.publish_strict(SagaChoreographyEvent::StepStarted {
+            context: r1.next_step_unchecked("step_a"),
+        }),
+        Err(SagaBusPublishError::AdmissionRejected { .. })
+    ));
+    assert!(panic_next_progress.load(Ordering::SeqCst));
 
-    // Now attempting to complete active Run 2 must NEVER produce SagaCompleted!
+    bus.publish_strict(SagaChoreographyEvent::CompensationFailed {
+        context: r1.next_step_unchecked("step_a"),
+        participant_id: "p-a".into(),
+        error: "late undo failure".into(),
+        is_ambiguous: true,
+    })
+    .unwrap();
+
     let _ = bus.publish_strict(SagaChoreographyEvent::step_completed(
         r2.next_step_unchecked("step_a"),
         b"done".to_vec(),
@@ -767,8 +780,27 @@ fn pb04_cross_run_older_quarantine_fences_active_successor_live_and_directional_
             bus.take_terminal_outcome_for_run(&r2)
                 .is_some_and(|o| matches!(o, SagaTerminalOutcome::Quarantined { .. }))
         }),
-        "older-run quarantine must fence active successor Run 2 live (never Completed)"
+        "older-run quarantine must fence active successor Run 2 live"
     );
+
+    // Live progress still reaches the subscriber. A panic fences that exact run.
+    let active = ctx_at("qa_v3_pb04", 404, "step_a", 300, 300);
+    bus.publish_strict(SagaChoreographyEvent::SagaStarted {
+        context: active.clone(),
+        payload: vec![],
+    })
+    .unwrap();
+    let panicked = bus.publish_strict(SagaChoreographyEvent::StepStarted {
+        context: active.next_step_unchecked("step_a"),
+    });
+    assert!(
+        matches!(panicked, Err(SagaBusPublishError::PartialDelivery { .. })),
+        "subscriber panic must return PartialDelivery, got {panicked:?}"
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        bus.take_terminal_outcome_for_run(&active)
+            .is_some_and(|o| matches!(o, SagaTerminalOutcome::Quarantined { .. }))
+    }));
 
     // --- (b) Directional isolation: pre-admission quarantine on Run 2 after Run 1 Completed does NOT overwrite Run 1 ---
     struct IsoActor {

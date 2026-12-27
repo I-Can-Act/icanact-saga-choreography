@@ -11,11 +11,22 @@ use super::{
 };
 use crate::{SagaChoreographyEvent, SagaContext, SagaId};
 
+/// A completion received during recovery must be evaluated before it can
+/// trigger participant work. Unknown effects are never workflow progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum IngressKind {
+    #[default]
+    Progress,
+    DeferredCompletion,
+    UndeclaredEffect,
+}
+
 /// An event and the workflow steps its fanout reached.
 #[derive(Clone, Debug)]
 pub(super) struct ResolverIngress {
     pub(super) event: SagaChoreographyEvent,
     pub(super) delivered_steps: HashSet<Arc<str>>,
+    pub(super) kind: IngressKind,
 }
 
 /// Hands each run's events to the resolver in publication order.

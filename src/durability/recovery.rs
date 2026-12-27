@@ -8,6 +8,7 @@ use super::{
     RecoveryCollectionError, RecoveryDecision, compensation_accepted_event,
     executing_state_from_context, step_accepted_event,
 };
+use crate::state_ext::{BorrowedRunEvidence, EvidenceFold};
 use crate::support::{AcceptedWorkflowCompensation, AcceptedWorkflowStep};
 use crate::{
     AcceptedStepPolicy, AcceptedStepTimeoutOutcome, JournalEntry, JournalError, ParticipantEvent,
@@ -212,11 +213,14 @@ fn older_quarantined_run_from_analysis<'a>(
     })
 }
 
-fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
+fn same_run(left: &SagaContext, right: &SagaContext) -> bool {
     left.saga_id == right.saga_id
         && left.saga_type == right.saga_type
         && left.saga_started_at_millis == right.saga_started_at_millis
-        && left.step_name == right.step_name
+}
+
+fn same_run_context(left: &SagaContext, right: &SagaContext) -> bool {
+    same_run(left, right) && left.step_name == right.step_name
 }
 
 pub(super) enum AcceptedCompensationScan<'a> {
@@ -343,9 +347,7 @@ impl<'a> CompRequestRef<'a> {
 pub(super) struct RunSnapshot<'a> {
     pub(super) panic_quarantine_reason: Option<&'a str>,
     pub(super) latest_quarantine_reason: Option<&'a str>,
-    pub(super) has_quarantined: bool,
     pub(super) latest_reconciliation: Option<(&'a SagaContext, &'a str)>,
-    pub(super) has_reconciliation: bool,
     pub(super) accepted_comp: AcceptedCompensationScan<'a>,
     pub(super) accepted_step: Option<AcceptedWorkflowStep>,
     pub(super) accepted_step_failure_req_comp: Option<(&'a str, u64)>,
@@ -353,13 +355,13 @@ pub(super) struct RunSnapshot<'a> {
     pub(super) rejected_accepted_step: Option<(AcceptedWorkflowStep, &'a str, u64)>,
     latest_comp_request_ref: Option<CompRequestRef<'a>>,
     unstarted_comp_request_ref: Option<CompRequestRef<'a>>,
+    latest_forward_result: Option<(&'a [u8], &'a [u8], u64)>,
     pub(super) completed_effect_at_request: Option<(&'a [u8], &'a [u8], u64)>,
-    pub(super) rejected_without_effect: bool,
-    pub(super) intent_open: bool,
+    evidence: BorrowedRunEvidence<'a>,
+    // Replay uncertainty follows the current attempt. The evidence fold retains
+    // earlier results for live effect safety even after a new attempt starts.
     pub(super) result_unconfirmed: bool,
-    pub(super) undo_open: bool,
     pub(super) undo_requested: bool,
-    pub(super) confirmed: Option<&'a ParticipantForwardOutcome>,
     pub(super) last_context: Option<(&'a SagaContext, Option<&'a str>)>,
     pub(super) undo_ack_request: Option<&'a SagaContext>,
     pub(super) undo_ack_started: bool,
@@ -395,15 +397,12 @@ impl<'a> RunSnapshot<'a> {
 
     pub(super) fn scan(
         entries: impl IntoIterator<Item = &'a JournalEntry>,
-        identity: Option<(&'a str, u64)>,
         target_step: Option<&str>,
     ) -> Self {
         let mut snap = Self {
             panic_quarantine_reason: None,
             latest_quarantine_reason: None,
-            has_quarantined: false,
             latest_reconciliation: None,
-            has_reconciliation: false,
             accepted_comp: AcceptedCompensationScan::None,
             accepted_step: None,
             accepted_step_failure_req_comp: None,
@@ -411,13 +410,11 @@ impl<'a> RunSnapshot<'a> {
             rejected_accepted_step: None,
             latest_comp_request_ref: None,
             unstarted_comp_request_ref: None,
+            latest_forward_result: None,
             completed_effect_at_request: None,
-            rejected_without_effect: false,
-            intent_open: false,
+            evidence: BorrowedRunEvidence::default(),
             result_unconfirmed: false,
-            undo_open: false,
             undo_requested: false,
-            confirmed: None,
             last_context: None,
             undo_ack_request: None,
             undo_ack_started: false,
@@ -429,10 +426,7 @@ impl<'a> RunSnapshot<'a> {
         let mut step_pending: Option<PendingStepRef<'a>> = None;
         let mut comp_pending: Option<PendingCompRef<'a>> = None;
         let mut comp_scan_final: Option<AcceptedCompensationScan<'a>> = None;
-        let mut completed_effect: Option<(&'a [u8], &'a [u8], u64)> = None;
-        let mut rej_accepted = false;
-        let mut rej_dirty = false;
-        let mut rej_poisoned = false;
+        let mut evidence_fold = EvidenceFold::default();
         let mut rej_step_pending: Option<PendingStepRef<'a>> = None;
         let mut rej_step_final: Option<(PendingStepRef<'a>, &'a str, u64)> = None;
         let mut rej_step_dirty = false;
@@ -474,12 +468,9 @@ impl<'a> RunSnapshot<'a> {
                     }
                 }
                 ParticipantEvent::StepExecutionStarted { .. } => {
-                    snap.intent_open = true;
                     snap.result_unconfirmed = false;
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
-                    completed_effect = None;
-                    snap.rejected_without_effect = false;
+                    snap.latest_forward_result = None;
                     rej_step_final = None;
                     if snap.undo_ack_completed {
                         snap.undo_ack_invalidated = true;
@@ -512,42 +503,27 @@ impl<'a> RunSnapshot<'a> {
                         deadline_at_millis: *deadline_at_millis,
                         hard_deadline_at_millis: *hard_deadline_at_millis,
                     };
-                    snap.intent_open = false;
                     snap.accepted_step_failure_req_comp = None;
                     snap.plain_step_failure = None;
                     step_pending = Some(accepted);
                     rej_step_pending = Some(accepted);
                     rej_step_final = None;
                     rej_step_dirty = false;
-                    if let Some(run) = identity {
-                        if context.saga_type.as_ref() != run.0
-                            || context.saga_started_at_millis != run.1
-                        {
-                            rej_poisoned = true;
-                        } else {
-                            snap.rejected_without_effect = false;
-                            rej_accepted = true;
-                        }
-                    }
                 }
                 ParticipantEvent::StepExecutionCompleted {
                     output,
                     compensation_data,
                     completed_at_millis,
                 } => {
-                    snap.intent_open = false;
                     snap.result_unconfirmed = true;
-                    snap.confirmed = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     snap.plain_step_failure = None;
-                    completed_effect = Some((
+                    snap.latest_forward_result = Some((
                         output.as_slice(),
                         compensation_data.as_slice(),
                         *completed_at_millis,
                     ));
-                    snap.rejected_without_effect = false;
-                    rej_dirty = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -557,19 +533,15 @@ impl<'a> RunSnapshot<'a> {
                 }
                 ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => {
                     snap.record_context(&outcome.context, None);
-                    snap.intent_open = false;
                     snap.result_unconfirmed = false;
-                    snap.confirmed = Some(outcome);
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
                     snap.plain_step_failure = None;
-                    completed_effect = Some((
+                    snap.latest_forward_result = Some((
                         outcome.output.as_slice(),
                         outcome.compensation_data.as_slice(),
                         outcome.recorded_at_millis,
                     ));
-                    snap.rejected_without_effect = false;
-                    rej_dirty = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -582,7 +554,6 @@ impl<'a> RunSnapshot<'a> {
                     requires_compensation,
                     failed_at_millis,
                 } => {
-                    snap.intent_open = false;
                     let is_plain_failure = step_pending.is_none() && rej_step_pending.is_none();
                     if is_plain_failure {
                         snap.plain_step_failure =
@@ -591,18 +562,12 @@ impl<'a> RunSnapshot<'a> {
                     if *requires_compensation {
                         snap.accepted_step_failure_req_comp =
                             Some((error.as_ref(), *failed_at_millis));
-                        snap.rejected_without_effect = false;
-                        rej_dirty = true;
                         rej_step_pending = None;
                         rej_step_final = None;
                         rej_step_dirty = true;
                     } else {
                         step_pending = None;
                         snap.accepted_step_failure_req_comp = None;
-                        if rej_accepted && !rej_dirty && !rej_poisoned {
-                            snap.rejected_without_effect = true;
-                        }
-                        rej_accepted = false;
                         if !rej_step_dirty && let Some(acc) = rej_step_pending.take() {
                             rej_step_final = Some((acc, error.as_ref(), *failed_at_millis));
                         }
@@ -631,7 +596,7 @@ impl<'a> RunSnapshot<'a> {
                     };
                     snap.latest_comp_request_ref = Some(req);
                     snap.unstarted_comp_request_ref = Some(req);
-                    snap.completed_effect_at_request = completed_effect;
+                    snap.completed_effect_at_request = snap.latest_forward_result;
                     if let Some(step) = target_step
                         && req.targets_step(step)
                     {
@@ -642,14 +607,11 @@ impl<'a> RunSnapshot<'a> {
                 }
                 ParticipantEvent::CompensationStarted { .. } => {
                     snap.undo_requested = true;
-                    snap.undo_open = true;
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
-                    rej_poisoned = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -672,12 +634,9 @@ impl<'a> RunSnapshot<'a> {
                 } => {
                     snap.record_context(context, Some(participant_id.as_ref()));
                     snap.undo_requested = true;
-                    snap.undo_open = true;
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
-                    rej_poisoned = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -702,20 +661,16 @@ impl<'a> RunSnapshot<'a> {
                     completed_at_millis,
                 } => {
                     snap.undo_requested = true;
-                    snap.undo_open = false;
-                    snap.intent_open = false;
                     snap.result_unconfirmed = false;
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
-                    rej_dirty = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
-                    if snap.undo_ack_started || (!rej_poisoned && snap.rejected_without_effect) {
+                    if snap.undo_ack_started || evidence_fold.evidence.rejected_without_effect() {
                         snap.undo_ack_completed = true;
                     }
                     comp_scan_final =
@@ -732,14 +687,11 @@ impl<'a> RunSnapshot<'a> {
                     failed_at_millis,
                 } => {
                     snap.undo_requested = true;
-                    snap.undo_open = true;
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
-                    rej_poisoned = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -758,18 +710,15 @@ impl<'a> RunSnapshot<'a> {
                     reason,
                     quarantined_at_millis,
                 } => {
-                    snap.has_quarantined = true;
                     snap.latest_quarantine_reason = Some(reason.as_ref());
                     if is_panic_quarantine_reason(reason.as_ref()) {
                         snap.panic_quarantine_reason = Some(reason.as_ref());
                     }
-                    snap.confirmed = None;
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
                     snap.completed_effect_at_request = None;
                     step_pending = None;
                     snap.accepted_step_failure_req_comp = None;
-                    rej_poisoned = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
@@ -793,7 +742,6 @@ impl<'a> RunSnapshot<'a> {
                     ..
                 } => {
                     snap.record_context(context, None);
-                    snap.has_reconciliation = true;
                     snap.latest_reconciliation = Some((context, reason.as_ref()));
                     snap.plain_step_failure = None;
                     snap.unstarted_comp_request_ref = None;
@@ -802,17 +750,12 @@ impl<'a> RunSnapshot<'a> {
                     snap.accepted_step_failure_req_comp = None;
                     comp_pending = None;
                     comp_scan_final = None;
-                    rej_poisoned = true;
                     rej_step_pending = None;
                     rej_step_final = None;
                     rej_step_dirty = true;
                     snap.undo_ack_invalidated = true;
                 }
-                ParticipantEvent::ParticipantTerminalRecorded { outcome, .. } => {
-                    if *outcome == ParticipantTerminalKind::Quarantined {
-                        snap.has_quarantined = true;
-                    }
-                    rej_poisoned = true;
+                ParticipantEvent::ParticipantTerminalRecorded { .. } => {
                     snap.undo_ack_invalidated = true;
                 }
                 ParticipantEvent::ParticipantDependencyCompletedRecorded { context, .. } => {
@@ -821,6 +764,7 @@ impl<'a> RunSnapshot<'a> {
                 ParticipantEvent::ParticipantRunRecorded { .. }
                 | ParticipantEvent::StepTriggered { .. } => {}
             }
+            evidence_fold.apply(entry);
         }
 
         snap.accepted_step = step_pending.map(PendingStepRef::materialize);
@@ -831,18 +775,16 @@ impl<'a> RunSnapshot<'a> {
         } else if let Some(finalized) = comp_scan_final {
             snap.accepted_comp = finalized;
         }
-        if rej_poisoned {
-            snap.rejected_without_effect = false;
-        }
+        snap.evidence = evidence_fold.evidence;
         snap
     }
 
     pub(super) fn uncertainty(&self) -> Option<&'static str> {
-        if self.intent_open {
+        if self.evidence.forward_intent_open {
             Some("startup recovery found a forward execution intent with unknown outcome")
         } else if self.result_unconfirmed {
             Some("startup recovery found an unconfirmed forward result (declared dispatch unknown)")
-        } else if self.undo_open {
+        } else if self.evidence.undo_intent_open {
             Some("startup recovery found an undo intent with unknown outcome")
         } else {
             None
@@ -853,7 +795,8 @@ impl<'a> RunSnapshot<'a> {
         if self.uncertainty().is_some() || self.undo_requested {
             return None;
         }
-        self.confirmed
+        self.latest_forward_result?;
+        self.evidence.confirmed_forward()
     }
 
     pub(super) fn proven_undo_ack(
@@ -863,7 +806,8 @@ impl<'a> RunSnapshot<'a> {
         step_name: &str,
     ) -> Option<SagaChoreographyEvent> {
         let (run_type, run_started) = identity?;
-        if self.undo_ack_invalidated || !self.undo_ack_completed {
+        if self.undo_ack_invalidated || !self.undo_ack_completed || !self.evidence.confirmed_undo()
+        {
             return None;
         }
         let request = self.undo_ack_request?;
@@ -880,31 +824,14 @@ impl<'a> RunSnapshot<'a> {
 pub(super) fn recover_accepted_workflow_step_from_entries(
     entries: &[JournalEntry],
 ) -> Option<AcceptedWorkflowStep> {
-    RunSnapshot::scan(entries, None, None).accepted_step
+    RunSnapshot::scan(entries, None).accepted_step
 }
 
 #[cfg(test)]
 pub(super) fn scan_accepted_compensation_from_entries(
     entries: &[JournalEntry],
 ) -> AcceptedCompensationScan<'_> {
-    RunSnapshot::scan(entries, None, None).accepted_comp
-}
-
-/// True only for durable, exact-run evidence that the forward step was
-/// definitively rejected with no effect and nothing since could make an undo or a
-/// reconciliation necessary. Missing evidence is never rejection.
-pub(crate) fn no_effect_rejection_proven_borrowed(
-    evidence: &crate::state_ext::BorrowedRunEvidence<'_>,
-) -> bool {
-    evidence.forward_definitively_rejected
-        && !evidence.forward_intent_open
-        && !evidence.accepted_forward_pending
-        && !evidence.forward_result_recorded
-        && evidence.forward_outcome.is_none()
-        && !evidence.undo_intent_open
-        && !evidence.undo_completed
-        && !evidence.needs_reconciliation
-        && !evidence.quarantined
+    RunSnapshot::scan(entries, None).accepted_comp
 }
 
 /// Classifies the latest run in `entries` at `now_ms` into a startup recovery decision.
@@ -915,14 +842,14 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
     }
     let analysis = crate::state_ext::analyze_entries(entries, None);
     let run = current_run(entries);
-    let snap = RunSnapshot::scan(run.entries.iter().copied(), run.identity, None);
+    let snap = RunSnapshot::scan(run.entries.iter().copied(), None);
     let older_quarantined = run.identity.and_then(|(saga_type, _)| {
         older_quarantined_run_from_analysis(&analysis, saga_type, run.identity)
     });
     if snap.panic_quarantine_reason.is_some()
         || run.terminal == Some(ParticipantTerminalKind::Quarantined)
-        || snap.has_quarantined
-        || snap.has_reconciliation
+        || snap.evidence.quarantined
+        || snap.latest_reconciliation.is_some()
         || older_quarantined.is_some()
     {
         return RecoveryDecision::ReplayPanicQuarantine;
@@ -930,8 +857,13 @@ pub fn classify_recovery(entries: &[JournalEntry], now_ms: u64) -> RecoveryDecis
     if matches!(
         run.terminal,
         Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
-    ) || (snap.last_event_terminal_no_action && snap.uncertainty().is_none())
-    {
+    ) {
+        return RecoveryDecision::TerminalNoAction;
+    }
+    if snap.evidence.late_forward_after_undo {
+        return RecoveryDecision::QuarantineStale;
+    }
+    if snap.last_event_terminal_no_action && snap.uncertainty().is_none() {
         return RecoveryDecision::TerminalNoAction;
     }
     if let AcceptedCompensationScan::Pending(accepted) = &snap.accepted_comp {
@@ -1002,12 +934,14 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     if let Some((run_type, run_started)) = run.identity
         && run_type == saga_type
     {
-        let effective_terminal =
-            if older_quarantined.is_some() || snap.has_reconciliation || snap.has_quarantined {
-                Some(ParticipantTerminalKind::Quarantined)
-            } else {
-                run.terminal
-            };
+        let effective_terminal = if older_quarantined.is_some()
+            || snap.latest_reconciliation.is_some()
+            || snap.evidence.quarantined
+        {
+            Some(ParticipantTerminalKind::Quarantined)
+        } else {
+            run.terminal
+        };
         hydrate_run_fence(support, saga_type, saga_id, run_started, effective_terminal);
     }
     if let Some((_, old_reason)) = older_quarantined {
@@ -1027,7 +961,7 @@ fn hydrate_recovered_run<S: ParticipantStore>(
         support.latch_terminal_scope(saga_type, saga_id, ParticipantTerminalKind::Quarantined);
         return Ok(());
     }
-    if snap.has_reconciliation || snap.has_quarantined {
+    if snap.latest_reconciliation.is_some() || snap.evidence.quarantined {
         let reason = snap
             .panic_quarantine_reason
             .or(snap.latest_quarantine_reason)
@@ -1072,12 +1006,12 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     }
     if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
-        && !snap.intent_open
+        && !snap.evidence.forward_intent_open
         && req_ctx.saga_type.as_ref() == saga_type
         && snap.unstarted_comp_request_targets_step(step_name)
         && snap.accepted_step.is_none()
     {
-        if snap.rejected_without_effect {
+        if snap.evidence.rejected_without_effect() {
             return Ok(());
         }
         let Some((output, compensation_data, completed_at_millis)) =
@@ -1192,15 +1126,6 @@ fn hydrate_recovered_run<S: ParticipantStore>(
     Ok(())
 }
 
-fn recorded_saga_type(entries: &[JournalEntry]) -> Option<&str> {
-    entries.iter().rev().find_map(|entry| {
-        entry
-            .event
-            .explicit_run_identity()
-            .map(|(saga_type, _)| saga_type)
-    })
-}
-
 fn infer_timeout_code(reason: &str) -> Option<Box<str>> {
     super::parse_accepted_step_timeout_reason(reason).map(|parsed| parsed.kind.into())
 }
@@ -1242,9 +1167,10 @@ fn recovery_context_from_snapshot(
 /// Atomic single-pass startup recovery + volatile hydration for one `(step_name, saga_type)`.
 ///
 /// Writes any expired `StepExecutionFailed(false)` before hydrating `support` so volatile
-/// accepted state is never left populated for an expired rejected step, and does NOT consume
-/// `PANIC_QUARANTINE_PUBLISH_KEY` (use [`recover_and_publish_participant_startup`] when
-/// publishing directly to an attached bus).
+/// accepted state is never left populated for an expired rejected step.
+/// Quarantine is collected regardless of prior publication markers.
+/// Stored execution evidence for a different step returns
+/// [`RecoveryCollectionError::RegistrationOwnerMismatch`].
 pub fn recover_participant_startup_for_saga_type<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     step_name: &str,
@@ -1253,11 +1179,37 @@ pub fn recover_participant_startup_for_saga_type<S: ParticipantStore>(
     recover_participants_startup(support, &[(step_name, saga_type)])
 }
 
+fn conflicting_recovery_owner<'a>(
+    entries: &'a [JournalEntry],
+    saga_type: &str,
+    step_name: &str,
+) -> Option<&'a str> {
+    entries.iter().find_map(|entry| {
+        let context = match &entry.event {
+            ParticipantEvent::ParticipantForwardOutcomeRecorded { outcome } => &outcome.context,
+            ParticipantEvent::AcceptedStepRecorded { context, .. }
+            | ParticipantEvent::AcceptedCompensationRecorded { context, .. }
+            | ParticipantEvent::AcceptedDeadlineRenewed { context, .. }
+            | ParticipantEvent::ParticipantReconciliationEvidence { context, .. }
+            | ParticipantEvent::ParticipantEffectReconciliationEvidence { context, .. } => context,
+            _ => return None,
+        };
+        (context.saga_type.as_ref() == saga_type
+            && context.step_name.as_ref() != crate::TERMINAL_RESOLVER_STEP
+            && context.step_name.as_ref() != step_name)
+            .then_some(context.step_name.as_ref())
+    })
+}
+
 /// Atomic single-pass startup recovery + volatile hydration for all registered participants
 /// sharing one store, sampling `now` once and performing one unresolved-index scan.
 ///
-/// Does NOT consume `PANIC_QUARANTINE_PUBLISH_KEY`; callers that publish directly to an
-/// attached bus should use [`recover_and_publish_participant_startup`].
+/// Quarantine is collected regardless of prior publication markers. Use
+/// [`publish_recovered_participant_events`] to check the resolver's durable fence
+/// before publishing, or [`recover_and_publish_participant_startup`] to do both.
+/// Each registration is `(step_name, saga_type)`. Stored execution evidence that names
+/// another step returns [`RecoveryCollectionError::RegistrationOwnerMismatch`] before
+/// recovery actions for that saga.
 pub fn recover_participants_startup<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     registrations: &[(&str, &str)],
@@ -1292,9 +1244,21 @@ pub fn recover_participants_startup<S: ParticipantStore>(
             if entries.is_empty() {
                 continue;
             }
-            let recorded_type = recorded_saga_type(&entries);
+            if let Some(recorded_step) = conflicting_recovery_owner(&entries, saga_type, step_name)
+            {
+                first_error.get_or_insert_with(|| {
+                    RecoveryCollectionError::RegistrationOwnerMismatch {
+                        saga_id,
+                        saga_type: saga_type.into(),
+                        step_name: step_name.into(),
+                        recorded_step: recorded_step.into(),
+                    }
+                });
+                continue;
+            }
+            let run = current_run(&entries);
             let initial_analysis = crate::state_ext::analyze_entries(&entries, None);
-            if recorded_type.is_none() || initial_analysis.has_legacy {
+            if run.identity.is_none() || initial_analysis.has_legacy {
                 let err = unidentified_run_error(saga_id, "startup history");
                 tracing::error!(
                     target: "core::saga",
@@ -1309,16 +1273,13 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                 continue;
             }
             let wrote_events = {
-                let run = current_run(&entries);
                 let older_quarantined =
                     older_quarantined_run_from_analysis(&initial_analysis, saga_type, run.identity);
-                let snap =
-                    RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
+                let snap = RunSnapshot::scan(run.entries.iter().copied(), Some(step_name));
                 let (recovered, wrote_events) = match collect_recovered_run(
                     &support.store,
                     &entries,
                     saga_id,
-                    recorded_type,
                     &run,
                     &snap,
                     older_quarantined,
@@ -1364,8 +1325,7 @@ pub fn recover_participants_startup<S: ParticipantStore>(
                 let run = current_run(&entries);
                 let older_quarantined =
                     older_quarantined_run_from_analysis(&post_analysis, saga_type, run.identity);
-                let snap =
-                    RunSnapshot::scan(run.entries.iter().copied(), run.identity, Some(step_name));
+                let snap = RunSnapshot::scan(run.entries.iter().copied(), Some(step_name));
                 match hydrate_recovered_run(
                     support,
                     saga_id,
@@ -1394,11 +1354,11 @@ pub fn recover_participants_startup<S: ParticipantStore>(
     Ok(out)
 }
 
-/// Marks a recovered `SagaQuarantined` event as delivered so subsequent restarts
-/// do not replay it.
+/// Records that publication of a recovered `SagaQuarantined` event reported delivery.
 ///
 /// Only marks `PANIC_QUARANTINE_PUBLISH_KEY` when `delivered > 0`; returns
-/// `Ok(false)` when `delivered == 0`.
+/// `Ok(false)` when `delivered == 0`. A durable resolver's exact run fence is
+/// required to suppress managed recovery publication.
 pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     context: &SagaContext,
@@ -1414,13 +1374,15 @@ pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
 }
 
 /// Publishes previously collected startup recovery events to `bus` through the
-/// internal recovery publication path, consuming `PANIC_QUARANTINE_PUBLISH_KEY`
-/// only *after* delivery is confirmed (`stats.delivered > 0`).
+/// internal recovery publication path. Returns the number of events with
+/// positive delivery, including events buffered for ordered ingress. The count
+/// measures delivery rather than resolver persistence.
 ///
 /// Use this when separating [`recover_participants_startup`] (before actor spawn/bind)
-/// from publication (after binding and before resolver activation). Publication
-/// continues across all recovered events even if one event fails strictly, returning
-/// the first failure after attempting the remaining events.
+/// from publication (after binding and before resolver activation). Managed quarantine
+/// replay is suppressed when the exact run's quarantine is present in the resolver journal.
+/// Publication continues across all recovered events even if one event fails strictly,
+/// returning the first failure after attempting the remaining events.
 pub fn publish_recovered_participant_events<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     bus: &crate::SagaChoreographyBus,
@@ -1428,64 +1390,74 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
 ) -> Result<usize, RecoveryCollectionError> {
     let mut published = 0usize;
     let mut first_error: Option<RecoveryCollectionError> = None;
-    let mut events_iter = events.into_iter().peekable();
+    let mut events_iter = events.into_iter();
     while let Some(event) = events_iter.next() {
-        let is_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
+        use SagaChoreographyEvent::*;
         let ctx = event.context().clone();
-        let fanout_participants =
-            if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
-                let paired_with_followup = events_iter.peek().is_some_and(|next| {
-                    matches!(
-                        next,
-                        SagaChoreographyEvent::CompensationAccepted { .. }
-                            | SagaChoreographyEvent::CompensationCompleted { .. }
-                            | SagaChoreographyEvent::CompensationFailed { .. }
-                    ) && next.context().saga_type == ctx.saga_type
-                        && next.context().saga_id == ctx.saga_id
-                        && next.context().saga_started_at_millis == ctx.saga_started_at_millis
-                });
-                !paired_with_followup
+        let remaining = events_iter.as_slice();
+        let request = matches!(event, CompensationRequested { .. });
+        let paired = request
+            && remaining.first().is_some_and(|next| {
+                matches!(
+                    next,
+                    CompensationAccepted { .. }
+                        | CompensationCompleted { .. }
+                        | CompensationFailed { .. }
+                ) && same_run(next.context(), &ctx)
+            });
+        let fanout_participants = request && !paired;
+        // An expired accepted undo is collected as request, acceptance and
+        // quarantine together. A proven fence also covers those two replay
+        // rows. Never suppress independent evidence or another run's events.
+        let bundled = paired
+            && matches!((&event, remaining),
+            (CompensationRequested { steps_to_compensate, .. },
+             [CompensationAccepted { context: owner, .. }, SagaQuarantined { context: stop, .. }, ..])
+                if same_run_context(owner, stop) && steps_to_compensate.first() == Some(&owner.step_name));
+        let is_quarantine = matches!(event, SagaQuarantined { .. });
+        let standalone_quarantine =
+            (is_quarantine || bundled) && !bus.has_resolver_authority(&ctx.saga_type);
+        if is_quarantine || bundled {
+            let already_delivered = if standalone_quarantine {
+                support
+                    .store
+                    .is_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                    .map_err(|source| RecoveryCollectionError::MarkDedupe {
+                        saga_id: ctx.saga_id,
+                        source,
+                    })
             } else {
-                false
+                resolver_quarantine_is_durable(bus, &ctx)
             };
-        if is_quarantine {
-            match support
-                .store
-                .is_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-            {
-                Ok(true) => continue,
+            match already_delivered {
                 Ok(false) => {}
-                Err(source) => {
-                    if first_error.is_none() {
-                        first_error = Some(RecoveryCollectionError::MarkDedupe {
-                            saga_id: ctx.saga_id,
-                            source,
-                        });
+                result => {
+                    if let Err(error) = result {
+                        first_error.get_or_insert(error);
+                    }
+                    if bundled {
+                        events_iter.nth(1);
                     }
                     continue;
                 }
             }
         }
         match bus.publish_participant_recovery_with_fanout(event, fanout_participants) {
-            Ok(stats) => {
-                if is_quarantine {
-                    if stats.delivered > 0 {
-                        if let Err(source) = support
-                            .store
-                            .mark_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
-                            && first_error.is_none()
-                        {
-                            first_error = Some(RecoveryCollectionError::MarkDedupe {
-                                saga_id: ctx.saga_id,
-                                source,
-                            });
-                        }
-                        published = published.saturating_add(1);
-                    }
-                } else {
-                    published = published.saturating_add(1);
+            Ok(stats) if stats.delivered > 0 => {
+                published = published.saturating_add(1);
+                if is_quarantine
+                    && standalone_quarantine
+                    && let Err(source) = support
+                        .store
+                        .mark_processed_for_run(&ctx, PANIC_QUARANTINE_PUBLISH_KEY)
+                {
+                    first_error.get_or_insert(RecoveryCollectionError::MarkDedupe {
+                        saga_id: ctx.saga_id,
+                        source,
+                    });
                 }
             }
+            Ok(_) => {}
             Err(error) => {
                 tracing::error!(
                     target: "core::saga",
@@ -1493,12 +1465,10 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
                     saga_id = ctx.saga_id.get(),
                     error = ?error
                 );
-                if first_error.is_none() {
-                    first_error = Some(RecoveryCollectionError::PublishRecovery {
-                        saga_id: ctx.saga_id,
-                        source: error,
-                    });
-                }
+                first_error.get_or_insert(RecoveryCollectionError::PublishRecovery {
+                    saga_id: ctx.saga_id,
+                    source: error,
+                });
             }
         }
     }
@@ -1508,13 +1478,38 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
     Ok(published)
 }
 
+fn resolver_quarantine_is_durable(
+    bus: &crate::SagaChoreographyBus,
+    context: &SagaContext,
+) -> Result<bool, RecoveryCollectionError> {
+    match bus.read_durable_run_events(context) {
+        Ok(rows) => Ok(rows.into_iter().any(|row| {
+            matches!(
+                row.event,
+                SagaChoreographyEvent::SagaQuarantined { context: stored, .. }
+                    if same_run(&stored, context)
+            )
+        })),
+        Err(
+            crate::SagaBusQueryError::NotDurable { .. }
+            | crate::SagaBusQueryError::ResolverNotAttached { .. }
+            | crate::SagaBusQueryError::ResolverDetached { .. },
+        ) => Ok(false),
+        Err(source) => Err(RecoveryCollectionError::ReadResolverQuarantine {
+            saga_id: context.saga_id,
+            source,
+        }),
+    }
+}
+
 /// Recovers all registered participants, hydrates volatile state, and strictly publishes
-/// recovered events to the attached bus through the internal recovery path,
-/// consuming `PANIC_QUARANTINE_PUBLISH_KEY` only *after* delivery is confirmed
-/// (`stats.delivered > 0`).
+/// recovered events to the attached bus through the internal recovery path.
+/// Returns the number of events with positive delivery, including ordered ingress buffers.
 ///
 /// Publication continues across all recovered events even if one event fails strictly,
 /// returning the first failure after attempting the remaining events.
+/// Each registration is `(step_name, saga_type)`. Bind participants before calling
+/// and check the result before activating the resolver.
 pub fn recover_and_publish_participant_startup<S: ParticipantStore>(
     support: &mut SagaParticipantSupport<S>,
     registrations: &[(&str, &str)],
@@ -1543,31 +1538,16 @@ fn emit_or_persist_quarantine<S: ParticipantStore>(
     } else {
         persist_recovery_quarantine(journal, existing_entries, context, reason, at_millis)?
     };
-    if should_replay_quarantine(journal, context)? {
-        let mut event_ctx = context.clone();
-        event_ctx.step_name = step.into();
-        event_ctx.event_timestamp_millis = at_millis;
-        out.push(SagaChoreographyEvent::SagaQuarantined {
-            context: event_ctx,
-            reason: reason.into(),
-            step: step.into(),
-            participant_id,
-        });
-    }
+    let mut event_ctx = context.clone();
+    event_ctx.step_name = step.into();
+    event_ctx.event_timestamp_millis = at_millis;
+    out.push(SagaChoreographyEvent::SagaQuarantined {
+        context: event_ctx,
+        reason: reason.into(),
+        step: step.into(),
+        participant_id,
+    });
     Ok(wrote_entries)
-}
-
-fn should_replay_quarantine<S: ParticipantStore>(
-    journal: &S,
-    context: &SagaContext,
-) -> Result<bool, RecoveryCollectionError> {
-    journal
-        .is_processed_for_run(context, PANIC_QUARANTINE_PUBLISH_KEY)
-        .map(|processed| !processed)
-        .map_err(|source| RecoveryCollectionError::ReadSaga {
-            saga_id: context.saga_id,
-            source,
-        })
 }
 
 fn persist_recovery_quarantine<S: ParticipantStore>(
@@ -1611,7 +1591,6 @@ fn collect_recovered_run<S: ParticipantStore>(
     journal: &S,
     existing_entries: &[JournalEntry],
     saga_id: SagaId,
-    recorded_type: Option<&str>,
     run: &CurrentRun<'_>,
     snap: &RunSnapshot<'_>,
     older_quarantined: Option<(u64, &str)>,
@@ -1620,47 +1599,47 @@ fn collect_recovered_run<S: ParticipantStore>(
     now: u64,
 ) -> Result<(Vec<SagaChoreographyEvent>, Vec<JournalEntry>), RecoveryCollectionError> {
     let mut out = Vec::new();
-    match recorded_type {
-        Some(recorded) if recorded != saga_type => return Ok((out, Vec::new())),
-        None => return Ok((out, Vec::new())),
-        Some(_) => {}
+    if !run
+        .identity
+        .is_some_and(|(run_type, _)| run_type == saga_type)
+    {
+        return Ok((out, Vec::new()));
     }
     if matches!(
         run.terminal,
         Some(ParticipantTerminalKind::Completed | ParticipantTerminalKind::Failed)
     ) && older_quarantined.is_none()
-        && !snap.has_quarantined
-        && !snap.has_reconciliation
+        && !snap.evidence.quarantined
+        && snap.latest_reconciliation.is_none()
     {
         return Ok((out, Vec::new()));
     }
     if run.terminal == Some(ParticipantTerminalKind::Quarantined)
         || older_quarantined.is_some()
-        || (run.terminal.is_some() && (snap.has_quarantined || snap.has_reconciliation))
+        || (run.terminal.is_some()
+            && (snap.evidence.quarantined || snap.latest_reconciliation.is_some()))
     {
         let Some((_, started_at)) = run.identity else {
             return Err(unidentified_run_error(saga_id, "quarantine"));
         };
         let (run_ctx, participant_id) =
             recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
-        if should_replay_quarantine(journal, &run_ctx)? {
-            let reason = snap
-                .panic_quarantine_reason
-                .or(snap.latest_quarantine_reason)
-                .or(snap.latest_reconciliation.map(|(_, r)| r))
-                .or_else(|| {
-                    run.terminal_reason
-                        .filter(|_| run.terminal == Some(ParticipantTerminalKind::Quarantined))
-                })
-                .or(older_quarantined.map(|(_, r)| r))
-                .unwrap_or("participant run is quarantined");
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context: run_ctx,
-                reason: reason.into(),
-                step: step_name.into(),
-                participant_id,
-            });
-        }
+        let reason = snap
+            .panic_quarantine_reason
+            .or(snap.latest_quarantine_reason)
+            .or(snap.latest_reconciliation.map(|(_, r)| r))
+            .or_else(|| {
+                run.terminal_reason
+                    .filter(|_| run.terminal == Some(ParticipantTerminalKind::Quarantined))
+            })
+            .or(older_quarantined.map(|(_, r)| r))
+            .unwrap_or("participant run is quarantined");
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: run_ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
         return Ok((out, Vec::new()));
     }
     if let Some((context, reason)) = snap.latest_reconciliation
@@ -1669,20 +1648,37 @@ fn collect_recovered_run<S: ParticipantStore>(
         let mut ctx = context.clone();
         ctx.step_name = step_name.into();
         ctx.event_timestamp_millis = now;
-        if should_replay_quarantine(journal, &ctx)? {
-            let participant_id: Box<str> = snap
-                .last_context
-                .and_then(|(_, pid)| pid)
-                .unwrap_or(step_name)
-                .into();
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context: ctx,
-                reason: reason.into(),
-                step: step_name.into(),
-                participant_id,
-            });
-        }
+        let participant_id: Box<str> = snap
+            .last_context
+            .and_then(|(_, pid)| pid)
+            .unwrap_or(step_name)
+            .into();
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
         return Ok((out, Vec::new()));
+    }
+    if snap.evidence.late_forward_after_undo && !snap.evidence.quarantined {
+        let Some((_, started_at)) = run.identity else {
+            return Err(unidentified_run_error(saga_id, "late forward evidence"));
+        };
+        let (context, participant_id) =
+            recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
+        let wrote = emit_or_persist_quarantine(
+            journal,
+            existing_entries,
+            &mut out,
+            &context,
+            "startup recovery found forward evidence recorded after undo began",
+            step_name,
+            participant_id,
+            now,
+            false,
+        )?;
+        return Ok((out, wrote));
     }
     match &snap.accepted_comp {
         AcceptedCompensationScan::Failed {
@@ -1693,32 +1689,30 @@ fn collect_recovered_run<S: ParticipantStore>(
         } if accepted.context.saga_type.as_ref() == saga_type
             && accepted.context.step_name.as_ref() == step_name =>
         {
-            if snap.has_quarantined {
+            if snap.evidence.quarantined {
                 let (run_ctx, participant_id) = match run.identity {
                     Some((_, started_at)) => recovery_context_from_snapshot(
                         snap, saga_id, step_name, saga_type, started_at, now,
                     ),
                     None => (accepted.context.clone(), accepted.participant_id.clone()),
                 };
-                if should_replay_quarantine(journal, &run_ctx)? {
-                    if let Some(request) = snap.latest_comp_request() {
-                        out.push(request);
-                        out.push(compensation_accepted_event(
-                            accepted,
-                            accepted.context.clone(),
-                        ));
-                    }
-                    let reason = snap
-                        .panic_quarantine_reason
-                        .or(snap.latest_quarantine_reason)
-                        .unwrap_or(error);
-                    out.push(SagaChoreographyEvent::SagaQuarantined {
-                        context: run_ctx,
-                        reason: reason.into(),
-                        step: step_name.into(),
-                        participant_id,
-                    });
+                if let Some(request) = snap.latest_comp_request() {
+                    out.push(request);
+                    out.push(compensation_accepted_event(
+                        accepted,
+                        accepted.context.clone(),
+                    ));
                 }
+                let reason = snap
+                    .panic_quarantine_reason
+                    .or(snap.latest_quarantine_reason)
+                    .unwrap_or(error);
+                out.push(SagaChoreographyEvent::SagaQuarantined {
+                    context: run_ctx,
+                    reason: reason.into(),
+                    step: step_name.into(),
+                    participant_id,
+                });
                 return Ok((out, Vec::new()));
             }
             let Some(request) = snap.latest_comp_request() else {
@@ -1731,7 +1725,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                     &accepted.context.step_name,
                     accepted.participant_id.clone(),
                     now,
-                    snap.has_quarantined,
+                    snap.evidence.quarantined,
                 )?;
                 return Ok((out, wrote));
             };
@@ -1762,7 +1756,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                     &accepted.context.step_name,
                     accepted.participant_id.clone(),
                     now,
-                    snap.has_quarantined,
+                    snap.evidence.quarantined,
                 )?;
                 return Ok((out, wrote));
             };
@@ -1786,7 +1780,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                     &accepted.context.step_name,
                     accepted.participant_id.clone(),
                     now,
-                    snap.has_quarantined,
+                    snap.evidence.quarantined,
                 )?;
                 return Ok((out, wrote));
             };
@@ -1828,7 +1822,7 @@ fn collect_recovered_run<S: ParticipantStore>(
     }
     if let Some(req_ctx) = snap.unstarted_comp_request_ctx()
         && !snap.result_unconfirmed
-        && !snap.intent_open
+        && !snap.evidence.forward_intent_open
         && req_ctx.saga_type.as_ref() == saga_type
         && snap.unstarted_comp_request_targets_step(step_name)
     {
@@ -1843,7 +1837,7 @@ fn collect_recovered_run<S: ParticipantStore>(
         let no_effect_rejection = run.identity.is_some_and(|identity| {
             req_ctx.saga_type.as_ref() == identity.0
                 && req_ctx.saga_started_at_millis == identity.1
-                && snap.rejected_without_effect
+                && snap.evidence.rejected_without_effect()
         });
         if !accepted_effect && !completed_effect && !no_effect_rejection {
             let pid: Box<str> = snap
@@ -1860,7 +1854,7 @@ fn collect_recovered_run<S: ParticipantStore>(
                 step_name,
                 pid,
                 now,
-                snap.has_quarantined,
+                snap.evidence.quarantined,
             )?;
             return Ok((out, wrote));
         }
@@ -2010,14 +2004,12 @@ fn collect_recovered_run<S: ParticipantStore>(
         };
         let (run_ctx, participant_id) =
             recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
-        if should_replay_quarantine(journal, &run_ctx)? {
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context: run_ctx,
-                reason: reason.into(),
-                step: step_name.into(),
-                participant_id,
-            });
-        }
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: run_ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
         return Ok((out, Vec::new()));
     }
     if let Some(reason) = snap.latest_quarantine_reason {
@@ -2026,14 +2018,12 @@ fn collect_recovered_run<S: ParticipantStore>(
         };
         let (run_ctx, participant_id) =
             recovery_context_from_snapshot(snap, saga_id, step_name, saga_type, started_at, now);
-        if should_replay_quarantine(journal, &run_ctx)? {
-            out.push(SagaChoreographyEvent::SagaQuarantined {
-                context: run_ctx,
-                reason: reason.into(),
-                step: step_name.into(),
-                participant_id,
-            });
-        }
+        out.push(SagaChoreographyEvent::SagaQuarantined {
+            context: run_ctx,
+            reason: reason.into(),
+            step: step_name.into(),
+            participant_id,
+        });
         return Ok((out, Vec::new()));
     }
     if let Some(uncertainty) = snap.uncertainty() {
@@ -2051,7 +2041,7 @@ fn collect_recovered_run<S: ParticipantStore>(
             step_name,
             participant_id,
             now,
-            snap.has_quarantined,
+            snap.evidence.quarantined,
         )?;
         return Ok((out, wrote));
     }

@@ -1819,7 +1819,12 @@ where
         context: &SagaContext,
         delivered: u32,
     ) {
+        // Managed fanout can return while resolver ingress is still buffered.
         if delivered > 0
+            && self
+                .bus
+                .as_ref()
+                .is_some_and(|bus| !bus.has_resolver_authority(&context.saga_type))
             && let Err(err) = self
                 .store
                 .mark_processed_for_run(context, crate::durability::PANIC_QUARANTINE_PUBLISH_KEY)
@@ -2555,7 +2560,7 @@ mod tests {
 
         let mut support = SagaParticipantSupport::new(InMemoryParticipantStore::new());
         support.attach_bus(bus).unwrap();
-        let published = support.publish(SagaChoreographyEvent::SagaCompleted {
+        let published = support.publish(SagaChoreographyEvent::StepStarted {
             context: SagaContext {
                 saga_id: SagaId::new(11),
                 saga_type: "order_lifecycle".into(),

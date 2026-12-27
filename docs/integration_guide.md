@@ -42,6 +42,10 @@ registration methods):
 4. register bound participant steps before any `SagaStarted` (`setup.spawn_*` / `bus.bind_*`)
 5. activate resolver recovery after participant hydration/binding is live (`setup.activate()?`)
 
+The attached resolver must use the contract's effective terminal policy, including its
+workflow graph, success criteria, failure authority, and timeouts. Re-registering a
+contract requires the same policy and first step.
+
 Pre-fanout startup wiring violations (`missing_steps`, missing policy, missing contract,
 `first_step` mismatch) fail fast before fanout by rejecting any registered waiter with
 `Err(SagaReplyError::StartRejected)` and returning `Err(SagaBusPublishError::AdmissionRejected)`
@@ -180,7 +184,8 @@ let setup = bus
     .attach_durable_resolver("terminal-resolver", resolver_journal)?;
 
 // Preferred: spawn participants via `setup.spawn_*` (returning `#[must_use] SagaBoundParticipant`),
-// run `setup.recover_and_publish_participant(&mut support, registrations)?`, then activate.
+// run `setup.recover_and_publish_step(&mut support, "step_a")?` with support attached to
+// this bus, then activate.
 // Low-level step route registration remains available:
 setup.bus().subscribe_workflow_step_fn("example_workflow", "step_a", |_event| true)?;
 setup.bus().subscribe_workflow_step_fn("example_workflow", "step_b", |_event| true)?;
@@ -207,23 +212,34 @@ fluent spawning and binding builders on `WorkflowSetup` / `SagaChoreographyBus`:
   - Channel bindings auto-reconnect once on `Closed` across supervised actor restarts.
   - Channel capacity `0` is rejected with `Err(SagaBindError::InvalidChannelCapacity)`.
 
-All of these register live workflow-step coverage. Do not subscribe a step unless a real participant is wired for that step; otherwise the saga can still stall after start.
+One participant subscription owns each `(saga_type, step_name)` on a bus. A duplicate
+owner receives `SagaBusSetupError::WorkflowStepAlreadyBound`, even when the participants
+use different store keys. Drain and unsubscribe the current owner, release its store
+and recover the same durable participant key before resuming work on the replacement.
+Changing the key loses local evidence and can quarantine a replayed step. See the
+[handoff procedure](operations.md#admission-and-delivery).
+Topic-only observers can subscribe alongside the owner. Subscribe a step only when a
+participant is ready to execute it.
 Production restart recovery requires the durable resolver attachment above. The
 non-durable attachment used by `SagaTestWorld` is intentionally scoped to isolated tests.
 Activate recovery only after participant binding is complete; attachment retains
 unpublished recovery output until that explicit boundary.
 
-Required order (enforced by `WorkflowSetup`): (1) attach durable resolver (holds recovery output) -> (2) open participant
+With `WorkflowSetup`, (1) attach the durable resolver (holds recovery output) -> (2) open participant
 stores (every distinct participant actor sharing a `shared-lmdb` v4 directory **must** pass a unique
 `participant_key` to `LmdbParticipantStore::open(path, participant_key)` / `open_with_options`;
 duplicate live namespaces fail closed with `Err(SagaBindError::DuplicateParticipantNamespace { .. })`) and run
-`durability::recover_participant_startup_for_saga_type` / `durability::recover_participants_startup`
--> (3) bind participants and publish collected startup events via `bus.publish_strict(event)`
-(never `SagaIngress`, which ignores outbound transitions; or after binding, call
-`setup.recover_and_publish_participant(&mut support, registrations)` /
-`durability::recover_and_publish_participant_startup`, which continues past individual publish
-errors and marks `PANIC_QUARANTINE_PUBLISH_KEY` only on delivered quarantines) -> (4) activate
-recovery (`setup.activate()?`) -> only then publish new `SagaStarted`. Run-scoped inspection and
+`durability::recover_participant_startup_for_saga_type(&mut support, step_name, saga_type)`
+or `durability::recover_participants_startup(&mut support, registrations)` with
+`(step_name, saga_type)` registrations -> (3) bind participants and publish collected startup events
+via `durability::publish_recovered_participant_events(&mut support, &bus, events)`. After binding,
+you can combine collection and internal recovery publication with
+`setup.recover_and_publish_step(&mut support, step_name)` or, for a shared store,
+`durability::recover_and_publish_participant_startup(&mut support, registrations)`.
+Publication attempts all events and counts those with positive delivery. Managed recovery
+checks the exact run in the resolver journal before skipping a quarantine. Forward
+dependency triggers wait for activation. (4) Check the recovery result and activate recovery (`setup.activate()?`)
+before publishing new `SagaStarted` events. Run-scoped inspection and
 reconciliation helpers include `bus.read_durable_run_events(&ctx)` (`Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`),
 `bus.evict_reconciled_quarantine(&ctx)`, `support.evict_reconciled_quarantine(saga_type, saga_id)`,
 and `SagaParticipantSupport::{accepted_workflow_steps, accepted_workflow_compensations}`. `CompletedWithEffect` participants must implement `dispatch_effect`

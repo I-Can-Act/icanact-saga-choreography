@@ -206,12 +206,43 @@ pub(crate) struct BorrowedRunEvidence<'a> {
     pub(crate) undo_completed: bool,
     pub(crate) quarantined: bool,
     pub(crate) needs_reconciliation: bool,
+    pub(crate) late_forward_after_undo: bool,
     pub(crate) forward_definitively_rejected: bool,
     pub(crate) forward_failed_cleanly: bool,
     pub(crate) last_updated_at_millis: u64,
 }
 
 impl<'a> BorrowedRunEvidence<'a> {
+    pub(crate) fn confirmed_forward(&self) -> Option<&'a ParticipantForwardOutcome> {
+        self.forward_outcome
+            .filter(|_| !self.undo_intent_open && !self.needs_reconciliation && !self.quarantined)
+    }
+
+    pub(crate) fn clean_forward_rejection(&self) -> bool {
+        self.forward_failed_cleanly
+            && !self.forward_intent_open
+            && !self.accepted_forward_pending
+            && !self.forward_result_recorded
+            && self.forward_outcome.is_none()
+            && !self.needs_reconciliation
+            && !self.quarantined
+    }
+
+    /// A rejected acceptance can be acknowledged without a physical undo.
+    pub(crate) fn rejected_without_effect(&self) -> bool {
+        self.forward_definitively_rejected
+            && self.clean_forward_rejection()
+            && !self.undo_intent_open
+            && !self.undo_completed
+    }
+
+    pub(crate) fn confirmed_undo(&self) -> bool {
+        self.undo_completed
+            && !self.undo_intent_open
+            && !self.needs_reconciliation
+            && !self.quarantined
+    }
+
     pub(crate) fn failure_requires_quarantine(&self) -> bool {
         failure_requires_quarantine_fields(
             self.forward_intent_open,
@@ -936,14 +967,14 @@ fn is_forward_execution_marker(event: &ParticipantEvent) -> bool {
 }
 
 #[derive(Default)]
-struct EvidenceFold<'a> {
-    evidence: BorrowedRunEvidence<'a>,
+pub(crate) struct EvidenceFold<'a> {
+    pub(crate) evidence: BorrowedRunEvidence<'a>,
     undo_seen: bool,
     forward_compensation_required: bool,
 }
 
 impl<'a> EvidenceFold<'a> {
-    fn apply(&mut self, entry: &'a JournalEntry) {
+    pub(crate) fn apply(&mut self, entry: &'a JournalEntry) {
         self.evidence.last_updated_at_millis = self
             .evidence
             .last_updated_at_millis
@@ -981,6 +1012,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.compensation_data = compensation_data.as_slice();
                 if self.undo_seen {
                     self.evidence.needs_reconciliation = true;
+                    self.evidence.late_forward_after_undo = true;
                 }
                 self.evidence.undo_completed = false;
             }
@@ -995,6 +1027,7 @@ impl<'a> EvidenceFold<'a> {
                 self.evidence.forward_outcome = Some(outcome);
                 if self.undo_seen {
                     self.evidence.needs_reconciliation = true;
+                    self.evidence.late_forward_after_undo = true;
                 }
                 self.evidence.undo_completed = false;
             }

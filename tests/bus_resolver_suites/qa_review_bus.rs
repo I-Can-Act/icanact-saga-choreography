@@ -159,6 +159,15 @@ impl TerminalResolverJournal for ProbeJournal {
         }
         self.inner.append(event)
     }
+    fn append_batch(
+        &self,
+        events: &[SagaChoreographyEvent],
+    ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+        if !events.is_empty() && self.fail_appends.load(Ordering::SeqCst) {
+            return Err(TerminalResolverJournalError::Storage("append down".into()));
+        }
+        self.inner.append_batch(events)
+    }
     fn read_all(&self) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
         self.scans.fetch_add(1, Ordering::SeqCst);
         self.inner.read_all()
@@ -614,6 +623,12 @@ fn unreadable_history_fails_attach_so_no_start_can_be_admitted() {
         ) -> Result<u64, TerminalResolverJournalError> {
             self.0.append(event)
         }
+        fn append_batch(
+            &self,
+            events: &[SagaChoreographyEvent],
+        ) -> Result<Vec<u64>, TerminalResolverJournalError> {
+            self.0.append_batch(events)
+        }
         fn read_all(
             &self,
         ) -> Result<Vec<TerminalResolverJournalEntry>, TerminalResolverJournalError> {
@@ -829,9 +844,16 @@ fn legacy_outcome_cannot_return_the_previous_run_while_successor_is_active() {
 
 #[test]
 fn cached_terminal_outcomes_preserve_first_ordinary_result_and_quarantine_dominance() {
-    let bus = SagaChoreographyBus::new();
-    let c = context_at(6_006, "a", 1_000_000);
-    let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaCompleted { context: c.clone() });
+    let (bus, seen) = prepared_bus();
+    bus.attach_terminal_resolver_for_contract::<ReviewContract>("qa")
+        .unwrap();
+    let c = context_at(6_006, "a", SagaContext::now_millis());
+    bus.publish_strict(started(&c)).unwrap();
+    bus.publish_strict(step_completed(&c, "b", false)).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || count(
+        &seen,
+        |event| { matches!(event, SagaChoreographyEvent::SagaCompleted { .. }) }
+    ) == 1));
     let _ = bus.publish_best_effort(SagaChoreographyEvent::SagaFailed {
         context: c.clone(),
         reason: "contradictory replay".into(),
@@ -852,10 +874,10 @@ fn cached_terminal_outcomes_preserve_first_ordinary_result_and_quarantine_domina
         reason: "stale ordinary failure".into(),
         failure: None,
     });
-    assert!(matches!(
+    assert!(wait_until(Duration::from_secs(2), || matches!(
         bus.take_terminal_outcome_for_run(&c),
         Some(SagaTerminalOutcome::Quarantined { .. })
-    ));
+    )));
 }
 
 #[test]

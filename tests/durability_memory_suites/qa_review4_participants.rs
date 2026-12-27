@@ -253,7 +253,7 @@ fn failed_row(requires_compensation: bool) -> ParticipantEvent {
 
 /// Durable history of a definitively rejected accepted forward step.
 fn seed_rejection(a: &Actor, participant: &str) {
-    let c = run_ctx();
+    let c = run_ctx().try_with_step_name(participant).unwrap();
     a.admit_participant_event_strict(&c).unwrap();
     append(a, &c, accepted_row(&c, participant));
     append(a, &c, failed_row(false));

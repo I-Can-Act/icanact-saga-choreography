@@ -518,14 +518,18 @@ fn restart_never_auto_resolves_quarantined_accepted_work() {
     journal
         .mark_processed_for_run(&run, PANIC_QUARANTINE_PUBLISH_KEY)
         .unwrap();
-    let mut acked = SagaParticipantSupport::new(journal.clone());
-    let after_ack =
-        recover_participant_startup_for_saga_type(&mut acked, "reserve", "wf_accept").unwrap();
+    let mut reopened = SagaParticipantSupport::new(journal.clone());
+    let after_marker =
+        recover_participant_startup_for_saga_type(&mut reopened, "reserve", "wf_accept").unwrap();
     assert!(
-        after_ack.is_empty(),
-        "acknowledged quarantine must not replay: {after_ack:?}"
+        matches!(
+            after_marker.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { context, .. }]
+                if context.saga_id() == id && context.saga_started_at_millis() == 100
+        ),
+        "pre-bind recovery must surface a quarantine behind an old marker: {after_marker:?}"
     );
-    assert_eq!(acked.accepted_workflow_step_count(), 0);
+    assert_eq!(reopened.accepted_workflow_step_count(), 0);
     assert_eq!(
         journal.read_for_saga_type("wf_accept", id).unwrap().len(),
         before,

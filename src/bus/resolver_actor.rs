@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -7,12 +8,34 @@ use icanact_core::local::FirehoseSubscription;
 use icanact_core::local_sync::{self, SyncActor};
 
 use super::admission::{Fence, KnownRun, ObserveCapacity, ResolverGate, RunPhase};
-use super::ingress::ResolverIngress;
+use super::ingress::{IngressKind, ResolverIngress};
 use super::{BusInner, PublishOrigin, ReleaseGuard, SagaChoreographyBus};
 use crate::{
     SagaChoreographyEvent, SagaContext, SagaId, TERMINAL_RESOLVER_STEP, TerminalPolicy,
     TerminalResolver,
 };
+
+std::thread_local! {
+    static RESOLVER_EXECUTING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn in_resolver_execution() -> bool {
+    RESOLVER_EXECUTING.get()
+}
+
+struct ResolverExecutionGuard(bool);
+
+impl ResolverExecutionGuard {
+    fn enter() -> Self {
+        Self(RESOLVER_EXECUTING.replace(true))
+    }
+}
+
+impl Drop for ResolverExecutionGuard {
+    fn drop(&mut self) {
+        RESOLVER_EXECUTING.set(self.0);
+    }
+}
 
 pub(super) struct TerminalResolverRuntime {
     pub(super) gate: Arc<ResolverGate>,
@@ -186,9 +209,8 @@ impl icanact_core::TellAskTell for TerminalResolverTell {}
 
 pub(super) struct TerminalResolverActor {
     pub(super) resolver: TerminalResolver,
-    /// Resolver output computed before recovery activation (including restored
-    /// recovery outputs); delivered once at activation so watchdog and ingress
-    /// recovery cannot precede binding.
+    /// Resolver outputs and unbroadcast forward completions from recovery.
+    /// Activation settles outputs first, then releases eligible triggers.
     pub(super) held_events: Vec<SagaChoreographyEvent>,
     /// Incoming known-run quarantine replies held until activation. One per
     /// represented quarantined run: bounded by admission capacity, no replay of
@@ -426,6 +448,10 @@ impl TerminalResolverActor {
             for event in &terminal_events {
                 if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
                     self.fence_pre_persist(event.context());
+                } else if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
+                    self.gate.index().stop_forward(event.context());
+                } else if matches!(event, SagaChoreographyEvent::StepFailed { .. }) {
+                    self.sync_forward_restriction(event.context());
                 }
             }
         }
@@ -815,6 +841,12 @@ impl TerminalResolverActor {
     /// raised the older run, so admission (which serializes on the index) either
     /// refused the successor or is seen here.
     fn fence_successors(&mut self, event: &SagaChoreographyEvent) {
+        if self.gate.has_successor(event.context()) {
+            self.propagate_quarantine(event);
+        }
+    }
+
+    fn propagate_quarantine(&mut self, event: &SagaChoreographyEvent) {
         let SagaChoreographyEvent::SagaQuarantined {
             context,
             reason,
@@ -824,9 +856,6 @@ impl TerminalResolverActor {
         else {
             return;
         };
-        if !self.gate.has_successor(context) {
-            return;
-        }
         let outputs = self.resolver.ingest(event);
         let mut out = self.fence_outputs(outputs);
         for start in self.gate.successor_starts(context) {
@@ -861,7 +890,7 @@ impl TerminalResolverActor {
         let incoming_quarantine = matches!(event, SagaChoreographyEvent::SagaQuarantined { .. });
         if !incoming_quarantine
             && self.gate.journal.is_some()
-            && self.gate.quarantine_pending(context)
+            && self.gate.needs_fence(context)
             && !self.append_fence(context)
         {
             return;
@@ -929,18 +958,23 @@ impl TerminalResolverActor {
         let already_journaled = matches!(event, SagaChoreographyEvent::SagaStarted { .. })
             && self.gate.journal.is_some()
             && self.gate.take_prejournaled(event.context());
-        self.escalate_late_effect_with_prejournaled(event, already_journaled);
+        self.quarantine_with_evidence(
+            event,
+            already_journaled,
+            "a compensable effect materialised after the saga resolved",
+        );
     }
 
-    fn escalate_late_effect_with_prejournaled(
+    fn quarantine_with_evidence(
         &mut self,
         event: &SagaChoreographyEvent,
         already_journaled: bool,
+        reason: &'static str,
     ) {
         let context = event.context();
         let quarantine = SagaChoreographyEvent::SagaQuarantined {
             context: context.next_step_unchecked(TERMINAL_RESOLVER_STEP),
-            reason: "a compensable effect materialised after the saga resolved".into(),
+            reason: reason.into(),
             step: context.step_name.clone(),
             participant_id: "unknown".into(),
         };
@@ -1056,19 +1090,40 @@ impl SyncActor for TerminalResolverActor {
     }
 
     fn handle_tell(&mut self, msg: Self::Tell) {
+        // Subscriber callbacks execute inline, and resolvers can share this worker.
+        let _execution = ResolverExecutionGuard::enter();
         let terminal_events = match msg {
             TerminalResolverTell::Ingest(ingress) => {
                 self.gate.backlog.fetch_sub(1, Ordering::AcqRel);
                 let ResolverIngress {
                     event,
                     delivered_steps,
+                    kind,
                 } = *ingress;
+                if kind == IngressKind::UndeclaredEffect {
+                    // The event proves possible effects, but the current workflow
+                    // has no owner to execute, resolve, or compensate this step.
+                    self.quarantine_with_evidence(
+                        &event,
+                        false,
+                        "effect evidence for an undeclared workflow step; reconciliation required",
+                    );
+                    return;
+                }
                 // A quarantine of a run this resolver already owns resolves its
                 // waiters whoever raised it (participant, delivery shortfall, ...).
                 let known_quarantine =
                     matches!(event, SagaChoreographyEvent::SagaQuarantined { .. })
                         && self.gate.known_run(event.context()) == KnownRun::Known;
                 self.ingest_event(&event, &delivered_steps);
+                if kind == IngressKind::DeferredCompletion {
+                    if self.activated {
+                        self.release_completion(event);
+                    } else {
+                        self.held_events.push(event);
+                    }
+                    return;
+                }
                 if known_quarantine {
                     if self.activated {
                         if let Some(inner) = self.bus.upgrade() {
@@ -1100,12 +1155,19 @@ impl SyncActor for TerminalResolverActor {
                 self.held_events.extend(settled);
                 let expired = self.resolver.poll_timeouts();
                 self.held_events.extend(expired);
-                let pending = std::mem::take(&mut self.held_events);
+                let (triggers, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_events)
+                    .into_iter()
+                    .partition(|event| {
+                        matches!(event, SagaChoreographyEvent::StepCompleted { .. })
+                    });
                 // Fence all quarantined runs in `pending` FIRST before persisting
                 // or broadcasting so earlier ordinary outputs for a quarantined run
                 // are suppressed and overflowed pending fences stay tracked until
                 // `publish_terminal_events_inner` actually persists them.
                 self.publish_terminal_events_inner(pending, false, true);
+                for event in triggers {
+                    self.release_completion(event);
+                }
                 for event in std::mem::take(&mut self.held_quarantine_replies).into_values() {
                     if let Some(inner) = self.bus.upgrade() {
                         let _ = SagaChoreographyBus { inner }
@@ -1164,6 +1226,51 @@ impl SyncActor for TerminalResolverActor {
 }
 
 impl TerminalResolverActor {
+    fn sync_forward_restriction(&self, context: &SagaContext) {
+        let saga_id = context.saga_id;
+        let started_at = context.saga_started_at_millis;
+        if let Some(steps) = self
+            .resolver
+            .held_forward_steps_for_run(saga_id, started_at)
+        {
+            self.gate.index().hold_forward(context, steps);
+        } else if self.resolver.is_rolling_back_for_run(saga_id, started_at) {
+            self.gate.index().stop_forward(context);
+        }
+    }
+
+    fn release_completion(&mut self, event: SagaChoreographyEvent) {
+        // An intervening terminal, rollback or held failure cancels this trigger.
+        // Never issue a second ticket or append this same evidence again.
+        let Some(inner) = self.bus.upgrade() else {
+            return;
+        };
+        let bus = SagaChoreographyBus { inner };
+        match self.gate.admit_non_start(&event, false) {
+            Ok(super::PublicationAdmission::Fanout) => {}
+            Ok(_) => return,
+            Err(reason) => {
+                if !self.gate.is_detached() {
+                    bus.fence_and_broadcast_delivery(event.context(), reason.into(), false);
+                }
+                return;
+            }
+        }
+        let contract = bus
+            .read_state()
+            .workflow_contracts_by_saga_type
+            .get(self.saga_type.as_ref())
+            .cloned();
+        let _ = bus.deliver_admitted(
+            &self.saga_type,
+            event,
+            contract,
+            None,
+            false,
+            Some(&mut self.resolver),
+        );
+    }
+
     pub(super) fn ingest_event(
         &mut self,
         event: &SagaChoreographyEvent,
@@ -1185,12 +1292,9 @@ impl TerminalResolverActor {
                 // Retain (and raise the index) first; only then is the successor
                 // check ordered against concurrent start admission.
                 self.retain_evidence(event);
-                if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                    let ctx = event.context();
-                    self.resolver
-                        .latch_quarantined_for_run(ctx.saga_id, ctx.saga_started_at_millis);
-                }
-                self.fence_successors(event);
+                // A quarantine fenced at admission still has to reach the resolver
+                // so it latches this run and propagates to other tracked runs.
+                self.propagate_quarantine(event);
                 return;
             }
             Fence::Escalate => {
@@ -1272,6 +1376,7 @@ impl TerminalResolverActor {
         let outputs =
             self.resolver
                 .ingest_delivered_with_timeouts(event, &delivered, self.activated);
+        self.sync_forward_restriction(event_ctx);
         #[cfg(test)]
         if let Some(hook) = POST_RESOLVER_INGEST_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -1362,7 +1467,7 @@ impl TerminalResolverActor {
                 self.resolver
                     .latch_quarantined_for_run(event_ctx.saga_id, event_ctx.saga_started_at_millis);
                 if already_journaled {
-                    if self.gate.journal.is_some() && self.gate.quarantine_pending(event_ctx) {
+                    if self.gate.journal.is_some() && self.gate.needs_fence(event_ctx) {
                         let _ = self.append_fence(event_ctx);
                     }
                 } else {
@@ -1381,7 +1486,11 @@ impl TerminalResolverActor {
                     self.publish_terminal_events(extra_quarantines);
                 }
             } else {
-                self.escalate_late_effect_with_prejournaled(event, already_journaled);
+                self.quarantine_with_evidence(
+                    event,
+                    already_journaled,
+                    "a compensable effect materialised after the saga resolved",
+                );
             }
             return;
         }
