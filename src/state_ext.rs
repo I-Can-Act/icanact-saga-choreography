@@ -1240,6 +1240,7 @@ pub(crate) fn analyze_entries<'a>(
 
     let mut fold = EvidenceFold::default();
     let mut pre_run_implicit_indices: Vec<usize> = Vec::new();
+    let mut segment_implicit_start = 0usize;
     let mut completed_dependencies: HashSet<&'a str> = HashSet::new();
     let mut target_forward_execution_recorded = false;
     let mut target_has_run_record = false;
@@ -1343,6 +1344,12 @@ pub(crate) fn analyze_entries<'a>(
                 {
                     has_legacy = true;
                 }
+                // Implicit rows closed by another run's terminal are that run's evidence.
+                if !has_legacy && !matches_target_run((saga_type.as_ref(), *saga_started_at_millis))
+                {
+                    pre_run_implicit_indices.truncate(segment_implicit_start);
+                }
+                segment_implicit_start = pre_run_implicit_indices.len();
                 saw_terminal_record = true;
                 suspended_open.retain(|(rt, rs, _)| {
                     !(*rt == saga_type.as_ref() && *rs == *saga_started_at_millis)
@@ -3521,5 +3528,66 @@ mod tests {
                 .saga_state_for_type("wf", q_ctx.saga_id),
             Some(crate::SagaStateEntry::Quarantined(_))
         ));
+    }
+
+    #[test]
+    fn round20_3_identified_pre_run_implicit_does_not_leak_into_successor_run() {
+        let mut actor = DummyParticipant::new();
+        let r1 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(950)
+            .with_started_at_millis(100)
+            .build();
+        let r2 = DeterministicContextBuilder::default()
+            .with_saga_type("wf")
+            .with_saga_id(950)
+            .with_started_at_millis(200)
+            .build();
+
+        actor
+            .record_event_for_run_strict(
+                &r1,
+                ParticipantEvent::StepExecutionStarted {
+                    attempt: 1,
+                    started_at_millis: 100,
+                },
+            )
+            .unwrap();
+        actor
+            .record_forward_outcome_strict(&crate::ParticipantForwardOutcome {
+                context: r1.clone(),
+                output: vec![1],
+                saga_input: vec![2],
+                compensation_data: vec![3],
+                effect: None,
+                receipt: None,
+                recorded_at_millis: 101,
+            })
+            .unwrap();
+        actor
+            .retain_terminal_saga_strict(&r1, ParticipantTerminalKind::Completed, "r1 done")
+            .unwrap();
+
+        assert!(
+            actor
+                .inspect_participant_event_strict(&r2)
+                .unwrap()
+                .is_admitted()
+        );
+        let ev2 = actor.participant_run_evidence_strict(&r2).unwrap();
+        assert!(
+            !ev2.forward_intent_open,
+            "r1 implicit intent must not leak into r2"
+        );
+        assert!(!ev2.completion_requires_quarantine());
+
+        actor
+            .retain_terminal_saga_strict(&r2, ParticipantTerminalKind::Completed, "r2 done")
+            .unwrap();
+        assert_eq!(
+            actor.terminal_run_outcome_strict(&r2).unwrap(),
+            Some(ParticipantTerminalKind::Completed),
+            "clean r2 must not be escalated to Quarantined by r1's pre-run implicit event"
+        );
     }
 }

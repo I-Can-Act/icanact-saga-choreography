@@ -177,8 +177,7 @@ pub(super) enum TerminalResolverTell {
     ActivateRecovery(Arc<ActivationAck>),
     PollTimeouts,
     EvictReconciledQuarantine {
-        saga_id: SagaId,
-        started_at_millis: u64,
+        context: SagaContext,
         ack: Arc<EvictionAck>,
     },
 }
@@ -420,10 +419,6 @@ impl TerminalResolverActor {
         already_persisted: bool,
         activate_before_broadcast: bool,
     ) {
-        if !self.activated {
-            self.held_events.extend(terminal_events);
-            return;
-        }
         // First pass: fence any quarantine in this batch live before filtering,
         // persisting, or broadcasting so earlier ordinary outputs for the same
         // run are always suppressed.
@@ -433,6 +428,10 @@ impl TerminalResolverActor {
                     self.fence_pre_persist(event.context());
                 }
             }
+        }
+        if !self.activated {
+            self.held_events.extend(terminal_events);
+            return;
         }
         let mut filtered: Vec<SagaChoreographyEvent> = Vec::with_capacity(terminal_events.len());
         let mut to_persist_indices: Vec<usize> = Vec::new();
@@ -1125,11 +1124,18 @@ impl SyncActor for TerminalResolverActor {
                 self.retry_pending_fences();
                 self.resolver.poll_timeouts()
             }
-            TerminalResolverTell::EvictReconciledQuarantine {
-                saga_id,
-                started_at_millis,
-                ack,
-            } => {
+            TerminalResolverTell::EvictReconciledQuarantine { context, ack } => {
+                // Forgetting a run whose quarantine is not in the journal would let
+                // a reload resurrect it as active.
+                if self.gate.journal.is_some()
+                    && self.gate.quarantine_pending(&context)
+                    && !self.append_fence(&context)
+                {
+                    drop(ack);
+                    return;
+                }
+                let saga_id = context.saga_id;
+                let started_at_millis = context.saga_started_at_millis;
                 let evicted_admission = self
                     .gate
                     .evict_reconciled_quarantine(saga_id, started_at_millis);

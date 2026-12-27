@@ -761,6 +761,23 @@ test binaries into 5 domain suites:
 - **One eviction queue per participant run:** a completed run no longer also counts in the orphan
   queue (`src/support.rs::track_completed_candidate_clears_orphan_queue_membership`).
 
+### Adversarial QA round 20
+
+- **Eviction persists the quarantine first:** on a durable resolver `evict_reconciled_quarantine`
+  journals a quarantine that is not durable yet before forgetting the run, and returns an error
+  without evicting if that append fails. Quarantines derived before activation are fenced in
+  admission immediately
+  (`src/bus/tests.rs::round20_1a_evict_pre_activation_derived_quarantine_from_journal_does_not_complete`,
+  `round20_1b_evict_pre_activation_live_quarantine_fences_and_does_not_complete`,
+  `round20_1c_evict_pending_quarantine_fails_while_appends_fail_then_persists_on_recovery`).
+- **Settled participant runs stay bounded:** failed and compensated runs re-enter an eviction queue
+  even when their terminal broadcast is lost
+  (`src/helpers/tests.rs::round20_2a_compensated_runs_without_terminal_broadcast_are_bounded`,
+  `round20_2b_executing_runs_above_limit_then_failed_are_bounded`).
+- **Headerless rows stay with their run:** implicit rows closed by one run's terminal are not
+  evidence for its successor
+  (`src/state_ext.rs::round20_3_identified_pre_run_implicit_does_not_leak_into_successor_run`).
+
 ### Consolidated 5-suite integration test mapping
 
 All 39 legacy integration test binaries are consolidated into 5 domain binaries (earlier

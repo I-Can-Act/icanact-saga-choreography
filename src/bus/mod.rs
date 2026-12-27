@@ -3036,6 +3036,9 @@ impl SagaChoreographyBus {
     /// Explicitly evicts a reconciled quarantine for the exact run identified by `context`
     /// from the attached `TerminalResolver`, `AdmissionIndex`, `QuarantineLedger`, and
     /// `BusState.terminals` so operator-reconciled runs do not permanently consume `max_ids`.
+    ///
+    /// On a durable resolver the quarantine is persisted first if it is not yet in the
+    /// journal; if that append fails, nothing is evicted and an error is returned.
     pub fn evict_reconciled_quarantine(
         &self,
         context: &SagaContext,
@@ -3061,8 +3064,7 @@ impl SagaChoreographyBus {
         let signal = EvictionSignal::new();
         let ack = Arc::new(EvictionAck::new(Arc::clone(&signal)));
         if !resolver_ref.tell(TerminalResolverTell::EvictReconciledQuarantine {
-            saga_id,
-            started_at_millis: saga_started_at_millis,
+            context: context.clone(),
             ack,
         }) {
             return Err(SagaBusSetupError::ActivationFailed {
@@ -3074,7 +3076,7 @@ impl SagaChoreographyBus {
             .wait()
             .ok_or_else(|| SagaBusSetupError::ActivationFailed {
                 saga_type: saga_type.into(),
-                action: "eviction interrupted",
+                action: "eviction refused (quarantine could not be persisted) or interrupted",
             })?;
         let key = RunKey::new(saga_type, saga_id, saga_started_at_millis);
         let evicted_bus = self.write_state().evict_reconciled_quarantine(&key);

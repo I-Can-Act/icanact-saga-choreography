@@ -2476,6 +2476,11 @@ where
             now,
         )));
     }
+    if !requires_comp {
+        actor
+            .saga_support_mut()
+            .track_orphan_candidate(&exec_context.saga_type, exec_context.saga_id);
+    }
 
     let mut ctx = exec_context.clone();
     ctx.event_timestamp_millis = now;
@@ -2611,10 +2616,11 @@ fn record_already_undone_state<A: SagaStateExt>(
     )
     .start_compensation(now)
     .complete_compensation(now);
-    actor
-        .saga_support_mut()
+    let support = actor.saga_support_mut();
+    support
         .ensure_run_state(&context.saga_type, context.saga_id)
         .state = Some(SagaStateEntry::Compensated(state));
+    support.track_orphan_candidate(&context.saga_type, context.saga_id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3046,10 +3052,11 @@ where
     .complete(Vec::new(), Vec::new(), now)
     .start_compensation(now)
     .complete_compensation(now);
-    actor
-        .saga_support_mut()
+    let support = actor.saga_support_mut();
+    support
         .ensure_run_state(&context.saga_type, context.saga_id)
         .state = Some(SagaStateEntry::Compensated(state));
+    support.track_orphan_candidate(&context.saga_type, context.saga_id);
     resend_compensation_ack(exec_context, emit);
     Ok(())
 }
@@ -3096,6 +3103,9 @@ where
             state.complete_compensation(now),
         ));
     }
+    actor
+        .saga_support_mut()
+        .track_orphan_candidate(&exec_context.saga_type, exec_context.saga_id);
     let mut ctx = exec_context.clone();
     ctx.event_timestamp_millis = now;
     emit(SagaChoreographyEvent::CompensationCompleted { context: ctx });
@@ -3158,6 +3168,9 @@ where
             now,
         )));
     }
+    actor
+        .saga_support_mut()
+        .track_orphan_candidate(&exec_context.saga_type, exec_context.saga_id);
     emit(SagaChoreographyEvent::CompensationFailed {
         context: ctx,
         participant_id: who.participant_id.clone(),

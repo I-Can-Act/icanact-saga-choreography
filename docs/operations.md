@@ -467,7 +467,9 @@ audited application resolution. After out-of-band reconciliation:
 - On a live bus, `bus.evict_reconciled_quarantine(&ctx)` evicts the reconciled quarantine
   for that exact run from the attached `TerminalResolver`, `AdmissionIndex`,
   `QuarantineLedger`, and `BusState.terminals` so operator-reconciled runs do not permanently consume
-  `max_ids`.
+  `max_ids`. On a durable resolver a quarantine that is not yet journaled is persisted first;
+  if that append fails, the call returns an error and evicts nothing, so retry it once the
+  journal is healthy.
 - On a **standalone** `TerminalResolver`, `evict_reconciled_quarantine(saga_id)` removes
   only the volatile reconciled quarantined entry while leaving active and ordinary-terminal
   runs untouched.

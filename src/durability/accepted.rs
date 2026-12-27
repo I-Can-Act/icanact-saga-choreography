@@ -1145,6 +1145,8 @@ fn record_accepted_step_failure<A: SagaStateExt>(
     run.resolved_steps.insert(execution_id);
     if requires_compensation {
         support.sync_active_accepted(saga_type, saga_id);
+    } else {
+        support.track_orphan_candidate(saga_type, saga_id);
     }
 
     let mut context = accepted.context;
@@ -1493,6 +1495,7 @@ where
         ));
     }
     run.resolved_compensations.insert(execution_id);
+    support.track_orphan_candidate(saga_type, saga_id);
     let mut context = accepted.context;
     context.event_timestamp_millis = completion.completed_at_millis;
     Ok(SagaChoreographyEvent::CompensationCompleted { context })
@@ -1568,6 +1571,7 @@ where
         )));
     }
     run.resolved_compensations.insert(execution_id);
+    support.track_orphan_candidate(saga_type, saga_id);
     let mut context = accepted.context;
     context.event_timestamp_millis = failure.failed_at_millis;
     Ok(SagaChoreographyEvent::CompensationFailed {
@@ -2264,5 +2268,6 @@ where
             )));
         }
         run.resolved_steps.insert(execution_id);
+        support.track_orphan_candidate(saga_type, saga_id);
     }
 }

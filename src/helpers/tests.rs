@@ -4885,3 +4885,124 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
         "dispatch panic read+write outage must record authoritative escalate_completed fence"
     );
 }
+
+#[test]
+fn round20_2a_compensated_runs_without_terminal_broadcast_are_bounded() {
+    let mut actor = TestParticipant {
+        saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(2),
+        ..TestParticipant::default()
+    };
+    let make_ctx = |id: u64| {
+        DeterministicContextBuilder::default()
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_saga_id(id)
+            .with_started_at_millis(100 * id)
+            .build()
+    };
+
+    for id in 1..=10u64 {
+        let ctx = make_ctx(id);
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: ctx.clone(),
+                payload: vec![7],
+            },
+            |_| {},
+        );
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::CompensationRequested {
+                context: ctx,
+                failed_step: "downstream".into(),
+                reason: "boom".into(),
+                failure: crate::SagaFailureDetails {
+                    step_name: "downstream".into(),
+                    participant_id: "downstream".into(),
+                    error_code: None,
+                    error_message: "boom".into(),
+                    at_millis: 100 * id + 1,
+                },
+                steps_to_compensate: vec!["risk_check".into()],
+            },
+            |_| {},
+        );
+    }
+
+    // Complete 2 more forward sagas to flush completed_fifo.
+    for id in 11..=12u64 {
+        let ctx = make_ctx(id);
+        handle_saga_event_with_emit(
+            &mut actor,
+            SagaChoreographyEvent::SagaStarted {
+                context: ctx,
+                payload: vec![7],
+            },
+            |_| {},
+        );
+    }
+
+    let count = actor.saga_support().volatile_run_count();
+    assert!(
+        count <= 4,
+        "compensated runs without SagaFailed broadcast must stay bounded by latch retention (got {count})"
+    );
+}
+
+#[test]
+fn round20_2b_executing_runs_above_limit_then_failed_are_bounded() {
+    let mut actor = TestParticipant {
+        saga: SagaParticipantSupport::new(InMemoryParticipantStore::new()).with_latch_retention(2),
+        ..TestParticipant::default()
+    };
+    let make_ctx = |id: u64| {
+        DeterministicContextBuilder::default()
+            .with_saga_type("order_lifecycle")
+            .with_step_name("risk_check")
+            .with_saga_id(id)
+            .with_started_at_millis(100 * id)
+            .build()
+    };
+
+    for id in 1..=10u64 {
+        let ctx = make_ctx(id);
+        let now = 100 * id;
+        let _ = crate::SagaStateExt::accept_step(
+            &mut actor,
+            ctx,
+            "risk_check".into(),
+            crate::StepExecutionId::new(format!("exec-{id}")),
+            crate::AcceptedStepPolicy {
+                idle_timeout: std::time::Duration::from_secs(60),
+                hard_timeout: std::time::Duration::from_secs(120),
+                timeout_outcome: crate::AcceptedStepTimeoutOutcome::QuarantineSaga,
+            },
+            vec![1],
+            vec![9],
+            now,
+        )
+        .unwrap();
+    }
+
+    for id in 1..=10u64 {
+        let _ = crate::SagaStateExt::accepted_step(
+            &mut actor,
+            "order_lifecycle",
+            SagaId::new(id),
+            crate::StepExecutionId::new(format!("exec-{id}")),
+        )
+        .fail(crate::AcceptedStepFailure {
+            failed_at_millis: 100 * id + 1,
+            reason: "failed".into(),
+            requires_compensation: false,
+        })
+        .unwrap();
+    }
+
+    let count = actor.saga_support().volatile_run_count();
+    assert!(
+        count <= 2,
+        "executing runs evicted above limit then failed must stay bounded by latch retention (got {count})"
+    );
+}
