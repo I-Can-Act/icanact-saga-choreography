@@ -3023,7 +3023,6 @@ mod admission_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: false,
@@ -3717,7 +3716,6 @@ mod admission_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -3850,7 +3848,6 @@ mod admission_tests {
         });
         let (resolver_ref, handle) = local_sync::spawn(TerminalResolverActor {
             resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -3999,7 +3996,6 @@ mod admission_tests {
             });
             let (resolver_ref, handle) = local_sync::spawn(TerminalResolverActor {
                 resolver: crate::TerminalResolver::new(Chain::terminal_policy()),
-                recovery_events: Vec::new(),
                 held_events: Vec::new(),
                 held_quarantine_replies: Default::default(),
                 activated: true,
@@ -4319,7 +4315,7 @@ mod wave1b_tests {
             bus.attach_durable_terminal_resolver(policy, "qa", journal.clone())
                 .is_err()
         );
-        assert!(bus.read_state().terminal_policies_by_saga_type.is_empty());
+        assert!(bus.read_state().runtimes.is_empty());
         drop(bus);
         assert!(
             release.wait_timeout(Duration::from_millis(200)),
@@ -4340,11 +4336,7 @@ mod wave1b_tests {
         assert!(bus.attach_terminal_resolver(conflicting, "qa").is_err());
         assert!(bus.attach_terminal_resolver(policy, "other").is_err());
         assert!(bus.detach_terminal_resolver("wave1b"));
-        assert!(
-            !bus.read_state()
-                .terminal_policies_by_saga_type
-                .contains_key("wave1b")
-        );
+        assert!(!bus.read_state().runtimes.contains_key("wave1b"));
     }
 
     #[test]
@@ -5214,7 +5206,6 @@ mod wave3_tests {
         // and is retried by retry_pending_fences.
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -5367,7 +5358,6 @@ mod wave3_tests {
         let (resolver_ref, handle) = local_sync::spawn_with_opts(
             TerminalResolverActor {
                 resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-                recovery_events: Vec::new(),
                 held_events: Vec::new(),
                 held_quarantine_replies: Default::default(),
                 activated: true,
@@ -5460,7 +5450,6 @@ mod wave3_tests {
     ) -> local_sync::SyncActorRef<TerminalResolverActor> {
         let (r, h) = local_sync::spawn(TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -5777,7 +5766,6 @@ mod wave3_tests {
         let c = ctx(720, "a", base);
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -5833,7 +5821,6 @@ mod wave3_tests {
             .clone();
         let mut actor2 = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -5892,7 +5879,6 @@ mod wave3_tests {
 
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -6033,7 +6019,7 @@ mod wave3_tests {
         let r2 = ctx(811, "a", base + 1);
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: vec![
+            held_events: vec![
                 SagaChoreographyEvent::SagaCompleted {
                     context: r1.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 },
@@ -6047,7 +6033,6 @@ mod wave3_tests {
                     context: r2.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 },
             ],
-            held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: false,
             gate: Arc::clone(&gate),
@@ -6273,7 +6258,6 @@ mod wave3_tests {
         assert!(gate.raise(&real, RunPhase::Quarantined));
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -7230,7 +7214,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -7849,7 +7832,6 @@ mod wave3_tests {
         let base1 = ctx(9930, "a", 1_000);
         let mut actor1 = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: false,
@@ -7868,7 +7850,7 @@ mod wave3_tests {
             error: "keep me".into(),
             requires_compensation: false,
         };
-        actor1.recovery_events = actor1.resolver.restore_for_recovery(&[
+        actor1.held_events = actor1.resolver.restore_for_recovery(&[
             started(&base1),
             completed(&base1, "a", 1, true),
             SagaChoreographyEvent::StepFailed {
@@ -7879,8 +7861,8 @@ mod wave3_tests {
                 requires_compensation: false,
             },
         ]);
-        actor1.recovery_events.push(step_failed_x.clone());
-        assert!(actor1.recovery_events.iter().any(|e| matches!(
+        actor1.held_events.push(step_failed_x.clone());
+        assert!(actor1.held_events.iter().any(|e| matches!(
             e,
             SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
                 if steps_to_compensate.as_slice() == [Box::<str>::from("a")]
@@ -7893,15 +7875,14 @@ mod wave3_tests {
         );
         assert!(
             !actor1
-                .recovery_events
+                .held_events
                 .iter()
-                .chain(&actor1.held_events)
                 .any(|e| matches!(e, SagaChoreographyEvent::CompensationRequested { .. })),
             "1-step CompensationCompleted -> SagaFailed must prune stale CompensationRequested"
         );
         assert!(
             actor1
-                .recovery_events
+                .held_events
                 .iter()
                 .any(|e| matches!(e, SagaChoreographyEvent::StepFailed { context, .. } if context.step_name.as_ref() == "x")),
             "StepFailed must NOT be pruned when ordinary terminal resolves run pre-activation"
@@ -7918,7 +7899,6 @@ mod wave3_tests {
         let base2 = ctx(9931, "a", 1_000);
         let mut actor2 = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: false,
@@ -7930,7 +7910,7 @@ mod wave3_tests {
             suppressed_fence_errors: 0,
             _release: bus.inner.release.guard(),
         };
-        actor2.recovery_events = actor2.resolver.restore_for_recovery(&[
+        actor2.held_events = actor2.resolver.restore_for_recovery(&[
             started(&base2),
             completed(&base2, "a", 1, true),
             completed(&base2, "x1", 2, true),
@@ -7948,11 +7928,7 @@ mod wave3_tests {
             },
             &delivered,
         );
-        let all2: Vec<_> = actor2
-            .recovery_events
-            .iter()
-            .chain(&actor2.held_events)
-            .collect();
+        let all2: Vec<_> = actor2.held_events.iter().collect();
         assert!(
             !all2.iter().any(|e| matches!(
                 e,
@@ -8003,7 +7979,6 @@ mod wave3_tests {
         let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -8074,7 +8049,6 @@ mod wave3_tests {
         let gate = Arc::clone(&bus.read_state().runtimes[W3Chain::saga_type()].gate);
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(W3Chain::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -10394,7 +10368,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -10544,7 +10517,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R8Rollback::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -10838,7 +10810,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -10937,7 +10908,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -11146,7 +11116,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -11244,7 +11213,6 @@ mod wave3_tests {
                 R5SingleStep::effective_terminal_policy(),
                 1,
             ),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: false,
@@ -11606,7 +11574,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -11757,7 +11724,6 @@ mod wave3_tests {
         });
         let actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(policy),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -12496,7 +12462,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -12885,7 +12850,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,
@@ -14010,7 +13974,6 @@ mod wave3_tests {
         });
         let mut actor = TerminalResolverActor {
             resolver: crate::TerminalResolver::new(R5SingleStep::effective_terminal_policy()),
-            recovery_events: Vec::new(),
             held_events: Vec::new(),
             held_quarantine_replies: Default::default(),
             activated: true,

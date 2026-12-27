@@ -187,9 +187,9 @@ impl icanact_core::TellAskTell for TerminalResolverTell {}
 
 pub(super) struct TerminalResolverActor {
     pub(super) resolver: TerminalResolver,
-    pub(super) recovery_events: Vec<SagaChoreographyEvent>,
-    /// Resolver output computed before recovery activation; delivered once at
-    /// activation so watchdog and ingress recovery cannot precede binding.
+    /// Resolver output computed before recovery activation (including restored
+    /// recovery outputs); delivered once at activation so watchdog and ingress
+    /// recovery cannot precede binding.
     pub(super) held_events: Vec<SagaChoreographyEvent>,
     /// Incoming known-run quarantine replies held until activation. One per
     /// represented quarantined run: bounded by admission capacity, no replay of
@@ -260,6 +260,18 @@ pub(super) fn with_post_release_observe_hook<R>(
 }
 
 impl TerminalResolverActor {
+    fn observe_persisted(&self, event: &SagaChoreographyEvent) -> bool {
+        let observed = self.gate.observe(event);
+        if matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }) {
+            if observed {
+                self.gate.mark_quarantine_durable(event.context());
+            } else {
+                self.gate.raise_durable_quarantine(event.context());
+            }
+        }
+        observed
+    }
+
     fn drop_same_run_quarantine_echo(
         outputs: Vec<SagaChoreographyEvent>,
         source: &SagaContext,
@@ -296,7 +308,6 @@ impl TerminalResolverActor {
                             && steps_to_compensate[0].as_ref() == context.step_name.as_ref()
                     )
             };
-            self.recovery_events.retain(|e| !is_stale_request(e));
             self.held_events.retain(|e| !is_stale_request(e));
         }
         let is_ordinary_terminal = |e: &SagaChoreographyEvent| {
@@ -327,7 +338,6 @@ impl TerminalResolverActor {
                     resolved_runs.contains(&(c.saga_id, c.saga_started_at_millis))
                 }
             };
-            self.recovery_events.retain(|e| !is_resolved_comp_req(e));
             self.held_events.retain(|e| !is_resolved_comp_req(e));
         }
     }
@@ -478,11 +488,7 @@ impl TerminalResolverActor {
                                 persisted_quarantine_keys
                                     .insert((ctx.saga_id, ctx.saga_started_at_millis));
                             }
-                            if !self.gate.observe(event) && is_quarantine {
-                                self.gate.raise_durable_quarantine(event.context());
-                            } else if is_quarantine {
-                                self.gate.mark_quarantine_durable(event.context());
-                            }
+                            let _ = self.observe_persisted(event);
                         }
                     }
                     Err(error) => {
@@ -774,7 +780,7 @@ impl TerminalResolverActor {
     /// are latched first so they are not synthesized twice.
     pub(super) fn recover_successor_fences(&mut self, history: &[SagaChoreographyEvent]) {
         let derived: Vec<_> = self
-            .recovery_events
+            .held_events
             .iter()
             .filter(|event| matches!(event, SagaChoreographyEvent::SagaQuarantined { .. }))
             .cloned()
@@ -957,13 +963,7 @@ impl TerminalResolverActor {
                 Ok(_) => {
                     let _ = self.gate.observe(event);
                     for output in &outputs {
-                        let is_quarantine =
-                            matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
-                        if !self.gate.observe(output) && is_quarantine {
-                            self.gate.raise_durable_quarantine(output.context());
-                        } else if is_quarantine {
-                            self.gate.mark_quarantine_durable(output.context());
-                        }
+                        let _ = self.observe_persisted(output);
                     }
                     if self.activated {
                         self.publish_terminal_events_inner(outputs, true, false);
@@ -1101,8 +1101,7 @@ impl SyncActor for TerminalResolverActor {
                 self.held_events.extend(settled);
                 let expired = self.resolver.poll_timeouts();
                 self.held_events.extend(expired);
-                let mut pending = std::mem::take(&mut self.recovery_events);
-                pending.append(&mut self.held_events);
+                let pending = std::mem::take(&mut self.held_events);
                 // Fence all quarantined runs in `pending` FIRST before persisting
                 // or broadcasting so earlier ordinary outputs for a quarantined run
                 // are suppressed and overflowed pending fences stay tracked until
@@ -1146,7 +1145,6 @@ impl SyncActor for TerminalResolverActor {
                         let c = event.context();
                         c.saga_id == saga_id && c.saga_started_at_millis == started_at_millis
                     };
-                    self.recovery_events.retain(|e| !is_evicted(e));
                     self.held_events.retain(|e| !is_evicted(e));
                     self.held_quarantine_replies
                         .remove(&(saga_id, started_at_millis));
@@ -1452,61 +1450,40 @@ impl TerminalResolverActor {
             let mut same_run_released = false;
             if let Some(rel_idx) = releasing_idx {
                 let rel_output = &filtered_outputs[rel_idx];
-                let is_quarantine =
-                    matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. });
-                let observed = self.gate.observe(rel_output);
-                same_run_released = is_quarantine || observed;
-                if !observed && is_quarantine {
-                    self.gate.raise_durable_quarantine(rel_output.context());
-                } else if is_quarantine {
-                    self.gate.mark_quarantine_durable(rel_output.context());
-                }
+                let observed = self.observe_persisted(rel_output);
+                same_run_released =
+                    observed || matches!(rel_output, SagaChoreographyEvent::SagaQuarantined { .. });
             }
             #[cfg(test)]
             if let Some(hook) = POST_RELEASE_OBSERVE_HOOK.with(|slot| slot.borrow_mut().take()) {
                 hook();
             }
-            if !same_run_released || incoming_quarantine {
-                if self.gate.observe(event) {
-                    if incoming_quarantine {
-                        self.gate.mark_quarantine_durable(event_ctx);
+            if (!same_run_released || incoming_quarantine)
+                && !self.observe_persisted(event)
+                && !incoming_quarantine
+            {
+                let mut persisted_quarantines = Vec::new();
+                for &idx in &batch_outputs {
+                    if Some(idx) == releasing_idx {
+                        continue;
                     }
-                } else if incoming_quarantine {
-                    self.gate.raise_durable_quarantine(event_ctx);
-                } else {
-                    let mut persisted_quarantines = Vec::new();
-                    for &idx in &batch_outputs {
-                        if Some(idx) == releasing_idx {
-                            continue;
-                        }
-                        let output = &filtered_outputs[idx];
-                        if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
-                            if !self.gate.observe(output) {
-                                self.gate.raise_durable_quarantine(output.context());
-                            } else {
-                                self.gate.mark_quarantine_durable(output.context());
-                            }
-                            persisted_quarantines.push(output.clone());
-                        }
+                    let output = &filtered_outputs[idx];
+                    if matches!(output, SagaChoreographyEvent::SagaQuarantined { .. }) {
+                        let _ = self.observe_persisted(output);
+                        persisted_quarantines.push(output.clone());
                     }
-                    if !persisted_quarantines.is_empty() {
-                        self.publish_terminal_events_inner(persisted_quarantines, true, false);
-                    }
-                    self.handle_capacity_quarantine(event_ctx);
-                    return;
                 }
+                if !persisted_quarantines.is_empty() {
+                    self.publish_terminal_events_inner(persisted_quarantines, true, false);
+                }
+                self.handle_capacity_quarantine(event_ctx);
+                return;
             }
             for &idx in &batch_outputs {
                 if Some(idx) == releasing_idx {
                     continue;
                 }
-                let output = &filtered_outputs[idx];
-                let is_quarantine = matches!(output, SagaChoreographyEvent::SagaQuarantined { .. });
-                if !self.gate.observe(output) && is_quarantine {
-                    self.gate.raise_durable_quarantine(output.context());
-                } else if is_quarantine {
-                    self.gate.mark_quarantine_durable(output.context());
-                }
+                let _ = self.observe_persisted(&filtered_outputs[idx]);
             }
             self.prune_pre_activation_compensation_requests(event, &filtered_outputs);
             self.publish_terminal_events_inner(filtered_outputs, persist_outputs, false);
