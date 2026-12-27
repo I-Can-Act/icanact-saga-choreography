@@ -826,7 +826,7 @@ fn terminal_cache_is_bounded_and_eviction_is_not_a_durable_fence() {
         ));
         assert!(resolver.terminal_latched_order.len() <= 2);
         assert!(resolver.states.len() <= 2);
-        assert!(resolver.active_ids.is_empty());
+        assert!(resolver.deadline_index.is_empty());
     }
     assert!(
         !resolver.states.contains_key(&SagaId::new(21)),
@@ -1655,7 +1655,12 @@ fn settle_restored_unstarted_steps_retains_accepted_steps_and_latches_failed() {
         [SagaChoreographyEvent::SagaFailed { .. }]
     ));
     assert!(restored2.terminal_latched_set.contains(&SagaId::new(92)));
-    assert!(!restored2.active_ids.contains(&SagaId::new(92)));
+    assert!(
+        !restored2
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(92))
+    );
 }
 
 #[test]
@@ -1744,7 +1749,12 @@ fn late_accepted_compensable_effect_after_failure_quarantines_and_unlatches() {
     ));
     assert!(!resolver.terminal_latched_set.contains(&SagaId::new(94)));
     assert_eq!(resolver.states[&SagaId::new(94)].latch_gen, 0);
-    assert!(!resolver.active_ids.contains(&SagaId::new(94)));
+    assert!(
+        !resolver
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(94))
+    );
 }
 
 #[test]
@@ -1935,7 +1945,12 @@ fn quarantined_runs_are_never_evicted_from_resolver_states() {
         1_001,
     );
     assert!(!resolver.terminal_latched_set.contains(&SagaId::new(100)));
-    assert!(!resolver.active_ids.contains(&SagaId::new(100)));
+    assert!(
+        !resolver
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(100))
+    );
 
     for (id, ts) in [(101, 2_000), (102, 3_000)] {
         let _ = resolver.ingest_at(
@@ -2119,7 +2134,12 @@ fn irreversible_effect_undoes_reversible_siblings_first_then_quarantines() {
         "expected quarantine naming irreversible step after reversible undo drained: {final_out:?}"
     );
     assert!(!resolver.terminal_latched_set.contains(&SagaId::new(201)));
-    assert!(!resolver.active_ids.contains(&SagaId::new(201)));
+    assert!(
+        !resolver
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(201))
+    );
 }
 
 #[test]
@@ -2551,8 +2571,18 @@ fn restore_for_recovery_defers_timeouts_and_tracks_active_ids() {
         unpublished.is_empty(),
         "restore_for_recovery must not fire premature timeouts: {unpublished:?}"
     );
-    assert!(resolver.active_ids.contains(&SagaId::new(260)));
-    assert!(!resolver.active_ids.contains(&SagaId::new(261)));
+    assert!(
+        resolver
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(260))
+    );
+    assert!(
+        !resolver
+            .deadline_index
+            .iter()
+            .any(|&(_, id)| id == SagaId::new(261))
+    );
     assert!(
         resolver.states[&SagaId::new(260)]
             .restored_live_expected
@@ -2565,7 +2595,7 @@ fn restore_for_recovery_defers_timeouts_and_tracks_active_ids() {
         settled.as_slice(),
         [SagaChoreographyEvent::SagaFailed { .. }]
     ));
-    assert!(resolver.active_ids.is_empty());
+    assert!(resolver.deadline_index.is_empty());
 }
 
 #[test]
@@ -5808,4 +5838,293 @@ fn round8_stray_compensation_failed_does_not_allocate_or_evict() {
             .and_then(|s| s.terminal_kind()),
         Some(ParticipantTerminalKind::Quarantined)
     );
+}
+
+#[derive(Clone, Debug)]
+enum FuzzOp {
+    Event {
+        saga_id: u64,
+        started_at: u64,
+        ts: u64,
+        step_idx: usize,
+        kind: u8,
+        flag_a: bool,
+        flag_b: bool,
+        exec_idx: u8,
+        deadline_offset: u64,
+    },
+    Poll {
+        ts: u64,
+    },
+    Clamp {
+        ts: u64,
+    },
+    SettleRestored,
+    LatchQuarantined {
+        saga_id: u64,
+        started_at: u64,
+    },
+    EvictQuarantine {
+        saga_id: u64,
+    },
+    EvictQuarantineForRun {
+        saga_id: u64,
+        started_at: u64,
+    },
+    EvictRun {
+        saga_id: u64,
+        started_at: u64,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fuzz_event(
+    saga_id: u64,
+    started_at: u64,
+    ts: u64,
+    step_idx: usize,
+    kind: u8,
+    flag_a: bool,
+    flag_b: bool,
+    exec_idx: u8,
+    deadline_offset: u64,
+) -> SagaChoreographyEvent {
+    const STEPS: &[&str] = &[
+        "risk_check",
+        "positions_check",
+        "universe_filter_hold",
+        "book_snapshot_check",
+        "create_order",
+    ];
+    let step = STEPS[step_idx % STEPS.len()];
+    let context = ctx_at(step, saga_id, started_at, ts);
+    let exec_id = StepExecutionId::new(format!("exec-{exec_idx}"));
+    let deadline = ts.saturating_add(deadline_offset);
+    let hard_deadline = deadline.saturating_add(50);
+    match kind % 13 {
+        0 => SagaChoreographyEvent::SagaStarted {
+            context,
+            payload: Vec::new(),
+        },
+        1 => SagaChoreographyEvent::StepStarted { context },
+        2 => SagaChoreographyEvent::StepAccepted {
+            context,
+            participant_id: "p".into(),
+            execution_id: exec_id,
+            deadline_at_millis: deadline,
+            hard_deadline_at_millis: hard_deadline,
+            timeouts_enabled: flag_a,
+            timeout_outcome: if flag_b {
+                AcceptedStepTimeoutOutcome::QuarantineSaga
+            } else {
+                AcceptedStepTimeoutOutcome::FailStep {
+                    requires_compensation: flag_a,
+                }
+            },
+            compensation_available: flag_a ^ flag_b,
+        },
+        3 => SagaChoreographyEvent::StepCompleted {
+            context,
+            output: Vec::new(),
+            saga_input: Vec::new(),
+            compensation_available: flag_a,
+            has_declared_effect: flag_b,
+        },
+        4 => SagaChoreographyEvent::StepFailed {
+            context,
+            participant_id: "p".into(),
+            error_code: None,
+            error: "boom".into(),
+            requires_compensation: flag_a,
+        },
+        5 => SagaChoreographyEvent::CompensationRequested {
+            context: context.clone(),
+            failed_step: step.into(),
+            reason: "boom".into(),
+            failure: crate::SagaFailureDetails {
+                step_name: step.into(),
+                participant_id: "p".into(),
+                error_code: None,
+                error_message: "boom".into(),
+                at_millis: ts,
+            },
+            steps_to_compensate: vec![step.into()],
+        },
+        6 => SagaChoreographyEvent::CompensationStarted { context },
+        7 => SagaChoreographyEvent::CompensationAccepted {
+            context,
+            participant_id: "p".into(),
+            execution_id: exec_id,
+            deadline_at_millis: deadline,
+            hard_deadline_at_millis: hard_deadline,
+        },
+        8 => SagaChoreographyEvent::CompensationCompleted { context },
+        9 => SagaChoreographyEvent::CompensationFailed {
+            context,
+            participant_id: "p".into(),
+            error: "comp boom".into(),
+            is_ambiguous: flag_a,
+        },
+        10 => SagaChoreographyEvent::SagaCompleted {
+            context: if flag_a {
+                ctx_at(TERMINAL_RESOLVER_STEP, saga_id, started_at, ts)
+            } else {
+                context
+            },
+        },
+        11 => SagaChoreographyEvent::SagaFailed {
+            context: if flag_a {
+                ctx_at(TERMINAL_RESOLVER_STEP, saga_id, started_at, ts)
+            } else {
+                context
+            },
+            reason: "failed".into(),
+            failure: None,
+        },
+        _ => SagaChoreographyEvent::SagaQuarantined {
+            context,
+            reason: "quarantined".into(),
+            step: step.into(),
+            participant_id: "p".into(),
+        },
+    }
+}
+
+fn assert_deadline_index_invariant(resolver: &TerminalResolver) {
+    let mut indexed_ids: HashSet<SagaId> = HashSet::new();
+    for &(ts, id) in &resolver.deadline_index {
+        assert!(
+            indexed_ids.insert(id),
+            "duplicate deadline_index entry for {id:?}"
+        );
+        let state = resolver
+            .states
+            .get(&id)
+            .expect("deadline_index entry must correspond to a tracked run");
+        assert!(
+            !state.is_terminal(),
+            "deadline_index entry {id:?} must not be terminal"
+        );
+        assert_eq!(state.indexed_deadline, Some(ts));
+    }
+    for (&id, state) in &resolver.states {
+        if state.is_terminal() {
+            assert!(
+                !indexed_ids.contains(&id),
+                "terminal run {id:?} must not have a deadline_index entry"
+            );
+            assert_eq!(state.indexed_deadline, None);
+        } else {
+            assert!(
+                indexed_ids.contains(&id),
+                "non-terminal run {id:?} must have exactly one deadline_index entry"
+            );
+            let ts = state
+                .indexed_deadline
+                .expect("non-terminal run must track indexed_deadline");
+            assert!(resolver.deadline_index.contains(&(ts, id)));
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+    #[test]
+    fn deadline_index_holds_exactly_the_non_terminal_runs(
+        ops in {
+            use proptest::prelude::*;
+            proptest::collection::vec(
+                prop_oneof![
+                    (
+                        1u64..=4,
+                        prop_oneof![Just(1_000u64), Just(2_000u64), Just(3_000u64)],
+                        1_000u64..=3_200,
+                        0usize..5,
+                        0u8..13,
+                        any::<bool>(),
+                        any::<bool>(),
+                        0u8..3,
+                        0u64..150,
+                    ).prop_map(|(saga_id, started_at, ts, step_idx, kind, flag_a, flag_b, exec_idx, deadline_offset)| {
+                        FuzzOp::Event { saga_id, started_at, ts, step_idx, kind, flag_a, flag_b, exec_idx, deadline_offset }
+                    }),
+                    (900u64..=3_500).prop_map(|ts| FuzzOp::Poll { ts }),
+                    (900u64..=3_500).prop_map(|ts| FuzzOp::Clamp { ts }),
+                    Just(FuzzOp::SettleRestored),
+                    (1u64..=4, prop_oneof![Just(1_000u64), Just(2_000u64), Just(3_000u64)])
+                        .prop_map(|(saga_id, started_at)| FuzzOp::LatchQuarantined { saga_id, started_at }),
+                    (1u64..=4).prop_map(|saga_id| FuzzOp::EvictQuarantine { saga_id }),
+                    (1u64..=4, prop_oneof![Just(1_000u64), Just(2_000u64), Just(3_000u64)])
+                        .prop_map(|(saga_id, started_at)| FuzzOp::EvictQuarantineForRun { saga_id, started_at }),
+                    (1u64..=4, prop_oneof![Just(1_000u64), Just(2_000u64), Just(3_000u64)])
+                        .prop_map(|(saga_id, started_at)| FuzzOp::EvictRun { saga_id, started_at }),
+                ],
+                1..40,
+            )
+        }
+    ) {
+        let mut policy = open_position_policy(Duration::from_millis(80));
+        policy.overall_timeout = Duration::from_millis(200);
+        let mut resolver = TerminalResolver::with_latch_retention(policy.clone(), 2);
+        let mut journal = Vec::new();
+        assert_deadline_index_invariant(&resolver);
+
+        for op in ops {
+            match op {
+                FuzzOp::Event {
+                    saga_id,
+                    started_at,
+                    ts,
+                    step_idx,
+                    kind,
+                    flag_a,
+                    flag_b,
+                    exec_idx,
+                    deadline_offset,
+                } => {
+                    let event = build_fuzz_event(
+                        saga_id,
+                        started_at,
+                        ts,
+                        step_idx,
+                        kind,
+                        flag_a,
+                        flag_b,
+                        exec_idx,
+                        deadline_offset,
+                    );
+                    let _ = resolver.ingest_at(&event, ts);
+                    journal.push(event);
+                }
+                FuzzOp::Poll { ts } => {
+                    let _ = resolver.poll_timeouts_at(ts);
+                }
+                FuzzOp::Clamp { ts } => {
+                    resolver.clamp_anchors_to_now(ts);
+                }
+                FuzzOp::SettleRestored => {
+                    let _ = resolver.settle_restored_unstarted_steps();
+                }
+                FuzzOp::LatchQuarantined { saga_id, started_at } => {
+                    let _ = resolver.latch_quarantined_for_run(SagaId::new(saga_id), started_at);
+                }
+                FuzzOp::EvictQuarantine { saga_id } => {
+                    let _ = resolver.evict_reconciled_quarantine(SagaId::new(saga_id));
+                }
+                FuzzOp::EvictQuarantineForRun { saga_id, started_at } => {
+                    let _ = resolver.evict_reconciled_quarantine_for_run(SagaId::new(saga_id), started_at);
+                }
+                FuzzOp::EvictRun { saga_id, started_at } => {
+                    let _ = resolver.evict_reconciled_run(SagaId::new(saga_id), started_at);
+                }
+            }
+            assert_deadline_index_invariant(&resolver);
+        }
+
+        let mut restored = TerminalResolver::with_latch_retention(policy, 2);
+        let _ = restored.restore_for_recovery(&journal);
+        assert_deadline_index_invariant(&restored);
+        let _ = restored.settle_restored_unstarted_steps();
+        assert_deadline_index_invariant(&restored);
+    }
 }
