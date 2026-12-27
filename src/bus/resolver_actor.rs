@@ -1251,15 +1251,6 @@ impl TerminalResolverActor {
         {
             return;
         }
-        if let SagaChoreographyEvent::CompensationCompleted { context } = event
-            && self.resolver.is_comp_completed_for_run(
-                context.saga_id,
-                context.saga_started_at_millis,
-                context.step_name.as_ref(),
-            )
-        {
-            return;
-        }
         match fence {
             Fence::Pass => {}
             Fence::Drop => {
@@ -1298,47 +1289,14 @@ impl TerminalResolverActor {
             HashSet::new()
         };
         let event_ctx = event.context();
-        let unowned_comp_event = match event {
-            SagaChoreographyEvent::CompensationStarted { .. }
-                if !self.resolver.is_rolling_back_for_run(
-                    event_ctx.saga_id,
-                    event_ctx.saga_started_at_millis,
-                ) =>
-            {
-                Some("terminal_resolver_ignored_unowned_compensation_started")
-            }
-            SagaChoreographyEvent::CompensationAccepted { .. }
-                if !self.resolver.is_rolling_back_for_run(
-                    event_ctx.saga_id,
-                    event_ctx.saga_started_at_millis,
-                ) =>
-            {
-                Some("terminal_resolver_ignored_unowned_compensation_accepted")
-            }
-            SagaChoreographyEvent::CompensationCompleted { .. }
-                if !self.resolver.is_rolling_back_for_run(
-                    event_ctx.saga_id,
-                    event_ctx.saga_started_at_millis,
-                ) =>
-            {
-                Some("terminal_resolver_ignored_unowned_compensation_completed")
-            }
-            SagaChoreographyEvent::CompensationFailed { .. }
-                if !self
-                    .resolver
-                    .has_run(event_ctx.saga_id, event_ctx.saga_started_at_millis) =>
-            {
-                Some("terminal_resolver_ignored_unowned_compensation_failed")
-            }
-            _ => None,
-        };
-        if let Some(ignored_event) = unowned_comp_event {
-            tracing::warn!(
+        if self.resolver.ignores_undo_progress(event) {
+            tracing::debug!(
                 target: "core::saga",
-                event = ignored_event,
+                event = "terminal_resolver_ignored_compensation",
                 saga_type = self.saga_type.as_ref(),
                 saga_id = %event_ctx.saga_id,
-                step = event_ctx.step_name.as_ref()
+                step = event_ctx.step_name.as_ref(),
+                event_type = event.event_type()
             );
             return;
         }
@@ -1373,7 +1331,6 @@ impl TerminalResolverActor {
         } else {
             outputs
         };
-        let resolver_had_outputs = !outputs.is_empty();
         let mut filtered_outputs = Vec::with_capacity(outputs.len());
         let mut batch_outputs = Vec::new();
         for output in outputs {
@@ -1393,58 +1350,6 @@ impl TerminalResolverActor {
                 }
             }
             filtered_outputs.push(output);
-        }
-        let ignored_comp_event = if !resolver_had_outputs && filtered_outputs.is_empty() {
-            match event {
-                SagaChoreographyEvent::CompensationStarted { .. }
-                    if !self.resolver.is_comp_started_for_run(
-                        event_ctx.saga_id,
-                        event_ctx.saga_started_at_millis,
-                        event_ctx.step_name.as_ref(),
-                    ) =>
-                {
-                    Some("terminal_resolver_ignored_unowned_compensation_started")
-                }
-                SagaChoreographyEvent::CompensationAccepted { execution_id, .. }
-                    if !self.resolver.has_seen_comp_execution_for_run(
-                        event_ctx.saga_id,
-                        event_ctx.saga_started_at_millis,
-                        event_ctx.step_name.as_ref(),
-                        execution_id,
-                    ) =>
-                {
-                    Some("terminal_resolver_ignored_unowned_compensation_accepted")
-                }
-                SagaChoreographyEvent::CompensationCompleted { .. }
-                    if !self.resolver.is_comp_completed_for_run(
-                        event_ctx.saga_id,
-                        event_ctx.saga_started_at_millis,
-                        event_ctx.step_name.as_ref(),
-                    ) =>
-                {
-                    Some("terminal_resolver_ignored_unowned_compensation_completed")
-                }
-                SagaChoreographyEvent::CompensationFailed { .. }
-                    if !self
-                        .resolver
-                        .has_run(event_ctx.saga_id, event_ctx.saga_started_at_millis) =>
-                {
-                    Some("terminal_resolver_ignored_unowned_compensation_failed")
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(ignored_event) = ignored_comp_event {
-            tracing::warn!(
-                target: "core::saga",
-                event = ignored_event,
-                saga_type = self.saga_type.as_ref(),
-                saga_id = %event_ctx.saga_id,
-                step = event_ctx.step_name.as_ref()
-            );
-            return;
         }
         if !incoming_quarantine && self.gate.is_quarantined(event_ctx) {
             if self.gate.is_run_quarantined(event_ctx) {

@@ -1080,7 +1080,7 @@ pub enum SagaBusPublishError {
     WatchdogUnavailable(Box<str>),
     /// Publication or saga start was rejected by admission, contract, or authority checks.
     #[error(
-        "saga start admission rejected: saga_type={saga_type} saga_id={saga_id} reason={reason}"
+        "saga event admission rejected: saga_type={saga_type} saga_id={saga_id} reason={reason}"
     )]
     AdmissionRejected {
         /// Identifier of the rejected saga run.
