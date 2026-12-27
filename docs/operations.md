@@ -73,7 +73,14 @@ load, Linux/Windows or external-service certification.
    `activate_terminal_resolver_recovery_for_contract`) only after binding is live
    and recovery has succeeded.
    Activation evaluates held outcomes and deadlines before releasing eligible
-   dependency triggers. A delivery count during recovery does not guarantee that
+   dependency triggers and outstanding undo requests. A recovered request
+   supplies evidence to the managed resolver. Only the current, unstarted
+   rollback owner receives a request at activation. The resolver reuses a
+   journaled request even if the owner lost its inbox before recording receipt.
+   An open undo intent without a confirmed result or live acceptance requires
+   reconciliation. An accepted undo waits for its existing execution. A proven
+   completion can resend its acknowledgement without repeating business undo.
+   A delivery count during recovery does not guarantee that
    any business work will be triggered. Keep all required subscribers bound
    through activation and monitor shortfalls and quarantine outcomes. Only then admit new `SagaStarted` events.
 
@@ -98,6 +105,16 @@ changes the assessment of a closed run goes to the resolver without triggering
 participant work. Missing start detail is expected for compacted closed runs.
 An unresolved run with no retained start is isolated and quarantined at activation.
 
+For a workflow with a declared graph, success requires completed paths from
+the start steps to the winning steps. An early result can still supply rollback
+evidence. If it would trigger more work, the resolver holds its payload until
+its prerequisites arrive. The resolver also decides whether to release new
+triggers queued behind a step failure. In both cases, strict publication can
+report a single resolver delivery. Check the eventual terminal outcome for
+delivery shortfalls. A ready live path still reports owner shortfalls inline.
+Keep subscriber callbacks nonblocking since a deferred trigger may be released
+on the resolver worker.
+
 Rollback and accepted quarantine stop new forward work immediately. A queued
 quarantine blocks both the affected run and later runs of the same ID before
 the journal confirms it or a waiter receives a reply. Late forward results still reach the resolver so it can track any
@@ -110,6 +127,12 @@ branch has already settled an AnyOf or quorum run, a delayed branch skips
 execution. If settlement races the local intent, the participant records
 non-execution and the terminal together. Ambiguous storage or delivery
 failures still require quarantine.
+
+Managed participants check the run again between preparing a declared effect
+and calling `dispatch_effect`. If the handoff is refused, the prepared data is
+retained for reconciliation. A queued undo also needs permission from the
+resolver for that exact run and step, including after local intent persistence.
+These checks cannot cancel calls that have already begun.
 
 For a replacement, stop new traffic and drain the old actor, then unsubscribe
 and release its store. Reopen the same environment and `participant_key`,
