@@ -13,7 +13,7 @@ use crate::{
     HasSagaWorkflowParticipants, SagaChoreographyBus, SagaChoreographyEvent, SagaParticipant,
 };
 
-/// Unforgeable capability wrapper authenticating that a choreography event crossed
+/// Crate-constructed capability wrapper confirming that a choreography event crossed
 /// the bus's tell-ingress boundary.
 ///
 /// External callers holding a `SyncActorRef<A>` or `AsyncActorRef<A>` cannot

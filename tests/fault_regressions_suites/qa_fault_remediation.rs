@@ -1,4 +1,4 @@
-//! Permanent regression suite for Adversarial QA findings PB-01..PB-08 and v0.2.0 API parity.
+//! Permanent regression suite for QA findings PB-01..PB-08 and v0.2.0 API parity.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

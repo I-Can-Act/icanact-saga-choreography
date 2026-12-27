@@ -197,7 +197,7 @@ fn recovered_deadline_is_held_until_activation_then_delivered_once() {
     bus.attach_durable_terminal_resolver_for_contract::<BusContract, _>("qa", Arc::clone(&journal))
         .unwrap();
 
-    // Deadline (1s) expires well inside this window; nothing may escape.
+    // Deadline (1s) expires well inside this window; nothing may be published.
     assert!(
         rx.recv_timeout(Duration::from_millis(2_500)).is_err(),
         "recovered rollback published before binding/activation"
@@ -645,7 +645,7 @@ fn ingress_driven_recovery_output_is_held_until_activation_too() {
             SagaChoreographyEvent::SagaCompleted { .. }
         )),
         0,
-        "ingress-driven recovery output escaped before activation"
+        "ingress-driven recovery output was published before activation"
     );
     bus.activate_terminal_resolver_recovery("qa").unwrap();
     assert!(wait_until(Duration::from_secs(1), || count(

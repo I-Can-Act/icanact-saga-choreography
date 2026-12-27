@@ -668,7 +668,7 @@ impl AdmissionIndex {
         }
     }
 
-    /// Bound both ids and full-run fences. Reusing one id must not bypass the
+    /// Bound both ids and full-run fences. Reusing one id must not avoid the
     /// capacity of an ephemeral resolver by growing its run vector forever.
     pub(super) fn has_capacity_for(&mut self, context: &SagaContext) -> bool {
         self.make_room_for(Some(context.saga_id));

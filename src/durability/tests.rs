@@ -8138,7 +8138,8 @@ fn round12_p1_3_retain_late_accepted_completion_write_outage_records_authoritati
 }
 
 #[test]
-fn round12_p2_1_current_run_non_boundary_events_do_not_reset_win_closed_or_hijack_active_segment() {
+fn round12_p2_1_current_run_non_boundary_events_do_not_reset_win_closed_or_take_over_active_segment()
+ {
     use crate::{ParticipantEvent, ParticipantTerminalKind};
     let r1 = DeterministicContextBuilder::default()
         .with_saga_id(12_021)
@@ -8260,7 +8261,7 @@ fn round12_p2_1_current_run_non_boundary_events_do_not_reset_win_closed_or_hijac
         cur.entries
             .iter()
             .any(|e| matches!(e.event, ParticipantEvent::Quarantined { .. })),
-        "R1 non-boundary event must not hijack R2 active_segment and drop R2's implicit Quarantined"
+        "R1 non-boundary event must not take over R2 active_segment and drop R2's implicit Quarantined"
     );
     assert_eq!(
         super::classify_recovery(&s2_entries, 300),

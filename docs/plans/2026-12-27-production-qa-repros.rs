@@ -1,5 +1,5 @@
 // Diagnostic appendix for 0c9b3f8. Append to a disposable copy of the order
-// lifecycle fixture as described in the QA plan. Each probe demonstrates the
+// lifecycle fixture as described in the QA plan. Each test demonstrates the
 // observed failure before asserting the safety property. After a fix, replace
 // the reproduction setup with the expected rejection at its actual boundary.
 #[cfg(feature = "lmdb")]

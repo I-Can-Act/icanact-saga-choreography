@@ -1374,7 +1374,7 @@ pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
 }
 
 /// Publishes previously collected startup recovery events to `bus` through the
-/// authenticated recovery publication path. Returns the number of events with
+/// internal recovery publication path. Returns the number of events with
 /// positive delivery, including events buffered for ordered ingress. The count
 /// measures delivery rather than resolver persistence.
 ///
@@ -1503,7 +1503,7 @@ fn resolver_quarantine_is_durable(
 }
 
 /// Recovers all registered participants, hydrates volatile state, and strictly publishes
-/// recovered events to the attached bus through the authenticated recovery path.
+/// recovered events to the attached bus through the internal recovery path.
 /// Returns the number of events with positive delivery, including ordered ingress buffers.
 ///
 /// Publication continues across all recovered events even if one event fails strictly,

@@ -1,4 +1,4 @@
-//! Permanent end-to-end adversarial regression suite for QA v5 findings (PB-01..PB-12).
+//! Permanent end-to-end fault regression suite for QA v5 findings (PB-01..PB-12).
 #![cfg(all(feature = "lmdb", feature = "test-harness"))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1239,7 +1239,7 @@ fn qa5_pb07_post_terminal_escalation_parity_between_admission_and_resolver() {
 }
 
 // ============================================================================
-// 8. QA5 PB-08: authority spoofing rejected & SagaTellEnvelope enforced
+// 8. QA5 PB-08: non-owner events rejected & SagaTellEnvelope enforced
 // ============================================================================
 
 define_saga_workflow_contract! {
@@ -1316,7 +1316,7 @@ impl local_sync::SyncActor for TellEnvelopeActor {
 }
 
 #[test]
-fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
+fn qa5_pb08_non_owner_events_rejected_and_tell_envelope_enforced() {
     let dir = tempdir().unwrap();
     let journal = Arc::new(
         LmdbTerminalResolverJournal::open(dir.path(), Qa5Pb08Contract::saga_type()).unwrap(),
@@ -1350,8 +1350,8 @@ fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
         .publish_strict(SagaChoreographyEvent::CompensationRequested {
             context: ctx.next_step_unchecked("step_a"),
             failed_step: "step_a".into(),
-            reason: "spoof".into(),
-            failure: sample_failure("step_a", "p-a", "spoof"),
+            reason: "not from resolver".into(),
+            failure: sample_failure("step_a", "p-a", "not from resolver"),
             steps_to_compensate: vec!["step_a".into()],
         })
         .expect_err("external CompensationRequested must be rejected");
@@ -1363,7 +1363,7 @@ fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
             context: ctx.next_step_unchecked(TERMINAL_RESOLVER_STEP),
             participant_id: "p-a".into(),
             error_code: None,
-            error: "spoof step".into(),
+            error: "reserved step name".into(),
             requires_compensation: false,
         })
         .expect_err("step_name == terminal_resolver must be rejected");
@@ -1375,7 +1375,7 @@ fn qa5_pb08_authority_spoofing_rejected_and_tell_envelope_enforced() {
             context: ctx.next_step_unchecked("step_a"),
             participant_id: TERMINAL_RESOLVER_STEP.into(),
             error_code: None,
-            error: "spoof participant".into(),
+            error: "reserved participant id".into(),
             requires_compensation: false,
         })
         .expect_err("participant_id == terminal_resolver must be rejected");

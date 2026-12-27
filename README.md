@@ -7,7 +7,7 @@ Choreography-based saga coordination for `icanact-core` actors.
 - Saga event model (`SagaChoreographyEvent`, `SagaTerminalReply` / `SagaReplyTo` alias, `SagaFailureDetails::new`, `SagaReplyError`, `SagaContext::{try_new_root, try_from_parts, try_next_run_start_millis, try_with_step_name, try_next_step}`)
 - Participant traits (`SagaParticipant`, `AsyncSagaParticipant`, `SagaWorkflowParticipant`, `AsyncSagaWorkflowParticipant`)
 - Embedded participant-local saga state (`SagaParticipantSupport<S>` including `accepted_workflow_steps`, `accepted_workflow_compensations`, and `evict_reconciled_quarantine`) and scoped accepted handles (`SagaStateExt`, `AcceptedStepPolicy::try_new`, `AcceptedStepError::Durability` preserving `#[source] Option<JournalError>`)
-- Typestate startup coordinator (`bus.workflow::<C>()?.attach_durable_resolver(...)` -> `spawn_sync` / `spawn_async` / `recover_and_publish_step` -> `.activate()?`), fluent managed ingress (`SagaIngress` with `IntoSagaIngressEvent`), fluent spawning/binding builders (`bus.spawn_*` returning `#[must_use] SagaBoundParticipant`, `bus.bind_*` with contract-validated `bind_participant`, `bind_participant_with_id`, and topic-only `bind_observer`), capability-authenticated tell ingress (`SagaTellEnvelope`), supervised channel auto-reconnect across restarts (`Closed` detection and re-registration), and authenticated terminal resolver (`PublishOrigin::Resolver`)
+- Typestate startup coordinator (`bus.workflow::<C>()?.attach_durable_resolver(...)` -> `spawn_sync` / `spawn_async` / `recover_and_publish_step` -> `.activate()?`), fluent managed ingress (`SagaIngress` with `IntoSagaIngressEvent`), fluent spawning/binding builders (`bus.spawn_*` returning `#[must_use] SagaBoundParticipant`, `bus.bind_*` with contract-validated `bind_participant`, `bind_participant_with_id`, and topic-only `bind_observer`), capability-checked tell ingress (`SagaTellEnvelope`), supervised channel auto-reconnect across restarts (`Closed` detection and re-registration), and origin-checked terminal resolver (`PublishOrigin::Resolver`)
 - Run-scoped durable queries and quarantine eviction (`bus.read_durable_run_events(&ctx) -> Result<Vec<TerminalResolverJournalEntry>, SagaBusQueryError>`, `bus.evict_reconciled_quarantine(&ctx)`)
 - `shared-lmdb` (`heed 0.22 WithoutTls`) backing via `LmdbMultiDbStore` co-location with dynamic `MDB_MAP_FULL` auto-growth (16 GiB default cap; `.with_max_map_size_bytes(...)`, `.with_durability(DurabilityMode)`, and typed `LmdbConfigError` from `LmdbOpenOptions::from_env()`), BLAKE3 long dedupe hashing, zero-write-txn idle maintenance probe, and fail-closed duplicate `participant_key` enforcement (`SagaBindError::DuplicateParticipantNamespace`)
 - Public submodules (`binding`, `contracts`, `durability`, `resolver`, `storage`, `state`, `testkit`, `prelude`) and curated crate-root exports (including `AcceptedStepPolicyError`, `LmdbConfigError`, and `SagaSupportPublishError`)
@@ -75,7 +75,7 @@ let setup = bus
 // - `let risk = setup.spawn_sync(risk_actor).channel::<OpenPositionContract>("saga", 32).bind_workflow()?;`
 //   (returns `#[must_use] SagaBoundParticipant`; dropping it unsubscribes the participant,
 //   or call `.into_parts()` to detach ownership. `.tell(MyCmd::SagaEvent)` receives a
-//   capability-authenticated `SagaTellEnvelope` accepted by `SagaIngress` via `IntoSagaIngressEvent`.)
+//   capability-checked `SagaTellEnvelope` accepted by `SagaIngress` via `IntoSagaIngressEvent`.)
 // - With the bound participant's `support` attached to this bus, run
 //   `setup.recover_and_publish_step(&mut support, "risk_check")?;`
 // - For pre-spawned actors that ALREADY called `actor.attach_saga_bus(bus.clone())?`,
@@ -119,7 +119,7 @@ to atomically persist expired rejections/recovery quarantines, hydrate volatile 
 emitted choreography events -> (3) bind all required participants (`setup.spawn_*` returning
 `SagaBoundParticipant`, or `bus.bind_*`) and publish collected startup events via
 `durability::publish_recovered_participant_events(&mut support, &bus, events)`. To combine
-collection and authenticated publication after binding, call
+collection and internal recovery publication after binding, call
 `setup.recover_and_publish_step(&mut support, step_name)` for this contract or
 `durability::recover_and_publish_participant_startup(&mut support, registrations)` for a shared store.
 Publication attempts all events and counts those with positive delivery. Managed recovery
@@ -137,11 +137,11 @@ history is refused on open. Under resolver overload,
 `SagaStarted` backpressure refuses new starts before journaling or fanout; `SagaBusConfig` exposes
 per-bus `resolver_mailbox_capacity` and `waiter_capacity` alongside admission and retention
 settings. Channel bindings automatically detect `Closed` senders and re-register once across
-supervised actor restarts. Terminal authority is authenticated by internal `PublishOrigin::Resolver`
-(external callers cannot forge `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or bypass
+supervised actor restarts. Terminal authority is identified by internal `PublishOrigin::Resolver`
+(external callers cannot use `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or skip
 pre-activation/known-run quarantine checks, and external `SagaQuarantined` for unknown or detached
 runs is rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout, resolver
-ingress, or durable journaling). Route incoming events (or capability-authenticated
+ingress, or durable journaling). Route incoming events (or capability-checked
 `SagaTellEnvelope` values) through
 `SagaIngress::sync_participant(self, event).apply()` (or `sync_workflow` / `async_participant` /
 `async_workflow`). Run-scoped inspection and operator reconciliation helpers include
@@ -180,7 +180,7 @@ keys and reconciliation. See [docs/operations.md](docs/operations.md).
 ## Timeout Semantics
 
 - `overall_timeout`: forward wall-clock budget; forward expiry with known effects starts
-  rollback with renewed budgets instead of bypassing undo.
+  rollback with renewed budgets instead of skipping undo.
 - `stalled_timeout`: resettable watchdog budget; resets on participant progress events.
 - Expiry or failed undo while rollback is unresolved quarantines and retains evidence.
 
@@ -191,8 +191,8 @@ Integration tests are consolidated into 5 domain binaries (eliminating 34 redund
 - `lifecycle_e2e` (`tests/lifecycle_e2e.rs`): sync/async workflow E2E, parallel failure, fixtures, testkit smoke
 - `bus_resolver` (`tests/bus_resolver.rs`): bus admission, backpressure, drop deadlock, resolver ownership & sequencing
 - `durability_memory` (`tests/durability_memory.rs`): in-memory participant store, state, helpers, recovery
-- `durability_lmdb` (`tests/durability_lmdb.rs`): `shared-lmdb` persistence, co-location, compaction & adversarial LMDB checks
-- `adversarial_regressions` (`tests/adversarial_regressions.rs`): cross-subsystem QA adversarial regression suites
+- `durability_lmdb` (`tests/durability_lmdb.rs`): `shared-lmdb` persistence, co-location, compaction & edge-case LMDB checks
+- `fault_regressions` (`tests/fault_regressions.rs`): cross-subsystem QA fault regression suites
 
 Commands:
 
@@ -200,7 +200,7 @@ Commands:
 - Harness-enabled e2e: `cargo test --features test-harness`
 - LMDB durability integration: `cargo test --features lmdb`
 - Everything: `cargo test --all-features`
-- Individual domain binary: `cargo test --test bus_resolver` (or `lifecycle_e2e`, `durability_memory`, `durability_lmdb`, `adversarial_regressions`)
+- Individual domain binary: `cargo test --test bus_resolver` (or `lifecycle_e2e`, `durability_memory`, `durability_lmdb`, `fault_regressions`)
 
 `README.md` Rust examples (including the one above) are compiled as `ReadmeDoctests` by
 `cargo test --doc --all-features` (or `cargo test --doc --features lmdb`; blocks marked `no_run`

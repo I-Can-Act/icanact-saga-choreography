@@ -639,7 +639,7 @@ fn healthy_recovery_releases_a_dependency_once_after_activation() {
         drain(&bus);
         assert!(
             inbox.lock().unwrap().is_empty(),
-            "dependency escaped before activation"
+            "dependency was released before activation"
         );
         bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();
         bus.activate_terminal_resolver_recovery(SAGA_TYPE).unwrap();

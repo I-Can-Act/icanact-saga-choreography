@@ -1837,7 +1837,7 @@ mod tests {
     #[test]
     fn register_workflow_contract_rejects_prebound_unknown_steps_without_partial_registration() {
         let bus = SagaChoreographyBus::new();
-        bus.subscribe_workflow_step_fn("order_lifecycle", "rogue_step", |_| true)
+        bus.subscribe_workflow_step_fn("order_lifecycle", "undeclared_step", |_| true)
             .expect("prebinding without contract should succeed");
 
         let err = bus
@@ -1849,7 +1849,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            err.to_string().contains("unknown_steps=rogue_step"),
+            err.to_string().contains("unknown_steps=undeclared_step"),
             "unexpected error payload: {err}"
         );
 
@@ -3320,7 +3320,7 @@ mod admission_tests {
         assert_eq!(
             count(&seen, is_completed),
             0,
-            "queued completion cannot escape quarantine"
+            "queued completion must not be published while quarantined"
         );
     }
 
@@ -4081,25 +4081,25 @@ mod admission_tests {
     }
 
     #[test]
-    fn spoofed_non_resolver_terminal_event_is_rejected() {
+    fn non_resolver_terminal_event_is_rejected() {
         let (bus, _seen) = bus_with::<Chain>(None, AdmissionLimits::default());
         let c = ctx("adm_chain", 9501, "a", SagaContext::now_millis());
         bus.publish_strict(started(&c)).unwrap();
-        let spoofed = SagaChoreographyEvent::SagaCompleted {
+        let external = SagaChoreographyEvent::SagaCompleted {
             context: c.next_step_unchecked("a"),
         };
         let err = bus
-            .publish_strict(spoofed)
+            .publish_strict(external)
             .expect_err("non-resolver SagaCompleted must be rejected");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
 
         assert!(bus.detach_terminal_resolver("adm_chain"));
-        let spoofed_after_detach = SagaChoreographyEvent::SagaCompleted {
+        let external_after_detach = SagaChoreographyEvent::SagaCompleted {
             context: c.next_step_unchecked("a"),
         };
         let err = bus
-            .publish_strict(spoofed_after_detach)
+            .publish_strict(external_after_detach)
             .expect_err("non-resolver SagaCompleted must stay rejected while detached");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
@@ -4421,7 +4421,7 @@ mod admission_tests {
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let base = SagaContext::now_millis();
         let active = ctx("adm_chain", 9920, "a", base);
-        let spoofed = ctx("adm_chain", 9921, "a", base);
+        let external = ctx("adm_chain", 9921, "a", base);
         journal.append(started(&active)).unwrap();
 
         let bus = SagaChoreographyBus::new();
@@ -4461,24 +4461,24 @@ mod admission_tests {
             SagaTerminalOutcome::Quarantined { .. }
         ));
 
-        let spoofed_quarantine = SagaChoreographyEvent::SagaQuarantined {
-            context: spoofed.next_step_unchecked("a"),
-            reason: "spoofed unknown run quarantine".into(),
+        let external_quarantine = SagaChoreographyEvent::SagaQuarantined {
+            context: external.next_step_unchecked("a"),
+            reason: "external unknown run quarantine".into(),
             step: "a".into(),
             participant_id: "pa".into(),
         };
         let err = bus
-            .publish_strict(spoofed_quarantine)
-            .expect_err("spoofed external quarantine for unknown run must be rejected");
+            .publish_strict(external_quarantine)
+            .expect_err("external quarantine for unknown run must be rejected");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
-        let spoofed_waiter = register_run_waiter(&bus, &spoofed);
+        let external_waiter = register_run_waiter(&bus, &external);
         assert!(
-            spoofed_waiter
+            external_waiter
                 .recv_timeout(Duration::from_millis(100))
                 .is_err(),
-            "spoofed external quarantine for unknown run must not satisfy waiter"
+            "external quarantine for unknown run must not satisfy waiter"
         );
-        assert!(bus.take_terminal_outcome_for_run(&spoofed).is_none());
+        assert!(bus.take_terminal_outcome_for_run(&external).is_none());
     }
 }
 
@@ -5409,36 +5409,36 @@ mod wave3_tests {
     }
 
     #[test]
-    fn pb01_spoofed_terminal_resolver_step_external_publish_is_rejected() {
+    fn pb01_external_publish_of_terminal_resolver_step_is_rejected() {
         let (bus, _seen) = setup_bus::<InMemoryTerminalResolverJournal>(None);
         let c = ctx(101, "a", SagaContext::now_millis());
         bus.publish_strict(started(&c)).unwrap();
 
-        let spoofed_completed = SagaChoreographyEvent::SagaCompleted {
+        let external_completed = SagaChoreographyEvent::SagaCompleted {
             context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
         };
         let err = bus
-            .publish_strict(spoofed_completed)
+            .publish_strict(external_completed)
             .expect_err("external SagaCompleted with TERMINAL_RESOLVER_STEP must be rejected");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
 
-        let spoofed_failed = SagaChoreographyEvent::SagaFailed {
+        let external_failed = SagaChoreographyEvent::SagaFailed {
             context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
-            reason: "spoof".into(),
+            reason: "not from resolver".into(),
             failure: None,
         };
         let err = bus
-            .publish_strict(spoofed_failed)
+            .publish_strict(external_failed)
             .expect_err("external SagaFailed with TERMINAL_RESOLVER_STEP must be rejected");
         assert!(matches!(err, SagaBusPublishError::AdmissionRejected { .. }));
         assert!(bus.take_terminal_outcome_for_run(&c).is_none());
 
-        // Unknown run quarantine with spoofed TERMINAL_RESOLVER_STEP must not store outcome.
+        // Unknown run quarantine with caller-supplied TERMINAL_RESOLVER_STEP must not store outcome.
         let unknown = ctx(102, TERMINAL_RESOLVER_STEP, SagaContext::now_millis());
         let _ = bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
             context: unknown.clone(),
-            reason: "spoof".into(),
+            reason: "not from resolver".into(),
             step: TERMINAL_RESOLVER_STEP.into(),
             participant_id: TERMINAL_RESOLVER_STEP.into(),
         });
@@ -6039,7 +6039,7 @@ mod wave3_tests {
         let err = bus
             .publish_strict(SagaChoreographyEvent::SagaQuarantined {
                 context: unknown.next_step_unchecked("a"),
-                reason: "spoofed".into(),
+                reason: "external".into(),
                 step: "a".into(),
                 participant_id: "pa".into(),
             })
@@ -6630,7 +6630,7 @@ mod wave3_tests {
         let flag = Arc::clone(&delivered_after_panic);
         bus.subscribe_checked_fn(W3Chain::saga_type(), |e| {
             if matches!(e, SagaChoreographyEvent::SagaCompleted { .. }) {
-                panic!("adversarial subscriber panic on SagaCompleted");
+                panic!("test subscriber panic on SagaCompleted");
             }
             true
         })
@@ -6773,7 +6773,7 @@ mod wave3_tests {
                 context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
                 participant_id: "pa".into(),
                 error_code: None,
-                error: "spoof".into(),
+                error: "not from resolver".into(),
                 requires_compensation: false,
             })
             .unwrap_err();
@@ -6785,7 +6785,7 @@ mod wave3_tests {
                 context: c.next_step_unchecked("a"),
                 participant_id: TERMINAL_RESOLVER_STEP.into(),
                 error_code: None,
-                error: "spoof".into(),
+                error: "not from resolver".into(),
                 requires_compensation: false,
             })
             .unwrap_err();
@@ -6796,12 +6796,12 @@ mod wave3_tests {
             .publish_strict(SagaChoreographyEvent::CompensationRequested {
                 context: c.next_step_unchecked("a"),
                 failed_step: "a".into(),
-                reason: "spoof".into(),
+                reason: "not from resolver".into(),
                 failure: crate::SagaFailureDetails {
                     step_name: "a".into(),
                     participant_id: "pa".into(),
                     error_code: None,
-                    error_message: "spoof".into(),
+                    error_message: "not from resolver".into(),
                     at_millis: 1,
                 },
                 steps_to_compensate: vec!["a".into()],
@@ -6861,7 +6861,7 @@ mod wave3_tests {
         let err = bus
             .publish_strict(SagaChoreographyEvent::SagaQuarantined {
                 context: c.clone(),
-                reason: "spoof".into(),
+                reason: "not from resolver".into(),
                 step: "a".into(),
                 participant_id: "pa".into(),
             })
@@ -7126,7 +7126,7 @@ mod wave3_tests {
             Err(SagaBusPublishError::AdmissionRejected { .. })
         ));
 
-        // Authenticated participant recovery path accepts pre-activation resolver-authored
+        // Internal participant recovery path accepts pre-activation resolver-authored
         // CompensationRequested so startup recovery completes cleanly.
         let stats = bus
             .publish_participant_recovery(resolver_comp_req.clone())
@@ -9294,7 +9294,7 @@ mod wave3_tests {
     }
 
     #[test]
-    fn round5_fanout_race_untracked_newer_non_quarantine_cannot_forge_completion() {
+    fn round5_fanout_race_untracked_newer_non_quarantine_cannot_produce_completion() {
         let journal = Arc::new(InMemoryTerminalResolverJournal::default());
         let bus = SagaChoreographyBus::with_config(
             SagaBusConfig::default()
@@ -9375,7 +9375,7 @@ mod wave3_tests {
             Fence::Drop
         );
 
-        // Both legitimate runs complete cleanly with active_runs == 0 and no forged completion.
+        // Both legitimate runs complete cleanly with active_runs == 0 and no false completion.
         bus.publish_strict(completed(&run1, "a", 10, true)).unwrap();
         bus.publish_strict(completed(&run2, "a", 20, true)).unwrap();
         assert!(wait_until(Duration::from_secs(3), || {
@@ -9398,7 +9398,7 @@ mod wave3_tests {
                 matches!(e, SagaChoreographyEvent::SagaCompleted { .. })
                     && e.context().saga_started_at_millis == now + 100
             }),
-            "untracked newer non-quarantine event must never forge SagaCompleted: {:?}",
+            "untracked newer non-quarantine event must never produce SagaCompleted: {:?}",
             *guard
         );
         assert_eq!(gate.index().active_runs(), 0);

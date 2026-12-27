@@ -439,7 +439,7 @@ fn start_is_visible_on_the_real_bus_while_business_work_outlives_resolver_deadli
                 SagaChoreographyEvent::SagaFailed { .. }
             )),
             0,
-            "{mode:?}: ordinary Failed escaped while managed work was running"
+            "{mode:?}: ordinary Failed was published while managed work was running"
         );
         assert!(
             matches!(

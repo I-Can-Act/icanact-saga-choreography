@@ -4,7 +4,7 @@
 
 ## Implementation update
 
-T1–T8 are implemented in the working tree. The findings and original reproduction instructions below describe the audited revision. Their line numbers refer to `0c9b3f8`. Use the maintained tests below for the corrected behavior. [Migration notes](../migration.md#unreleased-changes-after-0c9b3f8) cover the source and behavior changes.
+T1–T8 are implemented in the working tree. The findings and original reproduction instructions below describe the reviewed revision. Their line numbers refer to `0c9b3f8`. Use the maintained tests below for the corrected behavior. [Migration notes](../migration.md#unreleased-changes-after-0c9b3f8) cover the source and behavior changes.
 
 | Work | Failure reproduced before the change | Regression coverage after the change |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ The gate enforces exclusive resolver ownership within one process. Deployments m
 
 ## Original QA decision
 
-**Hold the release at the audited revision.** The durable resolver recorded success without a start and, in a separate run, after just one of three required steps. The first case also invoked a real participant's business method. Fix admission and policy agreement before relying on a successful reply.
+**Hold the release at the reviewed revision.** The durable resolver recorded success without a start and, in a separate run, after just one of three required steps. The first case also invoked a real participant's business method. Fix admission and policy agreement before relying on a successful reply.
 
 **2 P0 · 6 P1 · 2 P2.** The seven reproductions cover A–G. H–J are source findings.
 
@@ -30,7 +30,7 @@ The review assumes a production workflow uses a registered contract, a durable r
 
 ## Baseline verification
 
-The checkout advanced from `f46309a` to `0c9b3f8` during setup. The only changes were build routing and three test pinning expressions. The completed builds and probes used the latter revision.
+The checkout advanced from `f46309a` to `0c9b3f8` during setup. The only changes were build routing and three test pinning expressions. The completed builds and reproductions used the latter revision.
 
 | Check | Result |
 | --- | --- |
@@ -39,9 +39,9 @@ The checkout advanced from `f46309a` to `0c9b3f8` during setup. The only changes
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
 | `cargo test --locked --offline --no-fail-fast` | 950 passed, including two doctests |
 | Same tests with `--all-features` | 1,188 passed, including three doctests |
-| [Additional probes](2026-12-27-production-qa-probes.rs) | Seven safety assertions failed, reproduced twice |
+| [Additional reproductions](2026-12-27-production-qa-repros.rs) | Seven safety assertions failed, reproduced twice |
 
-The configured build worker ran Linux x86-64. Suite counts overlap. Probes used temporary LMDB resolver journals, the existing order lifecycle fixture, controlled inboxes and, where indicated, synchronous actors with separate in-memory participant stores. The recovery probe used an LMDB participant store. No external business service was called. Execution counts measure business method calls. External losses, multiple OS processes, power failure, sustained load and other platforms were not tested.
+The configured build worker ran Linux x86-64. Suite counts overlap. Reproductions used temporary LMDB resolver journals, the existing order lifecycle fixture, controlled inboxes and, where indicated, synchronous actors with separate in-memory participant stores. The recovery reproduction used an LMDB participant store. No external business service was called. Execution counts measure business method calls. External losses, multiple OS processes, power failure, sustained load and other platforms were not tested.
 
 ## P0 findings
 
@@ -49,7 +49,7 @@ The configured build worker ran Linux x86-64. Suite counts overlap. Probes used 
 
 **Reproduced by `no_start`.** Activate and bind the workflow. For a fresh context, publish only the position and balance completions through `publish_strict`. The order actor executed once. The entire resolver history was `StepCompleted → StepCompleted → StepStarted → StepCompleted → SagaCompleted`. There was no `SagaStarted`.
 
-[Bus publication](../../src/bus/mod.rs#L1542) reserves starts, but [fanout](../../src/bus/mod.rs#L1705) reaches subscribers before the [resolver checks the event](../../src/bus/resolver_actor.rs#L1167). The [unknown-run branch](../../src/bus/admission.rs#L1066) can return `Pass` and [ingestion](../../src/resolver/mod.rs#L1503) creates state. A delayed or misrouted completion can therefore bypass startup. A resolver-only fix would still leave downstream business execution exposed.
+[Bus publication](../../src/bus/mod.rs#L1542) reserves starts, but [fanout](../../src/bus/mod.rs#L1705) reaches subscribers before the [resolver checks the event](../../src/bus/resolver_actor.rs#L1167). The [unknown-run branch](../../src/bus/admission.rs#L1066) can return `Pass` and [ingestion](../../src/resolver/mod.rs#L1503) creates state. A delayed or misrouted completion can therefore skip startup. A resolver-only fix would still leave downstream business execution exposed.
 
 ### B · The contract and resolver can disagree on success
 
@@ -65,7 +65,7 @@ The configured build worker ran Linux x86-64. Suite counts overlap. Probes used 
 | D | **Two live resolver owners** · `two_buses` opened one LMDB path and type on two buses. A completed an old run. B's rejected replay warmed its cache. Both then admitted the identical successor, leaving two `SagaStarted` rows. [Ownership checks](../../src/bus/mod.rs#L2973) are bus-local and [resident histories](../../src/bus/admission.rs#L1400) skip rereads. | Two independent gates can fan out the same work even with sequential calls. This required two buses in one process. |
 | E | **Terminal cache contradicts LMDB** · `pre_attach_terminal` published an external failure after contract registration but before first attachment. After normal attachment and completion, LMDB held success while `take_terminal_outcome_for_run` returned the early failure. [Authority checks](../../src/bus/mod.rs#L1840) depend on resolver ownership and [the cache](../../src/bus/mod.rs#L610) keeps the first ordinary reply. | Startup traffic can determine an incorrect result for a later admitted run. |
 | F | **Recovery silently skipped** · `documented_registration` seeded one confirmed forward result. [README](../../README.md#L79) and [builder rustdoc](../../src/bus/mod.rs#L1246) specify type first. [Recovery](../../src/durability/recovery.rs#L1261) reads step first. The documented call returned `Ok(0)` and the same store returned `Ok(1)` with reversed arguments. | Startup appears successful while evidence remains unpublished. Separately, [operations](../operations.md#L55) and [integration](../integration_guide.md#L221) recommend raw strict replay even though [an existing test](../../src/bus/tests.rs#L6599) proves it rejects recovered resolver compensation requests. |
-| G | **Resolver waits on itself** · `callback_eviction` called eviction inside a synchronous completion subscriber. The callback entered and missed its one-second return deadline. [Broadcast](../../src/bus/resolver_actor.rs#L606) runs inline. [Eviction](../../src/bus/mod.rs#L3042) queues to that actor and [waits indefinitely](../../src/bus/resolver_actor.rs#L129) for its next turn, even for a no-op. | Resolution can stall across unrelated runs. The first combined probe process had to be stopped. The isolated test exited after reporting the failure. |
+| G | **Resolver waits on itself** · `callback_eviction` called eviction inside a synchronous completion subscriber. The callback entered and missed its one-second return deadline. [Broadcast](../../src/bus/resolver_actor.rs#L606) runs inline. [Eviction](../../src/bus/mod.rs#L3042) queues to that actor and [waits indefinitely](../../src/bus/resolver_actor.rs#L129) for its next turn, even for a no-op. | Resolution can stall across unrelated runs. The first combined reproduction process had to be stopped. The isolated test exited after reporting the failure. |
 | H | **Partial custom journal batch** · Source review only. The [trait default](../../src/resolver_journal.rs#L43) loops over fallible single appends. Failure on row two can leave row one committed despite the [atomicity contract](../operations.md#L332). [Resolver ingestion](../../src/bus/resolver_actor.rs#L1409) submits evidence and derived output together. | A custom adapter inheriting this default can expose a partial history on restart. The built-in memory and LMDB implementations override it. No failure was observed in those backends. |
 
 ## P2 findings
@@ -73,9 +73,9 @@ The configured build worker ran Linux x86-64. Suite counts overlap. Probes used 
 - **I · Recovery interprets evidence in several places.** [Startup](../../src/durability/recovery.rs#L1282) invokes [analysis](../../src/state_ext.rs#L1223), [run selection](../../src/durability/recovery.rs#L90) and [snapshot scanning](../../src/durability/recovery.rs#L396), then repeats the sequence after recovery writes. [Live execution](../../src/helpers/mod.rs#L1739) has its own clean rejection predicate. One unresolved-ID scan still involves several passes over each history. This is a maintenance risk. No performance regression was measured.
 - **J · Delivery errors can mislead operators.** [Delivery decisions](../../src/bus/mod.rs#L1980) evaluate the graph but [error construction](../../src/bus/mod.rs#L2052) counts a static required set plus one. For multi-branch AnyOf or partial quorum, [the set is empty](../../src/workflow_contract.rs#L97). A shortfall can report an empty path and a minimum of one even when the resolver alone received the event. Observer deliveries also contribute to aggregate counts.
 
-## Containment for the audited revision
+## Interim precautions for the reviewed revision
 
-Until patched, use one bus per resolver namespace and one active effect owner per workflow step. Use the contract builder and keep external publishers disconnected through setup. Accept live progress only from trusted sources correlated to admitted runs. Preserve existing external idempotency keys. Move administrative calls out of callbacks.
+Until patched, use one bus per resolver namespace and one active effect owner per workflow step. Use the contract builder and keep external publishers disconnected through setup. Accept live progress only from known sources correlated to admitted runs. Preserve existing external idempotency keys. Move administrative calls out of callbacks.
 
 For this revision pass `(step_name, saga_type)` to recovery. Publish collected events in their original order via `durability::publish_recovered_participant_events` before activation. Check expected pending work against the replay result. For suspected duplicate or missing work, stop affected starts, preserve both journals and reconcile external receipts before retrying. Do not prune evidence.
 
@@ -96,28 +96,28 @@ Keep the existing actors, ticket ordering, quarantine ledger and storage format.
 
 | Task | Depends on | Minimal change | Acceptance check |
 | --- | --- | --- | --- |
-| T1 · A, E | None | In `bus/mod.rs` and `bus/admission.rs`, decide once before fanout whether an event may trigger work, may only supply evidence, or must be refused. Use the existing exact-run lookup and phase, requiring evidence of admission for live triggers. Reject external ordinary terminals before caching, including the first-attach gap. Preserve late-effect escalation and authenticated recovery. | Unknown, stale, detached and lookup-failure cases cause zero business calls or ordinary success. Check strict and best-effort paths, same ID with another start, pre-attach cache and waiters, and a valid reentrant completion. Recovery of an admitted run must still work. |
+| T1 · A, E | None | In `bus/mod.rs` and `bus/admission.rs`, decide once before fanout whether an event may trigger work, may only supply evidence, or must be refused. Use the existing exact-run lookup and phase, requiring evidence of admission for live triggers. Reject external ordinary terminals before caching, including the first-attach gap. Preserve late-effect escalation and internal recovery. | Unknown, stale, detached and lookup-failure cases cause zero business calls or ordinary success. Check strict and best-effort paths, same ID with another start, pre-attach cache and waiters, and a valid reentrant completion. Recovery of an admitted run must still work. |
 | T2 · B | None | Retain the effective policy in `WorkflowContractState`. Compare it consistently in both registration orders, re-registration and final install. Derive equality on policy and its enums to retire the hand-written `same_policy`. Reject conflicting first steps and policies without replacing live state. | Vary criteria, quorum, authority and timeouts separately. Match succeeds idempotently. Mismatch fails before fanout. Race registration against attach. |
 | T3 · C | T2 | Replace step counts with a single owner per type and step. Check and insert under the same bus write lock. Keep observer subscriptions separate and retain multi-route rollback in `binding/mod.rs`. | Concurrent binding produces one winner and one execution. Verify distinct LMDB participant keys, observer coexistence, unsubscribe and rebind, failed partial binds and supervised reconnect. |
 | T4 · D | None | Reuse the process-local weak lease pattern from [participant support](../../src/support.rs#L1963) for resolver journal identity. Claim before restoration and hold through actual runtime teardown. Use the physical namespace when available and instance identity otherwise. Document single-writer deployment across processes. | Competing handles, aliases and the warmed-cache case refuse the second owner. Different types can share a directory. Failed attach releases the claim. Detach and last-owner release permit safe reattach. |
-| T5 · F | None | Correct all startup examples and rustdoc together. Keep existing step-first semantics. Prefer the single-registration helper or a contract-scoped method taking only a step. Use the authenticated recovery publisher in both guides. | Execute the example with a seeded LMDB result and a pending undo. Verify correct hydration, one replay of each expected event, no duplicate physical work and visible errors before activation. |
+| T5 · F | None | Correct all startup examples and rustdoc together. Keep existing step-first semantics. Prefer the single-registration helper or a contract-scoped method taking only a step. Use the internal recovery publisher in both guides. | Execute the example with a seeded LMDB result and a pending undo. Verify correct hydration, one replay of each expected event, no duplicate physical work and visible errors before activation. |
 | T6 · G | None | Reject blocking administration from resolver execution before enqueue with a typed error. Apply the same check to activation during recovery callbacks. Avoid adding a timeout that leaves a queued mutation behind. | Isolate the callback test in a child process with a deadline. Assert immediate refusal, no later eviction, a second successful run and normal off-callback administration. |
 | T7 · H | None | Require atomic `append_batch` on custom resolver journals. Remove the sequential default, update adapters and document the source-breaking change. | Fail each row position, reopen and assert zero partial rows. Verify sequence continuity, empty batches and both provided stores. |
 | T8 · I, J | T1, T3, T5 | Share exact-run evidence predicates between recovery and live execution, retaining separate decisions for replay and new work. Build shortfall detail from the same graph and owner receipts used for delivery. | Compare live and cold decisions for rejection, pending undo, late completion, compacted and interleaved runs. Exercise AllOf, AnyOf and quorum with failed branches and successful observers. |
 
 **T1 compatibility check.** [Known run](../../src/bus/admission.rs#L465) includes quarantines. Gate new work on an admitted active run. On restore, isolate unresolved histories without a start for reconciliation. Honor compacted closed fences even when their start detail is gone. Route late evidence to the existing resolver logic without retriggering participants. Retain the internal recovery path for legitimate pending work before activation. Test the case where a start is reserved but its fanout is still running. Do not hold an admission lock across user callbacks.
 
-Implement T1 and T2 first. Move each probe into the relevant existing suite as a regression that expects the corrected boundary behavior. Keep P2 cleanup separate from safety changes. Before release, rerun the verification matrix, test restart after each persistence boundary and confirm journal, waiter and participant outcomes agree. Document behavior changes for low-level publishers, overlapping bindings and custom journals. A rollback must retain durable fences and use compatible readers.
+Implement T1 and T2 first. Move each reproduction into the relevant existing suite as a regression that expects the corrected boundary behavior. Keep P2 cleanup separate from safety changes. Before release, rerun the verification matrix, test restart after each persistence boundary and confirm journal, waiter and participant outcomes agree. Document behavior changes for low-level publishers, overlapping bindings and custom journals. A rollback must retain durable fences and use compatible readers.
 
 ## Reproducing the baseline
 
-Use a disposable checkout of the audited revision with the appendix present and the locked dependencies cached. Run from the repository root. The appendix reuses the existing fixture. The temporary target stays out of the normal suite. The two commands intentionally exit with test failures on this revision. Run the callback separately because it blocks the resolver worker.
+Use a disposable checkout of the reviewed revision with the appendix present and the locked dependencies cached. Run from the repository root. The appendix reuses the existing fixture. The temporary target stays out of the normal suite. The two commands intentionally exit with test failures on this revision. Run the callback separately because it blocks the resolver worker.
 
 ```sh
 cat tests/lifecycle_e2e_suites/order_lifecycle_e2e.rs \
-  docs/plans/2026-12-27-production-qa-probes.rs > tests/qa_release_probe.rs
-cargo test --locked --offline --all-features --test qa_release_probe release_qa:: \
+  docs/plans/2026-12-27-production-qa-repros.rs > tests/qa_release_repro.rs
+cargo test --locked --offline --all-features --test qa_release_repro release_qa:: \
   -- --test-threads=1 --nocapture
-cargo test --locked --offline --all-features --test qa_release_probe \
+cargo test --locked --offline --all-features --test qa_release_repro \
   -- --ignored --exact release_qa::callback_eviction --nocapture
 ```

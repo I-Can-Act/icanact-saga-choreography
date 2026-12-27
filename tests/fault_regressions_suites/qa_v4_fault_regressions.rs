@@ -1,4 +1,4 @@
-//! Adversarial QA v4 end-to-end regression suite covering PB-01 through PB-10
+//! QA v4 end-to-end regression suite covering PB-01 through PB-10
 //! and API-01 through API-03 across real actors, `SagaChoreographyBus`,
 //! `TerminalResolver`, and LMDB v4 stores.
 
@@ -323,7 +323,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
             context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
-            reason: "pre-activation spoof".into(),
+            reason: "pre-activation external event".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
         })
@@ -344,7 +344,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
             context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
-            reason: "post-activation spoof".into(),
+            reason: "post-activation external event".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
         })
@@ -364,7 +364,7 @@ fn pb01_external_unknown_and_detached_quarantine_rejected_without_poisoning_jour
     let err = bus
         .publish_strict(SagaChoreographyEvent::SagaQuarantined {
             context: target_ctx.clone().try_with_step_name("step_a").unwrap(),
-            reason: "detached spoof".into(),
+            reason: "detached external event".into(),
             step: "step_a".into(),
             participant_id: "p-a".into(),
         })

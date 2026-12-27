@@ -49,12 +49,12 @@ load, Linux/Windows or external-service certification.
    (returning `#[must_use] SagaBoundParticipant`) or `bus.bind_sync` / `bus.bind_async`
    builders (`bind_workflow`, or
    `bind_participant(step_name, depends_on, saga_types)` / `bind_participant_with_id(...)`,
-   or `subscribe_workflow_step_with_contract_fn`; `.tell(...)` delivers capability-authenticated
+   or `subscribe_workflow_step_with_contract_fn`; `.tell(...)` delivers capability-checked
    `SagaTellEnvelope` values accepted by `SagaIngress` via `IntoSagaIngressEvent`; channel
    forwarders auto-reconnect once on `Closed` across supervised actor restarts; channel capacity
    `0` is rejected with `SagaBindError::InvalidChannelCapacity`, and `bind_observer(saga_types)`
    subscribes topic-only observers).
-   Publish collected startup events through the authenticated recovery path using
+   Publish collected startup events through the internal recovery path using
    `durability::publish_recovered_participant_events(&mut support, &bus, events)`.
    With support attached to this bus and participants bound, you can combine collection
    and publication with `setup.recover_and_publish_step(&mut support, step_name)` or,
@@ -373,8 +373,8 @@ application's responsibility.
   `SagaStarted` overload backpressure (`1,024` ephemeral / `256` durable pending resolver
   backlog) refuses new starts before journaling or fanout, and authoritative resolver
   terminal outputs are persisted before waking terminal waiters. Ordinary terminal events
-  are authenticated by internal `PublishOrigin::Resolver`; external callers cannot forge
-  `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or bypass pre-activation/known-run
+  are identified by internal `PublishOrigin::Resolver`; external callers cannot use
+  `TERMINAL_RESOLVER_STEP` to emit ordinary terminals or skip pre-activation/known-run
   quarantine checks, and external `SagaQuarantined` for unknown or detached runs is
   rejected with `Err(SagaBusPublishError::AdmissionRejected)` before fanout, resolver
   ingress, or durable journaling. An event the saturated resolver cannot accept is
@@ -401,7 +401,7 @@ application's responsibility.
   admission** explicitly rather than silently evicting; size it or use a durable
   journal. `SAGA_ADMISSION_CAPACITY` defaults to 262,144 resident IDs **and full runs**
   per resolver, with a fingerprint budget of four times that value. Reusing one ID
-  does not bypass the run budget. Active fingerprint overflow quarantines visibly;
+  does not skip the run budget. Active fingerprint overflow quarantines visibly;
   unresolved recovery above capacity refuses attach. A bounded per-ID miss that cannot
   fit refuses admission rather than retaining a partial history. Custom journals
   must implement `read_saga_for_type_bounded`; no global-read fallback is used. Attach streams

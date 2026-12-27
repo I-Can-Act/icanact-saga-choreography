@@ -117,7 +117,7 @@ impl Drop for ReleaseGuard {
     }
 }
 
-/// Authenticated origin of a bus publication.
+/// Internal origin marker of a bus publication.
 ///
 /// Public publish entrypoints always pass [`Self::External`]; crate-owned
 /// participant startup recovery passes [`Self::ParticipantRecovery`]; only the
@@ -1812,7 +1812,7 @@ impl SagaChoreographyBus {
         }
     }
 
-    /// Authenticated crate-internal publication path for participant startup
+    /// Crate-internal publication path for participant startup
     /// recovery events, allowing pre-activation replay of persisted
     /// resolver-authored `CompensationRequested` events without relaxing
     /// external `publish_strict` authority checks.

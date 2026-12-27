@@ -565,7 +565,7 @@ fn failed_start_publication_prevents_the_effect_and_quarantines() {
 }
 
 #[test]
-fn managed_work_longer_than_the_stall_window_never_escapes_as_an_ordinary_failure() {
+fn managed_work_longer_than_the_stall_window_never_ends_as_an_ordinary_failure() {
     let journal = stores();
     let (bus, seen) = recording_bus("wf_slow", false);
     bus.register_workflow_contract_provider::<SlowContract>()
@@ -604,7 +604,7 @@ fn managed_work_longer_than_the_stall_window_never_escapes_as_an_ordinary_failur
     let first = first_terminal.expect("a terminal while work is known running");
     assert!(
         !matches!(first, SagaChoreographyEvent::SagaFailed { .. }),
-        "an ordinary Failed escaped while managed work was running: {first:?}"
+        "an ordinary Failed was published while managed work was running: {first:?}"
     );
     assert_eq!(actor.calls, 1);
 }

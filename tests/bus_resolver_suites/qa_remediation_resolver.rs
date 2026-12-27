@@ -181,7 +181,7 @@ fn undo_is_singleton_reverse_order_and_ignores_duplicates() {
 }
 
 #[test]
-fn non_compensating_failure_during_rollback_does_not_bypass_obligations() {
+fn non_compensating_failure_during_rollback_keeps_obligations() {
     let mut resolver = TerminalResolver::new(policy(all_of(&["z"])));
     let ctx = context(107, "a");
     resolver.ingest(&started(&ctx));

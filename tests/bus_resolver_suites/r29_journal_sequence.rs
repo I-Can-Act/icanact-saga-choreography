@@ -20,7 +20,7 @@ fn event() -> ParticipantEvent {
 }
 
 /// Applies `edit` to the meta db and returns a snapshot of all journal rows.
-fn tamper_meta(
+fn edit_meta(
     path: &Path,
     edit: impl FnOnce(&heed::Database<Str, Str>, &mut heed::RwTxn<'_>),
 ) -> Vec<(String, Vec<u8>)> {
@@ -71,7 +71,7 @@ fn journal_rejects_bad_sequence_metadata_without_overwriting_existing_row() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("journal");
         seeded(&path);
-        let before = tamper_meta(&path, |meta, wtxn| match corruption {
+        let before = edit_meta(&path, |meta, wtxn| match corruption {
             "missing" => {
                 meta.delete(wtxn, "participant:776f726b6572:next_sequence")
                     .expect("delete");
@@ -89,7 +89,7 @@ fn journal_rejects_bad_sequence_metadata_without_overwriting_existing_row() {
             "{corruption}: append must fail, got {result:?}"
         );
 
-        let after = tamper_meta(&path, |_, _| {});
+        let after = edit_meta(&path, |_, _| {});
         assert_eq!(
             before, after,
             "{corruption}: existing rows must be unchanged"
@@ -102,7 +102,7 @@ fn journal_rejects_exhausted_sequence_space() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("journal");
     seeded(&path);
-    let before = tamper_meta(&path, |meta, wtxn| {
+    let before = edit_meta(&path, |meta, wtxn| {
         meta.put(
             wtxn,
             "participant:776f726b6572:next_sequence",
@@ -118,7 +118,7 @@ fn journal_rejects_exhausted_sequence_space() {
         "u64::MAX allocator must fail, got {result:?}"
     );
     drop(journal);
-    assert_eq!(before, tamper_meta(&path, |_, _| {}));
+    assert_eq!(before, edit_meta(&path, |_, _| {}));
 }
 
 #[test]
