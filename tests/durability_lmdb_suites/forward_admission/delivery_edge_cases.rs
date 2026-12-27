@@ -692,22 +692,6 @@ fn restart_after_acknowledged_undo_keeps_one_acknowledgement() {
     reopen_undo(UndoAtShutdown::Acknowledged, None);
 }
 
-define_saga_workflow_contract! {
-    struct Serial {
-        saga_type: "order_lifecycle",
-        first_step: check_position,
-        failure_authority: any,
-        success_criteria: all_of [create_order],
-        overall_timeout_ms: 60_000,
-        stalled_timeout_ms: 30_000,
-        steps: {
-            check_position => { participant: "position", depends_on: on_start },
-            check_balance => { participant: "balance", depends_on: after [check_position] },
-            create_order => { participant: "order", depends_on: after [check_balance] }
-        }
-    }
-}
-
 #[test]
 fn intermediate_result_waits_for_its_own_prerequisite() {
     let dir = tempfile::tempdir().unwrap();

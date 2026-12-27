@@ -914,22 +914,23 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
         context: managed.clone(),
         payload: vec![7],
     };
+    let (tx, rx) = std::sync::mpsc::channel();
+    bus.subscribe_checked_fn(ManagedOrder::saga_type(), move |event| {
+        if matches!(event, SagaChoreographyEvent::CompensationRequested { .. }) {
+            tx.send(event.clone()).unwrap();
+        }
+        true
+    })
+    .unwrap();
     bus.publish_strict(start.clone()).unwrap();
-    handle_saga_event_with_emit(&mut p, start, |_| {});
-    let request = SagaChoreographyEvent::CompensationRequested {
-        context: managed.next_step_unchecked(crate::TERMINAL_RESOLVER_STEP),
-        failed_step: "create_order".into(),
-        reason: "declined".into(),
-        failure: crate::SagaFailureDetails::new(
-            "create_order",
-            "create_order",
-            None,
-            "declined",
-            p.now_millis(),
-        ),
-        steps_to_compensate: vec!["risk_check".into()],
-    };
-    let _ = bus.publish_from_resolver(request.clone());
+    crate::SagaIngress::sync_participant(&mut p, start).apply();
+    bus.publish_strict(SagaChoreographyEvent::step_failed_default(
+        managed.next_step_unchecked("create_order"),
+        "declined".into(),
+        false,
+    ))
+    .unwrap();
+    let request = rx.recv_timeout(std::time::Duration::from_secs(4)).unwrap();
     bus.check_compensation_step(&managed).unwrap();
     let previous_batches = store.atomic_batches.load(Ordering::Relaxed);
     store

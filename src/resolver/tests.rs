@@ -6407,3 +6407,108 @@ proptest::proptest! {
         assert_deadline_index_invariant(&restored);
     }
 }
+
+#[test]
+fn rollback_edge_cases_transitive_dependencies_and_shared_ancestors() {
+    let mut policy = open_position_policy(Duration::from_secs(5));
+    policy.success_criteria = SuccessCriteria::AllOf(HashSet::from(["finish".into()]));
+    let mut steps = OPEN_POSITION_STEPS.to_vec();
+    steps.push(SagaWorkflowStepContract {
+        step_name: "finish",
+        participant_id: "p",
+        depends_on: DependencySpec::After("create_order"),
+    });
+    let mut resolver = TerminalResolver::new(policy.try_with_owned_workflow_steps(steps).unwrap());
+    let c = ctx("risk_check");
+    // The intermediate snapshot has no undo, but its ancestors still have to wait.
+    for step in ["create_order", "risk_check", "positions_check"] {
+        assert!(resolver.ingest(&completed_effect(&c, step)).is_empty());
+    }
+    let first = resolver.ingest(&safe_rejection(&c, "finish"));
+    assert!(singleton_request("create_order")(&first), "{first:?}");
+    assert!(singleton_request("positions_check")(
+        &resolver.ingest(&undone(&c, "create_order"))
+    ));
+    assert!(resolver.ingest(&undone(&c, "create_order")).is_empty());
+    assert!(singleton_request("risk_check")(
+        &resolver.ingest(&undone(&c, "positions_check"))
+    ));
+}
+
+#[test]
+fn rollback_edge_cases_late_dependent_cannot_follow_issued_parent_undo() {
+    let c = ctx("risk_check");
+    for after_ack in [false, true] {
+        let mut resolver = TerminalResolver::new(open_position_policy(Duration::from_secs(5)));
+        let _ = resolver.ingest(&completed_effect(&c, "unrelated"));
+        let _ = resolver.ingest(&completed_effect(&c, "risk_check"));
+        assert!(singleton_request("risk_check")(
+            &resolver.ingest(&safe_rejection(&c, "create_order"))
+        ));
+        if after_ack {
+            assert!(singleton_request("unrelated")(
+                &resolver.ingest(&undone(&c, "risk_check"))
+            ));
+        }
+        let out = resolver.ingest(&completed_effect(&c, "book_snapshot_check"));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [SagaChoreographyEvent::SagaQuarantined { .. }]
+            ),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn rollback_edge_cases_queued_acceptance_cannot_run_ahead_of_head() {
+    let c = ctx("a");
+    let mut resolver = TerminalResolver::new(TerminalPolicy::order_lifecycle_default());
+    let _ = resolver.ingest(&completed_effect(&c, "a"));
+    let _ = resolver.ingest(&completed_effect(&c, "b"));
+    assert!(singleton_request("b")(
+        &resolver.ingest(&safe_rejection(&c, "create_order"))
+    ));
+    let out = resolver.ingest(&SagaChoreographyEvent::CompensationAccepted {
+        context: c.next_step_unchecked("a"),
+        participant_id: "a".into(),
+        execution_id: StepExecutionId::new("early"),
+        deadline_at_millis: u64::MAX / 2,
+        hard_deadline_at_millis: u64::MAX / 2,
+    });
+    assert!(
+        matches!(
+            out.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn rollback_edge_cases_replay_must_not_replace_an_issued_request() {
+    let mut resolver = TerminalResolver::new(TerminalPolicy::order_lifecycle_default());
+    let c = ctx("a");
+    let events = [
+        completed_effect(&c, "a"),
+        completed_effect(&c, "b"),
+        safe_rejection(&c, "create_order"),
+        SagaChoreographyEvent::CompensationRequested {
+            context: c.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+            failed_step: "create_order".into(),
+            reason: "failed".into(),
+            failure: crate::SagaFailureDetails::new("create_order", "order", None, "failed", 1),
+            steps_to_compensate: vec!["a".into()],
+        },
+    ];
+    let pending = resolver.restore_for_recovery(&events);
+    assert!(
+        matches!(
+            pending.as_slice(),
+            [SagaChoreographyEvent::SagaQuarantined { .. }]
+        ),
+        "{pending:?}"
+    );
+    assert_eq!(resolver.recovery_compensation_requests(), (vec![], vec![]));
+}

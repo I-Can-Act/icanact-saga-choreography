@@ -127,6 +127,37 @@ pub struct TerminalPolicy {
 }
 
 impl TerminalPolicy {
+    /// Walk upstream from outstanding effects, including through steps without
+    /// undo data. AnyOf does not record which input won, so protect every
+    /// potential prerequisite. Each shared ancestor is expanded at most once.
+    fn rollback_prerequisites<'a>(
+        &self,
+        effects: impl Iterator<Item = &'a str>,
+    ) -> HashSet<&'static str> {
+        let mut blocked = HashSet::new();
+        if self.workflow_steps.is_empty() {
+            return blocked;
+        }
+        let by_name: HashMap<_, _> = self
+            .workflow_steps
+            .iter()
+            .map(|step| (step.step_name, step))
+            .collect();
+        let mut pending: Vec<_> = effects
+            .filter_map(|step| by_name.get(step).copied())
+            .collect();
+        while let Some(step) = pending.pop() {
+            for &parent in crate::workflow_contract::dependency_steps(&step.depends_on) {
+                if blocked.insert(parent)
+                    && let Some(&ancestor) = by_name.get(parent)
+                {
+                    pending.push(ancestor);
+                }
+            }
+        }
+        blocked
+    }
+
     fn is_success_satisfied_with(&self, is_completed: impl Fn(&str) -> bool) -> bool {
         if self.workflow_steps.is_empty() {
             self.success_criteria.is_satisfied_with(is_completed)
@@ -590,7 +621,8 @@ struct HeldFailure {
 /// Rollback phase: reverse-ordered queue with a single outstanding undo.
 #[derive(Clone, Debug)]
 struct RollbackPlan {
-    /// Undo obligations not yet requested, next-to-request first.
+    /// Unrequested obligations in reverse completion order. Dependencies can
+    /// block an earlier entry until its dependents are undone.
     queue: VecDeque<Box<str>>,
     /// The issued undo awaiting authoritative resolution.
     requested: Option<OutstandingCompensation>,
@@ -601,7 +633,7 @@ struct RollbackPlan {
 
 impl RollbackPlan {
     fn owns(&self, step: &str) -> bool {
-        self.queue.iter().any(|s| s.as_ref() == step) || self.is_requested(step)
+        self.is_requested(step) || self.queue.iter().any(|s| s.as_ref() == step)
     }
 
     fn is_requested(&self, step: &str) -> bool {
@@ -1071,47 +1103,31 @@ impl TerminalResolver {
         }))
     }
 
-    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
-    /// recorded `COMP_COMPLETED` for `step`.
-    pub(crate) fn is_comp_completed_for_run(
-        &self,
-        saga_id: SagaId,
-        started_at: u64,
-        step: &str,
-    ) -> bool {
-        self.states.get(&saga_id).is_some_and(|state| {
-            state.run_started_at_millis == started_at
-                && state.has_flag(step, StepFlags::COMP_COMPLETED)
-        })
-    }
-
-    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
-    /// recorded `COMP_STARTED` for `step`.
-    pub(crate) fn is_comp_started_for_run(
-        &self,
-        saga_id: SagaId,
-        started_at: u64,
-        step: &str,
-    ) -> bool {
-        self.states.get(&saga_id).is_some_and(|state| {
-            state.run_started_at_millis == started_at
-                && state.has_flag(step, StepFlags::COMP_STARTED)
-        })
-    }
-
-    /// Returns `true` when the tracked run matching `(saga_id, started_at)` has
-    /// seen `execution_id` as an accepted compensation execution for `step`.
-    pub(crate) fn has_seen_comp_execution_for_run(
-        &self,
-        saga_id: SagaId,
-        started_at: u64,
-        step: &str,
-        execution_id: &StepExecutionId,
-    ) -> bool {
-        self.states.get(&saga_id).is_some_and(|state| {
-            state.run_started_at_millis == started_at
-                && state.has_seen_comp_execution(step, execution_id)
-        })
+    /// Ignore unrelated undo traffic before allocating state or journaling.
+    /// Progress for a queued obligation is contradictory evidence, not stray
+    /// traffic. A new acceptance after completion also needs reconciliation.
+    pub(crate) fn ignores_undo_progress(&self, event: &SagaChoreographyEvent) -> bool {
+        let ctx = event.context();
+        match event {
+            SagaChoreographyEvent::CompensationFailed { .. } => {
+                return !self.has_run(ctx.saga_id, ctx.saga_started_at_millis);
+            }
+            SagaChoreographyEvent::CompensationStarted { .. }
+            | SagaChoreographyEvent::CompensationAccepted { .. }
+            | SagaChoreographyEvent::CompensationCompleted { .. } => {}
+            _ => return false,
+        }
+        let Some(state) = self.states.get(&ctx.saga_id).filter(|s| {
+            s.run_started_at_millis == ctx.saga_started_at_millis && s.is_rolling_back()
+        }) else {
+            return true;
+        };
+        let step = ctx.step_name();
+        if state.has_flag(step, StepFlags::COMP_COMPLETED) {
+            return !matches!(event, SagaChoreographyEvent::CompensationAccepted { execution_id, .. }
+                if !state.has_seen_comp_execution(step, execution_id));
+        }
+        !state.rollback_owns(step)
     }
 
     /// Latches a tracked run matching `(saga_id, started_at_millis)` as
@@ -1527,7 +1543,7 @@ impl TerminalResolver {
                         ..
                     }
                 ) {
-                    release_settled_failure(state, now_millis, &mut out);
+                    release_settled_failure(&self.policy, state, now_millis, &mut out);
                 }
             }
             self.finalize_state_index(saga_id);
@@ -1646,20 +1662,7 @@ impl TerminalResolver {
             return Vec::new();
         }
 
-        if matches!(
-            event,
-            SagaChoreographyEvent::CompensationStarted { .. }
-                | SagaChoreographyEvent::CompensationAccepted { .. }
-                | SagaChoreographyEvent::CompensationCompleted { .. }
-        ) && !self.states.get(&saga_id).is_some_and(|state| {
-            state.run_started_at_millis == run_started_at && state.is_rolling_back()
-        }) {
-            return Vec::new();
-        }
-
-        if matches!(event, SagaChoreographyEvent::CompensationFailed { .. })
-            && !self.has_run(saga_id, run_started_at)
-        {
+        if self.ignores_undo_progress(event) {
             return Vec::new();
         }
 
@@ -1942,6 +1945,7 @@ impl TerminalResolver {
                 timeout_outcome,
                 compensation_available,
             } => handle_step_accepted(
+                &self.policy,
                 state,
                 StepAcceptedInput {
                     context,
@@ -1998,15 +2002,24 @@ impl TerminalResolver {
                     }
                 }
             }
+            SagaChoreographyEvent::CompensationStarted { context }
+            | SagaChoreographyEvent::CompensationAccepted { context, .. }
+            | SagaChoreographyEvent::CompensationCompleted { context }
+                if matches!(&state.phase, ResolutionPhase::RollingBack { plan, .. }
+                    if !plan.is_requested(context.step_name()))
+                    && !state.has_flag(context.step_name(), StepFlags::COMP_COMPLETED) =>
+            {
+                // A queued owner claims physical work before its turn. Neither
+                // crediting the undo nor sending another request is safe.
+                return vec![quarantine_undo_conflict(
+                    state,
+                    context,
+                    context.step_name(),
+                    "compensation reported before the step's request",
+                )];
+            }
             SagaChoreographyEvent::CompensationStarted { context } => {
-                let is_active_owner = matches!(
-                    &state.phase,
-                    ResolutionPhase::RollingBack { plan, .. } if plan.owns(&context.step_name)
-                );
-                if !is_active_owner
-                    || state.has_flag(&context.step_name, StepFlags::COMP_COMPLETED)
-                    || !state.set_flag(&context.step_name, StepFlags::COMP_STARTED)
-                {
+                if !state.set_flag(&context.step_name, StepFlags::COMP_STARTED) {
                     ActiveEventFlow::EarlyReturn
                 } else {
                     ActiveEventFlow::Continue {
@@ -2030,33 +2043,14 @@ impl TerminalResolver {
                 &mut out,
             ),
             SagaChoreographyEvent::CompensationCompleted { context } => {
-                let is_active_owner = matches!(
-                    &state.phase,
-                    ResolutionPhase::RollingBack { plan, .. } if plan.owns(&context.step_name)
-                );
-                if !is_active_owner {
-                    ActiveEventFlow::EarlyReturn
-                } else {
-                    state
-                        .accepted_compensations
-                        .remove(context.step_name.as_ref());
-                    let newly_completed =
-                        state.set_flag(&context.step_name, StepFlags::COMP_COMPLETED);
-                    if !newly_completed {
-                        ActiveEventFlow::EarlyReturn
-                    } else {
-                        if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
-                            if plan.is_requested(context.step_name.as_ref()) {
-                                plan.requested = None;
-                            }
-                            plan.queue
-                                .retain(|step| step.as_ref() != context.step_name.as_ref());
-                            advance_rollback(state, context, None, None, &mut out);
-                        }
-                        ActiveEventFlow::Continue {
-                            made_progress: true,
-                        }
-                    }
+                state.accepted_compensations.remove(context.step_name());
+                state.set_flag(context.step_name(), StepFlags::COMP_COMPLETED);
+                if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase {
+                    plan.requested = None;
+                }
+                advance_rollback(&self.policy, state, context, None, None, &mut out);
+                ActiveEventFlow::Continue {
+                    made_progress: true,
                 }
             }
             SagaChoreographyEvent::CompensationFailed {
@@ -2079,7 +2073,7 @@ impl TerminalResolver {
                 }
             }
             SagaChoreographyEvent::CompensationRequested { .. } => {
-                handle_compensation_requested(state, event, now_millis, &mut out)
+                handle_compensation_requested(&self.policy, state, event, now_millis, &mut out)
             }
             SagaChoreographyEvent::SagaCompleted { .. }
             | SagaChoreographyEvent::SagaFailed { .. }
@@ -2111,7 +2105,7 @@ impl TerminalResolver {
                 delivered_steps,
                 record_live_expected,
             );
-            release_settled_failure(state, now_millis, &mut out);
+            release_settled_failure(&self.policy, state, now_millis, &mut out);
 
             if evaluate_timeouts && !state.is_terminal() {
                 out.extend(timeout_events(
@@ -2327,6 +2321,7 @@ fn apply_accepted_deadline_renewal(
 }
 
 fn handle_step_accepted(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     input: StepAcceptedInput<'_>,
     now_millis: u64,
@@ -2400,7 +2395,7 @@ fn handle_step_accepted(
         // Late owned effect: it joins the remaining rollback.
         state.last_context = input.context.clone();
         state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
-        adopt_late_effect(state, &step_name, input.context, out);
+        adopt_late_effect(policy, state, &step_name, input.context, out);
         return ActiveEventFlow::EarlyReturn;
     }
     match state.accepted_steps.get_mut(&step_name) {
@@ -2478,6 +2473,15 @@ fn handle_step_completed(
                 made_progress: false,
             }
         } else if state.set_flag(&step_name, StepFlags::COMPLETED) {
+            // Confirmation changes the order of pending work only. An issued
+            // request stays in flight, and duplicates never move a step.
+            if compensation_available
+                && let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase
+                && !plan.is_requested(&step_name)
+            {
+                plan.queue.retain(|step| step != &step_name);
+                plan.queue.push_front(step_name);
+            }
             state.last_context = context.clone();
             state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
             ActiveEventFlow::EarlyReturn
@@ -2518,13 +2522,12 @@ fn handle_step_completed(
             }
             ResolutionPhase::RollingBack { .. } => {
                 if !handle_step_completed_during_rollback(
+                    policy,
                     state,
-                    &step_name,
                     context,
                     compensation_available,
                     has_declared_effect,
                     first_completion,
-                    true,
                     out,
                 ) {
                     ActiveEventFlow::EarlyReturn
@@ -2557,13 +2560,12 @@ fn handle_step_completed(
         match &state.phase {
             ResolutionPhase::RollingBack { .. } => {
                 if !handle_step_completed_during_rollback(
+                    policy,
                     state,
-                    &step_name,
                     context,
                     compensation_available,
                     has_declared_effect,
                     first_completion,
-                    false,
                     out,
                 ) {
                     ActiveEventFlow::EarlyReturn
@@ -2577,6 +2579,11 @@ fn handle_step_completed(
                 let held_is_none = held_failure.is_none();
                 if compensation_available {
                     if !state.has_flag(&step_name, StepFlags::COMP_COMPLETED) {
+                        // Acceptance reserved a possible undo. Rank the actual
+                        // effect by its first confirmation, not its acceptance.
+                        if first_completion && state.has_compensable_step(&step_name) {
+                            state.remove_compensable_step(&step_name);
+                        }
                         state.add_compensable_step(step_name);
                     }
                 } else {
@@ -2728,6 +2735,7 @@ fn handle_compensation_accepted(
 }
 
 fn handle_compensation_requested(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     event: &SagaChoreographyEvent,
     now_millis: u64,
@@ -2743,6 +2751,22 @@ fn handle_compensation_requested(
     else {
         unreachable!("expected a compensation request")
     };
+    // An older journal may have issued a different head. Replaying a newly
+    // computed head over that request could run two undos concurrently.
+    if let Some(owner) = compensation_request_owner(event)
+        && !state.has_flag(owner, StepFlags::COMP_COMPLETED)
+        && let ResolutionPhase::RollingBack { plan, .. } = &state.phase
+        && plan.requested.is_some()
+        && !plan.is_requested(owner)
+    {
+        out.push(quarantine_undo_conflict(
+            state,
+            context,
+            owner,
+            "recorded compensation request conflicts with outstanding owner",
+        ));
+        return ActiveEventFlow::EarlyReturn;
+    }
     let mut changed = false;
     if !state.is_rolling_back() {
         // Adopt an externally issued request via begin_rollback so
@@ -2810,30 +2834,29 @@ fn handle_compensation_requested(
     if !changed {
         return ActiveEventFlow::EarlyReturn;
     }
-    advance_rollback(state, context, None, None, out);
+    advance_rollback(policy, state, context, None, None, out);
     ActiveEventFlow::Continue {
         made_progress: true,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_step_completed_during_rollback(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
-    step_name: &str,
     context: &SagaContext,
     compensation_available: bool,
     has_declared_effect: bool,
     first_completion: bool,
-    after_failure: bool,
     out: &mut Vec<SagaChoreographyEvent>,
 ) -> bool {
+    let step_name = context.step_name();
     if !compensation_available && has_declared_effect {
         if !first_completion && state.has_flag(step_name, StepFlags::IRREVERSIBLE_EFFECT) {
             return false;
         }
         state.remove_compensable_step(step_name);
         state.set_flag(step_name, StepFlags::IRREVERSIBLE_EFFECT);
-        let suffix = if after_failure {
+        let suffix = if state.has_flag(step_name, StepFlags::FAILED) {
             "after reporting failure during rollback"
         } else {
             "during rollback"
@@ -2874,7 +2897,7 @@ fn handle_step_completed_during_rollback(
         return true;
     }
     if state.add_compensable_step(Box::from(step_name)) {
-        adopt_late_effect(state, step_name, context, out);
+        adopt_late_effect(policy, state, step_name, context, out);
         return true;
     }
     first_completion
@@ -2928,7 +2951,7 @@ fn apply_step_failure(
             && !f.contains(StepFlags::COMP_COMPLETED)
         {
             if added_compensable {
-                adopt_late_effect(state, step_name, input.context, out);
+                adopt_late_effect(policy, state, step_name, input.context, out);
             }
             return added_compensable;
         }
@@ -3002,7 +3025,7 @@ fn apply_step_failure(
             });
         }
         if state.is_rolling_back() {
-            adopt_late_effect(state, step_name, input.context, out);
+            adopt_late_effect(policy, state, step_name, input.context, out);
         }
     }
     let should_hold = authorized
@@ -3050,26 +3073,58 @@ fn participant_for(state: &SagaResolutionState, step: &str) -> Box<str> {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// Queues a late owned effect at the front of the remaining rollback (it
-/// completed last, so it is undone first) and issues it if nothing is in flight.
+fn quarantine_undo_conflict(
+    state: &mut SagaResolutionState,
+    context: &SagaContext,
+    step: &str,
+    reason: &str,
+) -> SagaChoreographyEvent {
+    let event = SagaChoreographyEvent::SagaQuarantined {
+        context: terminal_context(context),
+        reason: format!("{reason}: step={step}; reconciliation required").into(),
+        step: step.into(),
+        participant_id: participant_for(state, step),
+    };
+    state.enter_terminal(ParticipantTerminalKind::Quarantined);
+    event
+}
+
 fn adopt_late_effect(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     step: &str,
     context: &SagaContext,
     out: &mut Vec<SagaChoreographyEvent>,
 ) {
+    // Only new evidence can invalidate a previously issued undo. Preserve
+    // already-recorded requests and acknowledgements in legacy histories.
+    let ancestors = policy.rollback_prerequisites(std::iter::once(step));
+    let issued = |parent: &&str| {
+        state.has_flag(parent, StepFlags::COMP_COMPLETED)
+            || matches!(&state.phase, ResolutionPhase::RollingBack { plan, .. } if plan.is_requested(parent))
+    };
+    if let Some(parent) = ancestors.into_iter().filter(issued).min() {
+        out.push(quarantine_undo_conflict(
+            state,
+            context,
+            parent,
+            "prerequisite undo already issued before dependent effect",
+        ));
+        return;
+    }
     state.accepted_steps.remove(step);
     if let ResolutionPhase::RollingBack { plan, .. } = &mut state.phase
         && !plan.owns(step)
     {
         plan.queue.push_front(step.into());
     }
-    advance_rollback(state, context, None, None, out);
+    advance_rollback(policy, state, context, None, None, out);
 }
 
 /// Issues the next singleton undo request, or resolves the saga when the plan
 /// is exhausted. Never issues a request while one is still outstanding.
 fn advance_rollback(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     context: &SagaContext,
     timestamp_override: Option<u64>,
@@ -3082,7 +3137,26 @@ fn advance_rollback(
     if plan.requested.is_some() {
         return;
     }
-    if let Some(step) = plan.queue.pop_front() {
+    if !plan.queue.is_empty() {
+        let blocked = if plan.queue.len() == 1 {
+            HashSet::new()
+        } else {
+            policy.rollback_prerequisites(plan.queue.iter().map(Box::as_ref))
+        };
+        let Some(index) = plan
+            .queue
+            .iter()
+            .position(|step| !blocked.contains(step.as_ref()))
+        else {
+            out.push(quarantine_undo_conflict(
+                state,
+                context,
+                context.step_name(),
+                "no eligible rollback owner",
+            ));
+            return;
+        };
+        let step = plan.queue.remove(index).expect("selected queue entry");
         let event = SagaChoreographyEvent::CompensationRequested {
             context: make_terminal_context(context, timestamp_override),
             failed_step: failure.step_name.clone(),
@@ -3529,7 +3603,7 @@ fn accepted_step_timeout_events(
     if let Some(context) = last_failed_context {
         state.last_context = context;
     }
-    release_settled_failure(state, now_millis, &mut timeout_events);
+    release_settled_failure(policy, state, now_millis, &mut timeout_events);
     Some(timeout_events)
 }
 
@@ -3677,6 +3751,7 @@ fn has_unsettled_work(state: &SagaResolutionState) -> bool {
 /// running sibling's effect is undone rather than stranded, and dependents are
 /// undone before what they depend on.
 fn release_settled_failure(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     now_millis: u64,
     out: &mut Vec<SagaChoreographyEvent>,
@@ -3689,11 +3764,12 @@ fn release_settled_failure(
         }
     ) && !has_unsettled_work(state)
     {
-        release_held_failure(state, now_millis, None, None, out);
+        release_held_failure(policy, state, now_millis, None, None, out);
     }
 }
 
 fn release_held_failure(
+    policy: &TerminalPolicy,
     state: &mut SagaResolutionState,
     rollback_anchor_millis: u64,
     timestamp_override: Option<u64>,
@@ -3724,7 +3800,14 @@ fn release_held_failure(
             None,
             rollback_anchor_millis,
         );
-        advance_rollback(state, &context, timestamp_override, quarantine_prefix, out);
+        advance_rollback(
+            policy,
+            state,
+            &context,
+            timestamp_override,
+            quarantine_prefix,
+            out,
+        );
     } else {
         let reason = if requires_compensation {
             "step failed and no compensations were pending".into()
@@ -4144,6 +4227,7 @@ fn resolve_generic_timeout(
         state.last_progress_at_millis = state.last_progress_at_millis.max(now_millis);
         let mut out = Vec::new();
         release_held_failure(
+            policy,
             state,
             now_millis,
             Some(now_millis),
@@ -4171,7 +4255,7 @@ fn resolve_generic_timeout(
         );
         let mut out = Vec::new();
         let last = state.last_context.clone();
-        advance_rollback(state, &last, Some(now_millis), None, &mut out);
+        advance_rollback(policy, state, &last, Some(now_millis), None, &mut out);
         return out;
     }
 

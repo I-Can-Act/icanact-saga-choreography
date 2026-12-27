@@ -9784,7 +9784,7 @@ mod wave3_tests {
     }
 
     #[test]
-    fn round5_admission_observe_rollback_ownership_parity() {
+    fn unrequested_ack_does_not_settle_an_earlier_effect_or_failure() {
         let now = SagaContext::now_millis();
         // Case 1: StepCompleted(a, true) followed by StepCompleted(a, false, false).
         {
@@ -9821,8 +9821,8 @@ mod wave3_tests {
             };
             assert_eq!(
                 index.fence(&late_a),
-                Fence::Drop,
-                "StepCompleted(a, true) then StepCompleted(a, false) must keep a rollback-owned"
+                Fence::Escalate,
+                "only b was requested, so a is still unsettled"
             );
         }
 
@@ -9873,8 +9873,8 @@ mod wave3_tests {
             };
             assert_eq!(
                 index.fence(&late_a),
-                Fence::Drop,
-                "StepFailed(a, true) without StepAccepted then StepFailed(a, false) must keep a rollback-owned"
+                Fence::Escalate,
+                "only b was requested, so a is still unsettled"
             );
         }
     }
@@ -10373,10 +10373,17 @@ mod wave3_tests {
                 steps_to_compensate: vec!["c".into()],
             });
             events.push(SagaChoreographyEvent::CompensationCompleted {
-                context: base.next_step_unchecked("a"),
+                context: base.next_step_unchecked("c"),
+            });
+            events.push(SagaChoreographyEvent::CompensationRequested {
+                context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
+                failed_step: "b".into(),
+                reason: "b failed".into(),
+                failure: crate::SagaFailureDetails::new("b", "pb", None, "b failed", now + 1),
+                steps_to_compensate: vec!["a".into()],
             });
             events.push(SagaChoreographyEvent::CompensationCompleted {
-                context: base.next_step_unchecked("c"),
+                context: base.next_step_unchecked("a"),
             });
             events.push(SagaChoreographyEvent::SagaFailed {
                 context: base.next_step_unchecked(TERMINAL_RESOLVER_STEP),
@@ -10509,11 +10516,17 @@ mod wave3_tests {
                     })
                 }));
                 bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-                    context: base.next_step_unchecked("a"),
+                    context: base.next_step_unchecked("c"),
                 })
                 .unwrap();
+                assert!(wait_until(Duration::from_secs(3), || {
+                    seen.lock().unwrap().iter().any(|e| matches!(
+                        e, SagaChoreographyEvent::CompensationRequested { steps_to_compensate, .. }
+                            if steps_to_compensate.first().is_some_and(|s| s.as_ref() == "a")
+                    ))
+                }));
                 bus.publish_strict(SagaChoreographyEvent::CompensationCompleted {
-                    context: base.next_step_unchecked("c"),
+                    context: base.next_step_unchecked("a"),
                 })
                 .unwrap();
                 assert!(wait_until(Duration::from_secs(3), || {

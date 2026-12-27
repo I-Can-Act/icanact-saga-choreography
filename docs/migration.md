@@ -8,6 +8,21 @@ The repository contains no automated publication step; complete release validati
 before publishing. Nothing in these notes authorizes publication or certifies production
 operation.
 
+## Rollback and step admission changes after 1fe48ce
+
+The API and archive formats are unchanged. Custom publishers must wait for
+the exact run and step's undo request before reporting undo progress. A failed
+step's late completion reaches the resolver without triggering new work.
+Match the `AdmissionRejected` variant when handling refusals. Its message now
+covers all saga events.
+
+Review in-flight rollbacks and external receipts before upgrading. Recovery
+quarantines a conflict between a recorded request and the newly selected
+owner. Already closed histories are not repaired automatically. If older
+records show an unmatched undo acknowledgement or a dependent execution after
+failure, follow the [reconciliation procedure](operations.md#administrative-reconciliation).
+Missing compacted detail alone cannot establish whether an effect ran.
+
 ## Delivery and restart changes after b4b711f
 
 The public API and persisted event formats are unchanged.

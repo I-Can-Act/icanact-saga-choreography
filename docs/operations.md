@@ -115,6 +115,11 @@ delivery shortfalls. A ready live path still reports owner shortfalls inline.
 Keep subscriber callbacks nonblocking since a deferred trigger may be released
 on the resolver worker.
 
+Once a step fails, including through an accepted-step deadline, a later
+completion for that step cannot trigger a dependent. This also applies after
+reopen. A viable alternative branch can still finish the workflow. The resolver
+receives contradictory results so it can account for possible effects.
+
 Rollback and accepted quarantine stop new forward work immediately. A queued
 quarantine blocks both the affected run and later runs of the same ID before
 the journal confirms it or a waiter receives a reply. Late forward results still reach the resolver so it can track any
@@ -199,10 +204,20 @@ resolvers, recovery is activated.
 
 ## Ordered rollback and timeouts
 
-The resolver emits one compensation owner at a time in reverse effect-completion order.
-`CompensationAccepted` does not release the next owner: authoritative completion does.
-Duplicates do not advance the queue. Legacy multi-step requests are head-only and may
-require reconciliation rather than concurrent execution of their remaining entries.
+The resolver requests one undo at a time. Dependents go before prerequisites,
+even across intermediate steps without undo data. For an AnyOf dependency the
+journal does not identify the winning input, so the resolver protects all
+possible prerequisites. Among eligible steps the latest confirmed effect goes
+first. An acceptance with undo data reserves an obligation. Its first completion
+updates its position. Duplicate results leave the order unchanged.
+
+Only the outstanding owner can start, accept or complete undo. Its completion
+releases the next owner. A queued step reporting undo progress early causes
+`SagaQuarantined`. Reconcile the reported work before taking further action.
+The same applies if a newly discovered dependent effect requires a prerequisite
+whose undo was already issued, or a recorded request conflicts with the owner
+computed during replay. For legacy multi-step requests only the first recipient
+can act. Each remaining recipient needs a separate request.
 
 A step failure does not decide the saga while other forward work can still settle. The
 resolver waits for steps that started, were accepted without undo data, or received their

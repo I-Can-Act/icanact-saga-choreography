@@ -186,9 +186,9 @@ The `TerminalResolver` owns per-run completion: success criteria, failure author
 per-step accepted deadlines (`AcceptedStepPolicy`: idle/hard timeouts and
 `FailStep`/`QuarantineSaga` outcome). Invariants:
 
-- Rollback is serialized: one compensation owner at a time, in reverse
-  effect-completion order; accepted compensation must reach authoritative completion
-  before the queue advances or terminal failure publishes.
+- Rollback has one outstanding owner. Dependents precede prerequisites and eligible
+  effects follow reverse completion order. Only the outstanding owner's completion
+  advances the queue. Undo progress from a queued step requires reconciliation.
 - Forward timeout with known effects starts rollback (with renewed budgets); expiry
   or failure with unresolved rollback quarantines with evidence retained.
 - Success and failure differ: late effects after `SagaCompleted` keep the successful
