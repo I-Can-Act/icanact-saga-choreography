@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{SagaChoreographyEvent, SagaContext, SagaId};
 
-/// A completion received during recovery must be evaluated before it can
-/// trigger participant work. Unknown effects are never workflow progress.
+/// Deferred completions reach the resolver before they may trigger work.
+/// Unknown effects are never workflow progress.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum IngressKind {
     #[default]
@@ -52,6 +52,9 @@ struct RunIngress {
     /// Ticket of the front slot.
     first: u64,
     slots: VecDeque<IngressSlot>,
+    // A failure remains pending through ordered enqueue until the actor has
+    // installed its decision. A nonfatal failure may still permit dependencies.
+    pending_failures: usize,
     /// Once any ticket of this run drops or fails enqueue, no later buffered
     /// event may sneak into the resolver.
     fenced: bool,
@@ -74,6 +77,7 @@ pub(super) struct IngressTicket<'a> {
     context: SagaContext,
     ticket: u64,
     filled: bool,
+    pub(super) follows_failure: bool,
 }
 
 impl ResolverGate {
@@ -82,6 +86,16 @@ impl ResolverGate {
         bus: Weak<BusInner>,
         resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
         context: &SagaContext,
+    ) -> Result<IngressTicket<'a>, ()> {
+        self.reserve_ingress(bus, resolver, context, false)
+    }
+
+    pub(super) fn reserve_ingress<'a>(
+        &'a self,
+        bus: Weak<BusInner>,
+        resolver: &'a local_sync::SyncActorRef<TerminalResolverActor>,
+        context: &SagaContext,
+        is_failure: bool,
     ) -> Result<IngressTicket<'a>, ()> {
         let run = (context.saga_id, context.saga_started_at_millis);
         let mut runs = self.ingress.lock();
@@ -92,6 +106,8 @@ impl ResolverGate {
             }
             return Err(());
         }
+        let follows_failure = queue.pending_failures != 0;
+        queue.pending_failures += usize::from(is_failure);
         let ticket = queue.first + queue.slots.len() as u64;
         queue.slots.push_back(IngressSlot::FanningOut);
         Ok(IngressTicket {
@@ -102,6 +118,7 @@ impl ResolverGate {
             context: context.clone(),
             ticket,
             filled: false,
+            follows_failure,
         })
     }
 
@@ -120,6 +137,17 @@ impl ResolverGate {
 }
 
 impl IngressOrder {
+    pub(super) fn finish_failure(&self, context: &SagaContext) {
+        let mut runs = self.lock();
+        let key = (context.saga_id, context.saga_started_at_millis);
+        if let Some(queue) = runs.get_mut(&key) {
+            queue.pending_failures = queue.pending_failures.saturating_sub(1);
+            if queue.pending_failures == 0 && queue.slots.is_empty() {
+                runs.remove(&key);
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(SagaId, u64), RunIngress>> {
         // Slots are written whole, so a poisoned guard is still consistent.
         self.runs
@@ -278,7 +306,7 @@ impl IngressTicket<'_> {
                     }
                 }
             }
-            if queue.slots.is_empty() {
+            if queue.slots.is_empty() && (queue.fenced || queue.pending_failures == 0) {
                 runs.remove(&self.run);
             }
             let delivery = if enqueued {

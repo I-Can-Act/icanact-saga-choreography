@@ -8,6 +8,14 @@ The repository contains no automated publication step; complete release validati
 before publishing. Nothing in these notes authorizes publication or certifies production
 operation.
 
+## Delivery and restart changes after b4b711f
+
+The public API and persisted event formats are unchanged.
+
+- **Replay the whole dependency path.** Custom publishers must supply prerequisite completions for the same run. A leaf completion alone no longer proves a successful chain. A result waiting for a prerequisite or failure decision can report only resolver delivery. Keep observers nonblocking and follow terminal outcomes.
+- **Finish recovery before relying on undo delivery.** Publish every participant’s recovery evidence before activation. An unstarted request can be delivered at activation even if only the resolver recorded it. Preserve the original participant store and execution keys. A durable acceptance or completion prevents a new physical undo. A started undo with an uncertain outcome needs reconciliation.
+- **Review late effects.** A participant can return a prepared effect after a sibling stops the run. Managed ingress checks again before dispatch, preserves evidence on refusal and checks current rollback ownership before executing queued undo. Reconcile uncertain external receipts before retrying.
+
 ## Unreleased changes after 0c9b3f8
 
 - **Custom resolver journals must implement `append_batch`.** Commit all events in one transaction, return consecutive sequence numbers in input order and treat an empty batch as a no-op. On error roll back rows, sequence allocation and the run high water. Wrappers should delegate to the underlying atomic implementation. Wrappers around shared storage should also forward `storage_namespace_id`, or `instance_identity` for a shared in-memory instance.

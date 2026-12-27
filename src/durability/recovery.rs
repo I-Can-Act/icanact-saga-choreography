@@ -1379,7 +1379,8 @@ pub fn mark_recovered_quarantine_published<S: ParticipantStore>(
 /// measures delivery rather than resolver persistence.
 ///
 /// Use this when separating [`recover_participants_startup`] (before actor spawn/bind)
-/// from publication (after binding and before resolver activation). Managed quarantine
+/// from publication (after binding and before resolver activation). Managed compensation
+/// requests supply evidence for the resolver's activation decision. Managed quarantine
 /// replay is suppressed when the exact run's quarantine is present in the resolver journal.
 /// Publication continues across all recovered events even if one event fails strictly,
 /// returning the first failure after attempting the remaining events.
@@ -1394,26 +1395,14 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
     while let Some(event) = events_iter.next() {
         use SagaChoreographyEvent::*;
         let ctx = event.context().clone();
-        let remaining = events_iter.as_slice();
-        let request = matches!(event, CompensationRequested { .. });
-        let paired = request
-            && remaining.first().is_some_and(|next| {
-                matches!(
-                    next,
-                    CompensationAccepted { .. }
-                        | CompensationCompleted { .. }
-                        | CompensationFailed { .. }
-                ) && same_run(next.context(), &ctx)
-            });
-        let fanout_participants = request && !paired;
         // An expired accepted undo is collected as request, acceptance and
         // quarantine together. A proven fence also covers those two replay
         // rows. Never suppress independent evidence or another run's events.
-        let bundled = paired
-            && matches!((&event, remaining),
+        let bundled = matches!((&event, events_iter.as_slice()),
             (CompensationRequested { steps_to_compensate, .. },
              [CompensationAccepted { context: owner, .. }, SagaQuarantined { context: stop, .. }, ..])
-                if same_run_context(owner, stop) && steps_to_compensate.first() == Some(&owner.step_name));
+                if same_run(owner, &ctx) && same_run_context(owner, stop)
+                    && steps_to_compensate.first() == Some(&owner.step_name));
         let is_quarantine = matches!(event, SagaQuarantined { .. });
         let standalone_quarantine =
             (is_quarantine || bundled) && !bus.has_resolver_authority(&ctx.saga_type);
@@ -1442,7 +1431,7 @@ pub fn publish_recovered_participant_events<S: ParticipantStore>(
                 }
             }
         }
-        match bus.publish_participant_recovery_with_fanout(event, fanout_participants) {
+        match bus.publish_participant_recovery(event) {
             Ok(stats) if stats.delivered > 0 => {
                 published = published.saturating_add(1);
                 if is_quarantine

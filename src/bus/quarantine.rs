@@ -103,6 +103,15 @@ impl QuarantineLedger {
             .is_some()
     }
 
+    /// The first unresolved ancestor owns propagation while its real event
+    /// is still in fanout. A failed ticket transitions to Unpersisted.
+    pub(super) fn older_quarantine_queued(&self, context: &SagaContext) -> bool {
+        self.runs
+            .range((context.saga_id, 0)..(context.saga_id, context.saga_started_at_millis))
+            .next()
+            .is_some_and(|(_, state)| *state == FenceState::Queued)
+    }
+
     pub(super) fn has_newer(&self, saga_id: SagaId, started_at_millis: u64) -> bool {
         self.runs
             .range((

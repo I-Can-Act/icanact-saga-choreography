@@ -625,14 +625,18 @@ fn handle_saga_event_latches_and_retains_evidence_on_quarantine() {
 
 #[test]
 fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback() {
-    use std::sync::Arc;
+    use crate::{
+        SagaChoreographyBus, SagaWorkflowContract, SagaWorkflowStepContract, TerminalPolicy,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     struct CountingStore {
         inner: InMemoryParticipantStore,
         reads: AtomicUsize,
         atomic_batches: AtomicUsize,
         simulate_concurrent_rejection_once: AtomicUsize,
+        quarantine_on_conflict: Mutex<Option<SagaChoreographyBus>>,
     }
     impl ParticipantStore for CountingStore {
         fn read_for_saga_type(
@@ -705,6 +709,16 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
                     },
                 );
             }
+            let quarantine_bus = self.quarantine_on_conflict.lock().unwrap().take();
+            if let Some(bus) = quarantine_bus {
+                bus.publish_strict(SagaChoreographyEvent::SagaQuarantined {
+                    context: c.next_step_unchecked("create_order"),
+                    reason: "sibling outcome uncertain".into(),
+                    step: "create_order".into(),
+                    participant_id: "create_order".into(),
+                })
+                .unwrap();
+            }
             self.inner
                 .append_batch_for_run_if_unchanged(c, expected_last_seq, evs)
         }
@@ -771,6 +785,7 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
         reads: AtomicUsize::new(0),
         atomic_batches: AtomicUsize::new(0),
         simulate_concurrent_rejection_once: AtomicUsize::new(0),
+        quarantine_on_conflict: Mutex::new(None),
     });
     let mut p = CountingParticipant {
         saga: SagaParticipantSupport::new(Arc::clone(&store)),
@@ -849,6 +864,95 @@ fn perf01_live_compensation_atomic_fast_path_and_concurrent_rejection_fallback()
             .iter()
             .any(|e| matches!(e, SagaChoreographyEvent::CompensationCompleted { .. }))
     );
+
+    struct ManagedOrder;
+    impl SagaWorkflowContract for ManagedOrder {
+        fn saga_type() -> &'static str {
+            "order_lifecycle"
+        }
+
+        fn first_step() -> &'static str {
+            "risk_check"
+        }
+
+        fn steps() -> &'static [SagaWorkflowStepContract] {
+            &[
+                SagaWorkflowStepContract {
+                    step_name: "risk_check",
+                    participant_id: "risk_check",
+                    depends_on: DependencySpec::OnSagaStart,
+                },
+                SagaWorkflowStepContract {
+                    step_name: "create_order",
+                    participant_id: "create_order",
+                    depends_on: DependencySpec::After("risk_check"),
+                },
+            ]
+        }
+
+        fn terminal_policy() -> TerminalPolicy {
+            TerminalPolicy::order_lifecycle_default()
+        }
+    }
+    let bus = SagaChoreographyBus::new();
+    bus.register_workflow_contract_provider::<ManagedOrder>()
+        .unwrap();
+    for step in ManagedOrder::steps() {
+        bus.subscribe_workflow_step_fn(ManagedOrder::saga_type(), step.step_name, |_| true)
+            .unwrap();
+    }
+    bus.attach_terminal_resolver_for_contract::<ManagedOrder>("compensation-conflict")
+        .unwrap();
+    p.saga.attach_bus(bus.clone()).unwrap();
+    let now = SagaContext::now_millis();
+    let managed = DeterministicContextBuilder::default()
+        .with_saga_id(3)
+        .with_started_at_millis(now)
+        .with_event_at_millis(now)
+        .build();
+    let start = SagaChoreographyEvent::SagaStarted {
+        context: managed.clone(),
+        payload: vec![7],
+    };
+    bus.publish_strict(start.clone()).unwrap();
+    handle_saga_event_with_emit(&mut p, start, |_| {});
+    let request = SagaChoreographyEvent::CompensationRequested {
+        context: managed.next_step_unchecked(crate::TERMINAL_RESOLVER_STEP),
+        failed_step: "create_order".into(),
+        reason: "declined".into(),
+        failure: crate::SagaFailureDetails::new(
+            "create_order",
+            "create_order",
+            None,
+            "declined",
+            p.now_millis(),
+        ),
+        steps_to_compensate: vec!["risk_check".into()],
+    };
+    let _ = bus.publish_from_resolver(request.clone());
+    bus.check_compensation_step(&managed).unwrap();
+    let previous_batches = store.atomic_batches.load(Ordering::Relaxed);
+    store
+        .simulate_concurrent_rejection_once
+        .store(1, Ordering::Relaxed);
+    *store.quarantine_on_conflict.lock().unwrap() = Some(bus);
+    emitted.clear();
+    handle_saga_event_with_emit(&mut p, request, |event| emitted.push(event));
+
+    assert_eq!(
+        store.atomic_batches.load(Ordering::Relaxed),
+        previous_batches + 1
+    );
+    assert_eq!(p.compensations, 1);
+    assert!(emitted.is_empty());
+    let entries = store
+        .read_for_saga_type(managed.saga_type(), managed.saga_id)
+        .unwrap();
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.event,
+        ParticipantEvent::CompensationRequestRecorded { .. }
+            | ParticipantEvent::CompensationStarted { .. }
+    )));
 }
 
 #[test]
@@ -4710,11 +4814,14 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
         .with_step_name("risk_check")
         .with_started_at_millis(100)
         .build();
-    let make_result = || StepResult {
-        output: vec![1, 2],
-        compensation_data: vec![3, 4],
-        effect: Some("charge".into()),
-        receipt: None,
+    let make_dispatch = || PreparedDispatch {
+        saga_input: vec![0],
+        result: StepResult {
+            output: vec![1, 2],
+            compensation_data: vec![3, 4],
+            effect: Some("charge".into()),
+            receipt: None,
+        },
     };
 
     // Case A: readable store with concurrent Completed tombstone + write outage.
@@ -4725,8 +4832,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
             &mut actor,
             &who,
             &ctx,
-            vec![0],
-            make_result(),
+            make_dispatch(),
             Err(Box::new("dispatch boom")),
             &mut |e| emitted.push(e),
         )
@@ -4854,8 +4960,7 @@ fn round12_p1_1_dispatch_effect_panic_write_outage_overrides_completed() {
             &mut actor_b,
             &who,
             &ctx_b,
-            vec![0],
-            make_result(),
+            make_dispatch(),
             Err(Box::new("dispatch boom during read outage")),
             &mut |e| emitted_b.push(e),
         )
